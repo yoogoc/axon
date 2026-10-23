@@ -23,6 +23,11 @@ fn anonymous_vmo_lazy_pages_and_scope_reclamation() {
 fn cow_vmo_snapshots_collapse_and_scope_reclamation() {
     crate::vmo_test::cow();
 }
+
+#[ktest]
+fn vmar_intervals_placement_and_scope_reclamation() {
+    crate::region_map_test::run();
+}
 #[ktest]
 fn heap_stress() {
     crate::memory_test::heap_stress();

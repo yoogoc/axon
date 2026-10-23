@@ -35,6 +35,8 @@ mod object_test;
 #[cfg(target_os = "none")]
 mod panic;
 #[cfg(target_os = "none")]
+mod region_map_test;
+#[cfg(target_os = "none")]
 mod sched;
 #[cfg(target_os = "none")]
 mod scope_capability_test;
