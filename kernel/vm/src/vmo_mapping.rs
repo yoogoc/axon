@@ -1,0 +1,20 @@
+//! Weak VMO mapping registrations. Revocation calls never hold the VMO lock.
+use crate::vmo::Vmo;
+use axon_hal::frame::FrameSource;
+use axon_kmem::accounted::BlockAllocator;
+use axon_object::scope::ScopedWeak;
+
+pub(crate) trait MappingRevoke: Send + Sync {
+    fn revoke(&self);
+}
+pub(crate) struct MappingRegistration<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> {
+    pub vmo: ScopedWeak<Vmo<A, S>, A>,
+    pub id: u64,
+}
+impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Drop for MappingRegistration<A, S> {
+    fn drop(&mut self) {
+        if let Some(vmo) = self.vmo.upgrade() {
+            vmo.unregister_mapping(self.id);
+        }
+    }
+}

@@ -127,6 +127,85 @@ impl<T, A: BlockAllocator> Radix<T, A> {
         };
         values[slot(index, 0)].as_ref()
     }
+    pub fn get_mut(&mut self, index: u64) -> Option<&mut T> {
+        if height(index) > self.height {
+            return None;
+        }
+        let mut current = self.root.as_deref_mut()?;
+        for level in (1..=self.height).rev() {
+            current = current.branch()[slot(index, level)].as_deref_mut()?;
+        }
+        current.leaf()[slot(index, 0)].as_mut()
+    }
+    pub fn first(&self) -> Option<(u64, &T)> {
+        let mut current = self.root.as_deref()?;
+        let mut index = 0;
+        for level in (1..=self.height).rev() {
+            let Node::Branch(children) = current else {
+                unreachable!()
+            };
+            let (at, next) = children
+                .iter()
+                .enumerate()
+                .find(|(_, child)| child.is_some())?;
+            index |= (at as u64) << (level * BITS);
+            current = next.as_deref().unwrap();
+        }
+        let Node::Leaf(values) = current else {
+            unreachable!()
+        };
+        let (at, value) = values
+            .iter()
+            .enumerate()
+            .find(|(_, value)| value.is_some())?;
+        Some((index | at as u64, value.as_ref().unwrap()))
+    }
+    /// Prune empty paths, then shrink zero-only root spines. Inserting a
+    /// provisional high key and removing it restores the original metadata.
+    pub fn remove(&mut self, index: u64) -> Option<T> {
+        fn take<T, A: BlockAllocator>(
+            root: &mut Option<Link<T, A>>,
+            level: u32,
+            index: u64,
+        ) -> Option<T> {
+            let current = root.as_deref_mut()?;
+            let (value, empty) = if level == 0 {
+                let values = current.leaf();
+                let value = values[slot(index, 0)].take();
+                (value, values.iter().all(Option::is_none))
+            } else {
+                let children = current.branch();
+                let value = take(&mut children[slot(index, level)], level - 1, index);
+                (value, children.iter().all(Option::is_none))
+            };
+            if empty {
+                *root = None;
+            }
+            value
+        }
+        if height(index) > self.height {
+            return None;
+        }
+        let value = take(&mut self.root, self.height, index)?;
+        self.len -= 1;
+        if self.root.is_none() {
+            self.height = 0;
+        }
+        while self.height > 0 {
+            let children = self.root.as_deref_mut().unwrap().branch();
+            if children[1..].iter().any(Option::is_some) {
+                break;
+            }
+            let next = children[0].take();
+            self.root = next;
+            self.height -= 1;
+        }
+        Some(value)
+    }
+    pub fn pop_first(&mut self) -> Option<(u64, T)> {
+        let index = self.first()?.0;
+        self.remove(index).map(|value| (index, value))
+    }
     fn prepare(&mut self, index: u64) -> Result<&mut Option<T>, Status> {
         let needed = height(index);
         if self.root.is_none() {

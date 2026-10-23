@@ -162,6 +162,13 @@ impl<T, A: BlockAllocator> RegionMap<T, A> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    pub fn first(&self) -> Option<(Range<u64>, &T)> {
+        let mut node = self.root.as_deref()?;
+        while let Some(left) = node.left.as_deref() {
+            node = left;
+        }
+        Some((node.range.clone(), node.value.as_ref().unwrap()))
+    }
     /// Tree depth for VM diagnostics; an empty tree has height zero.
     pub fn height(&self) -> u8 {
         height(&self.root)

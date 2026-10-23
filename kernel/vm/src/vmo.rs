@@ -1,5 +1,9 @@
 //! Anonymous VMO pages, immutable CoW snapshots, and explicit read-only leases.
 use crate::shadow::{Layer, LayerRef, MAX_DEPTH, Parent};
+use crate::{
+    radix::Radix,
+    vmo_mapping::{MappingRegistration, MappingRevoke},
+};
 use alloc::sync::Arc;
 use axon_abi::{ObjKind, Status};
 use axon_hal::{
@@ -10,7 +14,7 @@ use axon_kmem::accounted::{self, BlockAllocator};
 use axon_object::{
     KernelObject, ObjectBase, ObjectHeader,
     quota::Quota,
-    scope::{Charge, Scope, ScopeAllocator, ScopeBudget, ScopedArc},
+    scope::{Charge, Scope, ScopeAllocator, ScopeBudget, ScopedArc, ScopedWeak},
 };
 
 pub struct CommittedPage<A: BlockAllocator, F: Frame> {
@@ -48,6 +52,8 @@ struct State<A: BlockAllocator, F: Frame> {
     // Never shared outside this lock. Only retired heads become parent layers.
     head: Option<LayerRef<A, F>>,
     cow_copies: u64,
+    mappings: Radix<ScopedWeak<dyn MappingRevoke, A>, A>,
+    next_mapping: u64,
 }
 pub struct Vmo<A: BlockAllocator, S: FrameSource> {
     state: SpinLock<State<A, S::Frame>>,
@@ -77,6 +83,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 state: SpinLock::new(State {
                     head: Some(head),
                     cow_copies: 0,
+                    mappings: Radix::new(owner.allocator()),
+                    next_mapping: 1,
                 }),
                 source,
                 budget: owner.budget(),
@@ -97,6 +105,31 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
     }
     fn allocation_error(&self, error: Status) -> Status {
         self.budget.check_active().err().unwrap_or(error)
+    }
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    pub(crate) fn register_mapping(
+        this: &ScopedArc<Self, A>,
+        target: ScopedWeak<dyn MappingRevoke, A>,
+    ) -> Result<MappingRegistration<A, S>, Status> {
+        let mut state = this.state.lock();
+        this.active_head(&state)?;
+        this.budget.check_active()?;
+        let id = state.next_mapping;
+        state.next_mapping = id.checked_add(1).ok_or(Status::NO_RESOURCES)?;
+        state
+            .mappings
+            .insert(id, target)
+            .map_err(|(error, _)| this.allocation_error(error))?;
+        Ok(MappingRegistration {
+            vmo: Arc::downgrade(this),
+            id,
+        })
+    }
+    pub(crate) fn unregister_mapping(&self, id: u64) {
+        let removed = self.state.lock().mappings.remove(id);
+        drop(removed);
     }
     pub fn vmo_info(&self) -> VmoInfo {
         let state = self.state.lock();
@@ -270,6 +303,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 state: SpinLock::new(State {
                     head: Some(head),
                     cow_copies: 0,
+                    mappings: Radix::new(owner.allocator()),
+                    next_mapping: 1,
                 }),
                 source: self.source.clone(),
                 budget: owner.budget(),
@@ -285,6 +320,13 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
     }
     fn close(&self) {
         let removed = self.state.lock().head.take();
+        loop {
+            let next = self.state.lock().mappings.pop_first();
+            let Some((_, target)) = next else { break };
+            if let Some(target) = target.upgrade() {
+                target.revoke();
+            }
+        }
         drop(removed); // final frame/metadata release is outside the VMO lock
     }
 }
