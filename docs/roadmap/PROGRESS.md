@@ -371,6 +371,19 @@
   裸机核心及架构边界检查通过。能力与 Scope 的自动清理已接通，继续 Notification disposer
   的通知/ack/deadline；进程与 VMAR 的综合回收验收仍依赖后续任务，M1 尚未合并。
 
+- T1.4 disposer 前置 / T1.11 Notification 核心：新增通过 Scope 统一创建并自动登记的
+  Notification 对象，保存独立的 64 位信号字；signal 原子或并合并重复位，try_take 按掩码
+  消费且保留其他位。对象的 READABLE 表示仍有载荷信号，载荷中的 DISPOSING 不改变对象
+  自身的生命周期信号。短锁串行维护信号字、READABLE 和终态关闭，锁内不执行等待。
+  最后 handle 关闭及 Scope 终止均关闭 Notification；之后发送返回 PEER_CLOSED，已到达
+  的匹配信号仍可消费，耗尽后返回 PEER_CLOSED。空掩码拒绝，开放对象发送零位是无操作。
+  6 项宿主 debug/release 测试覆盖全部 64 位、部分消费、关闭与保留载荷、两次构造分配
+  失败、8 线程并发发布/消费及 64 轮发送/Scope 销毁竞争；workspace、host/native clippy、
+  x86_64 裸机核心、格式及 19 文件架构边界检查通过。Scope 销毁与最终弱引用用例另经
+  Miri 通过无泄漏，使用 256 KiB arena；底层指针来源告警仍保留。
+  本步提供 disposer 可使用的真实通知对象；Scope 的 request/ack/deadline 状态机尚未接入，
+  Port 绑定、多路等待和唤醒仍随 T1.11 完成，不将信号快照视为等待登记。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

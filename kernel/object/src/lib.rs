@@ -9,6 +9,7 @@ pub mod effect;
 pub mod handle_table;
 pub mod handle_value;
 mod identity;
+pub mod notification;
 mod object;
 pub mod quota;
 mod registry;
