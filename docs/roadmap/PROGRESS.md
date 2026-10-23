@@ -149,6 +149,9 @@
   14 passed / 1 failed，退出码 1，后续用例继续运行。
   T1.1 的单 CPU 分配、Scope 记账与回收路径已实现和验证；缓存跨 CPU 验收随 T1.8，
   内核对象创建统一走 Scope 的要求随 T1.2 对象框架落实。M1 整体尚未验收或合并。
+- T1.2 对象 ABI：定义 64 位 Koid、13 种 ObjKind、基本信号位与 Basic 查询主题。
+  ObjectInfo 使用固定宽度的 kind/koid/所属 Scope/signals/handle 数/状态字段，共 40 字节且无填充。
+  宿主测试核对全部字段偏移、非法种类输入及保留的零 ID；未知种类通过显式解析拒绝。
 
 ## 后续阶段
 

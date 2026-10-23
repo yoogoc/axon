@@ -1,6 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod object;
+pub use object::{Koid, OBJECT_LAST_HANDLE_CLOSED, ObjInfoTopic, ObjKind, ObjectInfo, signals};
+
 /// Signed syscall result: zero succeeds, negative values are errors. Unknown
 /// negative codes remain representable for forward-compatible callers.
 #[repr(transparent)]
