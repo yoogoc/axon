@@ -11,6 +11,8 @@ use axon_kmem::accounted::{
 };
 use core::{alloc::AllocError, ops::Deref};
 
+mod tree;
+
 pub type ScopedArc<T, A> = AccountedArc<T, A, Option<Charge<A>>>;
 pub type ScopedBox<T, A> = AccountedBox<T, A, Option<Charge<A>>>;
 pub type ScopedWeak<T, A> = Weak<T, OwnerAllocator<A, Option<Charge<A>>>>;
@@ -65,11 +67,15 @@ pub struct ScopeInfo {
     pub quota: QuotaInfo,
     pub pending_charges: usize,
     pub effects: usize,
+    /// Children whose logical cleanup has not finished. quota.children also
+    /// includes already-cleaned child accounts waiting for their last receipt.
+    pub children: usize,
 }
 struct AccountState {
     ledger: Option<QuotaLedger>,
     phase: ScopeState,
     charges: usize,
+    logical_done: bool,
 }
 struct Account<A: BlockAllocator> {
     koid: Koid,
@@ -111,6 +117,37 @@ impl<A: BlockAllocator> Account<A> {
         };
         if let Some(ledger) = ledger {
             self.return_budget(ledger);
+            if let Some(parent) = &self.parent {
+                Self::finish_ready(parent);
+            }
+        }
+    }
+    /// Return eligible budgets bottom-up. A receipt may be released long after
+    /// the tree walk finished; no Scope owner or polling loop must be required
+    /// to return that budget. logical_done prevents completion inside a callback.
+    fn finish_ready(account: &AccountRef<A>) {
+        let mut current = account.clone();
+        loop {
+            let ledger = {
+                let mut state = current.inner.lock();
+                if state.phase != ScopeState::Disposing
+                    || !state.logical_done
+                    || state.charges != 0
+                    || state
+                        .ledger
+                        .as_ref()
+                        .is_none_or(|ledger| ledger.info().children != 0)
+                {
+                    return;
+                }
+                state.ledger.take().unwrap()
+            };
+            current.return_budget(ledger);
+            current.inner.lock().phase = ScopeState::Disposed;
+            let Some(parent) = current.parent.as_ref().cloned() else {
+                return;
+            };
+            current = parent;
         }
     }
 }
@@ -135,14 +172,17 @@ impl<A: BlockAllocator> Charge<A> {
 }
 impl<A: BlockAllocator> Drop for Charge<A> {
     fn drop(&mut self) {
-        let mut state = self.account.inner.lock();
-        state
-            .ledger
-            .as_mut()
-            .expect("budget returned with a live charge")
-            .release(self.reservation.take().unwrap())
-            .expect("foreign quota receipt");
-        state.charges -= 1;
+        {
+            let mut state = self.account.inner.lock();
+            state
+                .ledger
+                .as_mut()
+                .expect("budget returned with a live charge")
+                .release(self.reservation.take().unwrap())
+                .expect("foreign quota receipt");
+            state.charges -= 1;
+        }
+        Account::finish_ready(&self.account);
     }
 }
 fn reserve<A: BlockAllocator>(account: &AccountRef<A>, amount: Quota) -> Result<Charge<A>, Status> {
@@ -190,7 +230,7 @@ impl<A: BlockAllocator> Budget for ScopeBudget<A> {
 
 pub struct Scope<A: BlockAllocator> {
     account: AccountRef<A>,
-    effects: ScopedArc<Journal<A>, A>,
+    node: tree::NodeRef<A>,
 }
 impl<A: BlockAllocator> Scope<A> {
     /// Privileged bootstrap root. Its fixed accounting metadata is uncharged;
@@ -202,6 +242,7 @@ impl<A: BlockAllocator> Scope<A> {
                 ledger: Some(QuotaLedger::root(limit)),
                 phase: ScopeState::Active,
                 charges: 0,
+                logical_done: false,
             }),
             parent: None,
             limit,
@@ -217,10 +258,15 @@ impl<A: BlockAllocator> Scope<A> {
         // bootstrap. Journal records themselves are charged to this account.
         let effects = accounted::try_arc(
             Journal::new(account_allocator(&account)),
+            BudgetAllocator::new(backend.clone(), ScopeBudget { account: None }),
+        )
+        .map_err(|_| Status::NO_MEMORY)?;
+        let node = accounted::try_arc(
+            tree::Node::new(account.clone(), effects, None),
             BudgetAllocator::new(backend, ScopeBudget { account: None }),
         )
         .map_err(|_| Status::NO_MEMORY)?;
-        Ok(Self { account, effects })
+        Ok(Self { account, node })
     }
     pub fn child(&self, limit: Quota) -> Result<Self, Status> {
         let koid = crate::identity::next()?;
@@ -242,6 +288,7 @@ impl<A: BlockAllocator> Scope<A> {
                 ledger: Some(ledger),
                 phase: ScopeState::Active,
                 charges: 0,
+                logical_done: false,
             }),
             parent: Some(self.account.clone()),
             limit,
@@ -257,7 +304,13 @@ impl<A: BlockAllocator> Scope<A> {
         let effects =
             accounted::try_arc(Journal::new(account_allocator(&account)), self.allocator())
                 .map_err(|_| self.account.allocation_error())?;
-        Ok(Self { account, effects })
+        let node = accounted::try_arc(
+            tree::Node::new(account.clone(), effects, Some(self.node.clone())),
+            self.allocator(),
+        )
+        .map_err(|_| self.account.allocation_error())?;
+        tree::Node::register_child(&self.node, &node)?;
+        Ok(Self { account, node })
     }
     pub fn allocator(&self) -> BudgetAllocator<A, ScopeBudget<A>> {
         account_allocator(&self.account)
@@ -281,7 +334,8 @@ impl<A: BlockAllocator> Scope<A> {
         reserve(&self.account, amount)
     }
     pub fn info(&self) -> ScopeInfo {
-        let effects = self.effects.len();
+        let effects = self.node.effects().len();
+        let children = self.node.children();
         let state = self.account.inner.lock();
         ScopeInfo {
             koid: self.id(),
@@ -293,6 +347,7 @@ impl<A: BlockAllocator> Scope<A> {
             state: state.phase,
             pending_charges: state.charges,
             effects,
+            children,
             quota: state.ledger.as_ref().map_or(
                 QuotaInfo {
                     limit: self.account.limit,
@@ -313,48 +368,26 @@ impl<A: BlockAllocator> Scope<A> {
         {
             return Err(Status::INVALID_ARGS);
         }
-        Journal::register(&self.effects, entry)
+        Journal::register(self.node.effects(), entry)
     }
-    /// Reject new reservations/registrations and undo local effects in reverse
-    /// order. Existing receipts remain valid until their resources are released.
+    /// Reject new reservations and iteratively undo children (newest first),
+    /// then local effects. A concurrent child drainer resumes a blocked parent;
+    /// existing receipts remain valid and delay budget return until released.
     pub fn begin_dispose(&self) {
-        self.effects.stop(|| {
-            let mut state = self.account.inner.lock();
-            if state.phase == ScopeState::Active {
-                state.phase = ScopeState::Disposing;
-            }
-        });
-        self.effects.drain();
+        tree::Node::drive(&self.node);
     }
     /// Completion is deferred while resources/child accounts remain. Effect
     /// disposal must release those owners before completing this transition.
     pub fn try_finish_dispose(&self) -> Result<(), Status> {
-        if !self.effects.drain() {
-            return Err(if self.account.inner.lock().phase == ScopeState::Active {
-                Status::BAD_STATE
-            } else {
-                Status::SHOULD_WAIT
-            });
+        if self.account.inner.lock().phase == ScopeState::Active {
+            return Err(Status::BAD_STATE);
         }
-        let ledger = {
-            let mut state = self.account.inner.lock();
-            match state.phase {
-                ScopeState::Active => return Err(Status::BAD_STATE),
-                ScopeState::Disposed => return Ok(()),
-                ScopeState::Disposing => (),
-            }
-            let Some(ledger) = state.ledger.as_ref() else {
-                // Another finisher is returning the budget to the parent.
-                return Err(Status::SHOULD_WAIT);
-            };
-            if state.charges != 0 || ledger.info().children != 0 {
-                return Err(Status::SHOULD_WAIT);
-            }
-            state.ledger.take().unwrap()
-        };
-        self.account.return_budget(ledger);
-        self.account.inner.lock().phase = ScopeState::Disposed;
-        Ok(())
+        tree::Node::drive(&self.node);
+        if self.account.inner.lock().phase == ScopeState::Disposed {
+            Ok(())
+        } else {
+            Err(Status::SHOULD_WAIT)
+        }
     }
 }
 fn account_allocator<A: BlockAllocator>(account: &AccountRef<A>) -> ScopeAllocator<A> {
