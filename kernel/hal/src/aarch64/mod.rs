@@ -16,4 +16,5 @@ mod fault_probe;
 pub mod gicv3;
 pub mod mmu;
 pub mod pl011;
+pub mod psci;
 pub mod timer;

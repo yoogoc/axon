@@ -15,6 +15,10 @@ mod exception;
 #[cfg(target_os = "none")]
 mod irq;
 #[cfg(target_os = "none")]
+mod ktest;
+#[cfg(target_os = "none")]
+mod ktest_cases;
+#[cfg(target_os = "none")]
 mod memory_test;
 #[cfg(target_os = "none")]
 mod panic;
@@ -68,7 +72,7 @@ fn kernel_main() -> ! {
         devices.bootargs
     );
     log::debug!("kernel command line: {:?}", boot.cmdline());
-    let mut frames = boot.take_frames();
+    let frames = boot.take_frames();
     let initial = frames.stats();
     log::info!(
         "frames: total={} free={} blocks={:?}",
@@ -76,19 +80,6 @@ fn kernel_main() -> ! {
         initial.free_pages,
         initial.free_blocks
     );
-    let page = frames
-        .alloc_frames(0)
-        .expect("frame corruption")
-        .expect("no free frame");
-    let large = frames
-        .alloc_frames(10)
-        .expect("frame corruption")
-        .expect("no 4 MiB block");
-    assert_eq!(frames.stats().free_pages + 1025, initial.free_pages);
-    frames.free_frames(page).expect("page free failed");
-    frames.free_frames(large).expect("large block free failed");
-    assert_eq!(frames.stats().free_pages, initial.free_pages);
-    kprintln!("FRAMES PASS: split, allocate and coalesce");
     let reclaimed = axon_hal::mmu::initialize(&boot, frames);
     let (root, tcr, sctlr) = axon_hal::mmu::registers();
     log::info!(
@@ -113,20 +104,18 @@ fn kernel_main() -> ! {
         axon_hal::mmu::hardware_translate(devices.uart.base as u64),
         None
     );
-    let (write_esr, execute_esr) = axon_hal::mmu::self_test(&boot);
-    log::info!(
-        "MMU permission faults: rodata ESR={write_esr:#x}, HHDM execute ESR={execute_esr:#x}"
-    );
-    kprintln!("MMU PASS: own TTBR1, permissions, hardware translation and disabled TTBR0");
-    memory_test::heap_stress();
     irq::init(&boot);
-    irq::self_test();
-    time::init(devices.timer_irq);
-    time::self_test();
     let boot_context = axon_hal::context::initialize();
-    context_test::run(boot_context);
     sched::init(boot_context);
-    sched::self_test();
+    time::init(devices.timer_irq);
+    axon_hal::sync::enable_interrupts();
+    if boot.cmdline().split_whitespace().any(|arg| arg == "ktest") {
+        let inject_failure = boot
+            .cmdline()
+            .split_whitespace()
+            .any(|arg| arg == "ktest-fail");
+        ktest::run(devices.psci, inject_failure);
+    }
     for arg in boot.cmdline().split_whitespace() {
         match arg {
             "brk-test" => {
@@ -155,7 +144,7 @@ fn kernel_main() -> ! {
     {
         panic::probe();
     }
-    axon_hal::halt()
+    sched::exit()
 }
 
 // Keep workspace checks usable on the development host.

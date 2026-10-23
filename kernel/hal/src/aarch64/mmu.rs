@@ -25,6 +25,8 @@ struct PhysicalTables {
     frames: Buddy,
     pages: [Option<FrameBlock>; TABLE_CAPACITY],
     hhdm: u64,
+    physical_base: u64,
+    virtual_base: u64,
     empty_root: u64,
     active: bool,
 }
@@ -173,6 +175,8 @@ pub fn initialize(boot: &BootInfo, frames: Buddy) -> usize {
         frames,
         pages: [const { None }; TABLE_CAPACITY],
         hhdm: boot.hhdm(),
+        physical_base: boot.physical_base(),
+        virtual_base: boot.virtual_base(),
         empty_root: 0,
         active: false,
     };
@@ -354,12 +358,16 @@ static READONLY_PROBE: u64 = 0x6178_6f6e_726f_6461;
 #[inline(never)]
 extern "C" fn returning_probe() {}
 
-pub fn self_test(boot: &BootInfo) -> (u64, u64) {
+pub fn self_test() -> (u64, u64) {
     let readonly = core::ptr::addr_of!(READONLY_PROBE) as u64;
     assert_eq!(translate(readonly).unwrap().1, MapFlags::KERNEL_RO);
     let write_esr = super::fault_probe::store_readonly(readonly);
-    let execute = boot.hhdm()
-        + (returning_probe as *const () as u64 - boot.virtual_base() + boot.physical_base());
+    let execute = {
+        let memory = MEMORY.lock();
+        let memory = memory.as_ref().unwrap().memory();
+        memory.hhdm
+            + (returning_probe as *const () as u64 - memory.virtual_base + memory.physical_base)
+    };
     assert_eq!(translate(execute).unwrap().1, MapFlags::KERNEL_RW);
     let execute_esr = super::fault_probe::execute_nonexec(execute);
 
@@ -394,6 +402,18 @@ pub fn registers() -> (u64, u64, u64) {
         core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
     }
     (ttbr1, tcr, sctlr)
+}
+
+pub fn frame_self_test() {
+    let mut global = MEMORY.lock();
+    let frames = &mut global.as_mut().unwrap().memory_mut().frames;
+    let before = frames.stats();
+    let small = frames.alloc_frames(0).unwrap().expect("no free frame");
+    let large = frames.alloc_frames(10).unwrap().expect("no 4 MiB block");
+    assert_eq!(frames.stats().free_pages + 1025, before.free_pages);
+    frames.free_frames(small).unwrap();
+    frames.free_frames(large).unwrap();
+    assert_eq!(frames.stats().free_pages, before.free_pages);
 }
 
 const STACK_BASE: u64 = 0xffff_fc00_0000_0000;

@@ -33,6 +33,8 @@ pub use aarch64::mmu;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::pl011;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::psci::system_off;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::timer::Timer;
 
 /// Keep ABI glue and assembly in the HAL, outside the safe kernel core.

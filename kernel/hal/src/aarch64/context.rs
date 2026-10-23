@@ -29,6 +29,7 @@ static IMAGES: Images = Images(
     }; CAPACITY],
 );
 static META: SpinLock<Bank> = SpinLock::new(Bank {
+    initialized: false,
     slots: [const { None }; CAPACITY],
     generations: [0; CAPACITY],
 });
@@ -53,6 +54,7 @@ struct Slot {
     name: &'static str,
 }
 struct Bank {
+    initialized: bool,
     slots: [Option<Slot>; CAPACITY],
     generations: [u64; CAPACITY],
 }
@@ -70,10 +72,8 @@ unsafe extern "C" {
 
 pub fn initialize() -> ContextId {
     let mut bank = META.lock();
-    assert!(
-        bank.slots[0].is_none(),
-        "context backend already initialized"
-    );
+    assert!(!bank.initialized, "context backend already initialized");
+    bank.initialized = true;
     bank.slots[0] = Some(Slot {
         state: State::Running,
         stack: None,
@@ -87,7 +87,7 @@ pub fn initialize() -> ContextId {
 }
 pub fn create(name: &'static str, entry: extern "C" fn() -> !) -> Option<ContextId> {
     let mut bank = META.lock();
-    assert!(bank.slots[0].is_some(), "context backend not initialized");
+    assert!(bank.initialized, "context backend not initialized");
     let slot = (1..CAPACITY).find(|&slot| bank.slots[slot].is_none())?;
     let stack = KernelStack::allocate(slot)?;
     let mut registers = Registers {
@@ -182,6 +182,14 @@ fn bounds_of(slot: &Slot) -> Range<usize> {
 }
 pub fn current_name() -> &'static str {
     *CURRENT_NAME.lock()
+}
+pub fn current_id() -> ContextId {
+    let bank = META.lock();
+    let slot = CURRENT.load(Ordering::Relaxed);
+    ContextId {
+        slot,
+        generation: bank.generations[slot],
+    }
 }
 pub fn register_probe(callback: extern "C" fn()) -> bool {
     // SAFETY: the assembly follows AAPCS64 and restores the original registers;

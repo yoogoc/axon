@@ -37,7 +37,10 @@
 - T0.12 栈溢出：异常入口先检查剩余栈空间，溢出时转到 64 KiB 应急栈。
   TCG/HVF 实际递减 SP 并写入保护页，报告 `kernel stack overflow: thread overflow-probe`；
   TCG 记录 Data Abort ESR=`0x96000047`、FAR/SP=`0xfffffc0000020f40` 和应急栈回溯。
-- T0.13–T0.14：待实现（xtask 的 build/run/symbolize 已随前置任务落地）。
+- T0.13：`#[ktest]` 注册、独立测试线程、预期 panic 匹配、机器可读结果与 PSCI SYSTEM_OFF 已实现。
+  TCG/HVF debug 与 TCG release 均为 11 passed / 0 failed，QEMU 正常退出；覆盖帧分配、页表、堆、
+  IRQ、时钟、上下文、抢占、BRK、FP、非法访问与栈溢出。测试已移出普通启动路径。
+- T0.14：尚待 HAL 接口评审、clean、CI、共享调试配置和最终验收（build/run/symbolize 已实现）。
 - 阶段验收：未通过，未合并。
 
 ### 已确认的环境差异和未完成验收
@@ -62,6 +65,9 @@
   M1 建立拓扑后再开放定向跨核 IPI。
 - M0 异常入口暂用 TPIDR_EL1/TPIDRRO_EL0 保存两个临时寄存器完成无栈检查；
   M1 引入 EL0 与 per-CPU TLS 时须将它整合进 CPU-local 异常入口区，不能直接复用这两个寄存器。
+- ktest 在 panic=abort 配置下终止独立测试线程以记录失败，不执行 Rust 栈展开和局部析构；
+  panic 用例须避免持有待释放资源。持锁或 IRQ 处理内的 panic 不能安全隔离，会终止本次运行，
+  由宿主测试入口按缺失结果/超时判失败。生产 panic 仍停止 CPU。
 - 日志在 `target/m0-*.log`，属可重建本地产物，不提交。
 
 ## 后续阶段

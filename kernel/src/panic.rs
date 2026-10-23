@@ -29,6 +29,10 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         print(format_args!("  #{index:02} {lr:#018x}\n"));
         index += 1;
     });
+    if crate::ktest::record_panic(info) {
+        PANICKING.store(false, Ordering::SeqCst);
+        crate::sched::exit();
+    }
     axon_hal::halt()
 }
 
