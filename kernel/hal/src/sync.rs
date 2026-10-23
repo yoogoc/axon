@@ -11,7 +11,13 @@ pub fn preempt_count() -> u32 {
     PREEMPT_COUNT.load(Ordering::Relaxed)
 }
 
-pub struct IrqState(u64);
+/// CPU-local saved mask; cannot be transferred to another thread/CPU.
+/// ```compile_fail
+/// fn needs_send<T: Send>() {}
+/// needs_send::<axon_hal::sync::IrqState>();
+/// ```
+#[must_use = "restore the saved interrupt state, or deliberately keep IRQs masked"]
+pub struct IrqState(u64, PhantomData<*mut ()>);
 
 pub fn interrupts_enabled() -> bool {
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -50,11 +56,11 @@ pub fn disable_interrupts() -> IrqState {
         unsafe {
             core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) state, options(nostack));
         }
-        IrqState(state)
+        IrqState(state, PhantomData)
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
     {
-        IrqState(0)
+        IrqState(0, PhantomData)
     }
 }
 

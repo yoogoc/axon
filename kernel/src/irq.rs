@@ -1,12 +1,15 @@
+use alloc::{vec, vec::Vec};
 use axon_hal::{
-    IrqChip,
+    Arch, Cpu,
     interrupt::{IpiKind, IpiTarget, IrqController, IrqNum},
     sync::{Once, SpinLock},
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+type IrqChip = <Cpu as Arch>::IrqChip;
+
 type Handler = fn();
-static HANDLERS: SpinLock<[Option<Handler>; 1020]> = SpinLock::new([None; 1020]);
+static HANDLERS: SpinLock<Vec<Option<Handler>>> = SpinLock::new(Vec::new());
 static CHIP: Once<IrqChip> = Once::new();
 static SGI_COUNT: AtomicUsize = AtomicUsize::new(0);
 static IRQ_DEPTH: AtomicUsize = AtomicUsize::new(0);
@@ -15,8 +18,9 @@ pub fn in_handler() -> bool {
     IRQ_DEPTH.load(Ordering::Relaxed) != 0
 }
 
-pub fn init(boot: &axon_hal::boot::BootInfo) {
+pub fn init(boot: &<Cpu as Arch>::BootInfo) {
     let chip = IrqChip::initialize(boot);
+    *HANDLERS.lock() = vec![None; chip.irq_count() as usize];
     log::info!(
         "GICv3: {} interrupt IDs, CPU interface enabled",
         chip.irq_count()
@@ -57,7 +61,7 @@ fn sgi_probe() {
 pub fn self_test() {
     SGI_COUNT.store(0, Ordering::Relaxed);
     let chip = chip();
-    let irq = IrqNum(IpiKind::Reschedule as u32);
+    let irq = chip.ipi_irq(IpiKind::Reschedule);
     register(irq, sgi_probe).unwrap();
     chip.enable(irq).unwrap();
     axon_hal::sync::enable_interrupts();

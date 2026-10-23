@@ -1,6 +1,6 @@
 use alloc::{sync::Arc, task::Wake};
 use axon_hal::{
-    Timer,
+    Arch, Cpu,
     interrupt::{IrqController, IrqNum},
     sync::{Once, SpinLock},
     timer::{ArchTimer, TimeScale},
@@ -8,6 +8,8 @@ use axon_hal::{
 use axon_kernel::timequeue::{Instant, TimerId, TimerQueue};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::Waker;
+
+type Timer = <Cpu as Arch>::Timer;
 
 const HZ: u64 = 100;
 static CLOCK: Once<(TimeScale, u64)> = Once::new();

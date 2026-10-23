@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, task::Wake, vec::Vec};
 use axon_hal::{
-    context::{self, ContextId},
+    Arch, Cpu, ThreadContext,
     sync::{self, SpinLock},
 };
 use axon_kernel::{
@@ -11,6 +11,8 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+
+type ContextId = <Cpu as Arch>::Context;
 
 mod tests;
 pub use tests::self_test;
@@ -63,7 +65,7 @@ pub fn init(boot: ContextId) {
     });
     spawn("idle", 0, || {
         loop {
-            axon_hal::idle();
+            Cpu::idle();
             yield_now();
         }
     });
@@ -72,7 +74,7 @@ pub fn init(boot: ContextId) {
 pub fn spawn(name: &'static str, priority: u8, f: impl FnOnce() + Send + 'static) -> ThreadId {
     let entry: Entry = Box::new(f);
     let context =
-        context::create(name, trampoline).expect("kernel context capacity or memory exhausted");
+        ContextId::create(name, trampoline).expect("kernel context capacity or memory exhausted");
     let mut global = SCHEDULER.lock();
     let scheduler = global.as_mut().expect("scheduler not initialized");
     let id = ThreadId(scheduler.next_id);
@@ -228,9 +230,9 @@ fn schedule(state: ThreadState) {
     };
     if old != next {
         if state == ThreadState::Dead {
-            context::finish_and_switch_to(next);
+            next.finish_and_switch_to();
         }
-        context::switch_to(next);
+        next.switch_to();
     }
     reap();
 }
@@ -245,7 +247,7 @@ fn reap() {
             })
         };
         match thread {
-            Some(thread) => context::destroy(thread.context),
+            Some(thread) => thread.context.destroy(),
             None => break,
         }
     }

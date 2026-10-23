@@ -21,7 +21,7 @@ pub struct Features {
     pub pac: bool,
 }
 
-struct PhysicalTables {
+pub struct PhysicalTables {
     frames: Buddy,
     pages: [Option<FrameBlock>; TABLE_CAPACITY],
     hhdm: u64,
@@ -30,6 +30,7 @@ struct PhysicalTables {
     empty_root: u64,
     active: bool,
 }
+pub type KernelPageTable = ArmPageTable<PhysicalTables>;
 
 impl PhysicalTables {
     fn pointer(&self, table: u64, index: usize) -> *mut u64 {

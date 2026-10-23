@@ -157,6 +157,16 @@ impl Gic {
 }
 
 impl IrqController for Gic {
+    type BootInfo = BootInfo;
+    fn initialize(boot: &BootInfo) -> Self {
+        Gic::initialize(boot)
+    }
+    fn irq_count(&self) -> u32 {
+        Gic::irq_count(self)
+    }
+    fn ipi_irq(&self, kind: IpiKind) -> IrqNum {
+        IrqNum(kind as u32)
+    }
     fn enable(&self, irq: IrqNum) -> Result<(), IrqError> {
         let (base, offset, bit) = self.register(irq, 0x100)?;
         write32(base, offset, bit);

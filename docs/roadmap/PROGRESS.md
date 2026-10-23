@@ -43,7 +43,10 @@
 - T0.13 宿主入口：`cargo xtask test` 默认 TCG，120 秒超时会杀死并回收 QEMU；严格校验 BEGIN/结果/
   SUMMARY 的顺序、名称与计数，空结果和截断日志不能成功。`--inject-failure` 实测为 12 passed /
   1 failed，失败后继续执行验证用例，退出码为 1；宿主测试覆盖错误结果协议与超时回收。
-- T0.14：尚待 HAL 接口评审、clean、CI、共享调试配置和最终验收（build/run/symbolize 已实现）。
+- T0.14 HAL：补齐 Once、Arch/ThreadContext，核心通过 Cpu 关联类型使用上下文、IRQ 与 Timer；
+  IRQ 分发表按后端容量分配，IPI 类型通过后端映射到中断号，IrqState 禁止跨线程传递。
+  [HAL 对照评审](../hal-contract.md) 已完成，宿主测试、架构边界检查及 TCG/HVF 11 项 ktest 通过。
+  余项：clean、CI、共享调试配置和最终验收。
 - 阶段验收：未通过，未合并。
 
 ### 已确认的环境差异和未完成验收

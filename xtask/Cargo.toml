@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 sha2 = "0.10.9"
 addr2line = "0.25.1"
+proc-macro2 = "1"

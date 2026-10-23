@@ -20,6 +20,10 @@ pub enum IrqError {
 }
 
 pub trait IrqController {
+    type BootInfo;
+    fn initialize(boot: &Self::BootInfo) -> Self;
+    fn irq_count(&self) -> u32;
+    fn ipi_irq(&self, kind: IpiKind) -> IrqNum;
     fn enable(&self, irq: IrqNum) -> Result<(), IrqError>;
     fn disable(&self, irq: IrqNum) -> Result<(), IrqError>;
     fn ack(&self) -> Option<IrqNum>;

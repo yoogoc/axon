@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod arch;
+pub use arch::{Arch, ContextError, CpuId, ThreadContext};
 pub mod arm_page_table;
 pub mod devices;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -13,6 +15,8 @@ pub mod trap;
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod aarch64;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::cpu::Cpu;
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::boot;

@@ -38,8 +38,10 @@ axon_hal::kernel_entry!(kernel_main);
 
 #[cfg(target_os = "none")]
 fn kernel_main() -> ! {
+    use axon_hal::{Arch, Cpu};
     let boot = axon_hal::boot::information();
-    let devices = boot.initialize_console();
+    Cpu::early_init(&boot);
+    let devices = axon_hal::devices::parse(&boot.device_tree()).expect("device snapshot");
     console::init(boot.cmdline());
     axon_hal::exception::install(exception::handle);
     kprintln!("Axon M0 — aarch64 kernel");
@@ -87,7 +89,11 @@ fn kernel_main() -> ! {
         axon_hal::mmu::table_count(),
         reclaimed
     );
-    log::info!("MMU features: {:?}", axon_hal::mmu::features());
+    log::info!(
+        "MMU features: {:?}; ASID bits={}",
+        axon_hal::mmu::features(),
+        Cpu::asid_bits()
+    );
     assert_ne!(tcr & (1 << 7), 0, "TTBR0 walks must be disabled");
     assert_ne!(sctlr & (1 << 19), 0, "WXN must be enabled");
     for va in [
