@@ -1,6 +1,8 @@
 #![no_std]
 
+pub mod arm_page_table;
 pub mod devices;
+pub mod paging;
 pub mod sync;
 pub mod trap;
 
