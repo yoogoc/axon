@@ -3,10 +3,14 @@
 use super::{
     Account, AccountRef, Journal, ScopeAllocator, ScopeState, ScopedArc, ScopedWeak,
     account_allocator,
+    disposal::{DisposalInfo, Grace, Request},
 };
-use crate::registry::{Key, Registry};
+use crate::{
+    notification::Notification,
+    registry::{Key, Registry},
+};
 use alloc::sync::Arc;
-use axon_abi::{Koid, Status};
+use axon_abi::{Instant, Koid, Status, signals};
 use axon_hal::sync::SpinLock;
 use axon_kmem::accounted::{BlockAllocator, arc_into_inner};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,7 +26,9 @@ pub(super) struct Node<A: BlockAllocator> {
     effects: ScopedArc<Journal<A>, A>,
     parent: Option<Parent<A>>,
     children: SpinLock<Registry<ScopedWeak<Self, A>, ScopeAllocator<A>>>,
+    grace: SpinLock<Grace<A>>,
     driving: AtomicBool,
+    rerun: AtomicBool,
     drained: AtomicBool,
 }
 impl<A: BlockAllocator> Node<A> {
@@ -40,7 +46,9 @@ impl<A: BlockAllocator> Node<A> {
                 slot: AtomicUsize::new(UNLINKED),
             }),
             driving: AtomicBool::new(false),
+            rerun: AtomicBool::new(false),
             drained: AtomicBool::new(false),
+            grace: SpinLock::new(Grace::new()),
         }
     }
     fn id(&self) -> Koid {
@@ -55,9 +63,29 @@ impl<A: BlockAllocator> Node<A> {
     pub(super) fn children(&self) -> usize {
         self.children.lock().len()
     }
+    pub(super) fn disposal_info(&self) -> DisposalInfo {
+        self.grace.lock().info
+    }
+    pub(super) fn set_disposer(
+        &self,
+        notification: Option<ScopedArc<Notification<A>, A>>,
+    ) -> Result<(), Status> {
+        let removed = {
+            let _children = self.children.lock();
+            if self.account.inner.lock().phase != ScopeState::Active {
+                return Err(Status::BAD_STATE);
+            }
+            if notification.as_ref().is_some_and(|note| note.is_closed()) {
+                return Err(Status::PEER_CLOSED);
+            }
+            self.grace.lock().bind(notification)
+        };
+        drop(removed);
+        Ok(())
+    }
     pub(super) fn register_child(parent: &NodeRef<A>, child: &NodeRef<A>) -> Result<(), Status> {
         let mut children = parent.children.lock();
-        // start() uses this same lock before closing the journal/account. All
+        // request() uses this same lock before closing the journal/account. All
         // child construction is fallible and private until this publication.
         if parent.account.inner.lock().phase != ScopeState::Active {
             return Err(Status::BAD_STATE);
@@ -71,15 +99,49 @@ impl<A: BlockAllocator> Node<A> {
             .store(key.index, Ordering::Release);
         Ok(())
     }
-    fn start(&self) {
-        // Lock order: children → journal → account; callbacks hold none of them.
+    pub(super) fn request(&self, request: Request) {
+        // children → journal → grace/account, never grace and account together.
+        // Notification delivery and object callbacks hold none of these locks.
         let _children = self.children.lock();
+        let mut changed = false;
         self.effects.stop(|| {
+            changed = self.grace.lock().request(request);
             let mut state = self.account.inner.lock();
             if state.phase == ScopeState::Active {
                 state.phase = ScopeState::Disposing;
             }
         });
+        if changed {
+            self.rerun.store(true, Ordering::SeqCst);
+        }
+    }
+    pub(super) fn advance(&self, now: Instant) {
+        if self.grace.lock().advance(now) {
+            self.rerun.store(true, Ordering::SeqCst);
+        }
+    }
+    pub(super) fn acknowledge(&self, now: Instant) -> Result<(), Status> {
+        let _children = self.children.lock();
+        if self.account.inner.lock().phase == ScopeState::Active {
+            return Err(Status::BAD_STATE);
+        }
+        if self.grace.lock().acknowledge(now) {
+            self.rerun.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    fn grace_ready(&self) -> bool {
+        let note = self.grace.lock().notice();
+        if let Some(note) = note {
+            // Failure to deliver is not an ack. A closed/disposed notification
+            // still leaves the request bounded by its original deadline.
+            let _ = note.signal(signals::DISPOSING);
+        }
+        let (ready, released) = self.grace.lock().finish_grace();
+        // In particular, a disposer owned by this very Scope must not retain
+        // its own object receipt after grace, preventing budget completion.
+        drop(released);
+        ready
     }
     fn remove_child(&self, key: Key) {
         let (removed, storage) = {
@@ -120,12 +182,14 @@ impl<A: BlockAllocator> Node<A> {
             }
         }
     }
-    /// Return whether this call drained its requested root. Children with live
+    /// Drive the requested subtree and any pending ancestors it can adopt.
+    /// Return false when a grace period or another driver still owns work.
+    /// Children with live
     /// resource receipts can be logically drained before their budget returns;
     /// their parent effects may own those very receipts, so waiting here for
     /// physical reclamation would deadlock legitimate cross-Scope references.
     pub(super) fn drive(root: &NodeRef<A>) -> bool {
-        root.start();
+        let mut root = root.clone();
         'retry: loop {
             if root.drained.load(Ordering::SeqCst) {
                 Account::finish_ready(&root.account);
@@ -145,9 +209,17 @@ impl<A: BlockAllocator> Node<A> {
             };
             loop {
                 let current = walk.current.clone();
+                current.rerun.store(false, Ordering::SeqCst);
                 if !current.drained.load(Ordering::SeqCst) {
+                    if !current.grace_ready() {
+                        if walk.park() {
+                            continue 'retry;
+                        }
+                        return false;
+                    }
                     if let Some(child) = current.first_child() {
-                        child.start();
+                        let inherited = current.grace.lock().inherited();
+                        child.request(inherited);
                         if child.drained.load(Ordering::SeqCst) {
                             child.unlink_parent(); // help a preempted finished child
                             continue;
@@ -157,12 +229,12 @@ impl<A: BlockAllocator> Node<A> {
                             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                             .is_err()
                         {
-                            drop(walk); // release every ancestor before waiting
+                            let rerun = walk.park(); // release ancestors before waiting
                             // Release/recheck pairs with child completion's
                             // mark/parent-CAS handoff. SeqCst forbids both sides
                             // missing each other; a finishing child either takes
                             // over its parent, or this caller retries the root.
-                            if child.drained.load(Ordering::SeqCst) {
+                            if rerun || child.drained.load(Ordering::SeqCst) {
                                 continue 'retry;
                             }
                             return false;
@@ -180,6 +252,15 @@ impl<A: BlockAllocator> Node<A> {
                 current.unlink_parent();
                 Account::finish_ready(&current.account);
                 let parent = current.parent.as_ref().map(|parent| parent.node.clone());
+                if let Some(parent) = &parent {
+                    let now = current.grace.lock().inherited().now;
+                    parent.advance(now);
+                    // A parking walk releases the child before its ancestors.
+                    // If this child finishes inside that window, parent CAS
+                    // below may still fail. Completion itself must request a
+                    // retry, including when ack did not advance the clock.
+                    parent.rerun.store(true, Ordering::SeqCst);
+                }
                 current.driving.store(false, Ordering::SeqCst);
                 if current.id() != walk.root {
                     walk.current = parent.unwrap();
@@ -197,7 +278,7 @@ impl<A: BlockAllocator> Node<A> {
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
-                    parent.start();
+                    root = parent.clone();
                     walk.root = parent.id();
                     walk.current = parent;
                     walk.armed = true;
@@ -214,11 +295,8 @@ struct Walk<A: BlockAllocator> {
     current: NodeRef<A>,
     armed: bool,
 }
-impl<A: BlockAllocator> Drop for Walk<A> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
+impl<A: BlockAllocator> Walk<A> {
+    fn release(&mut self) {
         let mut current = self.current.clone();
         loop {
             current.driving.store(false, Ordering::SeqCst);
@@ -228,6 +306,32 @@ impl<A: BlockAllocator> Drop for Walk<A> {
             let parent = current.parent.as_ref().unwrap().node.clone();
             current = parent;
         }
+        self.armed = false;
+    }
+    /// Release the entire path before checking pending work. A concurrent
+    /// request either acquires a released driver or leaves rerun set for this
+    /// walk. Inspect every ancestor: a parent force/deadline update may arrive
+    /// while the walker is waiting in a child's grace period.
+    fn park(mut self) -> bool {
+        self.release();
+        let mut current = self.current.clone();
+        let mut rerun = false;
+        loop {
+            rerun |= current.rerun.swap(false, Ordering::SeqCst);
+            if current.id() == self.root {
+                return rerun;
+            }
+            let parent = current.parent.as_ref().unwrap().node.clone();
+            current = parent;
+        }
+    }
+}
+impl<A: BlockAllocator> Drop for Walk<A> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.release();
     }
 }
 impl<A: BlockAllocator> Drop for Node<A> {

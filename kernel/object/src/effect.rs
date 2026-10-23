@@ -116,8 +116,9 @@ impl<A: BlockAllocator> Journal<A> {
         };
         Ok(key)
     }
-    /// Lock order: journal → quota account. transition only updates the account
-    /// phase; it must not execute resource callbacks or reenter the journal.
+    /// Lock order: journal → grace/quota account (never both together).
+    /// transition only updates lifecycle state; it must not execute resource
+    /// callbacks or reenter the journal.
     pub(crate) fn stop(&self, transition: impl FnOnce()) {
         let mut state = self.state.lock();
         state.open = false;

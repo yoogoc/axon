@@ -4,14 +4,16 @@ use crate::{
     quota::{Quota, QuotaInfo, QuotaLedger, Reservation},
 };
 use alloc::sync::Weak;
-use axon_abi::{Koid, Status};
+use axon_abi::{Instant, Koid, Status};
 use axon_hal::sync::SpinLock;
 use axon_kmem::accounted::{
     self, AccountedArc, AccountedBox, BlockAllocator, Budget, BudgetAllocator, OwnerAllocator,
 };
 use core::{alloc::AllocError, ops::Deref};
 
+mod disposal;
 mod tree;
+pub use disposal::DisposalInfo;
 
 pub type ScopedArc<T, A> = AccountedArc<T, A, Option<Charge<A>>>;
 pub type ScopedBox<T, A> = AccountedBox<T, A, Option<Charge<A>>>;
@@ -70,6 +72,7 @@ pub struct ScopeInfo {
     /// Children whose logical cleanup has not finished. quota.children also
     /// includes already-cleaned child accounts waiting for their last receipt.
     pub children: usize,
+    pub disposal: DisposalInfo,
 }
 struct AccountState {
     ledger: Option<QuotaLedger>,
@@ -336,6 +339,7 @@ impl<A: BlockAllocator> Scope<A> {
     pub fn info(&self) -> ScopeInfo {
         let effects = self.node.effects().len();
         let children = self.node.children();
+        let disposal = self.node.disposal_info();
         let state = self.account.inner.lock();
         ScopeInfo {
             koid: self.id(),
@@ -348,6 +352,7 @@ impl<A: BlockAllocator> Scope<A> {
             pending_charges: state.charges,
             effects,
             children,
+            disposal,
             quota: state.ledger.as_ref().map_or(
                 QuotaInfo {
                     limit: self.account.limit,
@@ -378,10 +383,53 @@ impl<A: BlockAllocator> Scope<A> {
     pub(crate) fn own_object(&self, object: crate::ObjectRef<A>) -> Result<(), Status> {
         self.node.effects().own(EffectEntry::Object(object))
     }
+    /// Configure the kernel-validated notification before disposal begins.
+    /// Closing the notification later is not an acknowledgement: the grace
+    /// period still ends only on ack, deadline, or an explicit forced teardown.
+    pub fn set_disposer(
+        &self,
+        notification: Option<ScopedArc<crate::notification::Notification<A>, A>>,
+    ) -> Result<(), Status> {
+        self.node.set_disposer(notification)
+    }
+    /// Start or tighten an absolute deadline in the trusted monotonic clock
+    /// domain. Returns SHOULD_WAIT while grace or resource receipts remain.
+    /// This never blocks; the caller must arrange advance_dispose at the deadline
+    /// if acknowledgement has not already driven cleanup. User timer/syscall
+    /// integration supplies that scheduling, not a busy wait inside Scope locks.
+    pub fn request_dispose(&self, deadline: Instant, now: Instant) -> Result<(), Status> {
+        self.node.request(disposal::Request {
+            deadline,
+            now,
+            forced: false,
+        });
+        self.try_finish_dispose()
+    }
+    /// Accept an acknowledgement and resume this subtree (and any waiting
+    /// parent). Success means the ack was recorded, not that all receipts died.
+    pub fn ack_dispose(&self, now: Instant) -> Result<(), Status> {
+        self.node.acknowledge(now)?;
+        tree::Node::drive(&self.node);
+        Ok(())
+    }
+    /// Called by the deadline driver with a fresh trusted clock sample. Old
+    /// samples cannot move the clock backwards or extend any grace period.
+    pub fn advance_dispose(&self, now: Instant) -> Result<(), Status> {
+        if self.account.inner.lock().phase == ScopeState::Active {
+            return Err(Status::BAD_STATE);
+        }
+        self.node.advance(now);
+        self.try_finish_dispose()
+    }
     /// Reject new reservations and iteratively undo children (newest first),
     /// then local effects. A concurrent child drainer resumes a blocked parent;
     /// existing receipts remain valid and delay budget return until released.
     pub fn begin_dispose(&self) {
+        self.node.request(disposal::Request {
+            deadline: Instant(0),
+            now: Instant(0),
+            forced: true,
+        });
         tree::Node::drive(&self.node);
     }
     /// Completion is deferred while resources/child accounts remain. Effect

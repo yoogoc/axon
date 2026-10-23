@@ -48,6 +48,9 @@ pub struct ObjectBase {
     handles: AtomicU64,
 }
 impl ObjectBase {
+    pub(crate) fn signal_state(&self) -> &SignalState {
+        &self.signals
+    }
     fn new(koid: Koid, scope: Koid, kind: ObjKind) -> Self {
         Self {
             koid,

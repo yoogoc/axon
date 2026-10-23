@@ -5,7 +5,7 @@ use crate::{
     scope::{Scope, ScopedArc},
     signal::SignalState,
 };
-use axon_abi::{ObjKind, Status, signals};
+use axon_abi::{Koid, ObjKind, Status, signals};
 use axon_hal::sync::SpinLock;
 use axon_kmem::accounted::BlockAllocator;
 
@@ -27,6 +27,14 @@ impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
             })
         })
     }
+}
+impl<A: BlockAllocator> Notification<A> {
+    pub(crate) fn id(&self) -> Koid {
+        self.header.base().info().koid
+    }
+    fn readiness(&self) -> &SignalState {
+        self.header.base().signal_state()
+    }
     /// Kernel operation after the caller's SIGNAL authority has been checked.
     /// OR preserves all concurrent publishers' bits and repeated signals
     /// coalesce. Zero is a successful no-op on an open notification.
@@ -36,7 +44,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
             return Err(Status::PEER_CLOSED);
         }
         if self.bits.update(0, bits) != 0 {
-            self.signals().update(0, signals::READABLE);
+            self.readiness().update(0, signals::READABLE);
         }
         Ok(())
     }
@@ -51,7 +59,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
         let closed = self.closed.lock();
         let taken = self.bits.take(mask);
         if self.bits.load() == 0 {
-            self.signals().update(signals::READABLE, 0);
+            self.readiness().update(signals::READABLE, 0);
         }
         if taken != 0 {
             Ok(taken)
@@ -72,7 +80,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
         *closed = true;
         // Pending bits and READABLE survive closure until consumed. Object
         // DISPOSING/DISPOSED and other readiness bits are preserved as well.
-        self.signals().update(0, signals::PEER_CLOSED);
+        self.readiness().update(0, signals::PEER_CLOSED);
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for Notification<A> {

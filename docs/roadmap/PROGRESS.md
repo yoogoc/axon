@@ -392,6 +392,21 @@
   本项验证 Notification 核心与对象/能力/Scope 生命周期的接线；异步 disposer 的等待、
   ack 和 deadline 仍待实现，T1.4 与 M1 尚未整体验收或合并。
 
+- T1.4 disposer 状态机：Scope 可在 Active 时绑定 Notification；request 发出一次
+  DISPOSING，拒绝新资源并等待本层 ack 或绝对期限。重复请求只能缩短期限，旧时钟样本
+  不回退进度；子域继承父子期限的较小值，各自独立确认，父域的 ack 不跳过子域等待。
+  关闭 Notification 不算确认；无 disposer、期限已到和强制 owner Drop 可立即清理。
+  迭代驱动器暂停时释放整条路径，并核对各层重试标志；子域完成独立通知父域，即使 ack
+  没有推进时钟，也不会在父域暂停交接窗口中丢失后续清理。绑定引用在 grace 完成后、
+  effect 回收前于锁外释放，支持 Notification 由待销毁 Scope 自身持有。
+  12 项宿主用例覆盖独立确认与逆序恢复、期限边界（含 u64::MAX）、关闭通知、强制销毁、
+  最终弱引用、绑定/销毁竞争、ack/到期/强制竞争、同一时刻父子交接，以及 1000 层小栈
+  和分配失败下清理。workspace 与 axon-object release 全部通过；自持 disposer 的最终
+  弱引用路径经 Miri 通过且无泄漏（256 KiB arena，保留底层指针来源告警）。格式、
+  host/native clippy、x86_64 裸机核心与 20 文件架构边界检查通过。
+  request/ack/advance 是非阻塞核心接口；调用方负责安排 deadline 驱动。用户 syscall、
+  Port 等待及进程/VMAR 综合验收分别随后续任务接入，不将此步记作 T1.4 或 M1 完成。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
