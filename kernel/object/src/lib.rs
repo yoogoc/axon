@@ -13,6 +13,7 @@ pub mod notification;
 mod object;
 pub mod quota;
 mod registry;
+pub mod resource;
 pub mod scope;
 pub mod signal;
 pub use object::{KernelObject, ObjectBase, ObjectHandle, ObjectHeader, ObjectRef};
