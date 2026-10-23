@@ -1,0 +1,85 @@
+# 构建、测试与调试
+
+工具链固定在 `rust-toolchain.toml`：`nightly-2026-10-01`。内核目标为
+`aarch64-unknown-none-softfloat`。开发机需要 rustup、QEMU、curl、tar；
+源码调试需要支持 aarch64 的 GDB。Mac 上本阶段实测 QEMU 11.1.2、
+RustRover 2026.2.3，固件使用 QEMU 自带的 edk2。
+
+## 常用命令
+
+在仓库根目录运行：
+
+```sh
+cargo +nightly-2026-10-01 xtask build
+cargo +nightly-2026-10-01 xtask run
+cargo +nightly-2026-10-01 xtask run --accel tcg
+cargo +nightly-2026-10-01 xtask test
+cargo +nightly-2026-10-01 xtask test --release
+cargo +nightly-2026-10-01 xtask test --accel hvf
+cargo +nightly-2026-10-01 xtask check-arch
+```
+
+Apple Silicon 的普通启动默认 HVF，其他宿主默认 TCG；测试默认 TCG。
+`run --gdb` 强制 TCG，并在 TCP 1234 等待调试器；`--release`、`--smp N`、
+`--mem 2G`、`--cmdline 'log=debug'` 可以组合使用。M0 只调度启动 CPU。
+运行结束可在 IDE 停止任务或向终端发送 Ctrl-C。
+
+Limine 12.9.4 下载到 `target/limine`，每次使用前校验固定 SHA-256。
+ESP 在 `target/esp`。`xtask clean` 删除这两个目录，保留 Cargo 产物与日志。
+首次启动的下载与编译需要额外时间；固件的启动倒计时已关闭。
+
+固件依次从 Homebrew QEMU、`/usr/share/AAVMF/AAVMF_CODE.fd`、
+`/usr/share/qemu-efi-aarch64/QEMU_EFI.fd` 查找，也可通过 `AXON_EDK2` 指定。
+Linux CI 使用 Ubuntu 24.04 的 `qemu-system-arm` 与 `qemu-efi-aarch64` 包。
+
+## RustRover
+
+1. 打开根目录 `Cargo.toml`，先执行一次 `cargo +nightly-2026-10-01 xtask build`，
+   确保 Remote Debug 的符号文件存在。
+2. 在运行配置中选择 **Debug Axon aarch64**，执行 Debug。
+   它同时启动 **QEMU aarch64 (gdb)** 和 **Kernel Remote Debug**。
+3. 调试器自动断在汇编入口 `kmain`。在 `kernel/src/main.rs` 的 `kernel_main`
+   与 `sched::init(boot_context)` 调用处设置源码断点，恢复运行，再单步进入
+   `kernel/src/sched/mod.rs`。Variables 可查看 `boot` 等局部变量。
+4. 结束时在 Stop 菜单选择 **Stop All**，同时结束 QEMU 与 GDB。
+
+三个配置保存在 `.run/`。Shell Script 通过 `scripts/qemu-gdb.sh` 调用固定工具链，
+优先使用 rustup 的 Cargo，避免开发机的 shell 包装器影响构建。
+Remote Debug 使用 `scripts/aarch64-gdb`，它启动
+`/opt/homebrew/bin/aarch64-elf-gdb -nx`，不加载用户的 dashboard 初始化脚本。
+需要其他 GDB 路径时，可设置 `AXON_GDB` 环境变量。
+连接目标为 `localhost:1234`；GDB 最多重试 120 秒，允许 QEMU 的构建和启动稍后完成。
+
+调试配置采用 debug ELF。调试会话运行时应保持 ELF 与 QEMU 镜像一致；修改代码后停止
+两个任务，再重新 Debug。IDE 的代码分析目标可选择 `aarch64-unknown-none-softfloat`，
+避免使用宿主目标时将 `target_os = "none"` 的代码显示为未启用。
+
+命令行调试也可在一个终端运行 `xtask run --gdb`，另一个终端运行：
+
+```sh
+scripts/aarch64-gdb target/aarch64-unknown-none-softfloat/debug/axon-kernel \
+  -ex 'target remote localhost:1234' -ex continue
+```
+
+## 验证与日志
+
+```sh
+cargo +nightly-2026-10-01 fmt --all --check
+cargo +nightly-2026-10-01 test --workspace
+cargo +nightly-2026-10-01 clippy --workspace --all-targets -- -D warnings
+cargo +nightly-2026-10-01 clippy -p axon-kernel \
+  --target aarch64-unknown-none-softfloat -- -D warnings
+```
+
+`xtask test` 将串口保存到 `target/ktest-<accel>-<profile>.log`，
+要求每个 BEGIN 都有结果、SUMMARY 计数一致、QEMU 正常退出且零失败；
+超过 120 秒会终止并回收 QEMU。`--inject-failure` 用于检查失败传播，预期返回 1，
+仍会执行失败用例之后的检查。正常启动不执行这些测试。
+panic 日志可通过 `cargo +nightly-2026-10-01 xtask symbolize < serial.log`
+还原源码位置；release 日志需加 `--release`。
+
+`.github/workflows/kernel.yml` 在 push / pull_request 执行宿主检查、架构边界检查、
+TCG debug/release ktest 和故障注入检查，并上传串口日志。
+本仓库当前没有 Git remote；M0 使用 act 在 Linux arm64 容器完整执行该工作流，
+这不代表已有远程 GitHub Actions 状态。详细验收证据见
+[实施记录](roadmap/PROGRESS.md)。

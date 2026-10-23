@@ -46,7 +46,7 @@
 - T0.14 HAL：补齐 Once、Arch/ThreadContext，核心通过 Cpu 关联类型使用上下文、IRQ 与 Timer；
   IRQ 分发表按后端容量分配，IPI 类型通过后端映射到中断号，IrqState 禁止跨线程传递。
   [HAL 对照评审](../hal-contract.md) 已完成，宿主测试、架构边界检查及 TCG/HVF 11 项 ktest 通过。
-  余项：共享调试配置和最终验收。
+  HAL 功能验收通过。
 - T0.14 clean：清理 ESP 与 Limine 缓存，重复调用成功，保留内核 ELF、Cargo 缓存和日志；
   恢复已校验归档后重新生成 ESP，HVF 11 项 ktest 通过。宿主 GitHub 下载遇到 TLS 超时；
   Linux CI 从无缓存环境下载、校验、构建和运行已通过。
@@ -54,7 +54,12 @@
   fmt、workspace 单元测试与 doc test、宿主/内核 clippy、架构边界检查、TCG debug/release ktest
   各 11 passed，以及注入失败 12 passed / 1 failed 的退出码与后续执行检查。
   工作流日志 `target/act-m0.log`；无 Git remote，因此这是本地执行工作流的结果，未声称远程状态。
-- 阶段验收：未通过，未合并。
+- T0.14 RustRover：三个共享配置与 GDB/QEMU 启动脚本已实现并实际运行。
+  普通远程调试在 `kernel_main` 第 43 行暂停并显示 BootInfo，在第 115 行单步进入
+  `sched::init` 第 51 行，调用栈与 ContextId 变量可见。组合配置先启动 GDB 再启动 QEMU，
+  连接重试成功，自动断在 `kmain=0xffffffff80000000`；实际进程确认包含 `-nx`。
+  IDE Stop All 后确认 QEMU、xtask 与 GDB 均已结束。复现步骤见 [开发说明](../development.md)。
+- 阶段验收：待最终记录与合并。
 
 ### 已确认的环境差异和未完成验收
 
@@ -69,7 +74,8 @@
   缓存就绪时，三次完整 `cargo xtask run` 到横幅为 0.960 / 0.563 / 0.545 秒。
   编译、首次下载及宿主负载影响外层命令耗时；首次在并发下载/IDE 启动时为 1.235 秒。
   测量 JSON 与串口日志保存在 target，内核启动指标不包含首次下载/编译。
-- RustRover GUI 尚未验收；当前仅验证命令行 GDB。没有 Git remote，尚无远程 CI 结果。
+- RustRover GUI 断点、变量、源码单步与组合启动已验收。没有 Git remote，尚无远程 CI 结果；
+  Linux act 工作流已完整通过。
 - 伙伴分配器返回不可复制的 `FrameBlock` 令牌，释放消耗令牌；错误保留令牌。
   这是对 roadmap 裸物理地址 API 的安全细化，防止安全内核代码双重释放或跨分配器释放。
   BOOTLOADER_RECLAIMABLE 已在复制 DTB、内存表、模块元数据和命令行、替换页表后回收。

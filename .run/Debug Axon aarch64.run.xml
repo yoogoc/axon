@@ -1,0 +1,7 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="Debug Axon aarch64" type="CompoundRunConfigurationType">
+    <toRun name="Kernel Remote Debug" type="RsRemoteRunConfiguration" />
+    <toRun name="QEMU aarch64 (gdb)" type="ShConfigurationType" />
+    <method v="2" />
+  </configuration>
+</component>
