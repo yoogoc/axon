@@ -4,7 +4,7 @@
 每个小功能点独立提交；阶段全部验收通过后 `git merge --no-ff` 合并到 `main`。
 尚未运行的验证不得记为通过，外部环境验收单独记录。
 
-## M0（进行中）
+## M0（验收通过）
 
 - 分支：`codex/m0-aarch64-boot`
 - T0.1：已提交 `df23190`。固定 nightly 构建、宿主机 workspace check 通过。
@@ -59,9 +59,10 @@
   `sched::init` 第 51 行，调用栈与 ContextId 变量可见。组合配置先启动 GDB 再启动 QEMU，
   连接重试成功，自动断在 `kmain=0xffffffff80000000`；实际进程确认包含 `-nx`。
   IDE Stop All 后确认 QEMU、xtask 与 GDB 均已结束。复现步骤见 [开发说明](../development.md)。
-- 阶段验收：待最终记录与合并。
+- 阶段验收：2026-10-24 全部通过。8 项验收对应上述启动、设备、调度、诊断、测试、
+  IDE 与 HAL 记录；架构边界检查覆盖 6 个核心文件，全部通过。按 `--no-ff` 合并到 main。
 
-### 已确认的环境差异和未完成验收
+### 已确认的环境差异与实现边界
 
 - Limine 固定为 12.9.4，归档 SHA-256 校验后使用；aarch64 要求 base revision 6。
   QEMU 显式 `virtualization=off`，内核检查 EL1；不接收 EL2/VHE 引导。
