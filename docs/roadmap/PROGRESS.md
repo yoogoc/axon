@@ -407,6 +407,15 @@
   request/ack/advance 是非阻塞核心接口；调用方负责安排 deadline 驱动。用户 syscall、
   Port 等待及进程/VMAR 综合验收分别随后续任务接入，不将此步记作 T1.4 或 M1 完成。
 
+- T1.4 disposer 内核验证：真实工作线程在通知后延迟 ack，或使用内核定时器等待期限；
+  第二次请求缩短期限后主动唤醒驱动，取消旧定时器并按新期限重新等待。核对不提前清理、
+  不重复通知、回调不在 IRQ 或持锁区运行；所有剩余字节预算耗尽，最终弱引用释放前仍
+  等待，释放后 quota、slab、页帧、页表完全恢复。另将 1000 层 Scope 树用例改为各层
+  配置 disposer 并由期限驱动，继续验证逆序和真实 16 KiB 内核栈上的完整回收。
+  TCG debug/release（icount）及 HVF debug 各 22 passed / 0 failed；故障注入为
+  23 passed / 1 failed、退出码 1，后续用例继续执行。此处由测试工作线程负责调度 deadline，
+  生产 syscall/Port 驱动仍待 T1.6/T1.11 接入；进程与映射综合验收等待 T1.5/T1.7。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

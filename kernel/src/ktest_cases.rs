@@ -39,6 +39,10 @@ fn notification_signals_and_scope_lifecycle() {
     crate::notification_test::run();
 }
 #[ktest]
+fn scope_disposer_ack_and_deadline() {
+    crate::scope_disposal_test::run();
+}
+#[ktest]
 fn kernel_objects_and_last_handle() {
     crate::object_test::run();
 }

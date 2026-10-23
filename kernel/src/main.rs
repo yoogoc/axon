@@ -39,6 +39,8 @@ mod sched;
 #[cfg(target_os = "none")]
 mod scope_capability_test;
 #[cfg(target_os = "none")]
+mod scope_disposal_test;
+#[cfg(target_os = "none")]
 mod scope_test;
 #[cfg(target_os = "none")]
 mod scope_tree_test;
