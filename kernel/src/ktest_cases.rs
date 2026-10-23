@@ -35,6 +35,10 @@ fn scope_capabilities_revoke_remote_handles() {
     crate::scope_capability_test::run();
 }
 #[ktest]
+fn notification_signals_and_scope_lifecycle() {
+    crate::notification_test::run();
+}
+#[ktest]
 fn kernel_objects_and_last_handle() {
     crate::object_test::run();
 }

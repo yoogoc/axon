@@ -384,6 +384,14 @@
   本步提供 disposer 可使用的真实通知对象；Scope 的 request/ack/deadline 状态机尚未接入，
   Port 绑定、多路等待和唤醒仍随 T1.11 完成，不将信号快照视为等待登记。
 
+- Notification 内核验证：真实跨 Scope handle 表执行复制与最后关闭，核对 64 位载荷、
+  部分消费、READABLE/PEER_CLOSED 和对象生命周期信号；可分配预算耗尽后销毁源 Scope，
+  远端句柄失效，已发送的 disposer 信号仍保留。最终弱引用持续记账，释放后 quota、
+  slab、页帧和页表数量全部恢复。TCG debug/release（icount）及 HVF debug 各
+  21 passed / 0 failed；故障注入为 22 passed / 1 failed、退出码 1，后续用例继续运行。
+  本项验证 Notification 核心与对象/能力/Scope 生命周期的接线；异步 disposer 的等待、
+  ack 和 deadline 仍待实现，T1.4 与 M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
