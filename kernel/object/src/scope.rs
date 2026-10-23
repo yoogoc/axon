@@ -368,6 +368,11 @@ impl<A: BlockAllocator> Scope<A> {
         {
             return Err(Status::INVALID_ARGS);
         }
+        if let EffectEntry::Capability(node) = &entry
+            && node.upgrade().is_none_or(|node| node.scope() != self.id())
+        {
+            return Err(Status::INVALID_ARGS);
+        }
         Journal::register(self.node.effects(), entry)
     }
     pub(crate) fn own_object(&self, object: crate::ObjectRef<A>) -> Result<(), Status> {

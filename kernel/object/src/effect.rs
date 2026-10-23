@@ -1,11 +1,12 @@
 //! Reversible Scope registrations, removed in reverse creation order.
 //!
-//! Records own their targets; cancellation tokens hold only a weak journal
-//! reference. Resource/accounting receipts never own the journal. Consequently
-//! registering a resource cannot create a resource → Scope → resource cycle.
+//! Resource records own their targets; capabilities have weak registrations
+//! because live handles/descendants already retain the nodes. Cancellation
+//! tokens hold only a weak journal. Resource/accounting receipts never own it.
+//! These registration links form no resource → Scope → resource cycle.
 use crate::{
     ObjectRef,
-    capability::RevocationTarget,
+    capability::{CapNode, RevocationTarget},
     registry::{Key, Registry},
     scope::{ScopeAllocator, ScopedArc, ScopedWeak},
 };
@@ -26,6 +27,7 @@ pub trait EffectTarget: Send + Sync {
 
 pub enum EffectEntry<A: BlockAllocator> {
     Object(ObjectRef<A>),
+    Capability(ScopedWeak<CapNode<A>, A>),
     Handle(ScopedArc<dyn RevocationTarget, A>),
     Mapping(ScopedArc<dyn EffectTarget, A>),
     SlotPublish(ScopedArc<dyn EffectTarget, A>),
@@ -36,6 +38,7 @@ impl<A: BlockAllocator> Clone for EffectEntry<A> {
     fn clone(&self) -> Self {
         match self {
             Self::Object(target) => Self::Object(target.clone()),
+            Self::Capability(target) => Self::Capability(target.clone()),
             Self::Handle(target) => Self::Handle(target.clone()),
             Self::Mapping(target) => Self::Mapping(target.clone()),
             Self::SlotPublish(target) => Self::SlotPublish(target.clone()),
@@ -48,6 +51,11 @@ impl<A: BlockAllocator> EffectEntry<A> {
     fn undo(&self) {
         match self {
             Self::Object(object) => crate::object::dispose_in_scope(object.as_ref()),
+            Self::Capability(node) => {
+                if let Some(node) = node.upgrade() {
+                    CapNode::dispose_in_scope(&node);
+                }
+            }
             Self::Handle(target) => {
                 target.revoke();
             }

@@ -86,7 +86,7 @@ pub fn run() {
             .insert_cap(&scope, cap.root(), crate::time::now())
             .unwrap();
     }
-    assert_eq!(scope.info().effects, 2000);
+    assert_eq!(scope.info().effects, 3000); // object, capability root and handle
     assert_eq!(scope.info().quota.used.objects, 1000);
     assert_eq!(scope.info().quota.used.handles, 1000);
     scope.begin_dispose();

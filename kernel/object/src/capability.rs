@@ -1,9 +1,12 @@
 //! Attenuating capabilities with constant-time lookup checks and allocation-free
 //! subtree revocation. A shared gate serializes new authority against revocation;
 //! per-node locks protect links. Lookups use immutable grants and an atomic flag.
-//! Handle removal callbacks always run outside locks.
+//! Scope journals weakly track live nodes, closing exported authority when its
+//! owning Scope dies. Lock order is gate → links or journal → quota; links and
+//! journal locks are never held together. Revocation callbacks hold none of them.
 use crate::{
     ObjectRef,
+    effect::{EffectEntry, EffectRegistration},
     registry::{Key, Registry},
     scope::{Scope, ScopeAllocator, ScopedArc, ScopedWeak},
 };
@@ -74,6 +77,7 @@ struct Parent<A: BlockAllocator> {
 struct Links<A: BlockAllocator> {
     children: Registry<ScopedWeak<CapNode<A>, A>, ScopeAllocator<A>>,
     handles: Registry<ScopedWeak<dyn RevocationTarget, A>, ScopeAllocator<A>>,
+    scope_registration: Option<EffectRegistration<A>>,
 }
 pub struct CapNode<A: BlockAllocator> {
     id: Koid,
@@ -87,7 +91,9 @@ pub struct CapNode<A: BlockAllocator> {
     links: SpinLock<Links<A>>,
 }
 /// A newly created authority tree. Its root is privileged bootstrap authority;
-/// subsequent user-visible copies must go through handle DUP/TRANSFER checks.
+/// its Scope must be the object's owning Scope so object disposal can find every
+/// authority root. Other Scopes receive derived capabilities or shared handles,
+/// subject to the caller's DUP/TRANSFER checks.
 pub struct CapTree<A: BlockAllocator> {
     root: CapRef<A>,
 }
@@ -98,11 +104,25 @@ impl<A: BlockAllocator + Send + Sync + 'static> CapTree<A> {
         grant: Grant,
         now: Instant,
     ) -> Result<Self, Status> {
+        if object.base().info().scope != owner.id() {
+            return Err(Status::INVALID_ARGS);
+        }
+        if object.base().scope_closed() {
+            return Err(Status::BAD_HANDLE);
+        }
         if grant.expired(now) {
             return Err(Status::INVALID_ARGS);
         }
         let gate = owner.allocate_arc(SpinLock::new(()))?;
         let root = owner.allocate_arc(CapNode::new(owner, object, grant, gate, None)?)?;
+        {
+            let _gate = root.gate.lock();
+            // Disposal may already have taken the record when register returns;
+            // the gate keeps its revoker outside until the token is installed.
+            let registration =
+                owner.register_effect(EffectEntry::Capability(Arc::downgrade(&root)))?;
+            root.links.lock().scope_registration = Some(registration);
+        }
         Ok(Self { root })
     }
     pub fn root(&self) -> &CapRef<A> {
@@ -129,11 +149,15 @@ impl<A: BlockAllocator> CapNode<A> {
             links: SpinLock::new(Links {
                 children: Registry::new_in(owner.allocator()),
                 handles: Registry::new_in(owner.allocator()),
+                scope_registration: None,
             }),
         })
     }
     pub fn id(&self) -> Koid {
         self.id
+    }
+    pub fn scope(&self) -> Koid {
+        self.scope
     }
     pub fn grant(&self) -> Grant {
         self.grant
@@ -247,6 +271,9 @@ impl<A: BlockAllocator + Send + Sync + 'static> CapNode<A> {
                 .unwrap()
                 .slot
                 .store(key.index, Ordering::Release);
+            let registration =
+                owner.register_effect(EffectEntry::Capability(Arc::downgrade(&child)))?;
+            child.links.lock().scope_registration = Some(registration);
         }
         Ok(child)
     }
@@ -271,6 +298,8 @@ impl<A: BlockAllocator + Send + Sync + 'static> CapNode<A> {
             key,
         })
     }
+}
+impl<A: BlockAllocator> CapNode<A> {
     /// Block new authority, then depth-first mark and drain registered handles
     /// throughout the subtree. In-flight lookups that passed check may finish;
     /// any lookup after this method returns sees BAD_HANDLE. The marking walk
@@ -282,14 +311,23 @@ impl<A: BlockAllocator + Send + Sync + 'static> CapNode<A> {
             root.check(now, Rights::REVOKE)?;
             root.revoked.store(true, Ordering::Release);
         }
+        Ok(Self::drain(root, 1))
+    }
+    /// Kernel lifecycle authority cannot depend on a user's REVOKE permission
+    /// or deadline. Also help a prior revocation that has not finished cleanup.
+    pub(crate) fn dispose_in_scope(root: &CapRef<A>) {
+        let newly_revoked = {
+            let _gate = root.gate.lock();
+            !root.revoked.swap(true, Ordering::AcqRel)
+        };
+        Self::drain(root, usize::from(newly_revoked));
+    }
+    fn drain(root: &CapRef<A>, nodes: usize) -> RevokeStats {
         // Derivation/registration checks ancestors under the same gate, so
         // this mark prevents any new descendant or handle during traversal.
         // Keep children linked until they are drained. An overlapping ancestor
         // revoker can help drain them instead of overlooking unfinished work.
-        let mut stats = RevokeStats {
-            nodes: 1,
-            handles: 0,
-        };
+        let mut stats = RevokeStats { nodes, handles: 0 };
         let mut current = root.clone();
         loop {
             if !current.drained.load(Ordering::Acquire) {
@@ -324,13 +362,17 @@ impl<A: BlockAllocator + Send + Sync + 'static> CapNode<A> {
             // preempted before unlinking; otherwise an ancestor could spin on
             // this completed first child and starve that worker on one CPU.
             current.unlink_parent();
+            // The current Arc protects the payload while cancelling its weak
+            // Scope record. Drop the token outside every capability/tree lock.
+            let registration = current.links.lock().scope_registration.take();
+            drop(registration);
             if current.id == root.id {
                 break;
             }
             let parent = current.parent.as_ref().unwrap().node.clone();
             current = parent; // any last payload owner is released outside locks
         }
-        Ok(stats)
+        stats
     }
 }
 impl<A: BlockAllocator> Drop for CapNode<A> {
