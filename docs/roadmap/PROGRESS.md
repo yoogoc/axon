@@ -152,6 +152,10 @@
 - T1.2 对象 ABI：定义 64 位 Koid、13 种 ObjKind、基本信号位与 Basic 查询主题。
   ObjectInfo 使用固定宽度的 kind/koid/所属 Scope/signals/handle 数/状态字段，共 40 字节且无填充。
   宿主测试核对全部字段偏移、非法种类输入及保留的零 ID；未知种类通过显式解析拒绝。
+- T1.2 身份与信号：Scope 和内核对象共用单调 Koid 分配器，耗尽返回 NO_RESOURCES，
+  不回绕或复用；Scope 查询提供自身及父级 ID。SignalState 支持原子清除/设置与消费掩码，
+  Acquire/Release 发布对象状态；宿主测试覆盖 ID 极限、掩码重叠和 8 线程独立信号更新。
+  当前提供信号位原语，Port/wait 的登记与唤醒联动随 T1.11 实现。
 
 ## 后续阶段
 

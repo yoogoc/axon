@@ -1,7 +1,7 @@
 //! Scope allocation ownership and quota lifecycle. Effect registration and
 //! asynchronous disposer orchestration build on these atomic transitions.
 use crate::quota::{Quota, QuotaInfo, QuotaLedger, Reservation};
-use axon_abi::Status;
+use axon_abi::{Koid, Status};
 use axon_hal::sync::SpinLock;
 use axon_kmem::accounted::{
     self, AccountedArc, AccountedBox, BlockAllocator, Budget, BudgetAllocator,
@@ -20,6 +20,8 @@ pub enum ScopeState {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopeInfo {
+    pub koid: Koid,
+    pub parent: Koid,
     pub state: ScopeState,
     pub quota: QuotaInfo,
     pub pending_charges: usize,
@@ -30,6 +32,7 @@ struct AccountState {
     charges: usize,
 }
 struct Account<A: BlockAllocator> {
+    koid: Koid,
     inner: SpinLock<AccountState>,
     parent: Option<AccountRef<A>>,
     limit: Quota,
@@ -149,6 +152,7 @@ impl<A: BlockAllocator> Scope<A> {
     /// all descendants' accounting metadata is charged to their parent Scope.
     pub fn root(limit: Quota, backend: A) -> Result<Self, Status> {
         let value = Account {
+            koid: crate::identity::next()?,
             inner: SpinLock::new(AccountState {
                 ledger: Some(QuotaLedger::root(limit)),
                 phase: ScopeState::Active,
@@ -166,6 +170,7 @@ impl<A: BlockAllocator> Scope<A> {
         Ok(Self { account })
     }
     pub fn child(&self, limit: Quota) -> Result<Self, Status> {
+        let koid = crate::identity::next()?;
         let ledger = {
             let mut state = self.account.inner.lock();
             if state.phase != ScopeState::Active {
@@ -179,6 +184,7 @@ impl<A: BlockAllocator> Scope<A> {
                 .map_err(|_| Status::NO_MEMORY)?
         };
         let value = Account {
+            koid,
             inner: SpinLock::new(AccountState {
                 ledger: Some(ledger),
                 phase: ScopeState::Active,
@@ -202,6 +208,9 @@ impl<A: BlockAllocator> Scope<A> {
             },
         )
     }
+    pub fn id(&self) -> Koid {
+        self.account.koid
+    }
     pub fn allocate_arc<T>(&self, value: T) -> Result<ScopedArc<T, A>, Status> {
         accounted::try_arc(value, self.allocator()).map_err(|_| self.account.allocation_error())
     }
@@ -220,6 +229,12 @@ impl<A: BlockAllocator> Scope<A> {
     pub fn info(&self) -> ScopeInfo {
         let state = self.account.inner.lock();
         ScopeInfo {
+            koid: self.id(),
+            parent: self
+                .account
+                .parent
+                .as_ref()
+                .map_or(Koid::INVALID, |parent| parent.koid),
             state: state.phase,
             pending_charges: state.charges,
             quota: state.ledger.as_ref().map_or(
