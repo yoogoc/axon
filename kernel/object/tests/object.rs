@@ -15,6 +15,7 @@ use support::TestAllocator;
 #[derive(Default)]
 struct Events {
     closed: AtomicUsize,
+    disposed: AtomicUsize,
     destroyed: AtomicUsize,
 }
 struct Probe {
@@ -29,6 +30,9 @@ impl KernelObject for Probe {
     fn on_last_handle_closed(&self) {
         self.events.closed.fetch_add(1, Ordering::Relaxed);
         self.signals().update(0, signals::PEER_CLOSED);
+    }
+    fn on_scope_dispose(&self) {
+        self.events.disposed.fetch_add(1, Ordering::Relaxed);
     }
 }
 impl Drop for Probe {
@@ -96,12 +100,18 @@ fn inspection_and_last_handle_closure_are_independent_of_arc_lifetime() {
     );
     assert_eq!(scope.info(), closed);
     drop(object);
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 0);
+    assert!(weak.upgrade().is_some()); // Scope owns the object until disposal
+    assert_eq!(scope.info().effects, 1);
+    scope.begin_dispose();
+    assert_eq!(events.disposed.load(Ordering::Relaxed), 1);
     assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
     assert_eq!(scope.info().quota.used.objects, 0);
     assert!(scope.info().quota.used.kernel_bytes > 0);
     assert!(weak.upgrade().is_none());
     drop(weak);
-    assert_eq!(scope.info(), before);
+    assert_eq!(scope.info().quota.used, before.quota.used);
+    scope.try_finish_dispose().unwrap();
     assert_eq!(backend.stats(), frames);
     drop(scope);
     assert_eq!(backend.stats(), initial);
@@ -121,11 +131,15 @@ fn object_count_builder_and_memory_failures_restore_all_quota() {
         Some(Status::INVALID_ARGS)
     );
     assert_eq!(scope.info(), before);
-    backend.fail(true);
-    assert_eq!(create(&scope, &events).err(), Some(Status::NO_MEMORY));
-    backend.fail(false);
-    assert_eq!(scope.info(), before);
-    assert_eq!(backend.stats(), frames);
+    // Both the object allocation and first journal allocation must roll back.
+    for step in 0..2 {
+        backend.fail_after(step);
+        assert_eq!(create(&scope, &events).err(), Some(Status::NO_MEMORY));
+        backend.fail_after(usize::MAX);
+        assert_eq!(scope.info(), before);
+        assert_eq!(backend.stats(), frames);
+        assert_eq!(events.disposed.load(Ordering::Relaxed), 0);
+    }
     let value = create(&scope, &events).unwrap();
     let called = AtomicBool::new(false);
     assert_eq!(
@@ -139,7 +153,9 @@ fn object_count_builder_and_memory_failures_restore_all_quota() {
     );
     assert!(!called.load(Ordering::Relaxed));
     drop(value);
-    assert_eq!(scope.info(), before);
+    assert_eq!(scope.info().quota.used.objects, 1);
+    scope.begin_dispose();
+    assert_eq!(scope.info().quota.used, before.quota.used);
     let tiny = Scope::root(
         Quota {
             kernel_bytes: 64,
@@ -240,18 +256,23 @@ fn concurrent_creators_get_unique_increasing_ids_and_refund_object_counts() {
     ids.dedup();
     assert_eq!(ids.len(), 512);
     assert!(ids.iter().all(|&id| id > scope.id()));
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 0);
+    assert_eq!(scope.info().effects, 512);
+    assert_eq!(scope.info().quota.used.objects, 512);
+    scope.begin_dispose();
+    assert_eq!(events.disposed.load(Ordering::Relaxed), 512);
     assert_eq!(events.destroyed.load(Ordering::Relaxed), 512);
     assert_eq!(events.closed.load(Ordering::Relaxed), 0);
-    assert_eq!(scope.info(), before);
+    assert_eq!(scope.info().quota.used, before.quota.used);
     assert_eq!(backend.stats(), frames);
 }
 
 #[test]
 fn racing_final_close_and_new_handle_notify_once_without_resurrection() {
     let backend = TestAllocator::new();
-    let scope = Arc::new(Scope::root(quota(4, 4), backend.clone()).unwrap());
-    let before = scope.info();
+    let before = backend.stats();
     for _ in 0..64 {
+        let scope = Arc::new(Scope::root(quota(4, 4), backend.clone()).unwrap());
         let events = Arc::new(Events::default());
         let object: ObjectRef<_> = create(&scope, &events).unwrap();
         let first = ObjectHandle::new(object.clone(), &scope).unwrap();
@@ -283,7 +304,62 @@ fn racing_final_close_and_new_handle_notify_once_without_resurrection() {
         assert_eq!(object.info().flags, OBJECT_LAST_HANDLE_CLOSED);
         assert_eq!(scope.info().quota.used.handles, 0);
         drop(object);
+        assert_eq!(events.destroyed.load(Ordering::Relaxed), 0);
+        scope.begin_dispose();
+        assert_eq!(events.disposed.load(Ordering::Relaxed), 1);
         assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
+        assert_eq!(scope.info().quota.used, Quota::ZERO);
     }
-    assert_eq!(scope.info(), before);
+    assert_eq!(backend.stats(), before);
+    assert_eq!(backend.owners(), 1);
+}
+
+#[test]
+fn in_flight_object_allocation_rolls_back_when_disposal_wins_registration() {
+    let backend = TestAllocator::new();
+    let scope = Arc::new(Scope::root(quota(4, 4), backend.clone()).unwrap());
+    let events = Arc::new(Events::default());
+    let pause = backend.pause_after(0);
+    let worker = {
+        let scope = scope.clone();
+        let events = events.clone();
+        std::thread::spawn(move || create(&scope, &events))
+    };
+    pause.wait_until_entered();
+    scope.begin_dispose();
+    assert_eq!(scope.info().effects, 0);
+    assert_eq!(scope.try_finish_dispose(), Err(Status::SHOULD_WAIT));
+    pause.resume();
+    assert_eq!(worker.join().unwrap().err(), Some(Status::BAD_STATE));
+    assert_eq!(events.disposed.load(Ordering::Relaxed), 0);
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
+    assert_eq!(scope.info().quota.used, Quota::ZERO);
+    scope.try_finish_dispose().unwrap();
+    drop(scope);
+    assert_eq!(backend.owners(), 1);
+    assert_eq!(backend.stats().0.free_pages, backend.stats().0.total_pages);
+}
+
+#[test]
+fn dropping_the_scope_alone_terminates_and_reclaims_its_owned_objects() {
+    let backend = if cfg!(miri) {
+        TestAllocator::with_order(6)
+    } else {
+        TestAllocator::new()
+    };
+    let before = backend.stats();
+    let scope = Scope::root(quota(16, 16), backend.clone()).unwrap();
+    let events = Arc::new(Events::default());
+    for _ in 0..16 {
+        drop(create(&scope, &events).unwrap());
+    }
+    assert_eq!(scope.info().effects, 16);
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 0);
+    backend.fail(true);
+    drop(scope);
+    assert_eq!(events.disposed.load(Ordering::Relaxed), 16);
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 16);
+    assert_eq!(events.closed.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.stats(), before);
+    assert_eq!(backend.owners(), 1);
 }

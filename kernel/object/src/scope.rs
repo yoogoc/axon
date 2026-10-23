@@ -370,6 +370,9 @@ impl<A: BlockAllocator> Scope<A> {
         }
         Journal::register(self.node.effects(), entry)
     }
+    pub(crate) fn own_object(&self, object: crate::ObjectRef<A>) -> Result<(), Status> {
+        self.node.effects().own(EffectEntry::Object(object))
+    }
     /// Reject new reservations and iteratively undo children (newest first),
     /// then local effects. A concurrent child drainer resumes a blocked parent;
     /// existing receipts remain valid and delay budget return until released.

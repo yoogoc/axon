@@ -101,8 +101,8 @@ fn all(owner: &Scope<TestAllocator>, events: &Arc<Events>) -> CapTree<TestAlloca
     tree(owner, grant(Rights::ALL, None, 0), events)
 }
 fn reclaimed(backend: &TestAllocator, owner: Scope<TestAllocator>) {
-    assert_eq!(owner.info().quota.used, Quota::ZERO);
     owner.begin_dispose();
+    assert_eq!(owner.info().quota.used, Quota::ZERO);
     owner.try_finish_dispose().unwrap();
     drop(owner);
     assert_eq!(backend.owners(), 1);
@@ -158,6 +158,7 @@ fn crosses_two_level_boundary_and_closes_despite_retained_authority_snapshot() {
         Err(Status::BAD_HANDLE)
     );
     drop((retained, tree, table));
+    owner.begin_dispose();
     assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
     reclaimed(&backend, owner);
 }
@@ -489,6 +490,7 @@ fn many_final_handle_callbacks_cannot_recursively_drain_the_kernel_stack() {
             assert_eq!(events.closed.load(Ordering::Relaxed), 256);
             assert_eq!(owner.info().quota.used.handles, 0);
             drop((table, trees));
+            owner.begin_dispose();
             assert_eq!(events.destroyed.load(Ordering::Relaxed), 256);
             reclaimed(&backend, owner);
         })

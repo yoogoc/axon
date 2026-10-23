@@ -83,9 +83,21 @@ impl<A: BlockAllocator> Journal<A> {
         journal: &ScopedArc<Self, A>,
         entry: EffectEntry<A>,
     ) -> Result<EffectRegistration<A>, Status> {
+        let key = journal.insert(entry)?;
+        Ok(EffectRegistration {
+            journal: Arc::downgrade(journal),
+            key,
+        })
+    }
+    /// Scope-created objects remain owned until disposal. They do not need a
+    /// cancellation token (and must not keep a strong link back to the journal).
+    pub(crate) fn own(&self, entry: EffectEntry<A>) -> Result<(), Status> {
+        self.insert(entry).map(|_| ())
+    }
+    fn insert(&self, entry: EffectEntry<A>) -> Result<Key, Status> {
         let id = crate::identity::next()?;
         let key = {
-            let mut state = journal.state.lock();
+            let mut state = self.state.lock();
             if !state.open {
                 return Err(Status::BAD_STATE);
             }
@@ -94,10 +106,7 @@ impl<A: BlockAllocator> Journal<A> {
             // (which can reenter the journal) until the guard has been dropped.
             state.records.insert(id, entry.clone())?
         };
-        Ok(EffectRegistration {
-            journal: Arc::downgrade(journal),
-            key,
-        })
+        Ok(key)
     }
     /// Lock order: journal → quota account. transition only updates the account
     /// phase; it must not execute resource callbacks or reenter the journal.

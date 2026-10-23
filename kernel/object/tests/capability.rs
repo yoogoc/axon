@@ -225,6 +225,7 @@ fn attenuation_never_adds_rights_or_extends_deadlines_and_checks_exact_expiry() 
     drop(child);
     assert_eq!(root.info().children, 0);
     drop(tree);
+    owner.begin_dispose();
     assert_eq!(owner.info().quota.used, Quota::ZERO);
     assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
     drop(owner);
@@ -319,6 +320,7 @@ fn revoke_closes_only_the_subtree_across_owners_and_callbacks_can_reenter() {
     holder.begin_dispose();
     holder.try_finish_dispose().unwrap();
     drop(holder);
+    owner.begin_dispose();
     assert_eq!(owner.info().quota.used, Quota::ZERO);
     assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
     drop(owner);
@@ -356,6 +358,7 @@ fn close_and_failed_derivation_do_not_leak_registrations_or_quota() {
     }
     assert_eq!(backend.stats(), frames);
     drop((keep_open, tree));
+    owner.begin_dispose();
     assert_eq!(owner.info().quota.used, Quota::ZERO);
 }
 
@@ -412,6 +415,7 @@ fn failure_after_partial_construction_rolls_back_tree_and_registration_storage()
     drop(member);
     assert_eq!(root.info().handles, 0);
     drop((target, tree));
+    owner.begin_dispose();
     assert_eq!(owner.info().quota.used, Quota::ZERO);
 }
 
@@ -422,9 +426,9 @@ fn deep_derivation_release_and_revocation_use_bounded_stack() {
         .spawn(|| {
             let backend = TestAllocator::new();
             let before = backend.stats();
-            let owner = scope(&backend);
             let events = Arc::new(Events::default());
             for revoke in [false, true] {
+                let owner = scope(&backend);
                 let tree = tree(&owner, grant(Rights::ALL, None, 0), &events);
                 let mut last = tree.root().clone();
                 for _ in 0..1000 {
@@ -446,9 +450,9 @@ fn deep_derivation_release_and_revocation_use_bounded_stack() {
                 }
                 drop(tree);
                 drop(last);
+                owner.begin_dispose();
                 assert_eq!(owner.info().quota.used, Quota::ZERO);
             }
-            drop(owner);
             assert_eq!(backend.stats(), before);
             assert_eq!(backend.owners(), 1);
         })
@@ -498,6 +502,7 @@ fn concurrent_derivation_and_overlapping_revocation_cannot_leave_live_descendant
             Err(Status::BAD_HANDLE)
         );
         drop((child, tree));
+        owner.begin_dispose();
         assert_eq!(owner.info().quota.used, Quota::ZERO);
         drop(owner);
         assert_eq!(backend.stats(), before);
@@ -572,6 +577,7 @@ fn ancestor_revoke_helps_an_inflight_descendant_before_returning() {
     paused.release.wait();
     worker.join().unwrap();
     drop((registration, paused, entry, grandchild, child, tree));
+    owner.begin_dispose();
     assert_eq!(owner.info().quota.used, Quota::ZERO);
     drop(owner);
     assert_eq!(backend.stats(), before);

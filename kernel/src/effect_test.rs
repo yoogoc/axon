@@ -1,4 +1,3 @@
-use alloc::vec::Vec;
 use axon_abi::{
     Handle, OBJECT_LAST_HANDLE_CLOSED, OBJECT_SCOPE_CLOSED, ObjKind, Rights, Status, signals,
 };
@@ -6,7 +5,6 @@ use axon_hal::slab::SlabAllocator;
 use axon_object::{
     KernelObject, ObjectBase, ObjectHeader,
     capability::{CapTree, Grant},
-    effect::EffectEntry,
     handle_table::HandleTable,
     quota::Quota,
     scope::Scope,
@@ -51,9 +49,6 @@ impl Drop for Probe {
 }
 
 pub fn run() {
-    // Reserve the test harness's unowned storage before measuring physical
-    // recovery, excluding bootstrap-heap backing pages from the comparison.
-    let mut registrations = Vec::with_capacity(1000);
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();
     let page_tables = axon_hal::mmu::table_count();
@@ -76,13 +71,6 @@ pub fn run() {
         let object = scope
             .create_object(ObjKind::Endpoint, |header| Ok(Probe { header, order }))
             .unwrap();
-        // Explicit object registration exercises the strong-owned Object effect;
-        // constructor-wide automatic object registration is a following T1.4 step.
-        registrations.push(
-            scope
-                .register_effect(EffectEntry::Object(object.clone()))
-                .unwrap(),
-        );
         let cap = CapTree::new(
             &scope,
             object,
@@ -116,7 +104,6 @@ pub fn run() {
     assert_eq!(scope.allocate_arc(1u64).err(), Some(Status::BAD_STATE));
     assert_eq!(scope.try_finish_dispose(), Err(Status::SHOULD_WAIT));
     drop(table);
-    registrations.clear();
     assert_eq!(scope.info().quota.used, Quota::ZERO);
     scope.try_finish_dispose().unwrap();
     drop(scope);
@@ -124,6 +111,6 @@ pub fn run() {
     assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
     assert_eq!(axon_hal::mmu::table_count(), page_tables);
     crate::kprintln!(
-        "SCOPE EFFECT PASS: 1000 objects, automatic handle registrations, reverse cleanup and complete reclamation"
+        "SCOPE EFFECT PASS: 1000 objects, automatic object/handle registrations, reverse cleanup and complete reclamation"
     );
 }

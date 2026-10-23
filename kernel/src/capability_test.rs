@@ -194,8 +194,18 @@ pub fn run() {
     assert!(Arc::ptr_eq(&a.cap, &b.cap));
     assert_eq!(child_scope.info().quota.used.handles, 3);
     assert_eq!(owner.info().quota.used.handles, 2);
-    child_scope.begin_dispose(); // cleanup must work after allocations stop
-    owner.begin_dispose();
+    // Exhaust allocation budgets while keeping object authority live for this
+    // explicit-revocation test. Scope disposal now also terminates its objects.
+    let child_budget = child_scope
+        .reserve(Quota::kernel_bytes(
+            child_scope.info().quota.available.kernel_bytes,
+        ))
+        .unwrap();
+    let owner_budget = owner
+        .reserve(Quota::kernel_bytes(
+            owner.info().quota.available.kernel_bytes,
+        ))
+        .unwrap();
     assert_eq!(
         CapNode::revoke(&branch, crate::time::now()),
         Ok(RevokeStats {
@@ -221,9 +231,12 @@ pub fn run() {
     );
     assert_eq!(CLOSED.load(Ordering::Relaxed), closed + 1);
     drop((root_entry, a, b, c, d, sibling, leaf, branch, tree));
+    assert_eq!(DESTROYED.load(Ordering::Relaxed), destroyed);
+    owner.begin_dispose();
     assert_eq!(DESTROYED.load(Ordering::Relaxed), destroyed + 1);
     let weak = REENTER.lock().take();
     drop(weak);
+    drop((child_budget, owner_budget));
     assert_eq!(child_scope.info().quota.used, Quota::ZERO);
     child_scope.try_finish_dispose().unwrap();
     drop(child_scope);

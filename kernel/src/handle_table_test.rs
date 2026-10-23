@@ -216,6 +216,8 @@ pub fn run() {
     drop((handles, a, b, branch_cap, leaf_cap, tree));
     assert_eq!(DESTROYED.load(Ordering::Relaxed), destroyed);
     drop(saved);
+    assert_eq!(DESTROYED.load(Ordering::Relaxed), destroyed);
+    owner.begin_dispose();
     assert_eq!(DESTROYED.load(Ordering::Relaxed), destroyed + 1);
     let weak = REENTER.lock().take();
     drop(weak);
@@ -225,7 +227,6 @@ pub fn run() {
     remote.try_finish_dispose().unwrap();
     drop(remote);
     assert_eq!(owner.info().quota.used, Quota::ZERO);
-    owner.begin_dispose();
     owner.try_finish_dispose().unwrap();
     drop(owner);
     assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);

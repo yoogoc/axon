@@ -329,6 +329,22 @@
   与 18 文件架构边界检查通过。此项验收覆盖子树与记账回收，T1.4 的异步 disposer、
   自动对象/能力登记及进程/VMAR 集成仍待完成，M1 尚未整体验收或合并。
 
+- T1.4 对象自动登记：`Scope::create_object` 在构造、身份核对与 Arc 分配后，自动向自身
+  journal 登记强引用，成功登记才返回对象。登记失败或并发销毁胜出时，未发布对象及其
+  quota 全部回滚；Scope 持有的对象无需反向持有 journal 或人为遗忘登记 token。
+  按 roadmap 的强持有语义，最后 handle 关闭仍即时通知，但对象及 objects 配额保留至
+  Scope 销毁；外部 Arc/Weak 可继续延迟最终载荷/存储释放。原有对象、能力及 handle 表
+  用例分别核对 handle 关闭、Scope 终止和实际释放，避免将这三个生命周期混为一谈。
+  8 项对象测试覆盖首条对象/journal 分配失败、暂停分配与销毁竞争、512 个并发创建、
+  最后 handle 竞争、Scope 独占强引用及直接丢弃 Scope 的完整回收；全部 axon-object
+  debug/release 与 workspace 测试通过。直接丢弃用例另经 Miri 通过无泄漏，使用 256 KiB
+  arena；底层指针来源告警仍在。1000 对象内核用例已移除显式 Object 登记，自动创建
+  2000 条对象/handle effect，仍验证逆序、锁外回调及 quota/slab/页帧/页表完全恢复。
+  TCG debug/release（icount）、HVF debug 各 19 passed / 0 failed；故障注入仍为
+  20 passed / 1 failed、退出码 1，后续用例继续执行。host/native clippy、x86_64 裸机核心、
+  格式和 18 文件架构边界检查通过。能力节点自动登记及跨 Scope 强制撤销是下一步，
+  异步 disposer 和进程/映射整体验收仍待实现，T1.4 与 M1 尚未完成。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

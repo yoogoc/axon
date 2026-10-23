@@ -142,8 +142,10 @@ impl<A: BlockAllocator> ObjectHeader<A> {
 }
 impl<A: BlockAllocator + Send + Sync + 'static> Scope<A> {
     /// Uniform object constructor. Reserve object count before invoking the
-    /// builder, then reserve/allocate the Arc storage through this Scope.
-    /// Every error drops both provisional ownership and any reserved quota.
+    /// builder, allocate the Arc storage, and register Scope ownership before
+    /// publishing the object. Every error drops provisional ownership and quota.
+    /// The Scope retains the object even if its handles and external Arcs close;
+    /// Scope disposal terminates it and releases that final ownership record.
     pub fn create_object<T: KernelObject>(
         &self,
         kind: ObjKind,
@@ -162,7 +164,9 @@ impl<A: BlockAllocator + Send + Sync + 'static> Scope<A> {
         if base.koid != koid || base.scope != self.id() || base.kind != kind {
             return Err(Status::INVALID_ARGS);
         }
-        self.allocate_arc(value)
+        let object = self.allocate_arc(value)?;
+        self.own_object(object.clone())?;
+        Ok(object)
     }
 }
 
