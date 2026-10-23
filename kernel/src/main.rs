@@ -48,6 +48,8 @@ mod scope_tree_test;
 mod time;
 #[cfg(target_os = "none")]
 mod user_table_test;
+#[cfg(target_os = "none")]
+mod vmo_test;
 
 #[cfg(target_os = "none")]
 #[alloc_error_handler]
