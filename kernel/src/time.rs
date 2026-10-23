@@ -33,8 +33,9 @@ pub fn init(irq: u32) {
     crate::irq::register(IrqNum(irq), tick).expect("timer IRQ already registered");
     crate::irq::chip().enable(IrqNum(irq)).expect("timer PPI");
     log::info!("timer: frequency={frequency} Hz, tick={HZ} Hz, IRQ={irq}");
-    NEXT_TICK.store(Timer::now_ticks() + period, Ordering::Relaxed);
-    Timer::set_timeout(period as u32);
+    let first = Timer::now_ticks() + period;
+    NEXT_TICK.store(first, Ordering::Relaxed);
+    Timer::set_deadline(first);
 }
 pub fn now() -> Instant {
     let &(scale, epoch) = CLOCK.get().expect("clock not initialized");
@@ -90,14 +91,11 @@ fn arm_next() {
         let &(scale, epoch) = CLOCK.get().unwrap();
         deadline = deadline.min(epoch.saturating_add(scale.ticks_ceil(first.0)));
     }
-    // Preserve 100 Hz periodic ticks, but do not round a sleep deadline to the
-    // following tick: at a tick boundary even tiny IRQ latency would otherwise
-    // make the sleep error exceed one full tick.
-    Timer::set_timeout(
-        deadline
-            .saturating_sub(Timer::now_ticks())
-            .clamp(1, i32::MAX as u64) as u32,
-    );
+    // Program the absolute comparator: a preemption/VM exit between sampling
+    // the counter and writing a relative TVAL must not push the deadline later.
+    // An already elapsed deadline fires immediately. Periodic ticks retain
+    // their original phase, and a queued sleep can still shorten the interval.
+    Timer::set_deadline(deadline);
 }
 struct Probe(AtomicBool);
 impl Wake for Probe {
@@ -128,7 +126,20 @@ pub fn self_test() {
         "wake latency exceeded one tick: {elapsed} ns"
     );
     assert!(!cancelled.0.load(Ordering::Acquire));
+    let overdue = Arc::new(Probe(AtomicBool::new(false)));
+    let submitted = now();
+    enqueue(
+        Instant(submitted.0.saturating_sub(1)),
+        overdue.clone().into(),
+    );
+    while !overdue.0.load(Ordering::Acquire) {
+        assert!(
+            now().0 - submitted.0 < 2_000_000_000,
+            "past deadline failed to fire"
+        );
+        core::hint::spin_loop();
+    }
     crate::kprintln!(
-        "TIMER PASS: monotonic clock, 500 ms wake queue elapsed={elapsed} ns, cancellation"
+        "TIMER PASS: monotonic clock, 500 ms wake queue elapsed={elapsed} ns, cancellation and past deadline"
     );
 }
