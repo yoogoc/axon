@@ -40,6 +40,9 @@
 - T0.13：`#[ktest]` 注册、独立测试线程、预期 panic 匹配、机器可读结果与 PSCI SYSTEM_OFF 已实现。
   TCG/HVF debug 与 TCG release 均为 11 passed / 0 failed，QEMU 正常退出；覆盖帧分配、页表、堆、
   IRQ、时钟、上下文、抢占、BRK、FP、非法访问与栈溢出。测试已移出普通启动路径。
+- T0.13 宿主入口：`cargo xtask test` 默认 TCG，120 秒超时会杀死并回收 QEMU；严格校验 BEGIN/结果/
+  SUMMARY 的顺序、名称与计数，空结果和截断日志不能成功。`--inject-failure` 实测为 12 passed /
+  1 failed，失败后继续执行验证用例，退出码为 1；宿主测试覆盖错误结果协议与超时回收。
 - T0.14：尚待 HAL 接口评审、clean、CI、共享调试配置和最终验收（build/run/symbolize 已实现）。
 - 阶段验收：未通过，未合并。
 

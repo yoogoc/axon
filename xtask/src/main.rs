@@ -3,13 +3,17 @@ use std::{env, path::Path, process::Command};
 mod image;
 mod qemu;
 mod symbolize;
+mod test;
 
 const TARGET: &str = "aarch64-unknown-none-softfloat";
 
 fn main() {
     if let Err(error) = run() {
         eprintln!("xtask: {error}");
-        std::process::exit(1);
+        let status = error
+            .downcast_ref::<test::TestFailures>()
+            .map_or(1, |failures| failures.0.clamp(1, 255) as i32);
+        std::process::exit(status);
     }
 }
 
@@ -28,8 +32,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("QEMU failed".into());
             }
         }
+        Some("test") => test::run(&args[1..])?,
         Some("symbolize") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => symbolize::run(args.len() == 2)?,
-        _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release]".into()),
+        _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] | symbolize [--release]".into()),
     }
     Ok(())
 }
