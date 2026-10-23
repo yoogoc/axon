@@ -16,6 +16,7 @@ pub trait ArchTimer {
 pub struct TimeScale {
     mult: u64,
     shift: u32,
+    frequency: u64,
 }
 impl TimeScale {
     pub fn new(frequency: u64) -> Option<Self> {
@@ -28,6 +29,7 @@ impl TimeScale {
                 return Some(Self {
                     mult: mult as u64,
                     shift,
+                    frequency,
                 });
             }
         }
@@ -35,6 +37,13 @@ impl TimeScale {
     }
     pub fn to_ns(self, ticks: u64) -> u64 {
         ((u128::from(ticks) * u128::from(self.mult)) >> self.shift).min(u128::from(u64::MAX)) as u64
+    }
+    /// Round deadlines up so conversion alone can never wake a waiter early.
+    /// Used when programming a deadline, not on the clock's sampling hot path.
+    pub fn ticks_ceil(self, ns: u64) -> u64 {
+        (u128::from(ns) * u128::from(self.frequency))
+            .div_ceil(1_000_000_000)
+            .min(u128::from(u64::MAX)) as u64
     }
 }
 
@@ -55,6 +64,14 @@ mod tests {
             u64::MAX,
         ] {
             let scale = TimeScale::new(frequency).unwrap();
+            for ns in [0, 1, 500_000_001, 86_400_000_000_000] {
+                let ticks = scale.ticks_ceil(ns);
+                let product = u128::from(ns) * u128::from(frequency);
+                if ticks != u64::MAX {
+                    assert!(u128::from(ticks) * 1_000_000_000 >= product);
+                    assert!(ticks == 0 || u128::from(ticks - 1) * 1_000_000_000 < product);
+                }
+            }
             for ticks in [
                 0,
                 1,

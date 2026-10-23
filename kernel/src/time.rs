@@ -37,7 +37,11 @@ pub fn now() -> Instant {
     Instant(scale.to_ns(Timer::now_ticks().wrapping_sub(epoch)))
 }
 pub fn enqueue(deadline: Instant, waker: Waker) -> TimerId {
-    QUEUE.lock().insert(deadline, waker)
+    let irq = axon_hal::sync::disable_interrupts();
+    let id = QUEUE.lock().insert(deadline, waker);
+    arm_next();
+    axon_hal::sync::restore_interrupts(irq);
+    id
 }
 pub fn cancel(id: TimerId) {
     // Drop the removed Waker after releasing the lock, just as with wake().
@@ -50,10 +54,13 @@ fn tick() {
     let expected = NEXT_TICK.load(Ordering::Relaxed);
     // Keep the original phase instead of accumulating handler/host wakeup
     // latency every period. A delayed CPU accounts for missed logical ticks.
-    let elapsed = 1 + counter.saturating_sub(expected) / period;
+    let elapsed = if counter >= expected {
+        1 + (counter - expected) / period
+    } else {
+        0
+    };
     let next = expected + elapsed * period;
     NEXT_TICK.store(next, Ordering::Relaxed);
-    Timer::set_timeout(next.saturating_sub(counter).max(1) as u32);
     let previous = TICKS.fetch_add(elapsed, Ordering::Relaxed);
     let count = previous + elapsed;
     let now = now();
@@ -67,6 +74,23 @@ fn tick() {
     if count / HZ != previous / HZ {
         log::debug!("tick={count} time={} ns", now.0);
     }
+    arm_next();
+}
+fn arm_next() {
+    let mut deadline = NEXT_TICK.load(Ordering::Relaxed);
+    let first = QUEUE.lock().next_deadline();
+    if let Some(first) = first {
+        let (scale, epoch) = CLOCK.lock().unwrap();
+        deadline = deadline.min(epoch.saturating_add(scale.ticks_ceil(first.0)));
+    }
+    // Preserve 100 Hz periodic ticks, but do not round a sleep deadline to the
+    // following tick: at a tick boundary even tiny IRQ latency would otherwise
+    // make the sleep error exceed one full tick.
+    Timer::set_timeout(
+        deadline
+            .saturating_sub(Timer::now_ticks())
+            .clamp(1, i32::MAX as u64) as u32,
+    );
 }
 struct Probe(AtomicBool);
 impl Wake for Probe {
