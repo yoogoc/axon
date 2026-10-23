@@ -28,6 +28,11 @@ fn cow_vmo_snapshots_collapse_and_scope_reclamation() {
 fn vmar_intervals_placement_and_scope_reclamation() {
     crate::region_map_test::run();
 }
+
+#[ktest]
+fn nested_vmar_scope_and_vmo_mapping_revocation() {
+    crate::vmar_test::run();
+}
 #[ktest]
 fn heap_stress() {
     crate::memory_test::heap_stress();

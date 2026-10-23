@@ -51,6 +51,8 @@ mod time;
 #[cfg(target_os = "none")]
 mod user_table_test;
 #[cfg(target_os = "none")]
+mod vmar_test;
+#[cfg(target_os = "none")]
 mod vmo_test;
 
 #[cfg(target_os = "none")]
