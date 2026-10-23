@@ -10,7 +10,7 @@ use std::{
     },
     ptr::NonNull,
     sync::{
-        Arc, Mutex,
+        Arc, Barrier, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -25,6 +25,23 @@ struct Arena {
     state: Mutex<State>,
     fail: AtomicBool,
     attempts_left: AtomicUsize,
+    pause: Mutex<Option<(usize, Arc<AllocationPause>)>>,
+}
+
+/// Pause one selected backend allocation before taking the arena mutex, for
+/// deterministic tests of the caller's lock ordering and publication races.
+pub struct AllocationPause {
+    entered: Barrier,
+    resume: Barrier,
+}
+#[allow(dead_code, reason = "only handle-table tests pause allocations")]
+impl AllocationPause {
+    pub fn wait_until_entered(&self) {
+        self.entered.wait();
+    }
+    pub fn resume(&self) {
+        self.resume.wait();
+    }
 }
 // SAFETY: the backing RAM is uniquely owned and stable. Cache metadata is
 // serialized; typed allocations alone access their disjoint live payloads.
@@ -71,6 +88,7 @@ impl TestAllocator {
             }),
             fail: AtomicBool::new(false),
             attempts_left: AtomicUsize::new(usize::MAX),
+            pause: Mutex::new(None),
         }))
     }
     pub fn fail(&self, fail: bool) {
@@ -83,6 +101,22 @@ impl TestAllocator {
     )]
     pub fn fail_after(&self, attempts: usize) {
         self.0.attempts_left.store(attempts, Ordering::Relaxed);
+    }
+    #[allow(dead_code, reason = "only handle-table tests pause allocations")]
+    pub fn pause_after(&self, attempts: usize) -> Arc<AllocationPause> {
+        let pause = Arc::new(AllocationPause {
+            entered: Barrier::new(2),
+            resume: Barrier::new(2),
+        });
+        assert!(
+            self.0
+                .pause
+                .lock()
+                .unwrap()
+                .replace((attempts, pause.clone()))
+                .is_none()
+        );
+        pause
     }
     pub fn stats(&self) -> (FrameStats, SlabStats) {
         let state = self.0.state.lock().unwrap();
@@ -114,6 +148,21 @@ unsafe impl Allocator for TestAllocator {
                 _ => Some(left - 1),
             })
             .map_err(|_| AllocError)?;
+        let pause = {
+            let mut pending = self.0.pause.lock().unwrap();
+            match pending.as_mut() {
+                Some((0, _)) => pending.take().map(|(_, pause)| pause),
+                Some((left, _)) => {
+                    *left -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(pause) = pause {
+            pause.entered.wait();
+            pause.resume.wait();
+        }
         let State { buddy, cache } = &mut *self.0.state.lock().unwrap();
         let block = cache.allocate(buddy, layout).map_err(|_| AllocError)?;
         Ok(NonNull::slice_from_raw_parts(

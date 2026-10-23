@@ -75,8 +75,14 @@ impl SlotGeneration {
         Self { last: 0 }
     }
     pub fn issue(&mut self) -> Result<NonZeroU8, Status> {
+        let next = self.preview()?;
+        self.last = next.get();
+        Ok(next)
+    }
+    /// Prepare a fallible insertion without consuming a generation. The table
+    /// must hold its write lock until committing with issue().
+    pub fn preview(&self) -> Result<NonZeroU8, Status> {
         let next = self.last.checked_add(1).ok_or(Status::NO_RESOURCES)?;
-        self.last = next;
         Ok(NonZeroU8::new(next).unwrap())
     }
     pub const fn exhausted(&self) -> bool {

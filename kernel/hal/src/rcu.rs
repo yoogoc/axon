@@ -62,9 +62,11 @@ impl<T, A: AllocatorClone> RcuCell<T, A> {
             owns: PhantomData,
         }
     }
-    /// Allocate before acquiring a caller's write lock. Failure leaves the
-    /// published value unchanged and drops the proposed value here. Dropping
-    /// an unused Prepared also cancels publication and returns its allocation.
+    /// Prefer allocation before acquiring a caller's write lock. Failure
+    /// leaves publication unchanged and drops the proposed value here, as does
+    /// dropping an unused Prepared. A caller that prepares under its lock must
+    /// keep another payload owner outside that lock and use an allocator whose
+    /// callbacks are safe there (the handle table retains an Entry Arc).
     pub fn prepare(&self, value: T) -> Result<Prepared<'_, T, A>, AllocError> {
         Ok(Prepared {
             cell: self,
