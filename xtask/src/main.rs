@@ -35,8 +35,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("test") => test::run(&args[1..])?,
         Some("check-arch") if args.len() == 1 => check_arch::run()?,
+        Some("clean") if args.len() == 1 => {
+            for path in ["target/esp", "target/limine"] {
+                match std::fs::remove_dir_all(path) {
+                    Ok(()) => println!("Removed {path}"),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         Some("symbolize") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => symbolize::run(args.len() == 2)?,
-        _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] | symbolize [--release]".into()),
+        _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] | symbolize [--release] | check-arch | clean".into()),
     }
     Ok(())
 }

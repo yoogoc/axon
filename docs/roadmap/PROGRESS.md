@@ -46,7 +46,10 @@
 - T0.14 HAL：补齐 Once、Arch/ThreadContext，核心通过 Cpu 关联类型使用上下文、IRQ 与 Timer；
   IRQ 分发表按后端容量分配，IPI 类型通过后端映射到中断号，IrqState 禁止跨线程传递。
   [HAL 对照评审](../hal-contract.md) 已完成，宿主测试、架构边界检查及 TCG/HVF 11 项 ktest 通过。
-  余项：clean、共享调试配置和最终验收。
+  余项：共享调试配置和最终验收。
+- T0.14 clean：清理 ESP 与 Limine 缓存，重复调用成功，保留内核 ELF、Cargo 缓存和日志；
+  恢复已校验归档后重新生成 ESP，HVF 11 项 ktest 通过。宿主 GitHub 下载遇到 TLS 超时；
+  Linux CI 从无缓存环境下载、校验、构建和运行已通过。
 - T0.14 CI：GitHub Actions 工作流已在本地 act 的 Ubuntu 24.04 / Linux arm64 容器完整通过：
   fmt、workspace 单元测试与 doc test、宿主/内核 clippy、架构边界检查、TCG debug/release ktest
   各 11 passed，以及注入失败 12 passed / 1 failed 的退出码与后续执行检查。
