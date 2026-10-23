@@ -7,6 +7,8 @@
 extern crate alloc;
 
 #[cfg(target_os = "none")]
+mod capability_test;
+#[cfg(target_os = "none")]
 mod console;
 #[cfg(target_os = "none")]
 mod context_test;

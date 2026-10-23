@@ -31,6 +31,10 @@ fn handle_generations_and_rcu_ownership() {
     crate::handle_test::run();
 }
 #[ktest]
+fn capability_derivation_and_revocation() {
+    crate::capability_test::run();
+}
+#[ktest]
 fn gic_dispatch() {
     crate::irq::self_test();
 }

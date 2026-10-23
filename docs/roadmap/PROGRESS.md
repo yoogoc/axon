@@ -234,6 +234,15 @@
   解释执行时使用较小物理 arena，保留相同操作，buddy/slab 的 exposed-provenance 告警
   仍在，因此不声称严格指针来源证明。注册后端目前是测试实现，真实两级进程表尚待接入。
 
+- T1.3 能力树内核验证：在 16 KiB 内核栈上创建 1003 个能力节点，包括 1001 节点子树；
+  两个 Scope 分别持有真实 handle 租约，先撤销分支，再撤销根，逐项核对存活兄弟、权限与
+  有限期限边界、最后 handle 回调重入、Scope 停止分配后清理，以及全部 quota/slab/页帧
+  和页表计数恢复。回调和对象析构均验证 preempt_count 为 0。
+  最终 TCG debug/release（icount）及 HVF debug 各 16 passed / 0 failed；故障注入为
+  17 passed / 1 failed、退出码 1，失败后用例继续执行。workspace、host/native clippy、
+  x86_64 裸机核心及 15 文件架构边界检查通过。
+  下一步接入 1024×1024 进程 handle 表、RCU 查找及真实跨表撤销；T1.3/M1 尚未整体验收。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
