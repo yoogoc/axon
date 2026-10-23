@@ -1,0 +1,35 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// Signed syscall result: zero succeeds, negative values are errors. Unknown
+/// negative codes remain representable for forward-compatible callers.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status(i64);
+impl Status {
+    pub const OK: Self = Self(0);
+    pub const INVALID_ARGS: Self = Self(-1);
+    pub const BAD_HANDLE: Self = Self(-2);
+    pub const ACCESS_DENIED: Self = Self(-3);
+    pub const NO_MEMORY: Self = Self(-4);
+    pub const NO_RESOURCES: Self = Self(-5);
+    pub const BAD_STATE: Self = Self(-6);
+    pub const TIMED_OUT: Self = Self(-7);
+    pub const SHOULD_WAIT: Self = Self(-8);
+    pub const PEER_CLOSED: Self = Self(-9);
+    pub const NOT_FOUND: Self = Self(-10);
+    pub const ALREADY_EXISTS: Self = Self(-11);
+    pub const INVALID_ADDRESS: Self = Self(-12);
+    pub const NOT_SUPPORTED: Self = Self(-13);
+    pub const CANCELED: Self = Self(-14);
+    pub const PROTOCOL_MISMATCH: Self = Self(-15);
+    pub const fn as_raw(self) -> i64 {
+        self.0
+    }
+    pub const fn from_raw(value: i64) -> Option<Self> {
+        if value <= 0 { Some(Self(value)) } else { None }
+    }
+    pub const fn is_ok(self) -> bool {
+        self.0 == 0
+    }
+}
