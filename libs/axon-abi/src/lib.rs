@@ -1,7 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod handle;
 mod object;
+pub use handle::{Handle, Rights};
 pub use object::{Koid, OBJECT_LAST_HANDLE_CLOSED, ObjInfoTopic, ObjKind, ObjectInfo, signals};
 
 /// Signed syscall result: zero succeeds, negative values are errors. Unknown
