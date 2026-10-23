@@ -19,7 +19,7 @@ pub fn disable_interrupts() -> IrqState {
         let state;
         // SAFETY: EL1-only HAL. The saved DAIF is restored by this CPU's guard.
         unsafe {
-            core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) state, options(nomem, nostack));
+            core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) state, options(nostack));
         }
         IrqState(state)
     }
@@ -34,7 +34,7 @@ pub fn restore_interrupts(state: IrqState) {
     // SAFETY: callers must restore the token on the CPU where it was acquired;
     // SpinLockGuard is !Send, and M0 only runs one CPU.
     unsafe {
-        core::arch::asm!("msr daif, {}", in(reg) state.0, options(nomem, nostack));
+        core::arch::asm!("msr daif, {}", in(reg) state.0, options(nostack));
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
     let _ = state.0;

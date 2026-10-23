@@ -2,6 +2,8 @@
 
 pub mod arm_page_table;
 pub mod devices;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub mod heap;
 pub mod paging;
 pub mod sync;
 pub mod trap;

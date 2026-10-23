@@ -8,6 +8,8 @@ use axon_kmem::buddy::{Buddy, FrameBlock, FrameStats};
 use limine::memory_map::EntryType;
 
 pub const IO_BASE: u64 = 0xffff_fe00_0000_0000;
+pub const HEAP_BASE: u64 = 0xffff_ff00_0000_0000;
+const HEAP_LIMIT: usize = 64 * 1024 * 1024 * 1024;
 const TABLE_CAPACITY: usize = 128;
 static MEMORY: SpinLock<Option<ArmPageTable<PhysicalTables>>> = SpinLock::new(None);
 
@@ -289,6 +291,51 @@ pub fn table_count() -> usize {
         .iter()
         .flatten()
         .count()
+}
+
+pub(crate) fn grow_heap(old_size: usize, minimum: usize) -> Option<usize> {
+    let mut memory = MEMORY.lock();
+    let pt = memory.as_mut()?;
+    let mut order = 4u8; // amortize page-table and allocator work in 64 KiB steps
+    while (4096usize << order) < minimum && order < 10 {
+        order += 1;
+    }
+    let block = loop {
+        if let Some(block) = pt
+            .memory_mut()
+            .frames
+            .alloc_frames(order)
+            .expect("frame corruption")
+        {
+            break block;
+        }
+        if order == 0 {
+            return None;
+        }
+        order -= 1;
+    };
+    let bytes = block.size();
+    if old_size
+        .checked_add(bytes)
+        .is_none_or(|end| end > HEAP_LIMIT)
+        || pt
+            .map(
+                HEAP_BASE + old_size as u64,
+                block.address() as u64,
+                bytes,
+                MapFlags::KERNEL_RW,
+            )
+            .is_err()
+    {
+        pt.memory_mut()
+            .frames
+            .free_frames(block)
+            .expect("heap growth rollback");
+        return None;
+    }
+    // The permanent heap mapping now owns this block. M0 retains committed
+    // pages for reuse; freeing allocations returns space to Heap, not Buddy.
+    Some(bytes)
 }
 
 /// Query the CPU's own page-table walker, independently of software translate.

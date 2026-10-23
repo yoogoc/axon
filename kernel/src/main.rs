@@ -1,13 +1,25 @@
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 #![forbid(unsafe_code)]
+#![cfg_attr(target_os = "none", feature(alloc_error_handler))]
+
+#[cfg(target_os = "none")]
+extern crate alloc;
 
 #[cfg(target_os = "none")]
 mod console;
 #[cfg(target_os = "none")]
 mod exception;
 #[cfg(target_os = "none")]
+mod memory_test;
+#[cfg(target_os = "none")]
 mod panic;
+
+#[cfg(target_os = "none")]
+#[alloc_error_handler]
+fn allocation_failed(layout: core::alloc::Layout) -> ! {
+    panic!("kernel heap exhausted: {layout:?}");
+}
 
 #[cfg(target_os = "none")]
 axon_hal::kernel_entry!(kernel_main);
@@ -98,6 +110,7 @@ fn kernel_main() -> ! {
         "MMU permission faults: rodata ESR={write_esr:#x}, HHDM execute ESR={execute_esr:#x}"
     );
     kprintln!("MMU PASS: own TTBR1, permissions, hardware translation and disabled TTBR0");
+    memory_test::heap_stress();
     for arg in boot.cmdline().split_whitespace() {
         match arg {
             "brk-test" => {

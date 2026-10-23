@@ -18,7 +18,9 @@
 - T0.8：页表引擎已提交 `3575619`；自有 TTBR1、空 TTBR0/EPD0、WXN、PAN 检测、设备窗口与引导内存回收已实现。
   TCG/HVF 硬件验证：rodata 写入 ESR=`0x9600004f`；HHDM 执行 ESR=`0x8600000e`；
   `AT S1E1R/W` 验证软件 translate、protect 后写保护和 unmap 后失效；回收约 8173 页。
-- T0.9–T0.14：待实现（xtask 的 build/run/symbolize 已随前置任务落地）。
+- T0.9：按需映射的 64 GiB 虚拟堆窗口已实现；TCG/HVF 的 Box/Vec/BTreeMap 与 10000 次分配释放通过，
+  最终 `used=0 requested=0 live=0`，提交约 768 KiB 页面供复用；宿主机覆盖对齐、碎片与耗尽后扩展。
+- T0.10–T0.14：待实现（xtask 的 build/run/symbolize 已随前置任务落地）。
 - 阶段验收：未通过，未合并。
 
 ### 已确认的环境差异和未完成验收
