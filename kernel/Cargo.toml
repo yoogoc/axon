@@ -1,0 +1,15 @@
+[package]
+name = "axon-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "axon-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+axon-hal = { path = "hal" }
+axon-kmem = { path = "kmem" }
