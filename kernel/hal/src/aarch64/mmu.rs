@@ -97,7 +97,10 @@ impl TableMemory for PhysicalTables {
             }
         }
     }
-    unsafe fn activate(&mut self, root: u64, asid: Asid) {
+    unsafe fn activate(&mut self, root: u64, asid: Asid, kind: TableKind) {
+        // This bootstrap allocator exclusively owns the TTBR1 hierarchy. User
+        // activation needs its own Scope-owned backend and must preserve TTBR1.
+        assert_eq!(kind, TableKind::Kernel, "bootstrap tables are kernel-only");
         let mmfr0: u64;
         // SAFETY: EL1 system register accesses; caller guarantees live mappings.
         unsafe {

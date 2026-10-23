@@ -20,12 +20,13 @@ pub trait TableMemory {
     fn invalidate(&self, range: VRange, cpus: CpuSet);
     /// # Safety
     /// Same contract as PageTable::activate; the backend configures the CPU.
-    unsafe fn activate(&mut self, root: u64, asid: Asid);
+    unsafe fn activate(&mut self, root: u64, asid: Asid, kind: TableKind);
 }
 
 pub struct ArmPageTable<M: TableMemory> {
     root: u64,
     memory: M,
+    kind: TableKind,
 }
 
 #[derive(Clone, Copy)]
@@ -45,8 +46,11 @@ fn index(va: u64, level: usize) -> usize {
 fn is_table(descriptor: u64, level: usize) -> bool {
     level < 3 && descriptor & 3 == TABLE
 }
-fn canonical(va: u64) -> bool {
-    va >> 48 == 0 || va >> 48 == 0xffff
+fn contains(kind: TableKind, va: u64) -> bool {
+    match kind {
+        TableKind::Kernel => va >> 48 == 0xffff,
+        TableKind::User => (PAGE_SIZE..1 << 48).contains(&va),
+    }
 }
 
 fn attributes(flags: MapFlags) -> u64 {
@@ -88,20 +92,24 @@ fn flags(descriptor: u64) -> MapFlags {
     }
 }
 
-fn validate_range(va: u64, size: usize) -> Result<(), MapError> {
+fn validate_range(kind: TableKind, va: u64, size: usize) -> Result<(), MapError> {
     if size == 0 || va & 4095 != 0 || size & 4095 != 0 {
         return Err(MapError::InvalidAddress);
     }
     let last = va
         .checked_add(size as u64 - 1)
         .ok_or(MapError::InvalidAddress)?;
-    if !canonical(va) || !canonical(last) || va >> 48 != 0xffff || last >> 48 != 0xffff {
+    if !contains(kind, va) || !contains(kind, last) {
         return Err(MapError::InvalidAddress);
     }
     Ok(())
 }
 
 impl<M: TableMemory> ArmPageTable<M> {
+    fn new(mut memory: M, kind: TableKind) -> Result<Self, MapError> {
+        let root = memory.allocate()?;
+        Ok(Self { root, memory, kind })
+    }
     pub fn root(&self) -> u64 {
         self.root
     }
@@ -110,6 +118,13 @@ impl<M: TableMemory> ArmPageTable<M> {
     }
     pub fn memory_mut(&mut self) -> &mut M {
         &mut self.memory
+    }
+    fn validate_flags(&self, flags: MapFlags) -> Result<(), MapError> {
+        flags.validate()?;
+        if flags.user != (self.kind == TableKind::User) {
+            return Err(MapError::InvalidFlags);
+        }
+        Ok(())
     }
 
     fn walk(&self, va: u64) -> Result<Entry, MapError> {
@@ -194,7 +209,7 @@ impl<M: TableMemory> ArmPageTable<M> {
     // Split partial blocks and verify the whole interval before modifying any
     // mapping permissions. OOM may refine table structure but preserves mappings.
     fn prepare(&mut self, va: u64, size: usize) -> Result<(), MapError> {
-        validate_range(va, size)?;
+        validate_range(self.kind, va, size)?;
         let mut done = 0;
         while done < size as u64 {
             let address = va + done;
@@ -233,14 +248,19 @@ impl<M: TableMemory> ArmPageTable<M> {
 
 impl<M: TableMemory> PageTable for ArmPageTable<M> {
     type Memory = M;
-    fn new_kernel(mut memory: M) -> Result<Self, MapError> {
-        let root = memory.allocate()?;
-        Ok(Self { root, memory })
+    fn new_kernel(memory: M) -> Result<Self, MapError> {
+        Self::new(memory, TableKind::Kernel)
+    }
+    fn new_user(memory: M) -> Result<Self, MapError> {
+        Self::new(memory, TableKind::User)
+    }
+    fn user_range() -> VRange {
+        PAGE_SIZE..1 << 48
     }
 
     fn map(&mut self, va: u64, pa: u64, size: usize, flags: MapFlags) -> Result<(), MapError> {
-        validate_range(va, size)?;
-        flags.validate()?;
+        validate_range(self.kind, va, size)?;
+        self.validate_flags(flags)?;
         if pa & 4095 != 0
             || pa
                 .checked_add(size as u64 - 1)
@@ -288,7 +308,7 @@ impl<M: TableMemory> PageTable for ArmPageTable<M> {
     }
 
     fn protect(&mut self, va: u64, size: usize, flags: MapFlags) -> Result<(), MapError> {
-        flags.validate()?;
+        self.validate_flags(flags)?;
         self.prepare(va, size)?;
         let mut done = 0;
         while done < size as u64 {
@@ -301,7 +321,7 @@ impl<M: TableMemory> PageTable for ArmPageTable<M> {
     }
 
     fn translate(&self, va: u64) -> Option<(u64, MapFlags)> {
-        if !canonical(va) || va >> 48 != 0xffff {
+        if !contains(self.kind, va) {
             return None;
         }
         let entry = self.walk(va).ok()?;
@@ -315,7 +335,7 @@ impl<M: TableMemory> PageTable for ArmPageTable<M> {
     unsafe fn activate(&mut self, asid: Asid) {
         // SAFETY: the caller upholds the PageTable activation contract.
         unsafe {
-            self.memory.activate(self.root, asid);
+            self.memory.activate(self.root, asid, self.kind);
         }
     }
     fn flush(&self, range: VRange, cpus: CpuSet) {

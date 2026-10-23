@@ -9,6 +9,7 @@ struct Memory {
     pages: BTreeMap<u64, Box<[u64; 512]>>,
     next: u64,
     limit: usize,
+    activated: Option<(u64, Asid, TableKind)>,
 }
 impl TableMemory for Memory {
     fn allocate(&mut self) -> Result<u64, MapError> {
@@ -29,7 +30,9 @@ impl TableMemory for Memory {
         self.pages.get_mut(&table).unwrap()[index] = value;
     }
     fn invalidate(&self, _: VRange, _: CpuSet) {}
-    unsafe fn activate(&mut self, _: u64, _: Asid) {}
+    unsafe fn activate(&mut self, root: u64, asid: Asid, kind: TableKind) {
+        self.activated = Some((root, asid, kind));
+    }
 }
 const VA: u64 = 0xffff_0000_4000_0000;
 fn tables() -> ArmPageTable<Memory> {
@@ -38,6 +41,27 @@ fn tables() -> ArmPageTable<Memory> {
         ..Memory::default()
     })
     .unwrap()
+}
+fn user_tables() -> ArmPageTable<Memory> {
+    ArmPageTable::new_user(Memory {
+        limit: 128,
+        ..Memory::default()
+    })
+    .unwrap()
+}
+fn descriptor(pt: &ArmPageTable<Memory>, va: u64) -> u64 {
+    let mut table = pt.root();
+    for level in 0..4 {
+        let entry = pt
+            .memory()
+            .read(table, ((va >> (39 - 9 * level)) & 511) as usize);
+        assert_ne!(entry & 1, 0);
+        if level == 3 || entry & 3 != 3 {
+            return entry;
+        }
+        table = entry & 0x0000_ffff_ffff_f000;
+    }
+    unreachable!()
 }
 
 #[test]
@@ -130,4 +154,188 @@ fn failed_split_keeps_old_permissions_and_mapping() {
         Err(MapError::OutOfMemory)
     );
     assert_eq!(pt.translate(VA + 4096), Some((4096, MapFlags::KERNEL_RW)));
+}
+
+#[test]
+fn user_roots_exclude_null_kernel_aliases_and_the_end_of_the_48_bit_range() {
+    let mut pt = user_tables();
+    assert_eq!(ArmPageTable::<Memory>::user_range(), 0x1000..1 << 48);
+    for address in [0x1000, 1 << 47, (1 << 48) - 4096] {
+        pt.map(address, 0x1234_5000, 4096, MapFlags::USER_RW)
+            .unwrap();
+        assert_eq!(
+            pt.translate(address + 4095),
+            Some((0x1234_5fff, MapFlags::USER_RW))
+        );
+        let alias = address | 0xffff_0000_0000_0000;
+        assert_eq!(pt.translate(alias), None);
+        assert_eq!(pt.unmap(alias, 4096), Err(MapError::InvalidAddress));
+    }
+    let pages = pt.memory().pages.len();
+    for (address, size) in [
+        (0, 4096),
+        (1, 4096),
+        (4096, 0),
+        (4096, 4097),
+        (1 << 48, 4096),
+        ((1 << 48) - 4096, 8192),
+        (0xffff_0000_0000_1000, 4096),
+        (u64::MAX - 4095, 8192),
+    ] {
+        assert_eq!(
+            pt.map(address, 0, size, MapFlags::USER_RW),
+            Err(MapError::InvalidAddress)
+        );
+        assert_eq!(pt.unmap(address, size), Err(MapError::InvalidAddress));
+        assert_eq!(
+            pt.protect(address, size, MapFlags::USER_RO),
+            Err(MapError::InvalidAddress)
+        );
+    }
+    assert_eq!(pt.memory().pages.len(), pages);
+    assert_eq!(pt.translate(0), None);
+    assert_eq!(pt.translate(1 << 48), None);
+}
+
+#[test]
+fn user_descriptors_are_non_global_and_never_executable_at_el1() {
+    let mut pt = user_tables();
+    let address = 0x1000;
+    for flags in [
+        MapFlags::USER_RW,
+        MapFlags::USER_RO,
+        MapFlags::USER_RX,
+        MapFlags {
+            memory: MemoryType::Device,
+            ..MapFlags::USER_RW
+        },
+        MapFlags {
+            memory: MemoryType::Uncached,
+            ..MapFlags::USER_RO
+        },
+    ] {
+        pt.map(address, 0x2000, 4096, flags).unwrap();
+        let pte = descriptor(&pt, address);
+        assert_ne!(pte & (1 << 6), 0, "EL0 access");
+        assert_ne!(pte & (1 << 10), 0, "access flag");
+        assert_ne!(pte & (1 << 11), 0, "ASID-tagged non-global mapping");
+        assert_ne!(pte & (1 << 53), 0, "privileged execute-never");
+        assert_eq!(pte & (1 << 54) == 0, flags.executable);
+        assert_eq!(pte & (1 << 7) == 0, flags.writable);
+        assert_eq!(pt.translate(address), Some((0x2000, flags)));
+        pt.unmap(address, 4096).unwrap();
+    }
+    assert_eq!(pt.memory().pages.len(), 1);
+}
+
+#[test]
+fn roots_reject_wrong_privilege_and_write_execute_without_mutation() {
+    for (mut pt, va, valid, wrong) in [
+        (tables(), VA, MapFlags::KERNEL_RW, MapFlags::USER_RW),
+        (
+            user_tables(),
+            0x1000,
+            MapFlags::USER_RW,
+            MapFlags::KERNEL_RW,
+        ),
+    ] {
+        let invalid = [
+            wrong,
+            MapFlags {
+                executable: true,
+                ..valid
+            },
+            MapFlags {
+                writable: false,
+                executable: true,
+                memory: MemoryType::Device,
+                ..valid
+            },
+            MapFlags {
+                writable: false,
+                executable: true,
+                memory: MemoryType::Uncached,
+                ..valid
+            },
+        ];
+        for flags in invalid {
+            assert_eq!(pt.map(va, 0, 4096, flags), Err(MapError::InvalidFlags));
+        }
+        assert_eq!(pt.memory().pages.len(), 1);
+        pt.map(va, 0x3000, 4096, valid).unwrap();
+        for flags in invalid {
+            assert_eq!(pt.protect(va, 4096, flags), Err(MapError::InvalidFlags));
+            assert_eq!(pt.translate(va), Some((0x3000, valid)));
+        }
+    }
+}
+
+#[test]
+fn partial_user_blocks_keep_neighbor_permissions_and_reclaim_empty_tables() {
+    let mut pt = user_tables();
+    let va = 0x4000_0000;
+    pt.map(va, 0x8000_0000, 1 << 30, MapFlags::USER_RW).unwrap();
+    assert_eq!(pt.memory().pages.len(), 2);
+    pt.protect(va + 4096, 4096, MapFlags::USER_RX).unwrap();
+    assert_eq!(pt.memory().pages.len(), 4);
+    assert_eq!(
+        pt.translate(va + 4096),
+        Some((0x8000_1000, MapFlags::USER_RX))
+    );
+    assert_eq!(
+        pt.translate(va + 8192),
+        Some((0x8000_2000, MapFlags::USER_RW))
+    );
+    let pte = descriptor(&pt, va + 4096);
+    assert_ne!(pte & (1 << 53), 0);
+    assert_eq!(pte & (1 << 54), 0);
+    pt.unmap(va + 4096, 4096).unwrap();
+    assert_eq!(pt.translate(va + 4096), None);
+    pt.map(va + 4096, 0, 4096, MapFlags::USER_RO).unwrap();
+    pt.unmap(va, 1 << 30).unwrap();
+    assert_eq!(pt.memory().pages.len(), 1);
+}
+
+#[test]
+fn user_construction_and_each_intermediate_allocation_can_fail_without_partial_mapping() {
+    assert!(matches!(
+        ArmPageTable::new_user(Memory::default()),
+        Err(MapError::OutOfMemory)
+    ));
+    for limit in 1..=4 {
+        let mut pt = user_tables();
+        pt.memory_mut().limit = limit;
+        let va = (1 << 21) - 4096;
+        assert_eq!(
+            pt.map(va, 0, 8192, MapFlags::USER_RW),
+            Err(MapError::OutOfMemory)
+        );
+        assert_eq!(pt.translate(va), None);
+        assert_eq!(pt.translate(va + 4096), None);
+        assert_eq!(pt.memory().pages.len(), 1);
+    }
+    let mut pt = user_tables();
+    pt.map(0x4000_0000, 0, 1 << 30, MapFlags::USER_RW).unwrap();
+    for limit in 2..=3 {
+        pt.memory_mut().limit = limit;
+        assert_eq!(
+            pt.protect(0x4000_1000, 4096, MapFlags::USER_RX),
+            Err(MapError::OutOfMemory)
+        );
+        assert_eq!(pt.translate(0x4000_1000), Some((4096, MapFlags::USER_RW)));
+    }
+}
+
+#[test]
+fn activation_passes_root_asid_and_translation_domain_to_the_backend() {
+    for (mut pt, kind) in [
+        (tables(), TableKind::Kernel),
+        (user_tables(), TableKind::User),
+    ] {
+        // SAFETY: this mock only records arguments and never changes mappings.
+        unsafe {
+            pt.activate(0xabcd);
+        }
+        assert_eq!(pt.memory().activated, Some((pt.root(), 0xabcd, kind)));
+    }
 }

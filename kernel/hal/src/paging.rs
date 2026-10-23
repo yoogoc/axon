@@ -7,6 +7,12 @@ pub type CpuSet = u64;
 pub type VRange = core::ops::Range<u64>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableKind {
+    Kernel,
+    User,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryType {
     Normal,
     Device,
@@ -39,6 +45,18 @@ impl MapFlags {
         memory: MemoryType::Device,
         ..Self::KERNEL_RW
     };
+    pub const USER_RW: Self = Self {
+        user: true,
+        ..Self::KERNEL_RW
+    };
+    pub const USER_RO: Self = Self {
+        user: true,
+        ..Self::KERNEL_RO
+    };
+    pub const USER_RX: Self = Self {
+        user: true,
+        ..Self::KERNEL_RX
+    };
 
     pub fn validate(self) -> Result<(), MapError> {
         if self.executable && (self.writable || self.memory != MemoryType::Normal) {
@@ -62,6 +80,10 @@ pub enum MapError {
 pub trait PageTable: Sized {
     type Memory;
     fn new_kernel(memory: Self::Memory) -> Result<Self, MapError>;
+    fn new_user(memory: Self::Memory) -> Result<Self, MapError>;
+    /// Usable user addresses, excluding the null guard page. The implementation
+    /// supplies the architecture's translation width, not the VM core.
+    fn user_range() -> VRange;
     fn map(&mut self, va: VAddr, pa: PAddr, size: usize, flags: MapFlags) -> Result<(), MapError>;
     fn unmap(&mut self, va: VAddr, size: usize) -> Result<(), MapError>;
     fn protect(&mut self, va: VAddr, size: usize, flags: MapFlags) -> Result<(), MapError>;
@@ -69,6 +91,8 @@ pub trait PageTable: Sized {
     /// # Safety
     /// The new mappings must preserve all live code, stacks, data, page-table
     /// storage and device accesses. ASID reuse requires prior invalidation.
+    /// A user root must leave the kernel mappings intact. The table and its
+    /// backing storage must remain alive until every CPU has stopped using it.
     unsafe fn activate(&mut self, asid: Asid);
     fn flush(&self, range: VRange, cpus: CpuSet);
 }

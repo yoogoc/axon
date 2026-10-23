@@ -45,3 +45,13 @@ ASID 宽度、IRQ 保存/恢复及 idle/halt。内核的 sched、time、irq 通�
 - M4 实现上述 x86_64 映射，包括 IPI 完成确认和共享内核页表项；不能把 ARM 广播失效的实现直接复用。
 
 验证入口：`cargo test -p axon-hal`、`cargo xtask test`；`cargo xtask check-arch` 检查核心边界。
+
+## M1 用户页表接口增量
+
+- `PageTable::new_user` 与 `user_range` 由具体页表实现提供，VM 核心无需写死地址宽度。
+  ARM 引擎的用户范围为 `[0x1000, 1 << 48)`，拒绝空页、内核别名和跨边界区间。
+- 内核根仅接受内核权限，用户根仅接受用户权限；用户叶描述符设置 nG、EL0 AP 和 PXN，
+  根据权限设置 UXN，继续拒绝 W+X 及可执行设备/非缓存映射。
+- 激活后端收到 `TableKind`，须将用户根安装到正确的翻译域并保留内核映射。调用方必须
+  保证页表及其存储活到所有 CPU 停用之后。当前 bootstrap 后端明确拒绝用户根激活；
+  Scope 记账的用户存储、TTBR0 切换及 ASID 生命周期仍在 T1.5 后续接入。

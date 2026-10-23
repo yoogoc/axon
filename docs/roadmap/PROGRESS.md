@@ -416,6 +416,17 @@
   23 passed / 1 failed、退出码 1，后续用例继续执行。此处由测试工作线程负责调度 deadline，
   生产 syscall/Port 驱动仍待 T1.6/T1.11 接入；进程与映射综合验收等待 T1.5/T1.7。
 
+- T1.5 用户页表引擎：HAL 新增用户根构造与架构提供的用户范围。ARM 用户根覆盖
+  `[0x1000, 1 << 48)`，内核根继续限制高半区；map/protect/translate 拒绝跨域别名和
+  空页，权限必须匹配根类型。用户描述符设置 nG、EL0 AP、PXN 与按权限配置的 UXN，
+  强制 W^X，设备/非缓存内存不能执行。块拆分、局部降权、空表回收与 OOM 回滚复用
+  原引擎。激活显式向后端传递根类型，bootstrap 后端仍只允许内核根，避免误装 TTBR1。
+  10 项页表宿主测试通过 debug/release，检查原始描述符位、48 位上界与中点、别名、
+  错误权限、每层分配失败和激活参数；workspace、host/native clippy、格式、架构边界
+  检查通过。x86_64 裸机 HAL 检查通过，保留该目标下 limine/axon-kmem 未使用依赖告警。
+  TCG/HVF debug 内核回归各 22 passed / 0 failed；用户根当前仅验证软件引擎，实际
+  TTBR0、页表物理存储及 Scope 记账、VMO/VMAR、ASID 和 EL0 缺页尚待实现。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
