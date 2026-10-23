@@ -15,6 +15,23 @@ impl RamFrame {
     }
 }
 impl Frame for RamFrame {
+    fn sync_executable(&self) {
+        let ctr: u64;
+        // SAFETY: EL1 owns this normal-RAM HHDM page. Clean all its data-cache
+        // lines to PoU, then invalidate inner-shareable instruction caches so
+        // execution through any user VA alias observes the initialized bytes.
+        unsafe {
+            core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
+            let line = 4usize << ((ctr >> 16) & 15);
+            let start = self.block.as_ref().unwrap().mapped_address();
+            let mut address = start & !(line - 1);
+            while address < start + crate::frame::PAGE_SIZE {
+                core::arch::asm!("dc cvau, {}", in(reg) address, options(nostack));
+                address += line;
+            }
+            core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack));
+        }
+    }
     fn address(&self) -> u64 {
         self.block.as_ref().unwrap().address() as u64
     }

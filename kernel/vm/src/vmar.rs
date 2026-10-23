@@ -4,7 +4,7 @@
 use crate::{
     radix::Radix,
     region_map::RegionMap,
-    vmo::Vmo,
+    vmo::{PageRef, Vmo},
     vmo_mapping::{MappingRegistration, MappingRevoke},
 };
 use alloc::sync::Arc;
@@ -56,6 +56,18 @@ pub struct MappingInfo {
     pub vmo_offset: u64,
     pub flags: MapFlags,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultAccess {
+    Read,
+    Write,
+    Execute,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaultInfo {
+    pub page: u64,
+    pub frame: u64,
+    pub flags: MapFlags,
+}
 pub struct MappingView<A: BlockAllocator, S: FrameSource> {
     pub info: MappingInfo,
     pub vmo: ScopedArc<Vmo<A, S>, A>,
@@ -94,6 +106,8 @@ struct Mapping<
     info: MappingInfo,
     vmo: ScopedArc<Vmo<A, S>, A>,
     undo: ScopedArc<Undo<A, S, P>, A>,
+    pins: Radix<PageRef<A, S::Frame>, A>,
+    budget: ScopeBudget<A>,
     scope_registration: Option<EffectRegistration<A>>,
     _vmo_registration: MappingRegistration<A, S>,
 }
@@ -173,6 +187,14 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
 {
     fn revoke(&self) {
         self.cancel();
+    }
+    fn invalidate(&self, range: Range<u64>) {
+        // Even a detached record can still be completing its unmap under the
+        // space lock. Waiting for that lock is part of the snapshot barrier;
+        // linked=false alone does not prove hardware has stopped writing.
+        if let Some(space) = self.space.upgrade() {
+            space.invalidate_mapping(self.id, range);
+        }
     }
 }
 
@@ -262,7 +284,28 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         self.next_id = id.checked_add(1).ok_or(Status::NO_RESOURCES)?;
         Ok(id)
     }
-    /// Detach one empty region or one complete lazy mapping. Returned owners
+    fn mapping_id(&self, root: u64, address: u64) -> Result<u64, Status> {
+        self.check(root, false)?;
+        let mut id = root;
+        loop {
+            let region = self.region(id)?;
+            if region.life.closed.load(Ordering::SeqCst) {
+                return Err(Status::BAD_STATE);
+            }
+            let next = *region.entries.find(address).ok_or(Status::NOT_FOUND)?.1;
+            match self.nodes.get(next).unwrap() {
+                Node::Region(_) => id = next,
+                Node::Mapping(mapping) => {
+                    if mapping.undo.cancelled.load(Ordering::SeqCst) {
+                        return Err(Status::BAD_STATE);
+                    }
+                    return Ok(next);
+                }
+            }
+        }
+    }
+    /// Detach one empty region or one complete mapping. Every installed leaf
+    /// is invalidated before its pin can be released. Returned owners
     /// (including registration cancellation and VMO release) drop outside lock.
     fn detach(&mut self, id: u64) -> Option<Node<A, S, P>> {
         let node = self.nodes.get(id)?;
@@ -277,6 +320,16 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             Node::Mapping(mapping) => {
                 mapping.undo.cancelled.store(true, Ordering::SeqCst);
                 mapping.undo.linked.store(false, Ordering::SeqCst);
+                let table = self.table.as_mut().expect("live mapping requires a table");
+                let _: Result<(), core::convert::Infallible> = mapping.pins.for_each(|index, _| {
+                    table
+                        .unmap(
+                            mapping.info.range.start + index * PAGE_SIZE as u64,
+                            PAGE_SIZE,
+                        )
+                        .expect("owned 4 KiB leaf must unmap without allocation");
+                    Ok(())
+                });
             }
         }
         if let Some(parent) = parent {
@@ -327,6 +380,43 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             };
             drop(table);
             Self::release(node);
+        }
+    }
+    fn invalidate_mapping(&self, id: u64, range: Range<u64>) {
+        loop {
+            let removed = {
+                let mut state = self.state.lock();
+                let State { table, nodes, .. } = &mut *state;
+                let Some(Node::Mapping(mapping)) = nodes.get_mut(id) else {
+                    return;
+                };
+                let start = range.start.max(mapping.info.vmo_offset);
+                let end = range.end.min(
+                    mapping.info.vmo_offset + (mapping.info.range.end - mapping.info.range.start),
+                );
+                if start >= end {
+                    return;
+                }
+                let first = (start - mapping.info.vmo_offset) / PAGE_SIZE as u64;
+                let Some((index, _)) = mapping.pins.first_from(first) else {
+                    return;
+                };
+                if mapping.info.vmo_offset + index * PAGE_SIZE as u64 >= end {
+                    return;
+                }
+                table
+                    .as_mut()
+                    .expect("live mapping requires a table")
+                    .unmap(
+                        mapping.info.range.start + index * PAGE_SIZE as u64,
+                        PAGE_SIZE,
+                    )
+                    .expect("owned 4 KiB leaf must unmap without allocation");
+                mapping.pins.remove(index).unwrap()
+            };
+            // unmap includes the completed TLB invalidation. A frame cannot
+            // return to RAM while a stale translation could still reference it.
+            drop(removed);
         }
     }
     fn remove_mapping(&self, id: u64) {
@@ -466,7 +556,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         Ok(object)
     }
     /// Create a lazy mapping reservation. No data page/PTE is installed by this
-    /// operation; fault resolution and CoW/TLB synchronization attach later.
+    /// operation; fault() prepares a page and publishes a pinned 4 KiB leaf.
     pub fn map(
         &self,
         owner: &Scope<A>,
@@ -515,6 +605,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             info: info.clone(),
             vmo: vmo.clone(),
             undo: undo.clone(),
+            pins: Radix::new(owner.allocator()),
+            budget: owner.budget(),
             scope_registration: None,
             _vmo_registration: vmo_registration,
         })?;
@@ -556,27 +648,109 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         }
         let space = self.space()?;
         let state = space.state.lock();
-        state.check(self.id, false)?;
-        let mut id = self.id;
-        loop {
-            let region = state.region(id)?;
-            if region.life.closed.load(Ordering::SeqCst) {
-                return Err(Status::BAD_STATE);
+        let id = state.mapping_id(self.id, address)?;
+        let Some(Node::Mapping(mapping)) = state.nodes.get(id) else {
+            unreachable!()
+        };
+        Ok(MappingView {
+            info: mapping.info.clone(),
+            vmo: mapping.vmo.clone(),
+        })
+    }
+    /// Resolve a fault without retaining an address-space lock during CoW.
+    /// SHOULD_WAIT asks the trap caller to retry after a concurrent topology or
+    /// snapshot change; a stale prepared page is never installed into a new map.
+    pub fn fault(&self, address: u64, access: FaultAccess) -> Result<FaultInfo, Status> {
+        let view = self.lookup(address).map_err(|error| {
+            if error == Status::NOT_FOUND {
+                Status::INVALID_ADDRESS
+            } else {
+                error
             }
-            let next = *region.entries.find(address).ok_or(Status::NOT_FOUND)?.1;
-            match state.nodes.get(next).unwrap() {
-                Node::Region(_) => id = next,
-                Node::Mapping(mapping) => {
-                    if mapping.undo.cancelled.load(Ordering::SeqCst) {
-                        return Err(Status::BAD_STATE);
-                    }
-                    return Ok(MappingView {
-                        info: mapping.info.clone(),
-                        vmo: mapping.vmo.clone(),
-                    });
-                }
-            }
+        })?;
+        let write = access == FaultAccess::Write;
+        if (write && !view.info.flags.writable)
+            || (access == FaultAccess::Execute && !view.info.flags.executable)
+        {
+            return Err(Status::ACCESS_DENIED);
         }
+        let va = address & !(PAGE_SIZE as u64 - 1);
+        let offset = view.info.vmo_offset + va - view.info.range.start;
+        let prepared = view.vmo.prepare_fault_page(offset, write)?;
+        let space = self.space()?;
+        let mut state = space.state.lock();
+        let id = state.mapping_id(self.id, address)?;
+        if id != view.info.id {
+            return Err(Status::SHOULD_WAIT);
+        }
+        state.check(self.id, true)?;
+        let State { table, nodes, .. } = &mut *state;
+        let Some(Node::Mapping(mapping)) = nodes.get_mut(id) else {
+            unreachable!()
+        };
+        mapping.budget.check_active()?;
+        let table = table.as_mut().ok_or(Status::BAD_STATE)?;
+        let index = (va - mapping.info.range.start) / PAGE_SIZE as u64;
+        view.vmo
+            .with_fault_page(offset, &prepared, write, |page, private| {
+                let flags = MapFlags {
+                    writable: mapping.info.flags.writable && private,
+                    ..mapping.info.flags
+                };
+                let result = FaultInfo {
+                    page: va,
+                    frame: page.address(),
+                    flags,
+                };
+                if let Some(pin) = mapping.pins.get(index) {
+                    assert!(
+                        Arc::ptr_eq(pin, page),
+                        "VMO change must invalidate stale pins"
+                    );
+                    let (physical, previous) =
+                        table.translate(va).expect("pin requires an installed leaf");
+                    assert_eq!(physical, page.address());
+                    if flags != previous {
+                        if flags.executable {
+                            page.sync_executable();
+                        }
+                        table.protect(va, PAGE_SIZE, flags).map_err(map_error)?;
+                    }
+                    return Ok(result);
+                }
+                mapping
+                    .pins
+                    .insert(index, page.clone())
+                    .map_err(|(error, _)| mapping.budget.check_active().err().unwrap_or(error))?;
+                if flags.executable {
+                    page.sync_executable();
+                }
+                if let Err(error) = table.map(va, page.address(), PAGE_SIZE, flags) {
+                    // The prepared lease and VMO retain the page, so this rollback
+                    // cannot call the RAM allocator's final release under our locks.
+                    drop(mapping.pins.remove(index));
+                    return Err(mapping
+                        .budget
+                        .check_active()
+                        .err()
+                        .unwrap_or(map_error(error)));
+                }
+                Ok(result)
+            })
+    }
+    /// Read-only software view of the current leaf, for diagnostics.
+    pub fn translate(&self, address: u64) -> Result<Option<(u64, MapFlags)>, Status> {
+        if !self.range.contains(&address) {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        let space = self.space()?;
+        let state = space.state.lock();
+        state.check(self.id, false)?;
+        Ok(state
+            .table
+            .as_ref()
+            .ok_or(Status::BAD_STATE)?
+            .translate(address))
     }
     /// Remove one complete direct mapping. Subrange splitting/protection are
     /// separate address-space transactions, not implicit child destruction.

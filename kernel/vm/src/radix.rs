@@ -160,6 +160,46 @@ impl<T, A: BlockAllocator> Radix<T, A> {
             .find(|(_, value)| value.is_some())?;
         Some((index | at as u64, value.as_ref().unwrap()))
     }
+    pub fn first_from(&self, lower: u64) -> Option<(u64, &T)> {
+        fn search<T, A: BlockAllocator>(
+            node: &Node<T, A>,
+            level: u32,
+            prefix: u64,
+            lower: u64,
+        ) -> Option<(u64, &T)> {
+            let first = if prefix >= lower {
+                0
+            } else {
+                slot(lower, level)
+            };
+            match node {
+                Node::Leaf(values) => values[first..].iter().enumerate().find_map(|(at, value)| {
+                    value
+                        .as_ref()
+                        .map(|value| (prefix | (at + first) as u64, value))
+                }),
+                Node::Branch(children) => {
+                    for (at, child) in children[first..].iter().enumerate() {
+                        if let Some(child) = child
+                            && let Some(found) = search(
+                                child,
+                                level - 1,
+                                prefix | (((at + first) as u64) << (level * BITS)),
+                                lower,
+                            )
+                        {
+                            return Some(found);
+                        }
+                    }
+                    None
+                }
+            }
+        }
+        if height(lower) > self.height {
+            return None;
+        }
+        search(self.root.as_deref()?, self.height, 0, lower)
+    }
     /// Prune empty paths, then shrink zero-only root spines. Inserting a
     /// provisional high key and removing it restores the original metadata.
     pub fn remove(&mut self, index: u64) -> Option<T> {

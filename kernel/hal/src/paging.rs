@@ -108,7 +108,10 @@ pub trait PageTable: Sized {
     /// supplies the architecture's translation width, not the VM core.
     fn user_range() -> VRange;
     fn map(&mut self, va: VAddr, pa: PAddr, size: usize, flags: MapFlags) -> Result<(), MapError>;
+    /// Success completes required TLB invalidation on all CPUs that can use
+    /// this table before returning, so backing frames may then be released.
     fn unmap(&mut self, va: VAddr, size: usize) -> Result<(), MapError>;
+    /// Success completes permission-change invalidation before returning.
     fn protect(&mut self, va: VAddr, size: usize, flags: MapFlags) -> Result<(), MapError>;
     fn translate(&self, va: VAddr) -> Option<(PAddr, MapFlags)>;
     /// # Safety

@@ -36,6 +36,7 @@ struct Page {
     bytes: Box<[AtomicU8; PAGE_SIZE]>,
 }
 impl Frame for Page {
+    fn sync_executable(&self) {} // Simulated RAM has no instruction cache.
     fn address(&self) -> u64 {
         self.address
     }

@@ -18,6 +18,9 @@
 - 构造与关闭的发布交接使用 SeqCst 原子标记。关闭先标 cancelled/closed 再读取 linked；
   构造先发布 linked 再读取关闭标志，至少一方负责撤销。地址空间内的 ID 永不复用。
 
-未来页表缺页路径须保持 AddressSpace → VMO → 页表的次序。CoW 若要通知其他地址
-空间进行降权，必须先放开 VMO 锁，并使用明确的失效/重试协议；不能在 VMO 锁内
-回调获取地址空间锁。持久 TTBR0 激活还需 ASID 和远端 CPU 停用/失效完成协议。
+缺页先在地址空间锁外准备页面，再按 AddressSpace → VMO → 页表的次序核对身份并
+发布 PTE。CoW 设置 changing 状态后释放 VMO 锁，逐个调用地址空间失效；期间新操作
+返回 SHOULD_WAIT。失效回调即便看到 linked=false 也要获取地址空间锁，等待正在
+脱离的映射完成 unmap。页面引用在 TLB 失效完成之后释放；Scope 关闭遇到 changing
+由在途转换负责完成关闭，不自旋等待回调。持久 TTBR0 激活仍需 ASID 和远端 CPU
+停用/失效完成协议，当前不暴露此接口。

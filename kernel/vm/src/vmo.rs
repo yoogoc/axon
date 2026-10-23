@@ -30,6 +30,9 @@ impl<A: BlockAllocator, F: Frame> CommittedPage<A, F> {
     pub fn read(&self, offset: usize, output: &mut [u8]) -> Result<(), Status> {
         self.frame.read(offset, output).map_err(frame_error)
     }
+    pub(crate) fn sync_executable(&self) {
+        self.frame.sync_executable();
+    }
     fn write(&self, offset: usize, input: &[u8]) -> Result<(), Status> {
         self.frame.write(offset, input).map_err(frame_error)
     }
@@ -54,6 +57,8 @@ struct State<A: BlockAllocator, F: Frame> {
     cow_copies: u64,
     mappings: Radix<ScopedWeak<dyn MappingRevoke, A>, A>,
     next_mapping: u64,
+    changing: bool,
+    close_requested: bool,
 }
 pub struct Vmo<A: BlockAllocator, S: FrameSource> {
     state: SpinLock<State<A, S::Frame>>,
@@ -62,6 +67,26 @@ pub struct Vmo<A: BlockAllocator, S: FrameSource> {
     allocator: ScopeAllocator<A>,
     size: u64,
     header: ObjectHeader<A>,
+}
+struct Change<'a, A: BlockAllocator + Send + Sync + 'static, S: FrameSource> {
+    vmo: &'a Vmo<A, S>,
+}
+impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Drop for Change<'_, A, S> {
+    fn drop(&mut self) {
+        let close = {
+            let mut state = self.vmo.state.lock();
+            if state.close_requested || self.vmo.header.base().scope_closed() {
+                state.close_requested = true;
+                true
+            } else {
+                state.changing = false;
+                false
+            }
+        };
+        if close {
+            self.vmo.finish_close();
+        }
+    }
 }
 fn frame_error(error: FrameError) -> Status {
     match error {
@@ -85,6 +110,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                     cow_copies: 0,
                     mappings: Radix::new(owner.allocator()),
                     next_mapping: 1,
+                    changing: false,
+                    close_requested: false,
                 }),
                 source,
                 budget: owner.budget(),
@@ -103,6 +130,35 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         }
         state.head.as_ref().ok_or(Status::BAD_STATE)
     }
+    fn ready_head<'a>(
+        &self,
+        state: &'a State<A, S::Frame>,
+    ) -> Result<&'a LayerRef<A, S::Frame>, Status> {
+        let head = self.active_head(state)?;
+        if state.changing {
+            return Err(Status::SHOULD_WAIT);
+        }
+        Ok(head)
+    }
+    fn invalidate(&self, range: core::ops::Range<u64>) {
+        let mut lower = 0;
+        loop {
+            let next = self
+                .state
+                .lock()
+                .mappings
+                .first_from(lower)
+                .map(|(id, target)| (id, target.clone()));
+            let Some((id, target)) = next else { return };
+            if let Some(target) = target.upgrade() {
+                target.invalidate(range.clone());
+            }
+            let Some(next) = id.checked_add(1) else {
+                return;
+            };
+            lower = next;
+        }
+    }
     fn allocation_error(&self, error: Status) -> Status {
         self.budget.check_active().err().unwrap_or(error)
     }
@@ -114,7 +170,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         target: ScopedWeak<dyn MappingRevoke, A>,
     ) -> Result<MappingRegistration<A, S>, Status> {
         let mut state = this.state.lock();
-        this.active_head(&state)?;
+        this.ready_head(&state)?;
         this.budget.check_active()?;
         let id = state.next_mapping;
         state.next_mapping = id.checked_add(1).ok_or(Status::NO_RESOURCES)?;
@@ -184,70 +240,112 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         )
         .map_err(|_| self.allocation_error(Status::NO_MEMORY))
     }
-    /// Resolve a read fault; absent pages are zero-filled lazily. Duplicate
-    /// faults serialize so even a one-page quota is enough for all callers.
+    /// Resolve a read fault; absent pages are zero-filled lazily. Coherence
+    /// transitions return SHOULD_WAIT so a fault can retry without lock inversion.
     pub fn commit_page(&self, offset: u64) -> Result<PageRef<A, S::Frame>, Status> {
+        self.resolve_page(offset, false, None)
+    }
+    fn resolve_page(
+        &self,
+        offset: u64,
+        write: bool,
+        input: Option<&[u8]>,
+    ) -> Result<PageRef<A, S::Frame>, Status> {
         if offset >= self.size {
             return Err(Status::INVALID_ADDRESS);
         }
         let mut state = self.state.lock();
-        let head = self.active_head(&state)?;
+        let head = self.ready_head(&state)?;
         let index = offset / PAGE_SIZE as u64;
-        if let Some(page) = head.lookup(index) {
+        let current = if write {
+            head.pages.get(index)
+        } else {
+            head.lookup(index)
+        };
+        if let Some(page) = current {
+            if let Some(input) = input {
+                page.write((offset % PAGE_SIZE as u64) as usize, input)?;
+            }
             return Ok(page.clone());
         }
-        let page = self.new_page(None)?;
+        let inherited = if write { head.lookup(index) } else { None };
+        let copied = inherited.is_some();
+        let page = self.new_page(inherited)?;
+        if let Some(input) = input {
+            page.write((offset % PAGE_SIZE as u64) as usize, input)?;
+        }
         let head = Arc::get_mut(state.head.as_mut().unwrap()).expect("VMO head must be unique");
         let inserted = head.pages.insert(index, page.clone());
-        drop(state);
-        match inserted {
-            Ok(()) => Ok(page),
-            Err((error, rejected)) => {
-                drop(rejected);
-                Err(self.allocation_error(error))
-            }
+        if let Err((error, rejected)) = inserted {
+            drop(state);
+            drop(rejected);
+            return Err(self.allocation_error(error));
         }
+        if copied {
+            state.cow_copies = state.cow_copies.saturating_add(1);
+        }
+        let notify = copied && state.mappings.len() != 0;
+        let change = if notify {
+            state.changing = true;
+            Some(Change { vmo: self })
+        } else {
+            None
+        };
+        drop(state);
+        if notify {
+            self.invalidate(index * PAGE_SIZE as u64..(index + 1) * PAGE_SIZE as u64);
+        }
+        drop(change);
+        Ok(page)
     }
-    /// Write a byte range contained in one page. Check the complete range before
-    /// allocation/mutation; copying and publication are serialized with clones.
-    /// Empty writes do not commit memory. Existing read leases remain valid.
+    /// The fault caller must hold no address-space lock here: a CoW copy can
+    /// invalidate aliases in this or other spaces before returning the page.
+    pub(crate) fn prepare_fault_page(
+        &self,
+        offset: u64,
+        write: bool,
+    ) -> Result<PageRef<A, S::Frame>, Status> {
+        self.resolve_page(offset, write, None)
+    }
+    /// Revalidate a prepared lease and hold the VMO state lock through PTE
+    /// publication. The caller owns the address-space lock. No revocation
+    /// callback runs here; a concurrent coherence transition asks it to retry.
+    pub(crate) fn with_fault_page<R>(
+        &self,
+        offset: u64,
+        expected: &PageRef<A, S::Frame>,
+        write: bool,
+        publish: impl FnOnce(&PageRef<A, S::Frame>, bool) -> Result<R, Status>,
+    ) -> Result<R, Status> {
+        let state = self.state.lock();
+        let head = self.ready_head(&state)?;
+        let index = offset / PAGE_SIZE as u64;
+        let page = head.lookup(index).ok_or(Status::SHOULD_WAIT)?;
+        let private = head.pages.get(index).is_some();
+        if !Arc::ptr_eq(page, expected) || (write && !private) {
+            return Err(Status::SHOULD_WAIT);
+        }
+        publish(page, private)
+    }
+    /// Write a byte range contained in one page. Complete validation precedes
+    /// allocation/mutation. Empty writes do not commit memory.
     pub fn write_page(&self, offset: u64, input: &[u8]) -> Result<(), Status> {
         if offset > self.size || input.len() as u64 > self.size - offset {
             return Err(Status::INVALID_ADDRESS);
         }
-        let within = (offset % PAGE_SIZE as u64) as usize;
-        check_range(within, input.len()).map_err(frame_error)?;
-        let mut state = self.state.lock();
-        let head = self.active_head(&state)?;
+        check_range((offset % PAGE_SIZE as u64) as usize, input.len()).map_err(frame_error)?;
         if input.is_empty() {
+            self.ready_head(&self.state.lock())?;
             return Ok(());
         }
-        let index = offset / PAGE_SIZE as u64;
-        if let Some(page) = head.pages.get(index) {
-            return page.write(within, input);
-        }
-        let old = head.lookup(index);
-        let copied = old.is_some();
-        let page = self.new_page(old)?;
-        page.write(within, input)?;
-        let head = Arc::get_mut(state.head.as_mut().unwrap()).expect("VMO head must be unique");
-        let inserted = head.pages.insert(index, page);
-        if inserted.is_ok() && copied {
-            state.cow_copies = state.cow_copies.saturating_add(1);
-        }
-        drop(state);
-        inserted.map_err(|(error, rejected)| {
-            drop(rejected);
-            self.allocation_error(error)
-        })
+        self.resolve_page(offset, true, Some(input)).map(|_| ())
     }
     /// Snapshot an aligned subrange. New object/layers and any collapse are
     /// fully prepared and Scope-registered before changing the parent. Failure
     /// preserves its page tree, depth, counters, data, and quota exactly.
     ///
-    /// These are VM core semantics. Persistent writable user mappings require
-    /// VMAR's mapping lock, write-protection and TLB completion before cloning;
-    /// a raw physical page address is not a writable mapping authorization.
+    /// Every registered mapping loses its installed PTEs before the snapshot
+    /// is returned. A fault cannot publish during this invalidation window.
     pub fn clone_cow(
         &self,
         owner: &Scope<A>,
@@ -265,7 +363,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             return Err(Status::INVALID_ARGS);
         }
         let mut state = self.state.lock();
-        let head = self.active_head(&state)?;
+        let head = self.ready_head(&state)?;
         self.budget.check_active()?;
         owner.budget().check_active()?;
         if len == 0 {
@@ -305,6 +403,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                     cow_copies: 0,
                     mappings: Radix::new(owner.allocator()),
                     next_mapping: 1,
+                    changing: false,
+                    close_requested: false,
                 }),
                 source: self.source.clone(),
                 budget: owner.budget(),
@@ -314,11 +414,33 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             })
         })?;
         let retired = state.head.replace(parent);
+        let notify = state.mappings.len() != 0;
+        let change = if notify {
+            state.changing = true;
+            Some(Change { vmo: self })
+        } else {
+            None
+        };
         drop(state);
+        if notify {
+            self.invalidate(0..self.size);
+        }
         drop(retired);
+        drop(change);
         Ok(child)
     }
     fn close(&self) {
+        {
+            let mut state = self.state.lock();
+            state.close_requested = true;
+            if state.changing || state.head.is_none() {
+                return;
+            }
+            state.changing = true;
+        }
+        self.finish_close();
+    }
+    fn finish_close(&self) {
         let removed = self.state.lock().head.take();
         loop {
             let next = self.state.lock().mappings.pop_first();
@@ -328,6 +450,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             }
         }
         drop(removed); // final frame/metadata release is outside the VMO lock
+        self.state.lock().changing = false;
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> KernelObject for Vmo<A, S> {

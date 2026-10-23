@@ -12,12 +12,12 @@ use axon_object::{
     scope::{Charge, Scope, ScopeBudget, ScopeState},
 };
 use axon_vm::{
-    vmar::{MapRequest, Placement, Vmar},
+    vmar::{FaultAccess, MapRequest, Placement, Vmar},
     vmo::Vmo,
 };
 use std::sync::{
-    Arc,
-    atomic::{AtomicU8, AtomicUsize, Ordering},
+    Arc, Barrier, Mutex,
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 use support::TestAllocator;
 
@@ -26,6 +26,31 @@ struct Stats {
     tables: AtomicUsize,
     frames: AtomicUsize,
     next: AtomicUsize,
+    code_syncs: AtomicUsize,
+    live_ptes: Mutex<std::collections::BTreeMap<u64, usize>>,
+    fail_map: AtomicBool,
+    frame_pause: Mutex<Option<Arc<Pause>>>,
+    map_pause: Mutex<Option<Arc<Pause>>>,
+    unmap_pause: Mutex<Option<Arc<Pause>>>,
+}
+struct Pause {
+    entered: Barrier,
+    resume: Barrier,
+}
+impl Pause {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: Barrier::new(2),
+            resume: Barrier::new(2),
+        })
+    }
+    fn stop(slot: &Mutex<Option<Arc<Self>>>) {
+        let pause = slot.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.entered.wait();
+            pause.resume.wait();
+        }
+    }
 }
 #[derive(Clone)]
 struct Source(Arc<Stats>);
@@ -35,6 +60,9 @@ struct Data {
     bytes: Box<[AtomicU8; PAGE_SIZE]>,
 }
 impl Frame for Data {
+    fn sync_executable(&self) {
+        self.stats.code_syncs.fetch_add(1, Ordering::Relaxed);
+    }
     fn address(&self) -> u64 {
         self.address
     }
@@ -55,12 +83,22 @@ impl Frame for Data {
 }
 impl Drop for Data {
     fn drop(&mut self) {
+        assert!(
+            !self
+                .stats
+                .live_ptes
+                .lock()
+                .unwrap()
+                .contains_key(&self.address),
+            "frame freed while a PTE still owns it"
+        );
         assert!(self.stats.frames.fetch_sub(1, Ordering::Relaxed) > 0);
     }
 }
 impl FrameSource for Source {
     type Frame = Data;
     fn allocate_zeroed(&self) -> Result<Data, FrameError> {
+        Pause::stop(&self.0.frame_pause);
         self.0.frames.fetch_add(1, Ordering::Relaxed);
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
         Ok(Data {
@@ -71,12 +109,26 @@ impl FrameSource for Source {
     }
 }
 struct Tables {
+    leaves: std::collections::BTreeMap<u64, (u64, MapFlags)>,
     stats: Arc<Stats>,
     _charge: Charge<TestAllocator>,
 }
 impl Drop for Tables {
     fn drop(&mut self) {
+        for (_, (pa, _)) in core::mem::take(&mut self.leaves) {
+            self.unpin(pa);
+        }
         assert!(self.stats.tables.fetch_sub(1, Ordering::Relaxed) > 0);
+    }
+}
+impl Tables {
+    fn unpin(&self, pa: u64) {
+        let mut live = self.stats.live_ptes.lock().unwrap();
+        let count = live.get_mut(&pa).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            live.remove(&pa);
+        }
     }
 }
 impl PageTable for Tables {
@@ -93,6 +145,7 @@ impl PageTable for Tables {
             .map_err(|_| MapError::OutOfMemory)?;
         stats.tables.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
+            leaves: std::collections::BTreeMap::new(),
             stats,
             _charge: charge,
         })
@@ -100,17 +153,39 @@ impl PageTable for Tables {
     fn user_range() -> VRange {
         4096..1 << 48
     }
-    fn map(&mut self, _: VAddr, _: PAddr, _: usize, _: MapFlags) -> Result<(), MapError> {
-        panic!("lazy reservation must not install PTEs")
+    fn map(&mut self, va: VAddr, pa: PAddr, size: usize, flags: MapFlags) -> Result<(), MapError> {
+        assert_eq!(size, PAGE_SIZE);
+        assert_eq!(va & 4095, 0);
+        assert_eq!(pa & 4095, 0);
+        flags.validate()?;
+        if self.stats.fail_map.load(Ordering::Relaxed) {
+            return Err(MapError::OutOfMemory);
+        }
+        if self.leaves.contains_key(&va) {
+            return Err(MapError::AlreadyMapped);
+        }
+        Pause::stop(&self.stats.map_pause);
+        self.leaves.insert(va, (pa, flags));
+        *self.stats.live_ptes.lock().unwrap().entry(pa).or_default() += 1;
+        Ok(())
     }
-    fn unmap(&mut self, _: VAddr, _: usize) -> Result<(), MapError> {
-        panic!("no PTE was installed")
+    fn unmap(&mut self, va: VAddr, size: usize) -> Result<(), MapError> {
+        assert_eq!(size, PAGE_SIZE);
+        Pause::stop(&self.stats.unmap_pause);
+        let (pa, _) = self.leaves.remove(&va).ok_or(MapError::NotMapped)?;
+        self.unpin(pa);
+        Ok(())
     }
-    fn protect(&mut self, _: VAddr, _: usize, _: MapFlags) -> Result<(), MapError> {
-        panic!("no PTE was installed")
+    fn protect(&mut self, va: VAddr, size: usize, flags: MapFlags) -> Result<(), MapError> {
+        assert_eq!(size, PAGE_SIZE);
+        flags.validate()?;
+        self.leaves.get_mut(&va).ok_or(MapError::NotMapped)?.1 = flags;
+        Ok(())
     }
-    fn translate(&self, _: VAddr) -> Option<(PAddr, MapFlags)> {
-        None
+    fn translate(&self, va: VAddr) -> Option<(PAddr, MapFlags)> {
+        self.leaves
+            .get(&(va & !4095))
+            .map(|(pa, flags)| (pa + (va & 4095), *flags))
     }
     unsafe fn activate(&mut self, _: Asid) {
         panic!("activation not exposed")
@@ -439,19 +514,24 @@ fn thousand_nested_regions_and_thousand_mappings_dispose_without_allocating_on_a
         .spawn(|| {
             let count = if cfg!(miri) { 12 } else { 1000 };
             let (backend, owner, source) = fixture();
+            let region_backend = TestAllocator::new();
+            let region_owner = Scope::root(quota(), region_backend.clone()).unwrap();
             let root = root(&owner, &source);
             let mut leaf = root.clone();
             for _ in 0..count {
                 leaf = leaf
-                    .allocate(&owner, Placement::At(0), 1 << 30, no_entropy)
+                    .allocate(&region_owner, Placement::At(0), 1 << 30, no_entropy)
                     .unwrap();
             }
             let vmo = Vmo::anonymous(&owner, count * 4096, source.clone()).unwrap();
             for index in 0..count {
-                leaf.map(&owner, &vmo, request(index * 8192, 4096), no_entropy)
-                    .unwrap();
+                let mut req = request(index * 8192, 4096);
+                req.vmo_offset = index * 4096;
+                let map = leaf.map(&owner, &vmo, req, no_entropy).unwrap();
+                leaf.fault(map.range.start, FaultAccess::Write).unwrap();
             }
             assert_eq!(leaf.vmar_info().entries, count as usize);
+            assert_eq!(source.0.live_ptes.lock().unwrap().len(), count as usize);
             assert_eq!(
                 root.lookup(4096 + (count - 1) * 8192).unwrap().info.vmo,
                 vmo.koid()
@@ -461,11 +541,27 @@ fn thousand_nested_regions_and_thousand_mappings_dispose_without_allocating_on_a
                     owner.info().quota.available.kernel_bytes,
                 ))
                 .unwrap();
+            let region_reserved = region_owner
+                .reserve(Quota::kernel_bytes(
+                    region_owner.info().quota.available.kernel_bytes,
+                ))
+                .unwrap();
             backend.fail(true);
+            region_backend.fail(true);
             root.destroy();
             assert!(leaf.vmar_info().closed);
+            assert!(source.0.live_ptes.lock().unwrap().is_empty());
             assert_eq!(source.0.tables.load(Ordering::Relaxed), 0);
-            drop((root, leaf, vmo, reserved));
+            drop((root, leaf, vmo, reserved, region_reserved));
+            region_owner.begin_dispose();
+            region_owner.try_finish_dispose().unwrap();
+            assert_eq!(region_owner.info().quota.used, Quota::ZERO);
+            drop(region_owner);
+            assert_eq!(region_backend.owners(), 1);
+            assert_eq!(
+                region_backend.stats().0.free_pages,
+                region_backend.stats().0.total_pages
+            );
             recovered(backend, owner, source);
         })
         .unwrap()
@@ -657,6 +753,19 @@ fn radix_removal_prunes_full_width_paths_and_mutable_access_preserves_order() {
         .unwrap();
         assert_eq!(seen, vec![(0, 1), (index, 42)]);
         assert_eq!(tree.len(), 2);
+        assert_eq!(
+            tree.first_from(0).map(|(key, value)| (key, *value)),
+            Some((0, 1))
+        );
+        for lower in [1, index / 2, index] {
+            assert_eq!(
+                tree.first_from(lower).map(|(key, value)| (key, *value)),
+                Some((index, 42))
+            );
+        }
+        if let Some(after) = index.checked_add(1) {
+            assert!(tree.first_from(after).is_none());
+        }
         assert_eq!(tree.first().map(|(key, value)| (key, *value)), Some((0, 1)));
         assert_eq!(tree.remove(index), Some(42));
         assert_eq!(tree.get(index), None);
@@ -669,5 +778,388 @@ fn radix_removal_prunes_full_width_paths_and_mutable_access_preserves_order() {
     assert_eq!(tree.pop_first(), None);
     assert_eq!(owner.info().quota.used, Quota::ZERO);
     drop(tree);
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn faults_commit_offsets_once_and_enforce_logical_permissions_before_allocation() {
+    let (backend, owner, source) = fixture();
+    let space = root(&owner, &source);
+    let child = space
+        .allocate(&owner, Placement::At(0x10000), 0x10000, no_entropy)
+        .unwrap();
+    let vmo = Vmo::anonymous(&owner, 0x4000, source.clone()).unwrap();
+    let mut req = request(0, 0x2000);
+    req.vmo_offset = 0x1000;
+    let map = child.map(&owner, &vmo, req, no_entropy).unwrap();
+    let mut rx = request(0, 4096);
+    rx.flags = MapFlags::USER_RX;
+    let code = space.map(&owner, &vmo, rx, no_entropy).unwrap();
+    assert_eq!(
+        space.fault(code.range.start, FaultAccess::Write),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        space.fault(map.range.start, FaultAccess::Execute),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        space.fault(0x9000, FaultAccess::Read),
+        Err(Status::INVALID_ADDRESS)
+    );
+    assert_eq!(vmo.vmo_info().committed_pages, 0);
+    assert_eq!(space.translate(map.range.start).unwrap(), None);
+    let resolved = space
+        .fault(map.range.start + 17, FaultAccess::Read)
+        .unwrap();
+    assert_eq!(resolved.page, map.range.start);
+    assert_eq!(resolved.flags, MapFlags::USER_RW);
+    assert_eq!(vmo.commit_page(4096).unwrap().address(), resolved.frame);
+    std::thread::scope(|threads| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| threads.spawn(|| child.fault(map.range.start + 45, FaultAccess::Write)))
+            .collect();
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), Ok(resolved));
+        }
+    });
+    assert_eq!(source.0.frames.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        space.translate(map.range.start + 123).unwrap(),
+        Some((resolved.frame + 123, MapFlags::USER_RW))
+    );
+    let executable = space.fault(code.range.start, FaultAccess::Execute).unwrap();
+    assert_eq!(executable.flags, MapFlags::USER_RX);
+    assert_eq!(source.0.code_syncs.load(Ordering::Relaxed), 1);
+    assert_ne!(executable.frame, resolved.frame);
+    child.destroy();
+    assert_eq!(space.translate(map.range.start).unwrap(), None);
+    assert!(space.translate(code.range.start).unwrap().is_some());
+    drop((space, child, vmo));
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn cow_faults_and_kernel_writes_invalidate_every_alias_but_preserve_other_vmos() {
+    let (backend, owner, source) = fixture();
+    let space = root(&owner, &source);
+    let remote = root(&owner, &source);
+    let parent = Vmo::anonymous(&owner, 8192, source.clone()).unwrap();
+    parent.write_page(0, &[0x51]).unwrap();
+    let first = space
+        .map(&owner, &parent, request(0, 8192), no_entropy)
+        .unwrap();
+    let alias = space
+        .map(&owner, &parent, request(0x10000, 8192), no_entropy)
+        .unwrap();
+    let far = remote
+        .map(&owner, &parent, request(0, 8192), no_entropy)
+        .unwrap();
+    let original = space
+        .fault(first.range.start, FaultAccess::Write)
+        .unwrap()
+        .frame;
+    space.fault(alias.range.start, FaultAccess::Read).unwrap();
+    remote.fault(far.range.start, FaultAccess::Read).unwrap();
+    let child = parent.clone_cow(&owner, 0, 8192).unwrap();
+    for (root, address) in [
+        (&space, first.range.start),
+        (&space, alias.range.start),
+        (&remote, far.range.start),
+    ] {
+        assert_eq!(root.translate(address).unwrap(), None);
+        let read = root.fault(address, FaultAccess::Read).unwrap();
+        assert_eq!(read.frame, original);
+        assert_eq!(read.flags, MapFlags::USER_RO);
+    }
+    let child_map = remote
+        .map(&owner, &child, request(0x10000, 8192), no_entropy)
+        .unwrap();
+    assert_eq!(
+        remote
+            .fault(child_map.range.start, FaultAccess::Read)
+            .unwrap()
+            .frame,
+        original
+    );
+    let written = space.fault(first.range.start, FaultAccess::Write).unwrap();
+    assert_ne!(written.frame, original);
+    assert_eq!(written.flags, MapFlags::USER_RW);
+    assert_eq!(space.translate(alias.range.start).unwrap(), None);
+    assert_eq!(remote.translate(far.range.start).unwrap(), None);
+    assert_eq!(
+        remote.translate(child_map.range.start).unwrap(),
+        Some((original, MapFlags::USER_RO))
+    );
+    parent.write_page(0, &[0x72]).unwrap();
+    let mut byte = [0];
+    child.commit_page(0).unwrap().read(0, &mut byte).unwrap();
+    assert_eq!(byte, [0x51]);
+    assert_eq!(parent.vmo_info().cow_copies, 1);
+    // A kernel CoW write must remove PTEs just like an EL0 write fault.
+    let grandchild = child.clone_cow(&owner, 0, 8192).unwrap();
+    remote
+        .fault(child_map.range.start, FaultAccess::Read)
+        .unwrap();
+    child.write_page(0, &[0x93]).unwrap();
+    assert_eq!(remote.translate(child_map.range.start).unwrap(), None);
+    grandchild
+        .commit_page(0)
+        .unwrap()
+        .read(0, &mut byte)
+        .unwrap();
+    assert_eq!(byte, [0x51]);
+    // A hole committed after cloning is private and may be writable on read.
+    assert_eq!(
+        remote
+            .fault(child_map.range.start + 4096, FaultAccess::Read)
+            .unwrap()
+            .flags,
+        MapFlags::USER_RW
+    );
+    drop((space, remote, parent, child, grandchild));
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn fault_pin_and_table_failures_restore_metadata_without_losing_owned_vmo_pages() {
+    for existing in [false, true] {
+        for fail_after in 0..5 {
+            let (backend, owner, source) = fixture();
+            let space = root(&owner, &source);
+            let vmo = Vmo::anonymous(&owner, (4096 + 1) * 4096, source.clone()).unwrap();
+            let map = space
+                .map(&owner, &vmo, request(0, vmo.size()), no_entropy)
+                .unwrap();
+            if existing {
+                space.fault(map.range.start, FaultAccess::Read).unwrap();
+            }
+            let index = if existing { 4096 } else { 0 };
+            let lease = vmo.commit_page(index * 4096).unwrap();
+            let before = owner.info().quota.used;
+            let address = map.range.start + index * 4096;
+            backend.fail_after(fail_after);
+            let result = space.fault(address, FaultAccess::Read);
+            if result.is_err() {
+                assert_eq!(result, Err(Status::NO_MEMORY));
+                assert_eq!(space.translate(address).unwrap(), None);
+                assert_eq!(owner.info().quota.used, before);
+            }
+            backend.fail_after(usize::MAX);
+            if result.is_err() {
+                source.0.fail_map.store(true, Ordering::Relaxed);
+                assert_eq!(
+                    space.fault(address, FaultAccess::Read),
+                    Err(Status::NO_MEMORY)
+                );
+                assert_eq!(space.translate(address).unwrap(), None);
+                assert_eq!(owner.info().quota.used, before);
+                source.0.fail_map.store(false, Ordering::Relaxed);
+                assert_eq!(
+                    space.fault(address, FaultAccess::Read).unwrap().frame,
+                    lease.address()
+                );
+            }
+            drop((space, vmo, lease));
+            recovered(backend, owner, source);
+            if result.is_ok() {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_snapshot_preserves_installed_writable_translations_and_exact_quota() {
+    let mut completed = false;
+    for fail_after in 0..12 {
+        let (backend, owner, source) = fixture();
+        let space = root(&owner, &source);
+        let vmo = Vmo::anonymous(&owner, 4096, source.clone()).unwrap();
+        let map = space
+            .map(&owner, &vmo, request(0, 4096), no_entropy)
+            .unwrap();
+        let page = space.fault(map.range.start, FaultAccess::Write).unwrap();
+        let info = vmo.vmo_info();
+        let quota = owner.info().quota.used;
+        backend.fail_after(fail_after);
+        match vmo.clone_cow(&owner, 0, 4096) {
+            Err(error) => {
+                assert_eq!(error, Status::NO_MEMORY);
+                assert_eq!(vmo.vmo_info(), info);
+                assert_eq!(owner.info().quota.used, quota);
+                assert_eq!(
+                    space.translate(map.range.start).unwrap(),
+                    Some((page.frame, MapFlags::USER_RW))
+                );
+            }
+            Ok(_) => {
+                assert_eq!(space.translate(map.range.start).unwrap(), None);
+                completed = true;
+            }
+        }
+        drop((space, vmo));
+        recovered(backend, owner, source);
+        if completed {
+            break;
+        }
+    }
+    assert!(completed);
+}
+
+#[test]
+fn stale_fault_cannot_publish_into_a_reused_virtual_address() {
+    let (backend, owner, source) = fixture();
+    let space = root(&owner, &source);
+    let old = Vmo::anonymous(&owner, 4096, source.clone()).unwrap();
+    let new = Vmo::anonymous(&owner, 4096, source.clone()).unwrap();
+    let map = space
+        .map(&owner, &old, request(0, 4096), no_entropy)
+        .unwrap();
+    let pause = Pause::new();
+    *source.0.frame_pause.lock().unwrap() = Some(pause.clone());
+    std::thread::scope(|threads| {
+        let fault = threads.spawn(|| space.fault(map.range.start, FaultAccess::Read));
+        pause.entered.wait();
+        let unmap = threads.spawn(|| space.unmap_mapping(map.range.start));
+        while space.lookup(map.range.start).is_ok() {
+            std::thread::yield_now();
+        }
+        let replacement = space
+            .map(&owner, &new, request(0, 4096), no_entropy)
+            .unwrap();
+        assert_ne!(replacement.id, map.id);
+        pause.resume.wait();
+        unmap.join().unwrap().unwrap();
+        assert_eq!(fault.join().unwrap(), Err(Status::SHOULD_WAIT));
+        assert_eq!(space.translate(map.range.start).unwrap(), None);
+        let installed = space.fault(map.range.start, FaultAccess::Read).unwrap();
+        assert_eq!(installed.frame, new.commit_page(0).unwrap().address());
+        assert_ne!(installed.frame, old.commit_page(0).unwrap().address());
+    });
+    drop((space, old, new));
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn snapshot_waits_for_inflight_publication_then_revokes_the_new_leaf() {
+    let (backend, owner, source) = fixture();
+    let space = root(&owner, &source);
+    let vmo = Vmo::anonymous(&owner, 4096, source.clone()).unwrap();
+    let map = space
+        .map(&owner, &vmo, request(0, 4096), no_entropy)
+        .unwrap();
+    let pause = Pause::new();
+    *source.0.map_pause.lock().unwrap() = Some(pause.clone());
+    let started = Barrier::new(2);
+    std::thread::scope(|threads| {
+        let fault = threads.spawn(|| space.fault(map.range.start, FaultAccess::Write));
+        pause.entered.wait();
+        let clone = threads.spawn(|| {
+            started.wait();
+            vmo.clone_cow(&owner, 0, 4096)
+        });
+        started.wait();
+        pause.resume.wait();
+        let page = fault.join().unwrap().unwrap();
+        let child = clone.join().unwrap().unwrap();
+        assert_eq!(space.translate(map.range.start).unwrap(), None);
+        assert_eq!(child.commit_page(0).unwrap().address(), page.frame);
+        assert_eq!(
+            space
+                .fault(map.range.start, FaultAccess::Read)
+                .unwrap()
+                .flags,
+            MapFlags::USER_RO
+        );
+    });
+    drop((space, vmo));
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn coherence_window_retries_new_operations_and_defers_close_until_aliases_are_gone() {
+    let (backend, owner, source) = fixture();
+    let data_owner = Scope::root(quota(), backend.clone()).unwrap();
+    let space = root(&owner, &source);
+    let remote = root(&owner, &source);
+    let effects_before = owner.info().effects;
+    let vmo = Vmo::anonymous(&data_owner, 4096, source.clone()).unwrap();
+    let map = space
+        .map(&owner, &vmo, request(0, 4096), no_entropy)
+        .unwrap();
+    let alias = remote
+        .map(&owner, &vmo, request(0, 4096), no_entropy)
+        .unwrap();
+    space.fault(map.range.start, FaultAccess::Write).unwrap();
+    remote.fault(alias.range.start, FaultAccess::Read).unwrap();
+    let pause = Pause::new();
+    *source.0.unmap_pause.lock().unwrap() = Some(pause.clone());
+    std::thread::scope(|threads| {
+        let clone = threads.spawn(|| vmo.clone_cow(&owner, 0, 4096));
+        pause.entered.wait();
+        assert_eq!(
+            remote.fault(alias.range.start, FaultAccess::Read),
+            Err(Status::SHOULD_WAIT)
+        );
+        assert_eq!(vmo.commit_page(0).err(), Some(Status::SHOULD_WAIT));
+        assert_eq!(vmo.write_page(0, &[1]), Err(Status::SHOULD_WAIT));
+        assert_eq!(
+            vmo.clone_cow(&owner, 0, 4096).err(),
+            Some(Status::SHOULD_WAIT)
+        );
+        assert_eq!(
+            remote.map(&owner, &vmo, request(4096, 4096), no_entropy),
+            Err(Status::SHOULD_WAIT)
+        );
+        data_owner.begin_dispose();
+        assert_eq!(data_owner.try_finish_dispose(), Err(Status::SHOULD_WAIT));
+        assert_eq!(vmo.commit_page(0).err(), Some(Status::BAD_STATE));
+        pause.resume.wait();
+        let child = clone.join().unwrap().unwrap();
+        assert_eq!(space.translate(map.range.start).unwrap(), None);
+        assert_eq!(remote.translate(alias.range.start).unwrap(), None);
+        assert_eq!(owner.info().effects, effects_before + 1);
+        assert_eq!(space.lookup(map.range.start).err(), Some(Status::NOT_FOUND));
+        assert_eq!(child.vmo_info().committed_pages, 1);
+    });
+    drop((space, remote, vmo));
+    owner.begin_dispose();
+    assert_eq!(data_owner.info().quota.used, Quota::ZERO);
+    drop(data_owner);
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn snapshot_waits_for_an_already_detaching_mapping_to_complete_invalidation() {
+    let (backend, owner, source) = fixture();
+    let space = root(&owner, &source);
+    let vmo = Vmo::anonymous(&owner, 4096, source.clone()).unwrap();
+    let map = space
+        .map(&owner, &vmo, request(0, 4096), no_entropy)
+        .unwrap();
+    space.fault(map.range.start, FaultAccess::Write).unwrap();
+    let pause = Pause::new();
+    *source.0.unmap_pause.lock().unwrap() = Some(pause.clone());
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        let unmap = threads.spawn(|| space.unmap_mapping(map.range.start));
+        pause.entered.wait(); // linked=false, but its writable PTE still exists
+        let clone = threads.spawn(|| {
+            let result = vmo.clone_cow(&owner, 0, 4096);
+            sent.send(()).unwrap();
+            result
+        });
+        while vmo.vmo_info().shared_pages == 0 {
+            std::thread::yield_now();
+        }
+        let early = received.recv_timeout(std::time::Duration::from_millis(50));
+        pause.resume.wait(); // always release the worker before any assertion
+        unmap.join().unwrap().unwrap();
+        clone.join().unwrap().unwrap();
+        assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(space.translate(map.range.start).unwrap(), None);
+    });
+    drop((space, vmo));
     recovered(backend, owner, source);
 }

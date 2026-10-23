@@ -15,6 +15,10 @@ pub trait Frame: Send + Sync + 'static {
     fn address(&self) -> u64;
     fn read(&self, offset: usize, output: &mut [u8]) -> Result<(), FrameError>;
     fn write(&self, offset: usize, input: &[u8]) -> Result<(), FrameError>;
+    /// Make prior writes visible to instruction fetch before a new executable
+    /// mapping is published. Implementations cover aliases and relevant CPUs;
+    /// this does not synchronize future writes by concurrently running code.
+    fn sync_executable(&self);
 }
 /// Kernel-owned, nonblocking allocator. It must not reenter VMO operations or
 /// execute resource callbacks while allocating or releasing frames.
