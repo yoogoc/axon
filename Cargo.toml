@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "kernel/hal", "kernel/kmem", "xtask"]
+members = ["kernel", "kernel/hal", "kernel/kmem", "kernel/ktest-macros", "xtask"]
 default-members = ["kernel/hal", "kernel/kmem", "xtask"]
 
 [workspace.package]
