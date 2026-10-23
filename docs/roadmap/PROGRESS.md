@@ -156,6 +156,15 @@
   不回绕或复用；Scope 查询提供自身及父级 ID。SignalState 支持原子清除/设置与消费掩码，
   Acquire/Release 发布对象状态；宿主测试覆盖 ID 极限、掩码重叠和 8 线程独立信号更新。
   当前提供信号位原语，Port/wait 的登记与唤醒联动随 T1.11 实现。
+- T1.2 对象框架：KernelObject、ObjectHeader 和 `Arc<dyn KernelObject, ...>` 动态引用已实现。
+  `Scope::create_object` 先预留 objects，再通过 Scope 分配 Arc 存储；构造或内存失败均回滚。
+  对象数量在最后强引用释放时归还，kernel_bytes 继续保留至最后弱引用释放。
+  ObjectHandle 独立计数逻辑 handle，并向持有方 Scope 收取 handles；内部 Arc 不延迟最后
+  handle 关闭通知。单次 CAS 同时完成最后计数移除与终态关闭，禁止借助残留 Arc 重新打开对象。
+  关闭回调恰好一次；调用方须在离开 handle 表锁后释放租约，避免回调进入锁内。
+  6 项宿主集成测试及计数极值单测通过 debug/release，覆盖元数据查询、失败回滚、跨 Scope
+  handle 归属、旧身份复用拒绝、4 线程创建 512 个唯一 ID、64 轮关闭/新建竞争及完整回收。
+  Basic 对象查询后端已提供；INSPECT/有效 handle 校验随 T1.3，用户态 syscall 接线随 T1.6。
 
 ## 后续阶段
 

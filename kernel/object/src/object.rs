@@ -1,0 +1,205 @@
+use crate::{
+    quota::Quota,
+    scope::{Charge, Scope, ScopedArc},
+    signal::SignalState,
+};
+use axon_abi::{Koid, OBJECT_LAST_HANDLE_CLOSED, ObjInfoTopic, ObjKind, ObjectInfo, Status};
+use axon_kmem::accounted::BlockAllocator;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+const CLOSED: u64 = 1 << 63;
+const HANDLE_MASK: u64 = CLOSED - 1;
+
+/// Object implementations embed ObjectHeader and return its base. Identity is
+/// immutable; implementations normally override only the last-handle hook.
+pub trait KernelObject: Send + Sync + 'static {
+    /// Always return the same embedded header for this object's lifetime.
+    fn base(&self) -> &ObjectBase;
+    fn kind(&self) -> ObjKind {
+        self.base().kind
+    }
+    fn koid(&self) -> Koid {
+        self.base().koid
+    }
+    fn signals(&self) -> &SignalState {
+        &self.base().signals
+    }
+    fn info(&self) -> ObjectInfo {
+        self.base().info()
+    }
+    fn on_last_handle_closed(&self) {}
+}
+
+pub type ObjectRef<A> = ScopedArc<dyn KernelObject, A>;
+
+pub struct ObjectBase {
+    koid: Koid,
+    scope: Koid,
+    kind: ObjKind,
+    signals: SignalState,
+    handles: AtomicU64,
+}
+impl ObjectBase {
+    fn new(koid: Koid, scope: Koid, kind: ObjKind) -> Self {
+        Self {
+            koid,
+            scope,
+            kind,
+            signals: SignalState::default(),
+            handles: AtomicU64::new(0),
+        }
+    }
+    pub fn info(&self) -> ObjectInfo {
+        let handles = self.handles.load(Ordering::Acquire);
+        ObjectInfo {
+            koid: self.koid,
+            scope: self.scope,
+            kind: self.kind,
+            signals: self.signals.load(),
+            handles: handles & HANDLE_MASK,
+            flags: if handles & CLOSED != 0 {
+                OBJECT_LAST_HANDLE_CLOSED
+            } else {
+                0
+            },
+        }
+    }
+    fn acquire_handle(&self) -> Result<(), Status> {
+        self.handles
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                if state & CLOSED != 0 || state == HANDLE_MASK {
+                    None
+                } else {
+                    Some(state + 1)
+                }
+            })
+            .map(|_| ())
+            .map_err(|state| {
+                if state & CLOSED != 0 {
+                    Status::BAD_HANDLE
+                } else {
+                    Status::NO_RESOURCES
+                }
+            })
+    }
+    fn release_handle(&self) -> bool {
+        let mut old = self.handles.load(Ordering::Acquire);
+        loop {
+            assert!(old != 0 && old & CLOSED == 0, "handle count underflow");
+            // The last release publishes terminal closure in the same CAS as
+            // removing the last handle. An internal Arc cannot reopen it.
+            let next = if old == 1 { CLOSED } else { old - 1 };
+            match self
+                .handles
+                .compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return old == 1,
+                Err(current) => old = current,
+            }
+        }
+    }
+}
+
+/// One objects-quota charge lasts until the payload's final strong owner dies.
+/// Its allocation's kernel_bytes charge independently lasts through weak refs.
+pub struct ObjectHeader<A: BlockAllocator> {
+    base: ObjectBase,
+    _charge: Charge<A>,
+}
+impl<A: BlockAllocator> ObjectHeader<A> {
+    pub fn base(&self) -> &ObjectBase {
+        &self.base
+    }
+}
+impl<A: BlockAllocator + Send + Sync + 'static> Scope<A> {
+    /// Uniform object constructor. Reserve object count before invoking the
+    /// builder, then reserve/allocate the Arc storage through this Scope.
+    /// Every error drops both provisional ownership and any reserved quota.
+    pub fn create_object<T: KernelObject>(
+        &self,
+        kind: ObjKind,
+        build: impl FnOnce(ObjectHeader<A>) -> Result<T, Status>,
+    ) -> Result<ScopedArc<T, A>, Status> {
+        let charge = self.reserve(Quota {
+            objects: 1,
+            ..Quota::ZERO
+        })?;
+        let koid = crate::identity::next()?;
+        let value = build(ObjectHeader {
+            base: ObjectBase::new(koid, self.id(), kind),
+            _charge: charge,
+        })?;
+        let base = value.base();
+        if base.koid != koid || base.scope != self.id() || base.kind != kind {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.allocate_arc(value)
+    }
+}
+
+/// A logical handle lease, independent of internal Arc references. Handle-table
+/// entries own these leases; rights, expiry and revocation are checked by the
+/// capability/table layer before exposing one to a syscall.
+pub struct ObjectHandle<A: BlockAllocator> {
+    object: ObjectRef<A>,
+    _charge: Charge<A>,
+}
+impl<A: BlockAllocator + Send + Sync + 'static> ObjectHandle<A> {
+    pub fn new(object: ObjectRef<A>, owner: &Scope<A>) -> Result<Self, Status> {
+        let charge = owner.reserve(Quota {
+            handles: 1,
+            ..Quota::ZERO
+        })?;
+        object.base().acquire_handle()?;
+        Ok(Self {
+            object,
+            _charge: charge,
+        })
+    }
+    /// The caller must check DUP/TRANSFER rights before creating another lease.
+    pub fn duplicate(&self, owner: &Scope<A>) -> Result<Self, Status> {
+        Self::new(self.object.clone(), owner)
+    }
+    pub fn object(&self) -> &ObjectRef<A> {
+        &self.object
+    }
+    /// T1.3's handle lookup enforces INSPECT before using this object query.
+    pub fn info(&self, topic: u32) -> Result<ObjectInfo, Status> {
+        if topic != ObjInfoTopic::Basic as u32 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        Ok(self.object.info())
+    }
+}
+impl<A: BlockAllocator> Drop for ObjectHandle<A> {
+    fn drop(&mut self) {
+        if self.object.base().release_handle() {
+            // This path takes no locks. Callers must move leases out of table
+            // locks before dropping them. The object remains alive through
+            // this callback, which may publish peer signals or wakeups.
+            self.object.on_last_handle_closed();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saturated_handle_count_cannot_wrap_or_close_early() {
+        let base = ObjectBase::new(
+            Koid::from_raw(1).unwrap(),
+            Koid::from_raw(2).unwrap(),
+            ObjKind::Endpoint,
+        );
+        base.handles.store(HANDLE_MASK, Ordering::Relaxed);
+        assert_eq!(base.acquire_handle(), Err(Status::NO_RESOURCES));
+        assert_eq!(base.info().handles, HANDLE_MASK);
+        assert!(!base.release_handle());
+        assert_eq!(base.info().handles, HANDLE_MASK - 1);
+        base.handles.store(1, Ordering::Relaxed);
+        assert!(base.release_handle());
+        assert_eq!(base.acquire_handle(), Err(Status::BAD_HANDLE));
+        assert_eq!(base.info().flags, OBJECT_LAST_HANDLE_CLOSED);
+    }
+}

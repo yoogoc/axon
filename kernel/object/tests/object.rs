@@ -1,0 +1,289 @@
+#![feature(allocator_ext)]
+mod support;
+use axon_abi::{OBJECT_LAST_HANDLE_CLOSED, ObjInfoTopic, ObjKind, Status, signals};
+use axon_object::{
+    KernelObject, ObjectBase, ObjectHandle, ObjectHeader, ObjectRef,
+    quota::Quota,
+    scope::{Scope, ScopedArc},
+};
+use std::sync::{
+    Arc, Barrier,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use support::TestAllocator;
+
+#[derive(Default)]
+struct Events {
+    closed: AtomicUsize,
+    destroyed: AtomicUsize,
+}
+struct Probe {
+    header: ObjectHeader<TestAllocator>,
+    events: Arc<Events>,
+    value: u64,
+}
+impl KernelObject for Probe {
+    fn base(&self) -> &ObjectBase {
+        self.header.base()
+    }
+    fn on_last_handle_closed(&self) {
+        self.events.closed.fetch_add(1, Ordering::Relaxed);
+        self.signals().update(0, signals::PEER_CLOSED);
+    }
+}
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.events.destroyed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+fn quota(objects: u64, handles: u64) -> Quota {
+    Quota {
+        kernel_bytes: 2 * 1024 * 1024,
+        objects,
+        handles,
+        phys_pages: 1024,
+    }
+}
+fn create(
+    scope: &Scope<TestAllocator>,
+    events: &Arc<Events>,
+) -> Result<ScopedArc<Probe, TestAllocator>, Status> {
+    scope.create_object(ObjKind::Endpoint, |header| {
+        Ok(Probe {
+            header,
+            events: events.clone(),
+            value: 42,
+        })
+    })
+}
+
+#[test]
+fn inspection_and_last_handle_closure_are_independent_of_arc_lifetime() {
+    let backend = TestAllocator::new();
+    let initial = backend.stats();
+    let scope = Scope::root(quota(4, 4), backend.clone()).unwrap();
+    let before = scope.info();
+    let frames = backend.stats();
+    let events = Arc::new(Events::default());
+    let value = create(&scope, &events).unwrap();
+    assert_eq!(value.value, 42);
+    assert!(value.koid() > scope.id());
+    assert_eq!(value.kind(), ObjKind::Endpoint);
+    assert_eq!(scope.info().quota.used.objects, 1);
+    let object: ObjectRef<_> = value;
+    let weak = Arc::downgrade(&object);
+    let first = ObjectHandle::new(object.clone(), &scope).unwrap();
+    let second = first.duplicate(&scope).unwrap();
+    let info = first.info(ObjInfoTopic::Basic as u32).unwrap();
+    assert_eq!(info.koid, object.koid());
+    assert_eq!(info.scope, scope.id());
+    assert_eq!(info.handles, 2);
+    assert_eq!(info.flags, 0);
+    assert_eq!(scope.info().quota.used.handles, 2);
+    assert_eq!(first.info(u32::MAX), Err(Status::NOT_SUPPORTED));
+    drop(first);
+    assert_eq!(events.closed.load(Ordering::Relaxed), 0);
+    drop(second);
+    assert_eq!(events.closed.load(Ordering::Relaxed), 1);
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 0);
+    assert_eq!(object.info().handles, 0);
+    assert_eq!(object.info().flags, OBJECT_LAST_HANDLE_CLOSED);
+    assert_eq!(object.signals().load(), signals::PEER_CLOSED);
+    let closed = scope.info();
+    assert_eq!(
+        ObjectHandle::new(object.clone(), &scope).err(),
+        Some(Status::BAD_HANDLE)
+    );
+    assert_eq!(scope.info(), closed);
+    drop(object);
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
+    assert_eq!(scope.info().quota.used.objects, 0);
+    assert!(scope.info().quota.used.kernel_bytes > 0);
+    assert!(weak.upgrade().is_none());
+    drop(weak);
+    assert_eq!(scope.info(), before);
+    assert_eq!(backend.stats(), frames);
+    drop(scope);
+    assert_eq!(backend.stats(), initial);
+}
+
+#[test]
+fn object_count_builder_and_memory_failures_restore_all_quota() {
+    let backend = TestAllocator::new();
+    let events = Arc::new(Events::default());
+    let scope = Scope::root(quota(1, 1), backend.clone()).unwrap();
+    let before = scope.info();
+    let frames = backend.stats();
+    assert_eq!(
+        scope
+            .create_object::<Probe>(ObjKind::Endpoint, |_header| Err(Status::INVALID_ARGS))
+            .err(),
+        Some(Status::INVALID_ARGS)
+    );
+    assert_eq!(scope.info(), before);
+    backend.fail(true);
+    assert_eq!(create(&scope, &events).err(), Some(Status::NO_MEMORY));
+    backend.fail(false);
+    assert_eq!(scope.info(), before);
+    assert_eq!(backend.stats(), frames);
+    let value = create(&scope, &events).unwrap();
+    let called = AtomicBool::new(false);
+    assert_eq!(
+        scope
+            .create_object::<Probe>(ObjKind::Endpoint, |_header| {
+                called.store(true, Ordering::Relaxed);
+                Err(Status::INVALID_ARGS)
+            })
+            .err(),
+        Some(Status::NO_MEMORY)
+    );
+    assert!(!called.load(Ordering::Relaxed));
+    drop(value);
+    assert_eq!(scope.info(), before);
+    let tiny = Scope::root(
+        Quota {
+            kernel_bytes: 64,
+            ..quota(1, 1)
+        },
+        backend.clone(),
+    )
+    .unwrap();
+    let before_tiny = tiny.info();
+    assert_eq!(create(&tiny, &events).err(), Some(Status::NO_MEMORY));
+    assert_eq!(tiny.info(), before_tiny);
+    tiny.begin_dispose();
+    assert_eq!(create(&tiny, &events).err(), Some(Status::BAD_STATE));
+    tiny.try_finish_dispose().unwrap();
+}
+
+#[test]
+fn handle_quota_belongs_to_the_holder_and_failure_does_not_close_a_fresh_object() {
+    let backend = TestAllocator::new();
+    let source = Scope::root(quota(2, 2), backend.clone()).unwrap();
+    let holder = source
+        .child(Quota {
+            kernel_bytes: 4096,
+            objects: 0,
+            handles: 1,
+            phys_pages: 0,
+        })
+        .unwrap();
+    assert_eq!(holder.info().parent, source.id());
+    assert_ne!(holder.id(), source.id());
+    let no_handles = source.child(Quota::kernel_bytes(4096)).unwrap();
+    let events = Arc::new(Events::default());
+    let object: ObjectRef<_> = create(&source, &events).unwrap();
+    assert_eq!(
+        ObjectHandle::new(object.clone(), &no_handles).err(),
+        Some(Status::NO_MEMORY)
+    );
+    assert_eq!(object.info().flags, 0);
+    let handle = ObjectHandle::new(object.clone(), &holder).unwrap();
+    assert_eq!(holder.info().quota.used.handles, 1);
+    assert_eq!(source.info().quota.used.handles, 0);
+    assert_eq!(handle.duplicate(&holder).err(), Some(Status::NO_MEMORY));
+    assert_eq!(object.info().handles, 1);
+    drop(handle);
+    assert_eq!(holder.info().quota.used.handles, 0);
+    assert_eq!(events.closed.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn builder_cannot_reuse_an_existing_objects_identity() {
+    struct Alias(ObjectRef<TestAllocator>);
+    impl KernelObject for Alias {
+        fn base(&self) -> &ObjectBase {
+            self.0.base()
+        }
+    }
+    let backend = TestAllocator::new();
+    let scope = Scope::root(quota(4, 4), backend.clone()).unwrap();
+    let object: ObjectRef<_> = create(&scope, &Arc::new(Events::default())).unwrap();
+    let before = scope.info();
+    assert_eq!(
+        scope
+            .create_object(ObjKind::Endpoint, |header| {
+                drop(header);
+                Ok(Alias(object.clone()))
+            })
+            .err(),
+        Some(Status::INVALID_ARGS)
+    );
+    assert_eq!(scope.info(), before);
+}
+
+#[test]
+fn concurrent_creators_get_unique_increasing_ids_and_refund_object_counts() {
+    let backend = TestAllocator::new();
+    let scope = Arc::new(Scope::root(quota(1024, 0), backend.clone()).unwrap());
+    let before = scope.info();
+    let frames = backend.stats();
+    let events = Arc::new(Events::default());
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let scope = scope.clone();
+            let events = events.clone();
+            std::thread::spawn(move || {
+                (0..128)
+                    .map(|_| create(&scope, &events).unwrap().koid())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut ids = Vec::new();
+    for worker in workers {
+        let created = worker.join().unwrap();
+        assert!(created.windows(2).all(|pair| pair[0] < pair[1]));
+        ids.extend(created);
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 512);
+    assert!(ids.iter().all(|&id| id > scope.id()));
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 512);
+    assert_eq!(events.closed.load(Ordering::Relaxed), 0);
+    assert_eq!(scope.info(), before);
+    assert_eq!(backend.stats(), frames);
+}
+
+#[test]
+fn racing_final_close_and_new_handle_notify_once_without_resurrection() {
+    let backend = TestAllocator::new();
+    let scope = Arc::new(Scope::root(quota(4, 4), backend.clone()).unwrap());
+    let before = scope.info();
+    for _ in 0..64 {
+        let events = Arc::new(Events::default());
+        let object: ObjectRef<_> = create(&scope, &events).unwrap();
+        let first = ObjectHandle::new(object.clone(), &scope).unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let close = {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                drop(first);
+            })
+        };
+        let open = {
+            let barrier = barrier.clone();
+            let object = object.clone();
+            let scope = scope.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                match ObjectHandle::new(object, &scope) {
+                    Ok(handle) => drop(handle),
+                    Err(error) => assert_eq!(error, Status::BAD_HANDLE),
+                }
+            })
+        };
+        barrier.wait();
+        close.join().unwrap();
+        open.join().unwrap();
+        assert_eq!(events.closed.load(Ordering::Relaxed), 1);
+        assert_eq!(object.info().handles, 0);
+        assert_eq!(object.info().flags, OBJECT_LAST_HANDLE_CLOSED);
+        assert_eq!(scope.info().quota.used.handles, 0);
+        drop(object);
+        assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
+    }
+    assert_eq!(scope.info(), before);
+}

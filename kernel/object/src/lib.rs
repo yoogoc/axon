@@ -4,6 +4,8 @@
 extern crate alloc;
 
 mod identity;
+mod object;
 pub mod quota;
 pub mod scope;
 pub mod signal;
+pub use object::{KernelObject, ObjectBase, ObjectHandle, ObjectHeader, ObjectRef};
