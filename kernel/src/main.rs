@@ -4,6 +4,8 @@
 
 #[cfg(target_os = "none")]
 mod console;
+#[cfg(target_os = "none")]
+mod panic;
 
 #[cfg(target_os = "none")]
 axon_hal::kernel_entry!(kernel_main);
@@ -45,13 +47,13 @@ fn kernel_main() -> ! {
         devices.bootargs
     );
     log::debug!("kernel command line: {:?}", boot.cmdline);
-    axon_hal::halt()
-}
-
-#[cfg(target_os = "none")]
-#[panic_handler]
-fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    axon_hal::pl011::emergency_print(format_args!("PANIC: {info}\n"));
+    if boot
+        .cmdline
+        .split_whitespace()
+        .any(|arg| arg == "panic-test")
+    {
+        panic::probe();
+    }
     axon_hal::halt()
 }
 

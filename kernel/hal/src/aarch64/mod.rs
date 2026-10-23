@@ -5,5 +5,6 @@ pub fn halt() -> ! {
     }
 }
 pub mod boot;
+pub mod diagnostics;
 pub mod early;
 pub mod pl011;

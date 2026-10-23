@@ -2,6 +2,7 @@ use std::{env, path::Path, process::Command};
 
 mod image;
 mod qemu;
+mod symbolize;
 
 const TARGET: &str = "aarch64-unknown-none-softfloat";
 
@@ -22,11 +23,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("run") => {
             let options = qemu::Options::parse(&args[1..])?;
             build(options.release)?;
-            image::prepare(options.release, "log=debug")?;
+            image::prepare(options.release, &options.cmdline)?;
             if !qemu::command(&options)?.status()?.success() {
                 return Err("QEMU failed".into());
             }
         }
+        Some("symbolize") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => symbolize::run(args.len() == 2)?,
         _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release]".into()),
     }
     Ok(())

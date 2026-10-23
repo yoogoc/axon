@@ -7,6 +7,7 @@ pub struct Options {
     pub memory: String,
     pub gdb: bool,
     pub release: bool,
+    pub cmdline: String,
 }
 
 impl Options {
@@ -22,12 +23,19 @@ impl Options {
             memory: "2G".into(),
             gdb: false,
             release: false,
+            cmdline: "log=debug".into(),
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--gdb" => result.gdb = true,
                 "--release" => result.release = true,
+                "--cmdline" => {
+                    result.cmdline = args.next().ok_or("--cmdline requires a value")?.clone();
+                    if result.cmdline.contains(['\n', '\r', '\0']) {
+                        return Err("invalid command line".into());
+                    }
+                }
                 "--accel" => {
                     result.accel = args.next().ok_or("--accel requires hvf or tcg")?.clone();
                     if !matches!(result.accel.as_str(), "hvf" | "tcg") {
