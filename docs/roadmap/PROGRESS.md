@@ -573,6 +573,18 @@
   对象关闭回调也会拒绝请求，且不提交新 VMO 页。回归用例修复前失败、修复后通过，
   VMAR 宿主测试增至 20 项并全部通过。
 
+- T1.5 缺页与已安装映射原生验收：新增 HAL 受限硬件探针接口，通过 VMAR 锁内临时
+  AT S1E0R/W 检查权限与物理身份，不暴露可变页表或持久激活。真实 RAM 根验证父
+  VMO 克隆后 PTE 撤销、共享只读、私有写复制、跨空间别名失效、内核 CoW 写和源
+  Scope 关闭；RX 缺页覆盖逻辑权限与指令缓存同步路径，尚未执行 EL0 指令。
+  既有 1000 层外域 VMAR/1000 远端映射用例升级为实际安装 PTE，在 16 KiB 内核栈、
+  四个 Scope 字节预算耗尽时完成撤销；兄弟 PTE 保持有效，最终配额、slab、物理帧
+  和内核页表数量全部恢复。TCG debug/release、HVF debug 各 28 passed / 0 failed；
+  故障注入 29 passed / 1 intentional failure，退出码 1，后续用例继续运行。
+  宿主 workspace、20 项 VMAR debug/release、host/native clippy、x86_64 裸机核心、
+  格式和 28 文件架构边界检查通过。探针安装时清理 TLB，持久激活、ASID 复用及
+  跨 CPU 失效仍需后续独立验收；M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

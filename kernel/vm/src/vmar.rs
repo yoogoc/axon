@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use axon_abi::{Koid, ObjKind, Status, signals};
 use axon_hal::{
     frame::{FrameSource, PAGE_SIZE},
-    paging::{MapError, MapFlags, MemoryType, PageTable},
+    paging::{MapError, MapFlags, MemoryType, PageTable, PageTableProbe, TranslationProbe},
     sync::SpinLock,
 };
 use axon_kmem::accounted::BlockAllocator;
@@ -800,5 +800,25 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     }
     fn on_scope_dispose(&self) {
         self.destroy();
+    }
+}
+
+impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTableProbe + Send + 'static>
+    Vmar<A, S, P>
+{
+    /// Temporarily probe the owned root using hardware permission checks. No
+    /// mutable table escape or persistent activation bypasses mapping pins.
+    pub fn probe(&self, address: u64) -> Result<TranslationProbe, Status> {
+        if !self.range.contains(&address) {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        let space = self.space()?;
+        let mut state = space.state.lock();
+        state.check(self.id, false)?;
+        Ok(state
+            .table
+            .as_mut()
+            .ok_or(Status::BAD_STATE)?
+            .probe(address))
     }
 }

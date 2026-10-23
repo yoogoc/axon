@@ -122,3 +122,15 @@ pub trait PageTable: Sized {
     unsafe fn activate(&mut self, asid: Asid);
     fn flush(&self, range: VRange, cpus: CpuSet);
 }
+
+/// Results of hardware translation with user read/write permission checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranslationProbe {
+    pub read: Option<PAddr>,
+    pub write: Option<PAddr>,
+}
+/// Optional hardware diagnostic; it never dereferences the target address or
+/// leaves the tested address space active after returning.
+pub trait PageTableProbe: PageTable {
+    fn probe(&mut self, address: VAddr) -> TranslationProbe;
+}

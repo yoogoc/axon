@@ -34,6 +34,10 @@ fn nested_vmar_scope_and_vmo_mapping_revocation() {
     crate::vmar_test::run();
 }
 #[ktest]
+fn vmar_faults_cow_and_hardware_revocation() {
+    crate::vmar_test::faults();
+}
+#[ktest]
 fn heap_stress() {
     crate::memory_test::heap_stress();
 }

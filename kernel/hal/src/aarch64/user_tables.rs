@@ -102,10 +102,12 @@ unsafe fn flush_all() {
 }
 pub type UserPageTable<P, A> = ArmPageTable<TablePages<P, UserContext, A>>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TranslationProbe {
-    pub read: Option<PAddr>,
-    pub write: Option<PAddr>,
+pub use crate::paging::TranslationProbe;
+
+impl<P: TablePageSource, A: Allocator + Clone> PageTableProbe for UserPageTable<P, A> {
+    fn probe(&mut self, address: VAddr) -> TranslationProbe {
+        probe(self, address)
+    }
 }
 
 /// Diagnostic snapshot for checking that temporary probes restore CPU state.
