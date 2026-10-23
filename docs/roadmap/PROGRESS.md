@@ -165,6 +165,12 @@
   6 项宿主集成测试及计数极值单测通过 debug/release，覆盖元数据查询、失败回滚、跨 Scope
   handle 归属、旧身份复用拒绝、4 线程创建 512 个唯一 ID、64 轮关闭/新建竞争及完整回收。
   Basic 对象查询后端已提供；INSPECT/有效 handle 校验随 T1.3，用户态 syscall 接线随 T1.6。
+- T1.2 内核验证：创建 1000 个实现 KernelObject 的测试对象，真实执行动态查询、handle
+  复制/关闭、关闭信号、拒绝重开和弱引用回收；对象/handle 配额、slab、页帧及页表计数均恢复。
+  TCG debug/release（icount）及 HVF debug 各 14 passed / 0 failed；故障注入为
+  15 passed / 1 failed 且退出码 1，后续用例继续执行。workspace 测试、host/native clippy、
+  x86_64 裸机核心检查、12 个核心文件的架构边界检查均通过。
+  对象框架已验证，继续 T1.3 的编码 handle、能力派生树和进程 handle 表；M1 尚未合并。
 
 ## 后续阶段
 

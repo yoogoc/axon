@@ -21,6 +21,8 @@ mod ktest_cases;
 #[cfg(target_os = "none")]
 mod memory_test;
 #[cfg(target_os = "none")]
+mod object_test;
+#[cfg(target_os = "none")]
 mod panic;
 #[cfg(target_os = "none")]
 mod sched;
