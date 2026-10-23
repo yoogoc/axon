@@ -46,7 +46,11 @@
 - T0.14 HAL：补齐 Once、Arch/ThreadContext，核心通过 Cpu 关联类型使用上下文、IRQ 与 Timer；
   IRQ 分发表按后端容量分配，IPI 类型通过后端映射到中断号，IrqState 禁止跨线程传递。
   [HAL 对照评审](../hal-contract.md) 已完成，宿主测试、架构边界检查及 TCG/HVF 11 项 ktest 通过。
-  余项：clean、CI、共享调试配置和最终验收。
+  余项：clean、共享调试配置和最终验收。
+- T0.14 CI：GitHub Actions 工作流已在本地 act 的 Ubuntu 24.04 / Linux arm64 容器完整通过：
+  fmt、workspace 单元测试与 doc test、宿主/内核 clippy、架构边界检查、TCG debug/release ktest
+  各 11 passed，以及注入失败 12 passed / 1 failed 的退出码与后续执行检查。
+  工作流日志 `target/act-m0.log`；无 Git remote，因此这是本地执行工作流的结果，未声称远程状态。
 - 阶段验收：未通过，未合并。
 
 ### 已确认的环境差异和未完成验收
