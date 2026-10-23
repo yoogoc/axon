@@ -3,3 +3,6 @@ name = "axon-hal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[target.'cfg(target_os = "none")'.dependencies]
+limine = "=0.5.0"

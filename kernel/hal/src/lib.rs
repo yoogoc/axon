@@ -4,6 +4,8 @@
 pub mod aarch64;
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::boot;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::halt;
 
 /// Keep ABI glue and assembly in the HAL, outside the safe kernel core.
@@ -15,6 +17,21 @@ macro_rules! kernel_entry {
             ".section .text.boot, \"ax\"",
             ".global kmain",
             "kmain:",
+            "msr daifset, #0xf",
+            // No stack access until BSS (including the boot stack) is cleared.
+            "adrp x0, __bss_start",
+            "add x0, x0, :lo12:__bss_start",
+            "adrp x1, __bss_end",
+            "add x1, x1, :lo12:__bss_end",
+            "2: cmp x0, x1",
+            "b.hs 3f",
+            "stp xzr, xzr, [x0], #16",
+            "b 2b",
+            "3: adrp x0, __boot_stack_top",
+            "add x0, x0, :lo12:__boot_stack_top",
+            "mov sp, x0",
+            "mov x29, xzr",
+            "mov x30, xzr",
             "b {entry}",
             entry = sym $entry,
         );

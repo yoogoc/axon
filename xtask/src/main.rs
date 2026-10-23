@@ -1,5 +1,8 @@
 use std::{env, path::Path, process::Command};
 
+mod image;
+mod qemu;
+
 const TARGET: &str = "aarch64-unknown-none-softfloat";
 
 fn main() {
@@ -14,25 +17,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("build") if args[1..].iter().all(|arg| arg == "--release") => {
-            let mut command = Command::new("rustup");
-            command.args([
-                "run",
-                "nightly-2026-10-01",
-                "cargo",
-                "build",
-                "-p",
-                "axon-kernel",
-                "--target",
-                TARGET,
-            ]);
-            if args.iter().any(|arg| arg == "--release") {
-                command.arg("--release");
-            }
-            if !command.status()?.success() {
-                return Err("kernel build failed".into());
+            build(args.iter().any(|arg| arg == "--release"))?;
+        }
+        Some("run") => {
+            let options = qemu::Options::parse(&args[1..])?;
+            build(options.release)?;
+            image::prepare(options.release, "log=debug")?;
+            if !qemu::command(&options)?.status()?.success() {
+                return Err("QEMU failed".into());
             }
         }
-        _ => return Err("usage: cargo xtask build [--release]".into()),
+        _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release]".into()),
+    }
+    Ok(())
+}
+
+fn build(release: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut command = Command::new("rustup");
+    command.args([
+        "run",
+        "nightly-2026-10-01",
+        "cargo",
+        "build",
+        "-p",
+        "axon-kernel",
+        "--target",
+        TARGET,
+    ]);
+    if release {
+        command.arg("--release");
+    }
+    if !command.status()?.success() {
+        return Err("kernel build failed".into());
     }
     Ok(())
 }

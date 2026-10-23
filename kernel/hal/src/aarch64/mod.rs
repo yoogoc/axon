@@ -4,3 +4,4 @@ pub fn halt() -> ! {
         unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
     }
 }
+pub mod boot;

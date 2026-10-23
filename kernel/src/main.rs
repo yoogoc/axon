@@ -7,6 +7,7 @@ axon_hal::kernel_entry!(kernel_main);
 
 #[cfg(target_os = "none")]
 fn kernel_main() -> ! {
+    let _boot = axon_hal::boot::information();
     axon_hal::halt()
 }
 
