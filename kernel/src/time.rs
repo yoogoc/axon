@@ -2,7 +2,7 @@ use alloc::{sync::Arc, task::Wake};
 use axon_hal::{
     Timer,
     interrupt::{IrqController, IrqNum},
-    sync::SpinLock,
+    sync::{Once, SpinLock},
     timer::{ArchTimer, TimeScale},
 };
 use axon_kernel::timequeue::{Instant, TimerId, TimerQueue};
@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::Waker;
 
 const HZ: u64 = 100;
-static CLOCK: SpinLock<Option<(TimeScale, u64)>> = SpinLock::new(None);
+static CLOCK: Once<(TimeScale, u64)> = Once::new();
 static PERIOD: AtomicU32 = AtomicU32::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static NEXT_TICK: AtomicU64 = AtomicU64::new(0);
@@ -21,10 +21,12 @@ pub fn init(irq: u32) {
     let frequency = Timer::ticks_per_sec();
     let period = frequency / HZ;
     assert!(period > 0 && period <= i32::MAX as u64);
-    *CLOCK.lock() = Some((
-        TimeScale::new(frequency).expect("invalid counter frequency"),
-        Timer::now_ticks(),
-    ));
+    CLOCK
+        .set((
+            TimeScale::new(frequency).expect("invalid counter frequency"),
+            Timer::now_ticks(),
+        ))
+        .unwrap_or_else(|_| panic!("clock already initialized"));
     PERIOD.store(period as u32, Ordering::Relaxed);
     crate::irq::register(IrqNum(irq), tick).expect("timer IRQ already registered");
     crate::irq::chip().enable(IrqNum(irq)).expect("timer PPI");
@@ -33,7 +35,7 @@ pub fn init(irq: u32) {
     Timer::set_timeout(period as u32);
 }
 pub fn now() -> Instant {
-    let (scale, epoch) = CLOCK.lock().expect("clock not initialized");
+    let &(scale, epoch) = CLOCK.get().expect("clock not initialized");
     Instant(scale.to_ns(Timer::now_ticks().wrapping_sub(epoch)))
 }
 pub fn enqueue(deadline: Instant, waker: Waker) -> TimerId {
@@ -83,7 +85,7 @@ fn arm_next() {
     let mut deadline = NEXT_TICK.load(Ordering::Relaxed);
     let first = QUEUE.lock().next_deadline();
     if let Some(first) = first {
-        let (scale, epoch) = CLOCK.lock().unwrap();
+        let &(scale, epoch) = CLOCK.get().unwrap();
         deadline = deadline.min(epoch.saturating_add(scale.ticks_ceil(first.0)));
     }
     // Preserve 100 Hz periodic ticks, but do not round a sleep deadline to the

@@ -1,13 +1,13 @@
 use axon_hal::{
     IrqChip,
     interrupt::{IpiKind, IpiTarget, IrqController, IrqNum},
-    sync::SpinLock,
+    sync::{Once, SpinLock},
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 type Handler = fn();
 static HANDLERS: SpinLock<[Option<Handler>; 1020]> = SpinLock::new([None; 1020]);
-static CHIP: SpinLock<Option<IrqChip>> = SpinLock::new(None);
+static CHIP: Once<IrqChip> = Once::new();
 static SGI_COUNT: AtomicUsize = AtomicUsize::new(0);
 static IRQ_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
@@ -21,10 +21,11 @@ pub fn init(boot: &axon_hal::boot::BootInfo) {
         "GICv3: {} interrupt IDs, CPU interface enabled",
         chip.irq_count()
     );
-    *CHIP.lock() = Some(chip);
+    CHIP.set(chip)
+        .unwrap_or_else(|_| panic!("IRQ chip already initialized"));
 }
 pub fn chip() -> IrqChip {
-    CHIP.lock().expect("IRQ chip not initialized")
+    *CHIP.get().expect("IRQ chip not initialized")
 }
 pub fn register(irq: IrqNum, handler: Handler) -> Result<(), &'static str> {
     let mut handlers = HANDLERS.lock();

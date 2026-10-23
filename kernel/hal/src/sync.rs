@@ -150,3 +150,116 @@ mod tests {
         assert_eq!(*lock.lock(), 40_000);
     }
 }
+
+/// A value published once. Construction happens before set(), so no user code
+/// runs with publication in progress. Readers never spin on an initializer.
+pub struct Once<T> {
+    state: core::sync::atomic::AtomicU8,
+    value: UnsafeCell<core::mem::MaybeUninit<T>>,
+}
+// SAFETY: the single writer publishes with Release; readers only receive shared
+// references after Acquire. T may be moved to the writer and shared thereafter.
+unsafe impl<T: Send + Sync> Sync for Once<T> {}
+impl<T> Default for Once<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<T> Once<T> {
+    pub const fn new() -> Self {
+        Self {
+            state: core::sync::atomic::AtomicU8::new(0),
+            value: UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        }
+    }
+    pub fn set(&self, value: T) -> Result<(), T> {
+        let irq = disable_interrupts();
+        let result = if self
+            .state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            // SAFETY: this is the only writer and readers cannot access state 1.
+            unsafe {
+                (*self.value.get()).write(value);
+            }
+            self.state.store(2, Ordering::Release);
+            Ok(())
+        } else {
+            Err(value)
+        };
+        restore_interrupts(irq);
+        result
+    }
+    pub fn get(&self) -> Option<&T> {
+        if self.state.load(Ordering::Acquire) == 2 {
+            // SAFETY: initialization has completed and the value is immutable
+            // until exclusive Drop; the returned reference borrows this Once.
+            Some(unsafe { (*self.value.get()).assume_init_ref() })
+        } else {
+            None
+        }
+    }
+}
+impl<T> Drop for Once<T> {
+    fn drop(&mut self) {
+        if *self.state.get_mut() == 2 {
+            // SAFETY: exclusive Drop cannot race with either publication or
+            // shared references, and state 2 contains exactly one initialized T.
+            unsafe {
+                self.value.get_mut().assume_init_drop();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod once_tests {
+    extern crate std;
+    use super::Once;
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Value {
+        id: usize,
+        payload: [usize; 64],
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for Value {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[test]
+    fn publishes_one_complete_value_and_drops_every_owner_once() {
+        let once = Arc::new(Once::new());
+        assert!(once.get().is_none());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(9));
+        let mut workers = std::vec::Vec::new();
+        for id in 0..8 {
+            let (once, drops, barrier) = (once.clone(), drops.clone(), barrier.clone());
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                once.set(Value {
+                    id,
+                    payload: [id; 64],
+                    drops,
+                })
+                .is_ok()
+            }));
+        }
+        barrier.wait();
+        let wins = workers
+            .into_iter()
+            .map(|worker| usize::from(worker.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(wins, 1);
+        let value = once.get().unwrap();
+        assert!(value.payload.iter().all(|&item| item == value.id));
+        assert_eq!(drops.load(Ordering::Relaxed), 7);
+        drop(once);
+        assert_eq!(drops.load(Ordering::Relaxed), 8);
+    }
+}

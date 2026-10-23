@@ -1,7 +1,7 @@
-use crate::{sync::SpinLock, trap::TrapFrame};
+use crate::{sync::Once, trap::TrapFrame};
 
 type Handler = fn(&mut TrapFrame, u64);
-static HANDLER: SpinLock<Option<Handler>> = SpinLock::new(None);
+static HANDLER: Once<Handler> = Once::new();
 
 core::arch::global_asm!(include_str!("vectors.S"), handler = sym dispatch,
     stack_low = sym super::diagnostics::STACK_LOW, overflow = sym stack_overflow);
@@ -15,7 +15,9 @@ extern "C" fn stack_overflow(sp: usize) -> ! {
 }
 
 pub fn install(handler: Handler) {
-    *HANDLER.lock() = Some(handler);
+    HANDLER
+        .set(handler)
+        .unwrap_or_else(|_| panic!("exception handler already installed"));
     unsafe extern "C" {
         static __exception_vectors: u8;
     }
@@ -32,7 +34,7 @@ extern "C" fn dispatch(frame: &mut TrapFrame, vector: u64) {
     if vector == 4 && super::fault_probe::recover(frame) {
         return;
     }
-    let handler = *HANDLER.lock();
+    let handler = HANDLER.get().copied();
     match handler {
         Some(handler) => handler(frame, vector),
         None => super::halt(),
