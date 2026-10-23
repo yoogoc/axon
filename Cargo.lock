@@ -73,6 +73,9 @@ dependencies = [
 name = "axon-object"
 version = "0.1.0"
 dependencies = [
+ "axon-abi",
+ "axon-hal",
+ "axon-kmem",
  "proptest",
 ]
 

@@ -4,5 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+axon-abi = { path = "../../libs/axon-abi" }
+axon-hal = { path = "../hal" }
+axon-kmem = { path = "../kmem" }
+
 [dev-dependencies]
 proptest = "1.9"

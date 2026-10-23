@@ -116,7 +116,7 @@
   TCG debug/release（固定虚拟时钟）及 HVF debug 全部 12 passed / 0 failed；注入失败
   13 passed / 1 failed、退出码 1，失败后用例继续执行。宿主测试、双方 clippy 和架构检查通过。
   目前只启用 CPU0；跨 CPU 分配/释放的并发验收随 T1.8 多核完成。
-  T1.1 尚待 Scope 配额包装器，底层 SlabAllocator 暂不负责对象配额，不代表完整 T1.1 验收。
+  该提交为底层 SlabAllocator；Scope 配额包装见后续记录，多核验收仍待 T1.8。
 - T1.1/T1.4 配额基础：新增 `axon-object`，实现无堆分配的四维 QuotaLedger，
   资源预留返回不可复制的令牌；任一维不足则整个请求返回 NoMemory，释放检查原账户。
   子账户完整预算从父账户划拨，包含尚未使用的部分；仅无占用且所有后代已回收才可归还，
@@ -133,6 +133,15 @@
   Arc 的凭据保留到最后一个弱引用释放。可增长容器使用携带 Scope 权限的 BudgetAllocator。
   3 项新增宿主 debug/release 测试验证扩容失败后旧数据/指针不变、trait object 与 slice
   释放、弱引用、元数据收费及 allocator 克隆；unsafe 封装限定在 kmem，核心仍是安全 Rust。
+- T1.1 Scope 配额接入：`Scope::allocate_box/allocate_arc/allocator` 在分配前扣除
+  kernel_bytes，含凭据、对齐与尺寸级开销，失败返回共享 `Status::NO_MEMORY` 并回滚。
+  子账户完整预算划拨和账户元数据收费均受父 Scope 配额约束；只有根账户的固定引导元数据免收费。
+  Active → Disposing 阻止新分配，资源凭据/子账户仍存活时返回 SHOULD_WAIT；全部归还父账户后
+  才发布 Disposed。对象只保留账户，不持有 Scope/effect 容器，避免回收引用环。
+  宿主 debug/release 的 7 项集成测试使用真实 buddy/slab 后端，覆盖配额与物理 OOM 回滚、
+  弱引用、Scope 先销毁、对齐/大块、Vec 扩容、零尺寸值及零额度凭据、四宿主线程并发和销毁竞争。
+  workspace 测试、clippy、aarch64/x86_64 裸机检查和 9 文件架构边界检查通过。
+  本项提供分配与配额生命周期；T1.4 的 effect 逆序撤销、异步 disposer 和进程退出联动尚未实现。
 
 ## 后续阶段
 
