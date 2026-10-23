@@ -1,15 +1,18 @@
 //! Scope allocation ownership and quota lifecycle. Effect registration and
 //! asynchronous disposer orchestration build on these atomic transitions.
 use crate::quota::{Quota, QuotaInfo, QuotaLedger, Reservation};
+use alloc::sync::Weak;
 use axon_abi::{Koid, Status};
 use axon_hal::sync::SpinLock;
 use axon_kmem::accounted::{
-    self, AccountedArc, AccountedBox, BlockAllocator, Budget, BudgetAllocator,
+    self, AccountedArc, AccountedBox, BlockAllocator, Budget, BudgetAllocator, OwnerAllocator,
 };
 use core::alloc::AllocError;
 
 pub type ScopedArc<T, A> = AccountedArc<T, A, Option<Charge<A>>>;
 pub type ScopedBox<T, A> = AccountedBox<T, A, Option<Charge<A>>>;
+pub type ScopedWeak<T, A> = Weak<T, OwnerAllocator<A, Option<Charge<A>>>>;
+pub type ScopeAllocator<A> = BudgetAllocator<A, ScopeBudget<A>>;
 type AccountRef<A> = ScopedArc<Account<A>, A>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

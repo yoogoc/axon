@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod capability;
 pub mod handle_value;
 mod identity;
 mod object;

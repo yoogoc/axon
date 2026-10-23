@@ -11,7 +11,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -24,6 +24,7 @@ struct Arena {
     layout: Layout,
     state: Mutex<State>,
     fail: AtomicBool,
+    attempts_left: AtomicUsize,
 }
 // SAFETY: the backing RAM is uniquely owned and stable. Cache metadata is
 // serialized; typed allocations alone access their disjoint live payloads.
@@ -47,8 +48,11 @@ impl Drop for Arena {
 pub struct TestAllocator(Arc<Arena>);
 impl TestAllocator {
     pub fn new() -> Self {
-        let layout =
-            Layout::from_size_align(PAGE_SIZE << MAX_ORDER, PAGE_SIZE << MAX_ORDER).unwrap();
+        Self::with_order(MAX_ORDER)
+    }
+    pub fn with_order(order: u8) -> Self {
+        assert!(order <= MAX_ORDER);
+        let layout = Layout::from_size_align(PAGE_SIZE << order, PAGE_SIZE << order).unwrap();
         // SAFETY: nonzero valid layout, exclusively retained by the arena.
         let memory = NonNull::new(unsafe { alloc_zeroed(layout) })
             .unwrap_or_else(|| handle_alloc_error(layout));
@@ -66,14 +70,30 @@ impl TestAllocator {
                 cache: SlabCache::new(0),
             }),
             fail: AtomicBool::new(false),
+            attempts_left: AtomicUsize::new(usize::MAX),
         }))
     }
     pub fn fail(&self, fail: bool) {
         self.0.fail.store(fail, Ordering::Relaxed);
     }
+    /// Fail after this many backend allocation attempts; MAX disables the gate.
+    #[allow(
+        dead_code,
+        reason = "shared helper; only some test binaries inject nth-allocation failure"
+    )]
+    pub fn fail_after(&self, attempts: usize) {
+        self.0.attempts_left.store(attempts, Ordering::Relaxed);
+    }
     pub fn stats(&self) -> (FrameStats, SlabStats) {
         let state = self.0.state.lock().unwrap();
         (state.buddy.stats(), state.cache.stats())
+    }
+    #[allow(
+        dead_code,
+        reason = "shared helper; capability lifetime tests check allocator owner counts"
+    )]
+    pub fn owners(&self) -> usize {
+        Arc::strong_count(&self.0)
     }
 }
 // SAFETY: all clones share the same arena, which stays alive until the last
@@ -86,6 +106,14 @@ unsafe impl Allocator for TestAllocator {
         if self.0.fail.load(Ordering::Relaxed) {
             return Err(AllocError);
         }
+        self.0
+            .attempts_left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
+                0 => None,
+                usize::MAX => Some(left),
+                _ => Some(left - 1),
+            })
+            .map_err(|_| AllocError)?;
         let State { buddy, cache } = &mut *self.0.state.lock().unwrap();
         let block = cache.allocate(buddy, layout).map_err(|_| AllocError)?;
         Ok(NonNull::slice_from_raw_parts(
