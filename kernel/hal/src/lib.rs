@@ -7,6 +7,7 @@ pub mod heap;
 pub mod interrupt;
 pub mod paging;
 pub mod sync;
+pub mod timer;
 pub mod trap;
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -26,6 +27,8 @@ pub use aarch64::halt;
 pub use aarch64::mmu;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::pl011;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::timer::Timer;
 
 /// Keep ABI glue and assembly in the HAL, outside the safe kernel core.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]

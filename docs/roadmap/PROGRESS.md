@@ -22,7 +22,11 @@
   最终 `used=0 requested=0 live=0`，提交约 768 KiB 页面供复用；宿主机覆盖对齐、碎片与耗尽后扩展。
 - T0.10：GICv3 Distributor、当前 CPU Redistributor、系统寄存器接口与 IRQ 分发表已实现。
   TCG/HVF 实际 SGI 验证分发、屏蔽、挂起后重新投递与 EOI；分别发现 288/1020 个中断 ID。
-- T0.11–T0.14：待实现（xtask 的 build/run/symbolize 已随前置任务落地）。
+- T0.11：CNTV 虚拟定时器、固定点单调时钟、保留相位的 100 Hz tick 和可取消唤醒队列已实现。
+  TCG/HVF 真实 500 ms 队列唤醒分别约 501.53/510.00 ms（均小于一个 tick 的误差）；
+  第 100 个逻辑 tick 分别约在 1.007/1.003 秒。线程阻塞式 sleep 验收随 T0.12 完成。
+  宿主机覆盖计时换算、极值饱和、同截止时间的多个等待者、取消和 Waker 所有权回收。
+- T0.12–T0.14：待实现（xtask 的 build/run/symbolize 已随前置任务落地）。
 - 阶段验收：未通过，未合并。
 
 ### 已确认的环境差异和未完成验收

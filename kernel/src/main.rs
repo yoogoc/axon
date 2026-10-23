@@ -16,6 +16,8 @@ mod irq;
 mod memory_test;
 #[cfg(target_os = "none")]
 mod panic;
+#[cfg(target_os = "none")]
+mod time;
 
 #[cfg(target_os = "none")]
 #[alloc_error_handler]
@@ -115,6 +117,8 @@ fn kernel_main() -> ! {
     memory_test::heap_stress();
     irq::init(&boot);
     irq::self_test();
+    time::init(devices.timer_irq);
+    time::self_test();
     for arg in boot.cmdline().split_whitespace() {
         match arg {
             "brk-test" => {
