@@ -212,6 +212,13 @@ fn reserve<A: BlockAllocator>(account: &AccountRef<A>, amount: Quota) -> Result<
 pub struct ScopeBudget<A: BlockAllocator> {
     account: Option<AccountRef<A>>,
 }
+impl<A: BlockAllocator> ScopeBudget<A> {
+    /// Retains the account, not the Scope/journal, so objects can allocate
+    /// resources without an ownership cycle. Every call rechecks Active.
+    pub fn reserve_quota(&self, amount: Quota) -> Result<Charge<A>, Status> {
+        reserve(self.account.as_ref().ok_or(Status::BAD_STATE)?, amount)
+    }
+}
 impl<A: BlockAllocator> Clone for ScopeBudget<A> {
     fn clone(&self) -> Self {
         Self {
@@ -317,6 +324,11 @@ impl<A: BlockAllocator> Scope<A> {
     }
     pub fn allocator(&self) -> BudgetAllocator<A, ScopeBudget<A>> {
         account_allocator(&self.account)
+    }
+    pub fn budget(&self) -> ScopeBudget<A> {
+        ScopeBudget {
+            account: Some(self.account.clone()),
+        }
     }
     pub fn id(&self) -> Koid {
         self.account.koid

@@ -12,6 +12,28 @@ pub enum TableKind {
     User,
 }
 
+/// An exclusively owned, zero-initialized page-table page. Drop returns its
+/// physical storage. Implementations must bounds-check every word access.
+pub trait TablePage {
+    fn address(&self) -> PAddr;
+    fn read(&self, index: usize) -> u64;
+    fn write(&mut self, index: usize, value: u64);
+}
+
+pub trait TablePageSource {
+    type Page: TablePage;
+    fn allocate(&self) -> Result<Self::Page, MapError>;
+}
+
+/// Privileged translation operations, independent of page ownership/accounting.
+pub trait TableContext {
+    fn invalidate(&self, range: VRange, cpus: CpuSet);
+    /// # Safety
+    /// Same contract as PageTable::activate, including keeping the entire tree
+    /// alive until all CPUs have stopped using it.
+    unsafe fn activate(&mut self, root: PAddr, asid: Asid, kind: TableKind);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryType {
     Normal,
@@ -75,6 +97,7 @@ pub enum MapError {
     NotMapped,
     OutOfMemory,
     CorruptTable,
+    Closed,
 }
 
 pub trait PageTable: Sized {

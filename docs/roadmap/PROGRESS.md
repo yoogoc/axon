@@ -435,6 +435,18 @@
   x86_64 裸机核心、格式与架构边界检查通过，TCG debug 回归 22 passed / 0 failed。
   这是存储后端上的所有权验证；真实用户页表页的 Scope 记账与多 CPU 停用协议仍待接入。
 
+- T1.5 Scope 页表存储：新增安全核心 crate `axon-vm`。每张表先取得 `phys_pages`
+  凭据，再分配物理页；可增长的有序元数据使用 Scope allocator，独立计入 `kernel_bytes`。
+  物理页失败不增加元数据，元数据失败退还已准备的物理页及凭据；最后一页释放时一并
+  归还元数据容量。查找按物理地址二分，不再受启动存储 128 张表的固定上限限制。
+  Scope 提供只保留账户的 budget capability，资源不反向保留 Scope/journal；销毁后
+  新物理页申请返回 Closed，已预留并在途的构造保留记账，等待实际资源归还后完成销毁。
+  7 项宿主 debug/release 用例覆盖两类配额、各次物理/元数据分配失败、构造与销毁竞争、
+  无 owner 环以及 1000 个稀疏映射的小栈释放。workspace、host/native clippy、x86_64
+  裸机核心、格式和 22 文件架构边界检查通过；销毁与预算寿命路径经 Miri 通过且无泄漏
+  （256 KiB arena，102.15 秒，仍有 11 项底层指针来源告警）。完整 AddressSpace/VMAR
+  的操作门控和 effect 联动尚待接入，底层存储目前只拒绝新增页的配额申请。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

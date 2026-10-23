@@ -82,6 +82,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-vm"
+version = "0.1.0"
+dependencies = [
+ "axon-abi",
+ "axon-hal",
+ "axon-kmem",
+ "axon-object",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

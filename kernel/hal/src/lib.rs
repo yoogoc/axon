@@ -16,6 +16,7 @@ pub mod rcu;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod slab;
 pub mod sync;
+pub mod table_pages;
 pub mod timer;
 pub mod trap;
 
