@@ -43,7 +43,9 @@ jobs:
           set -e
           test "$result" -eq 1
           grep -q '^KTEST PASS framework::after_failure' target/ktest-tcg-debug-injected-failure.log
-          grep -q '^KTEST SUMMARY passed=12 failed=1' target/ktest-tcg-debug-injected-failure.log
+          # xtask validates the full result protocol and matching counts. Keep
+          # this assertion independent of the growing number of normal tests.
+          grep -Eq '^KTEST SUMMARY passed=[0-9]+ failed=1[[:space:]]*$' target/ktest-tcg-debug-injected-failure.log
       - name: Upload serial logs
         if: always() && !env.ACT
         uses: actions/upload-artifact@v4
