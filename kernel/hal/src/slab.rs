@@ -71,6 +71,11 @@ pub fn stats(cpu: usize) -> Option<SlabStats> {
 /// All instances are interchangeable; allocation identity lives in the slab.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SlabAllocator;
+impl axon_kmem::accounted::BlockAllocator for SlabAllocator {
+    fn charge_size(&self, layout: Layout) -> Result<usize, RustAllocError> {
+        SlabCache::charge_size(layout).map_err(|_| RustAllocError)
+    }
+}
 // SAFETY: cloning this stateless allocator preserves the same global cache
 // pool; each instance can deallocate every other instance's live allocation.
 unsafe impl core::alloc::AllocatorClone for SlabAllocator {}

@@ -1,5 +1,8 @@
 #![no_std]
-#![cfg_attr(target_os = "none", feature(allocator_ext))]
+#![cfg_attr(
+    all(target_arch = "aarch64", target_os = "none"),
+    feature(allocator_ext)
+)]
 
 pub mod arch;
 pub use arch::{Arch, ContextError, CpuId, ThreadContext};

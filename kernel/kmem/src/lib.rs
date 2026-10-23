@@ -1,5 +1,9 @@
 #![no_std]
+#![feature(allocator_ext)]
 
+extern crate alloc;
+
+pub mod accounted;
 pub mod buddy;
 pub mod heap;
 pub mod slab;
