@@ -5,6 +5,8 @@
 #[cfg(target_os = "none")]
 mod console;
 #[cfg(target_os = "none")]
+mod exception;
+#[cfg(target_os = "none")]
 mod panic;
 
 #[cfg(target_os = "none")]
@@ -17,6 +19,7 @@ fn kernel_main() -> ! {
     let devices = axon_hal::devices::parse(&fdt).expect("platform discovery failed");
     axon_hal::early::devices(&boot, &devices);
     console::init(boot.cmdline);
+    axon_hal::exception::install(exception::handle);
     kprintln!("Axon M0 — aarch64 kernel");
     log::info!(
         "EL{} SCTLR={:#x} HHDM={:#x}",
@@ -47,6 +50,20 @@ fn kernel_main() -> ! {
         devices.bootargs
     );
     log::debug!("kernel command line: {:?}", boot.cmdline);
+    for arg in boot.cmdline.split_whitespace() {
+        match arg {
+            "brk-test" => {
+                assert_eq!(
+                    axon_hal::exception::breakpoint_probe(),
+                    0x1234_5678_9abc_def0
+                );
+                kprintln!("BRK PASS: returned with registers preserved");
+            }
+            "fault-test" => axon_hal::exception::invalid_access_probe(),
+            "fp-test" => axon_hal::exception::floating_point_probe(),
+            _ => {}
+        }
+    }
     if boot
         .cmdline
         .split_whitespace()

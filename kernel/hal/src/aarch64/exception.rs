@@ -1,0 +1,58 @@
+use crate::{sync::SpinLock, trap::TrapFrame};
+
+type Handler = fn(&mut TrapFrame, u64);
+static HANDLER: SpinLock<Option<Handler>> = SpinLock::new(None);
+
+core::arch::global_asm!(include_str!("vectors.S"), handler = sym dispatch);
+
+pub fn install(handler: Handler) {
+    *HANDLER.lock() = Some(handler);
+    unsafe extern "C" {
+        static __exception_vectors: u8;
+    }
+    let base = core::ptr::addr_of!(__exception_vectors) as u64;
+    assert_eq!(base & 2047, 0);
+    // SAFETY: vectors point to the aligned table above; FP/SIMD are forbidden
+    // by the softfloat kernel ABI, so CPACR can remain zero.
+    unsafe {
+        core::arch::asm!("msr vbar_el1, {}", "msr cpacr_el1, xzr", "isb", in(reg) base, options(nostack));
+    }
+}
+
+extern "C" fn dispatch(frame: &mut TrapFrame, vector: u64) {
+    let handler = *HANDLER.lock();
+    match handler {
+        Some(handler) => handler(frame, vector),
+        None => super::halt(),
+    }
+}
+
+pub fn breakpoint_probe() -> u64 {
+    let mut marker = 0x1234_5678_9abc_def0u64;
+    // SAFETY: synchronous BRK is handled by the installed kernel callback;
+    // returning must restore caller registers, including this test marker.
+    unsafe {
+        core::arch::asm!("brk #0", inout("x10") marker, options(nostack));
+    }
+    marker
+}
+
+pub fn invalid_access_probe() {
+    // SAFETY: deliberately fault on an unmapped canonical VA; the fatal
+    // exception handler never resumes this instruction.
+    unsafe {
+        core::arch::asm!("ldr xzr, [{}]", in(reg) 0x0000_4000_0000_0000u64, options(nostack));
+    }
+}
+
+pub fn floating_point_probe() {
+    // SAFETY: CPACR disables FP; no FP state is live with the softfloat ABI.
+    unsafe {
+        core::arch::asm!(
+            ".arch_extension fp",
+            "fmov d0, xzr",
+            ".arch_extension nofp",
+            options(nomem, nostack)
+        );
+    }
+}

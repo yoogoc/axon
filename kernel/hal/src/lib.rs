@@ -2,6 +2,7 @@
 
 pub mod devices;
 pub mod sync;
+pub mod trap;
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod aarch64;
@@ -10,6 +11,8 @@ pub mod aarch64;
 pub use aarch64::boot;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::diagnostics;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::exception;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::halt;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -36,6 +39,7 @@ macro_rules! kernel_entry {
             "b 2b",
             "3: adrp x0, __boot_stack_top",
             "add x0, x0, :lo12:__boot_stack_top",
+            "msr spsel, #1",
             "mov sp, x0",
             "mov x29, xzr",
             "mov x30, xzr",
