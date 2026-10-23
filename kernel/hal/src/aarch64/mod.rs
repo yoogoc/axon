@@ -1,7 +1,10 @@
+pub fn idle() {
+    // SAFETY: privileged instruction, used only in the bare-metal EL1 HAL.
+    unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+}
 pub fn halt() -> ! {
     loop {
-        // SAFETY: privileged instruction, used only in the bare-metal EL1 HAL.
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+        idle();
     }
 }
 pub mod boot;

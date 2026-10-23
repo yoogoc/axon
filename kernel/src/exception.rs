@@ -3,7 +3,10 @@ use axon_hal::trap::{self, ExceptionClass, TrapFrame};
 pub fn handle(frame: &mut TrapFrame, vector: u64) {
     match vector % 4 {
         0 => handle_sync(frame, vector),
-        1 => crate::irq::dispatch(),
+        1 => {
+            crate::irq::dispatch();
+            crate::sched::preempt();
+        }
         2 => panic!("unexpected FIQ: vector={vector}"),
         _ => panic!(
             "SError: vector={vector} ESR={:#x} FAR={:#x}",

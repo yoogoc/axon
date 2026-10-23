@@ -20,9 +20,8 @@ extern "C" fn switch_worker() {
     let worker = WORKER.lock().unwrap();
     context::switch_to(worker);
 }
-pub fn run() {
+pub fn run(boot: ContextId) {
     let irq = sync::disable_interrupts();
-    let boot = context::initialize();
     *BOOT.lock() = Some(boot);
     let before = axon_hal::mmu::frame_stats().free_pages;
     let thread = context::create("context-probe", worker).expect("stack allocation");

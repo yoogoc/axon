@@ -26,6 +26,8 @@ pub use aarch64::gicv3::Gic as IrqChip;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::halt;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::idle;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::mmu;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::pl011;

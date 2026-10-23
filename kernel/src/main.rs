@@ -19,6 +19,8 @@ mod memory_test;
 #[cfg(target_os = "none")]
 mod panic;
 #[cfg(target_os = "none")]
+mod sched;
+#[cfg(target_os = "none")]
 mod time;
 
 #[cfg(target_os = "none")]
@@ -121,7 +123,10 @@ fn kernel_main() -> ! {
     irq::self_test();
     time::init(devices.timer_irq);
     time::self_test();
-    context_test::run();
+    let boot_context = axon_hal::context::initialize();
+    context_test::run(boot_context);
+    sched::init(boot_context);
+    sched::self_test();
     for arg in boot.cmdline().split_whitespace() {
         match arg {
             "brk-test" => {

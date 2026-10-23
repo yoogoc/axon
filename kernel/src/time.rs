@@ -63,6 +63,9 @@ fn tick() {
     NEXT_TICK.store(next, Ordering::Relaxed);
     let previous = TICKS.fetch_add(elapsed, Ordering::Relaxed);
     let count = previous + elapsed;
+    if elapsed != 0 {
+        crate::sched::request_reschedule();
+    }
     let now = now();
     loop {
         let waker = QUEUE.lock().pop_due(now);
