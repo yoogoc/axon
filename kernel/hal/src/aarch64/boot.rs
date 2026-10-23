@@ -39,6 +39,22 @@ pub struct BootInfo {
     pub sctlr: u64,
 }
 
+impl BootInfo {
+    pub fn device_tree(&self) -> fdt::Fdt<'static> {
+        // SAFETY: Limine returns a valid, mapped DTB. Bootloader-reclaimable
+        // memory is not reclaimed until M0 copies all referenced data.
+        unsafe { fdt::Fdt::from_ptr(self.dtb).expect("invalid device tree") }
+    }
+
+    pub fn usable_bytes(&self) -> u64 {
+        self.memory_map
+            .iter()
+            .filter(|entry| entry.entry_type == memory_map::EntryType::USABLE)
+            .map(|entry| entry.length)
+            .sum()
+    }
+}
+
 pub fn information() -> BootInfo {
     assert!(BASE.is_supported(), "Limine base revision 6 required");
     let current_el: u64;

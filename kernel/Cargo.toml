@@ -10,6 +10,6 @@ path = "src/main.rs"
 test = false
 bench = false
 
-[dependencies]
+[target.'cfg(target_os = "none")'.dependencies]
 axon-hal = { path = "hal" }
-axon-kmem = { path = "kmem" }
+log = "0.4.28"

@@ -6,6 +6,7 @@ version = 4
 name = "axon-hal"
 version = "0.1.0"
 dependencies = [
+ "fdt",
  "limine",
 ]
 
@@ -14,7 +15,7 @@ name = "axon-kernel"
 version = "0.1.0"
 dependencies = [
  "axon-hal",
- "axon-kmem",
+ "log",
 ]
 
 [[package]]
@@ -72,6 +73,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fdt"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "784a4df722dc6267a04af36895398f59d21d07dce47232adf31ec0ff2fa45e67"
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -95,6 +102,12 @@ checksum = "af6d2ee42712e7bd2c787365cd1dab06ef59a61becbf87bec7b32b970bd2594b"
 dependencies = [
  "bitflags",
 ]
+
+[[package]]
+name = "log"
+version = "0.4.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "sha2"

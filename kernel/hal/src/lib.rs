@@ -1,5 +1,8 @@
 #![no_std]
 
+pub mod devices;
+pub mod sync;
+
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod aarch64;
 
@@ -7,6 +10,8 @@ pub mod aarch64;
 pub use aarch64::boot;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::halt;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::{early, pl011};
 
 /// Keep ABI glue and assembly in the HAL, outside the safe kernel core.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]

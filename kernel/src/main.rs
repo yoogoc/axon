@@ -3,17 +3,55 @@
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "none")]
+mod console;
+
+#[cfg(target_os = "none")]
 axon_hal::kernel_entry!(kernel_main);
 
 #[cfg(target_os = "none")]
 fn kernel_main() -> ! {
-    let _boot = axon_hal::boot::information();
+    let boot = axon_hal::boot::information();
+    let fdt = boot.device_tree();
+    let devices = axon_hal::devices::parse(&fdt).expect("platform discovery failed");
+    axon_hal::early::devices(&boot, &devices);
+    console::init(boot.cmdline);
+    kprintln!("Axon M0 — aarch64 kernel");
+    log::info!(
+        "EL{} SCTLR={:#x} HHDM={:#x}",
+        boot.current_el,
+        boot.sctlr,
+        boot.hhdm
+    );
+    log::info!("memory: usable={} MiB", boot.usable_bytes() / (1024 * 1024));
+    if let Some(bytes) = devices.memory_bytes {
+        log::info!("DTB memory={} MiB", bytes / (1024 * 1024));
+        assert!(
+            boot.usable_bytes() <= bytes as u64,
+            "Limine/DTB memory mismatch"
+        );
+    } else {
+        log::debug!("UEFI removed DTB memory nodes; using the Limine memory map");
+    }
+    log::info!(
+        "PL011={:#x} GICD={:#x} GICR={:#x}",
+        devices.uart.base,
+        devices.gicd.base,
+        devices.gicr.base
+    );
+    log::info!(
+        "virtual timer IRQ={} PSCI={:?} bootargs={:?}",
+        devices.timer_irq,
+        devices.psci,
+        devices.bootargs
+    );
+    log::debug!("kernel command line: {:?}", boot.cmdline);
     axon_hal::halt()
 }
 
 #[cfg(target_os = "none")]
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    axon_hal::pl011::emergency_print(format_args!("PANIC: {info}\n"));
     axon_hal::halt()
 }
 
