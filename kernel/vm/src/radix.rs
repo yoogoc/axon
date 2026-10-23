@@ -74,6 +74,43 @@ impl<T, A: BlockAllocator> Radix<T, A> {
     pub fn len(&self) -> u64 {
         self.len
     }
+    /// Visit committed slots only, in ascending order. Traversal depth is
+    /// bounded by the key width; no allocation or scan of absent indices.
+    pub fn for_each<E>(&self, mut visit: impl FnMut(u64, &T) -> Result<(), E>) -> Result<(), E> {
+        fn walk<T, A: BlockAllocator, E>(
+            node: &Node<T, A>,
+            level: u32,
+            prefix: u64,
+            visit: &mut impl FnMut(u64, &T) -> Result<(), E>,
+        ) -> Result<(), E> {
+            match node {
+                Node::Branch(children) => {
+                    for (slot, child) in children.iter().enumerate() {
+                        if let Some(child) = child {
+                            walk(
+                                child,
+                                level - 1,
+                                prefix | ((slot as u64) << (level * BITS)),
+                                visit,
+                            )?;
+                        }
+                    }
+                }
+                Node::Leaf(values) => {
+                    for (slot, value) in values.iter().enumerate() {
+                        if let Some(value) = value {
+                            visit(prefix | slot as u64, value)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        if let Some(root) = &self.root {
+            walk(root, self.height, 0, &mut visit)?;
+        }
+        Ok(())
+    }
     pub fn get(&self, index: u64) -> Option<&T> {
         if height(index) > self.height {
             return None;

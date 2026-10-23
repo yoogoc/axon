@@ -18,6 +18,11 @@ fn user_tables_scope_accounting_and_hardware_permissions() {
 fn anonymous_vmo_lazy_pages_and_scope_reclamation() {
     crate::vmo_test::run();
 }
+
+#[ktest]
+fn cow_vmo_snapshots_collapse_and_scope_reclamation() {
+    crate::vmo_test::cow();
+}
 #[ktest]
 fn heap_stress() {
     crate::memory_test::heap_stress();
