@@ -183,6 +183,19 @@
   3 项 debug/release 测试覆盖分页边界、随机往返、所有单比特错误、不同盐、每一代旧值
   不重复和耗尽后的反复拒绝；对应 ABI/object clippy 通过。实际表的槽位回收接线仍待完成。
 
+- T1.3 无锁读取基础：HAL 新增带固定 allocator 的 `RcuCell`，prepare 在发布前完成分配，
+  发布和摘除返回旧 Arc 供调用方在进程锁外释放。读路径不取表锁，以短暂原子 pin 保护原始
+  指针，取得独立强引用后即退出；读取和指针交换使用 SeqCst 建立回收顺序。
+  本 CPU pin 期间屏蔽 IRQ，且不执行分配、对象回调或 allocator Clone/Drop，防止同 CPU
+  写方抢占读方后互相等待；原始 Arc 操作使用借用 allocator，避免泄漏其 Scope 账户引用。
+  这是按 cell 保护的 RCU 风格原语：写方等待一次读侧空窗，持续重叠的读者可延迟写方；
+  不用于 NMI/FIQ，也不替代进程表元数据的写锁。
+  4 项 HAL 测试与 1 项 Scope 集成测试通过 debug/release：确定性暂停读者并验证写方等待、
+  4 写者/4 读者共 4000 次发布及 40000 次读取、OOM/取消回滚、强弱引用和 allocator
+  owner 完整释放；4 项 HAL 用例另经 Miri 执行通过（并发用例使用缩小循环）。
+  Send/Sync 编译失败测试约束非线程安全负载；workspace 测试、host/native clippy、
+  x86_64 裸机核心检查及 13 文件架构边界检查通过。四 CPU 硬件并发验收仍随 T1.8。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

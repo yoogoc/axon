@@ -1,8 +1,7 @@
 #![no_std]
-#![cfg_attr(
-    all(target_arch = "aarch64", target_os = "none"),
-    feature(allocator_ext)
-)]
+#![feature(allocator_ext)]
+
+extern crate alloc;
 
 pub mod arch;
 pub use arch::{Arch, ContextError, CpuId, ThreadContext};
@@ -13,6 +12,7 @@ pub mod heap;
 pub mod interrupt;
 pub mod ktest;
 pub mod paging;
+pub mod rcu;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod slab;
 pub mod sync;
