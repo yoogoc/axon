@@ -23,6 +23,10 @@ fn scoped_allocations_reclaim_quota_and_frames() {
     crate::scope_test::run();
 }
 #[ktest]
+fn scope_effects_reverse_cleanup() {
+    crate::effect_test::run();
+}
+#[ktest]
 fn kernel_objects_and_last_handle() {
     crate::object_test::run();
 }

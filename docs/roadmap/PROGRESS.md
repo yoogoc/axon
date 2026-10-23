@@ -289,6 +289,15 @@
   本轮完成本层 journal 和 handle 自动登记；对象/能力根自动登记、子 Scope 逆序遍历、
   Notification disposer 的 ack/deadline 及进程/映射整体验收仍待实现，T1.4 尚未完成。
 
+- T1.4 effect 内核验证：在 16 KiB 内核栈上创建 1000 个 KernelObject 测试对象和 1000 个 handle，
+  对象显式登记、handle 自动登记，共 2000 条 effect。销毁 Scope 后验证严格逆序、先关闭
+  handle 再执行对应对象的终止钩子；所有回调与析构的 preempt_count 都为 0。保留表元数据
+  时完成状态正确等待；释放后 quota、slab、页帧及页表计数完全恢复。
+  TCG debug/release（icount）与 HVF debug 各 18 passed / 0 failed，故障注入为
+  19 passed / 1 failed、退出码 1，后续用例继续执行。workspace、host/native clippy、
+  x86_64 裸机核心和 17 文件架构边界检查通过。该用例尚不包含 VMAR 映射或进程退出，
+  不代替 T1.4 全部验收；继续实现子 Scope 与异步 disposer，M1 尚未合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

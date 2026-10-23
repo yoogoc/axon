@@ -13,6 +13,8 @@ mod console;
 #[cfg(target_os = "none")]
 mod context_test;
 #[cfg(target_os = "none")]
+mod effect_test;
+#[cfg(target_os = "none")]
 mod exception;
 #[cfg(target_os = "none")]
 mod handle_table_test;
