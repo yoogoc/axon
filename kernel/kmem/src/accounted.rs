@@ -155,6 +155,23 @@ unsafe impl<A: BlockAllocator, R> Allocator for OwnerAllocator<A, R> {
 pub type AccountedArc<T, A, R> = Arc<T, OwnerAllocator<A, R>>;
 pub type AccountedBox<T, A, R> = Box<T, OwnerAllocator<A, R>>;
 
+/// Consume one Arc reference with `Arc::into_inner`'s exactly-one-winner
+/// semantics, releasing its owned allocator on BOTH the last and non-last paths.
+/// The pinned nightly's non-last path forgets its allocator along with the Arc;
+/// run that path with a borrowed allocator, then drop our owned allocator here.
+/// Unlike try_unwrap(...).ok(), this also avoids recursive payload destruction
+/// when several owners concurrently release a shared linked structure.
+pub fn arc_into_inner<T, A: Allocator>(value: Arc<T, A>) -> Option<T> {
+    let (pointer, allocator) = Arc::into_raw_with_allocator(value);
+    // SAFETY: transfer exactly this strong reference without changing its
+    // count or payload. &A deallocates identically to A and remains alive through
+    // into_inner. Its non-last leak is only a copied reference, not an owner.
+    let borrowed = unsafe { Arc::from_raw_in(pointer, &allocator) };
+    let result = Arc::into_inner(borrowed);
+    drop(allocator);
+    result
+}
+
 pub fn try_arc<T, A: BlockAllocator, P: Budget>(
     value: T,
     allocator: BudgetAllocator<A, P>,

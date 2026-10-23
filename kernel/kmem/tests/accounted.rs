@@ -153,3 +153,51 @@ fn prefix_counts_toward_budget_and_cloned_allocators_retain_authority() {
     drop(values);
     assert_eq!(policy.used.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn into_inner_releases_allocator_owners_even_when_other_strong_and_weak_refs_remain() {
+    let backend = Backend::default();
+    let policy = policy(65536);
+    let value =
+        accounted::try_arc(42, BudgetAllocator::new(backend.clone(), policy.clone())).unwrap();
+    let other = value.clone();
+    let weak = Arc::downgrade(&value);
+    let owners = Arc::strong_count(&backend.live);
+    assert_eq!(accounted::arc_into_inner(value), None);
+    assert_eq!(Arc::strong_count(&backend.live), owners - 1);
+    assert_eq!(accounted::arc_into_inner(other), Some(42));
+    assert_eq!(Arc::strong_count(&backend.live), owners - 2);
+    assert_eq!(backend.live.load(Ordering::Relaxed), 1);
+    assert!(policy.used.load(Ordering::Relaxed) > 0);
+    assert!(weak.upgrade().is_none());
+    drop(weak);
+    assert_eq!(backend.live.load(Ordering::Relaxed), 0);
+    assert_eq!(policy.used.load(Ordering::Relaxed), 0);
+    assert_eq!(Arc::strong_count(&backend.live), 1);
+}
+
+#[test]
+fn concurrent_into_inner_has_one_winner_and_no_allocator_or_receipt_leak() {
+    let backend = Backend::default();
+    let policy = policy(65536);
+    let value =
+        accounted::try_arc(42, BudgetAllocator::new(backend.clone(), policy.clone())).unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut threads = Vec::new();
+    for _ in 0..8 {
+        let (value, barrier) = (value.clone(), barrier.clone());
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            accounted::arc_into_inner(value)
+        }));
+    }
+    drop(value);
+    let winners: Vec<_> = threads
+        .into_iter()
+        .filter_map(|thread| thread.join().unwrap())
+        .collect();
+    assert_eq!(winners, [42]);
+    assert_eq!(backend.live.load(Ordering::Relaxed), 0);
+    assert_eq!(policy.used.load(Ordering::Relaxed), 0);
+    assert_eq!(Arc::strong_count(&backend.live), 1);
+}
