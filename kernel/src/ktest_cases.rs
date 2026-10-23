@@ -15,6 +15,10 @@ fn heap_stress() {
     crate::memory_test::heap_stress();
 }
 #[ktest]
+fn slab_reclaims_frames() {
+    axon_hal::slab::self_test();
+}
+#[ktest]
 fn gic_dispatch() {
     crate::irq::self_test();
 }

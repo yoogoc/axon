@@ -286,6 +286,28 @@ pub fn translate(va: u64) -> Option<(u64, MapFlags)> {
 pub fn frame_stats() -> FrameStats {
     MEMORY.lock().as_ref().unwrap().memory().frames.stats()
 }
+/// HHDM-backed frames for slab caches. The memory lock is held only while
+/// removing/returning whole blocks, never while allocating individual slots.
+pub(crate) fn allocate_frames(order: u8) -> Option<FrameBlock> {
+    MEMORY
+        .lock()
+        .as_mut()
+        .expect("MMU not initialized")
+        .memory_mut()
+        .frames
+        .alloc_frames(order)
+        .expect("frame corruption")
+}
+pub(crate) fn release_frames(block: FrameBlock) {
+    MEMORY
+        .lock()
+        .as_mut()
+        .expect("MMU not initialized")
+        .memory_mut()
+        .frames
+        .free_frames(block)
+        .expect("slab frame release failed");
+}
 pub fn table_count() -> usize {
     MEMORY
         .lock()
