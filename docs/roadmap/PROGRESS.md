@@ -15,7 +15,10 @@
 - T0.6：已提交 `0ce9da4`。TCG 的 `brk-test` 返回并保持寄存器；`fault-test` 报告 FAR=`0x400000000000`；`fp-test` 报告 FloatingPoint。
 - T0.7：伙伴分配器已实现；TCG/HVF 均管理约 2010 MiB USABLE RAM，4 KiB/4 MiB 分配释放通过。
   宿主机覆盖耗尽、拆分、合并、保留空洞、非法参数、所有权、毒值与链表损坏、失败原子性、proptest 随机序列。
-- T0.8–T0.14：待实现（xtask 的 build/run/symbolize 已随前置任务落地）。
+- T0.8：页表引擎已提交 `3575619`；自有 TTBR1、空 TTBR0/EPD0、WXN、PAN 检测、设备窗口与引导内存回收已实现。
+  TCG/HVF 硬件验证：rodata 写入 ESR=`0x9600004f`；HHDM 执行 ESR=`0x8600000e`；
+  `AT S1E1R/W` 验证软件 translate、protect 后写保护和 unmap 后失效；回收约 8173 页。
+- T0.9–T0.14：待实现（xtask 的 build/run/symbolize 已随前置任务落地）。
 - 阶段验收：未通过，未合并。
 
 ### 已确认的环境差异和未完成验收
@@ -24,15 +27,19 @@
   QEMU 显式 `virtualization=off`，内核检查 EL1；不接收 EL2/VHE 引导。
 - QEMU 使用 `acpi=off` 才会经 UEFI 提供 DTB。edk2 会移除 DTB 内存节点，
   此时以 Limine 内存表为准；有 DTB 内存节点时交叉校验。两种 DTB 均有真实 fixture。
-- 协议不保证 MMIO 存在于 HHDM。当前临时使用独立 TTBR0 Device-nGnRE 映射；
-  T0.8 必须迁移到内核 ioremap 窗口并关闭低地址映射。
+- 协议不保证 MMIO 存在于 HHDM。早期独立 TTBR0 Device-nGnRE 映射已在 T0.8
+  切换到 `0xffff_fe00_0000_0000` 的 ioremap 窗口，低地址遍历关闭。
 - HVF 本次从 `xtask run` 到设备信息约 6 秒（含构建/镜像准备/UEFI），
   **尚不能验收“启动后 1 秒内横幅”**；T0.14 需分段测量和优化。
 - RustRover GUI 尚未验收；当前仅验证命令行 GDB。没有 Git remote，尚无远程 CI 结果。
 - 当前回溯只允许读取启动栈；T0.12 切换线程时必须更新边界和线程标识。
 - 伙伴分配器返回不可复制的 `FrameBlock` 令牌，释放消耗令牌；错误保留令牌。
   这是对 roadmap 裸物理地址 API 的安全细化，防止安全内核代码双重释放或跨分配器释放。
-  BOOTLOADER_RECLAIMABLE 尚未回收，必须等待 T0.8 页表替换和引导数据复制完成。
+  BOOTLOADER_RECLAIMABLE 已在复制 DTB、内存表、模块元数据和命令行、替换页表后回收。
+- M0 引导快照上限：256 个内存区域、64 个模块、2 MiB DTB、4096 字节命令行；超出明确报错。
+  页表后端最多 128 个表页，耗尽返回 OutOfMemory；4 KiB 描述符限制 PA 至 48 位，未启用 LPA2。
+- `PageTable::new_kernel` 接收拥有所有权的表页分配器并返回 Result，使无堆启动与 OOM 可测试；
+  架构无关接口保留 ASID、CpuSet、map/unmap/protect/translate/activate/flush。
 - 日志在 `target/m0-*.log`，属可重建本地产物，不提交。
 
 ## 后续阶段

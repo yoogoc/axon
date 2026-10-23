@@ -69,6 +69,35 @@ fn kernel_main() -> ! {
     frames.free_frames(large).expect("large block free failed");
     assert_eq!(frames.stats().free_pages, initial.free_pages);
     kprintln!("FRAMES PASS: split, allocate and coalesce");
+    let reclaimed = axon_hal::mmu::initialize(&boot, frames);
+    let (root, tcr, sctlr) = axon_hal::mmu::registers();
+    log::info!(
+        "MMU: TTBR1={root:#x} TCR={tcr:#x} SCTLR={sctlr:#x} tables={} reclaimed={} pages",
+        axon_hal::mmu::table_count(),
+        reclaimed
+    );
+    log::info!("MMU features: {:?}", axon_hal::mmu::features());
+    assert_ne!(tcr & (1 << 7), 0, "TTBR0 walks must be disabled");
+    assert_ne!(sctlr & (1 << 19), 0, "WXN must be enabled");
+    for va in [
+        kernel_main as *const () as u64,
+        boot.hhdm() + boot.physical_base(),
+        axon_hal::mmu::IO_BASE + devices.uart.base as u64,
+    ] {
+        assert_eq!(
+            axon_hal::mmu::translate(va).map(|entry| entry.0),
+            axon_hal::mmu::hardware_translate(va)
+        );
+    }
+    assert_eq!(
+        axon_hal::mmu::hardware_translate(devices.uart.base as u64),
+        None
+    );
+    let (write_esr, execute_esr) = axon_hal::mmu::self_test(&boot);
+    log::info!(
+        "MMU permission faults: rodata ESR={write_esr:#x}, HHDM execute ESR={execute_esr:#x}"
+    );
+    kprintln!("MMU PASS: own TTBR1, permissions, hardware translation and disabled TTBR0");
     for arg in boot.cmdline().split_whitespace() {
         match arg {
             "brk-test" => {

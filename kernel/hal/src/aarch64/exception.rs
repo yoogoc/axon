@@ -20,6 +20,9 @@ pub fn install(handler: Handler) {
 }
 
 extern "C" fn dispatch(frame: &mut TrapFrame, vector: u64) {
+    if vector == 4 && super::fault_probe::recover(frame) {
+        return;
+    }
     let handler = *HANDLER.lock();
     match handler {
         Some(handler) => handler(frame, vector),

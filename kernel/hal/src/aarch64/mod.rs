@@ -8,4 +8,6 @@ pub mod boot;
 pub mod diagnostics;
 mod early;
 pub mod exception;
+mod fault_probe;
+pub mod mmu;
 pub mod pl011;

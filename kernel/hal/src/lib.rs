@@ -18,6 +18,8 @@ pub use aarch64::exception;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::halt;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::mmu;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::pl011;
 
 /// Keep ABI glue and assembly in the HAL, outside the safe kernel core.

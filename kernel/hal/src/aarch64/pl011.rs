@@ -7,6 +7,10 @@ use core::{
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static OUTPUT: SpinLock<()> = SpinLock::new(());
 
+pub(super) fn relocate(base: usize) {
+    BASE.store(base, Ordering::Release);
+}
+
 pub(super) fn init(base: usize) {
     BASE.store(base, Ordering::Release);
     write_reg(0x30, 0);
