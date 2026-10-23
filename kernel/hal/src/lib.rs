@@ -7,6 +7,7 @@ pub mod arch;
 pub use arch::{Arch, ContextError, CpuId, ThreadContext};
 pub mod arm_page_table;
 pub mod devices;
+pub mod frame;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod heap;
 pub mod interrupt;
@@ -29,6 +30,8 @@ pub use aarch64::cpu::Cpu;
 pub use aarch64::boot;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::context;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::data_frames;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::diagnostics;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]

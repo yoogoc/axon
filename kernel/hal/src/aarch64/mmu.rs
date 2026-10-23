@@ -309,7 +309,7 @@ pub(crate) fn release_frames(block: FrameBlock) {
         .memory_mut()
         .frames
         .free_frames(block)
-        .expect("slab frame release failed");
+        .expect("physical frame release failed");
 }
 pub fn table_count() -> usize {
     MEMORY

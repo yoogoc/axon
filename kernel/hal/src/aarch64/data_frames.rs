@@ -1,0 +1,53 @@
+use crate::frame::{Frame, FrameError, FrameSource, check_range};
+use axon_kmem::buddy::FrameBlock;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+pub struct RamFrame {
+    block: Option<FrameBlock>,
+}
+impl RamFrame {
+    fn byte(&self, offset: usize) -> &AtomicU8 {
+        let pointer = self.block.as_ref().unwrap().mapped_address() as *mut u8;
+        // SAFETY: callers validated the entire byte range. This owned, zeroed
+        // normal-RAM page lives through the borrow. AtomicU8 has byte alignment;
+        // no ordinary Rust references to its mapped payload are exposed.
+        unsafe { AtomicU8::from_ptr(pointer.add(offset)) }
+    }
+}
+impl Frame for RamFrame {
+    fn address(&self) -> u64 {
+        self.block.as_ref().unwrap().address() as u64
+    }
+    fn read(&self, offset: usize, output: &mut [u8]) -> Result<(), FrameError> {
+        check_range(offset, output.len())?;
+        for (index, byte) in output.iter_mut().enumerate() {
+            *byte = self.byte(offset + index).load(Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    fn write(&self, offset: usize, input: &[u8]) -> Result<(), FrameError> {
+        check_range(offset, input.len())?;
+        for (index, byte) in input.iter().enumerate() {
+            self.byte(offset + index).store(*byte, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+impl Drop for RamFrame {
+    fn drop(&mut self) {
+        super::mmu::release_frames(self.block.take().unwrap());
+    }
+}
+#[derive(Clone, Copy, Default)]
+pub struct RamFrames;
+impl FrameSource for RamFrames {
+    type Frame = RamFrame;
+    fn allocate_zeroed(&self) -> Result<RamFrame, FrameError> {
+        let block = super::mmu::allocate_frames(0).ok_or(FrameError::OutOfMemory)?;
+        // SAFETY: the new page is exclusively owned and not published/mapped.
+        unsafe {
+            core::ptr::write_bytes(block.mapped_address() as *mut u8, 0, 4096);
+        }
+        Ok(RamFrame { block: Some(block) })
+    }
+}
