@@ -31,6 +31,10 @@ fn scope_tree_reverse_cleanup_and_weak_reclamation() {
     crate::scope_tree_test::run();
 }
 #[ktest]
+fn scope_capabilities_revoke_remote_handles() {
+    crate::scope_capability_test::run();
+}
+#[ktest]
 fn kernel_objects_and_last_handle() {
     crate::object_test::run();
 }

@@ -360,6 +360,17 @@
   对象/能力根/handle effect。继续验收真实内核栈上的跨域深树，并实现异步 disposer；
   T1.4 的进程/VMAR 整体验收及 M1 其余任务仍未完成。
 
+- T1.4 跨域能力内核验证：在真实 16 KiB 栈上构造 1000 层派生能力和 1025 个远端句柄，
+  句柄覆盖两级表的两页。三个独立 Scope 的可分配内核字节预算全部耗尽后，销毁派生域
+  仍能清除整个远端分支，兄弟能力和无关对象继续可用；销毁源域随后强制撤销另一权限根
+  及剩余兄弟，过期或没有 REVOKE 均不妨碍清理。最后 handle 回调重入远端表，所有
+  回调/析构检查 preempt_count 为 0；保留内部节点引用时预算正确等待，释放后各域的
+  quota、slab、页帧、页表数量完全恢复。
+  TCG debug/release（icount）与 HVF debug 各 20 passed / 0 failed；故障注入为
+  21 passed / 1 failed、退出码 1，后续用例继续运行。格式、host/native clippy、x86_64
+  裸机核心及架构边界检查通过。能力与 Scope 的自动清理已接通，继续 Notification disposer
+  的通知/ack/deadline；进程与 VMAR 的综合回收验收仍依赖后续任务，M1 尚未合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
