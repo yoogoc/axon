@@ -213,6 +213,17 @@ pub struct ScopeBudget<A: BlockAllocator> {
     account: Option<AccountRef<A>>,
 }
 impl<A: BlockAllocator> ScopeBudget<A> {
+    pub fn check_active(&self) -> Result<(), Status> {
+        if self
+            .account
+            .as_ref()
+            .is_some_and(|account| account.inner.lock().phase == ScopeState::Active)
+        {
+            Ok(())
+        } else {
+            Err(Status::BAD_STATE)
+        }
+    }
     /// Retains the account, not the Scope/journal, so objects can allocate
     /// resources without an ownership cycle. Every call rechecks Active.
     pub fn reserve_quota(&self, amount: Quota) -> Result<Charge<A>, Status> {

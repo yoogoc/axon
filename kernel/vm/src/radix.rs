@@ -1,0 +1,141 @@
+//! Fallible 64-way sparse page index. Prepare missing paths before publishing
+//! them; OOM preserves both contents and charged metadata. Depth is <= 11 for
+//! any u64 index, and <= 9 for a byte-sized VMO's page indices.
+use axon_abi::Status;
+use axon_kmem::accounted::{self, BlockAllocator};
+use axon_object::scope::{ScopeAllocator, ScopedBox};
+
+const BITS: u32 = 6;
+const FANOUT: usize = 1 << BITS;
+type Link<T, A> = ScopedBox<Node<T, A>, A>;
+enum Node<T, A: BlockAllocator> {
+    Branch([Option<Link<T, A>>; FANOUT]),
+    Leaf([Option<T>; FANOUT]),
+}
+impl<T, A: BlockAllocator> Node<T, A> {
+    fn branch(&mut self) -> &mut [Option<Link<T, A>>; FANOUT] {
+        match self {
+            Self::Branch(children) => children,
+            Self::Leaf(_) => unreachable!(),
+        }
+    }
+    fn leaf(&mut self) -> &mut [Option<T>; FANOUT] {
+        match self {
+            Self::Leaf(values) => values,
+            Self::Branch(_) => unreachable!(),
+        }
+    }
+}
+pub(crate) struct Radix<T, A: BlockAllocator> {
+    root: Option<Link<T, A>>,
+    height: u32,
+    len: u64,
+    allocator: ScopeAllocator<A>,
+}
+fn height(index: u64) -> u32 {
+    (63 - index.max(1).leading_zeros()) / BITS
+}
+fn slot(index: u64, level: u32) -> usize {
+    ((index >> (level * BITS)) & 63) as usize
+}
+fn node<T, A: BlockAllocator>(
+    level: u32,
+    allocator: &ScopeAllocator<A>,
+) -> Result<Link<T, A>, Status> {
+    let value = if level == 0 {
+        Node::Leaf(core::array::from_fn(|_| None))
+    } else {
+        Node::Branch(core::array::from_fn(|_| None))
+    };
+    accounted::try_box(value, allocator.clone()).map_err(|_| Status::NO_MEMORY)
+}
+fn path<T, A: BlockAllocator>(
+    index: u64,
+    level: u32,
+    allocator: &ScopeAllocator<A>,
+) -> Result<Link<T, A>, Status> {
+    let mut root = node(0, allocator)?;
+    for at in 1..=level {
+        let mut parent = node(at, allocator)?;
+        parent.branch()[slot(index, at)] = Some(root);
+        root = parent;
+    }
+    Ok(root)
+}
+impl<T, A: BlockAllocator> Radix<T, A> {
+    pub fn new(allocator: ScopeAllocator<A>) -> Self {
+        Self {
+            root: None,
+            height: 0,
+            len: 0,
+            allocator,
+        }
+    }
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+    pub fn get(&self, index: u64) -> Option<&T> {
+        if height(index) > self.height {
+            return None;
+        }
+        let mut current = self.root.as_deref()?;
+        for level in (1..=self.height).rev() {
+            let Node::Branch(children) = current else {
+                unreachable!()
+            };
+            current = children[slot(index, level)].as_deref()?;
+        }
+        let Node::Leaf(values) = current else {
+            unreachable!()
+        };
+        values[slot(index, 0)].as_ref()
+    }
+    fn prepare(&mut self, index: u64) -> Result<&mut Option<T>, Status> {
+        let needed = height(index);
+        if self.root.is_none() {
+            self.root = Some(path(index, needed, &self.allocator)?);
+            self.height = needed;
+        } else if needed > self.height {
+            // Build a chain whose bottom slot zero will receive the old root.
+            // The high-index branch is disjoint from that chain. Every fallible
+            // allocation precedes detaching the original tree.
+            let mut growth = node(self.height + 1, &self.allocator)?;
+            for level in self.height + 2..=needed {
+                let mut parent = node(level, &self.allocator)?;
+                parent.branch()[0] = Some(growth);
+                growth = parent;
+            }
+            let high = path(index, needed - 1, &self.allocator)?;
+            growth.branch()[slot(index, needed)] = Some(high);
+            let mut bottom = &mut *growth;
+            for _ in self.height + 2..=needed {
+                bottom = bottom.branch()[0].as_deref_mut().unwrap();
+            }
+            bottom.branch()[0] = self.root.take();
+            self.root = Some(growth);
+            self.height = needed;
+        }
+        let mut current = self.root.as_deref_mut().unwrap();
+        for level in (1..=self.height).rev() {
+            let next = &mut current.branch()[slot(index, level)];
+            if next.is_none() {
+                *next = Some(path(index, level - 1, &self.allocator)?);
+            }
+            current = next.as_deref_mut().unwrap();
+        }
+        Ok(&mut current.leaf()[slot(index, 0)])
+    }
+    pub fn insert(&mut self, index: u64, value: T) -> Result<(), (Status, T)> {
+        if self.get(index).is_some() {
+            return Err((Status::ALREADY_EXISTS, value));
+        }
+        match self.prepare(index) {
+            Ok(slot) => {
+                *slot = Some(value);
+                self.len += 1;
+                Ok(())
+            }
+            Err(error) => Err((error, value)),
+        }
+    }
+}
