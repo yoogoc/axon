@@ -20,7 +20,9 @@
   `AT S1E1R/W` 验证软件 translate、protect 后写保护和 unmap 后失效；回收约 8173 页。
 - T0.9：按需映射的 64 GiB 虚拟堆窗口已实现；TCG/HVF 的 Box/Vec/BTreeMap 与 10000 次分配释放通过，
   最终 `used=0 requested=0 live=0`，提交约 768 KiB 页面供复用；宿主机覆盖对齐、碎片与耗尽后扩展。
-- T0.10–T0.14：待实现（xtask 的 build/run/symbolize 已随前置任务落地）。
+- T0.10：GICv3 Distributor、当前 CPU Redistributor、系统寄存器接口与 IRQ 分发表已实现。
+  TCG/HVF 实际 SGI 验证分发、屏蔽、挂起后重新投递与 EOI；分别发现 288/1020 个中断 ID。
+- T0.11–T0.14：待实现（xtask 的 build/run/symbolize 已随前置任务落地）。
 - 阶段验收：未通过，未合并。
 
 ### 已确认的环境差异和未完成验收
@@ -42,6 +44,8 @@
   页表后端最多 128 个表页，耗尽返回 OutOfMemory；4 KiB 描述符限制 PA 至 48 位，未启用 LPA2。
 - `PageTable::new_kernel` 接收拥有所有权的表页分配器并返回 Result，使无堆启动与 OOM 可测试；
   架构无关接口保留 ASID、CpuSet、map/unmap/protect/translate/activate/flush。
+- GIC 的 M0 IPI 只接受本 CPU、逻辑 CPU0 和广播；其他逻辑 CPU 返回 UnsupportedCpu，
+  M1 建立拓扑后再开放定向跨核 IPI。
 - 日志在 `target/m0-*.log`，属可重建本地产物，不提交。
 
 ## 后续阶段

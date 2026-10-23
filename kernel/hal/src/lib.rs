@@ -4,6 +4,7 @@ pub mod arm_page_table;
 pub mod devices;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod heap;
+pub mod interrupt;
 pub mod paging;
 pub mod sync;
 pub mod trap;
@@ -17,6 +18,8 @@ pub use aarch64::boot;
 pub use aarch64::diagnostics;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::exception;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::gicv3::Gic as IrqChip;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::halt;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]

@@ -11,6 +11,8 @@ mod console;
 #[cfg(target_os = "none")]
 mod exception;
 #[cfg(target_os = "none")]
+mod irq;
+#[cfg(target_os = "none")]
 mod memory_test;
 #[cfg(target_os = "none")]
 mod panic;
@@ -111,6 +113,8 @@ fn kernel_main() -> ! {
     );
     kprintln!("MMU PASS: own TTBR1, permissions, hardware translation and disabled TTBR0");
     memory_test::heap_stress();
+    irq::init(&boot);
+    irq::self_test();
     for arg in boot.cmdline().split_whitespace() {
         match arg {
             "brk-test" => {

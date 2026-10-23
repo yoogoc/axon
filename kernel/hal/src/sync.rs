@@ -13,6 +13,19 @@ pub fn preempt_count() -> u32 {
 
 pub struct IrqState(u64);
 
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub fn enable_interrupts() {
+    assert_eq!(
+        preempt_count(),
+        0,
+        "cannot unmask IRQ while holding a spin lock"
+    );
+    // SAFETY: kernel calls this after installing vectors and IRQ handlers.
+    unsafe {
+        core::arch::asm!("msr daifclr, #2", "isb", options(nostack));
+    }
+}
+
 pub fn disable_interrupts() -> IrqState {
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     {

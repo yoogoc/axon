@@ -1,0 +1,80 @@
+use axon_hal::{
+    IrqChip,
+    interrupt::{IpiKind, IpiTarget, IrqController, IrqNum},
+    sync::SpinLock,
+};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+type Handler = fn();
+static HANDLERS: SpinLock<[Option<Handler>; 1020]> = SpinLock::new([None; 1020]);
+static CHIP: SpinLock<Option<IrqChip>> = SpinLock::new(None);
+static SGI_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn init(boot: &axon_hal::boot::BootInfo) {
+    let chip = IrqChip::initialize(boot);
+    log::info!(
+        "GICv3: {} interrupt IDs, CPU interface enabled",
+        chip.irq_count()
+    );
+    *CHIP.lock() = Some(chip);
+}
+pub fn chip() -> IrqChip {
+    CHIP.lock().expect("IRQ chip not initialized")
+}
+pub fn register(irq: IrqNum, handler: Handler) -> Result<(), &'static str> {
+    let mut handlers = HANDLERS.lock();
+    let slot = handlers.get_mut(irq.0 as usize).ok_or("IRQ out of range")?;
+    if slot.is_some() {
+        return Err("IRQ handler already registered");
+    }
+    *slot = Some(handler);
+    Ok(())
+}
+pub fn dispatch() {
+    let chip = chip();
+    while let Some(irq) = chip.ack() {
+        let handler = HANDLERS.lock().get(irq.0 as usize).copied().flatten();
+        if let Some(handler) = handler {
+            handler();
+        } else {
+            chip.disable(irq).expect("unsupported interrupt");
+            log::warn!("masked unhandled IRQ {}", irq.0);
+        }
+        chip.eoi(irq);
+    }
+}
+fn sgi_probe() {
+    SGI_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+pub fn self_test() {
+    let chip = chip();
+    let irq = IrqNum(IpiKind::Reschedule as u32);
+    register(irq, sgi_probe).unwrap();
+    chip.enable(irq).unwrap();
+    axon_hal::sync::enable_interrupts();
+    chip.send_ipi(IpiTarget::ThisCpu, IpiKind::Reschedule)
+        .unwrap();
+    wait_sgi(1);
+    chip.disable(irq).unwrap();
+    chip.send_ipi(IpiTarget::ThisCpu, IpiKind::Reschedule)
+        .unwrap();
+    for _ in 0..10_000 {
+        core::hint::spin_loop();
+    }
+    assert_eq!(SGI_COUNT.load(Ordering::Relaxed), 1);
+    chip.enable(irq).unwrap();
+    wait_sgi(2);
+    chip.disable(irq).unwrap();
+    HANDLERS.lock()[irq.0 as usize] = None;
+    assert!(chip.ack().is_none(), "unexpected pending IRQ");
+    crate::kprintln!("GIC PASS: SGI dispatch, masking, pending delivery and EOI");
+}
+fn wait_sgi(count: usize) {
+    for _ in 0..10_000_000 {
+        if SGI_COUNT.load(Ordering::Relaxed) == count {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    panic!("SGI delivery timed out");
+}

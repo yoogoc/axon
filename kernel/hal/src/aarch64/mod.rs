@@ -9,5 +9,6 @@ pub mod diagnostics;
 mod early;
 pub mod exception;
 mod fault_probe;
+pub mod gicv3;
 pub mod mmu;
 pub mod pl011;
