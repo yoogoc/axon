@@ -35,6 +35,10 @@ fn capability_derivation_and_revocation() {
     crate::capability_test::run();
 }
 #[ktest]
+fn process_handle_tables_and_revocation() {
+    crate::handle_table_test::run();
+}
+#[ktest]
 fn gic_dispatch() {
     crate::irq::self_test();
 }

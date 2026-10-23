@@ -260,6 +260,15 @@
   512 KiB arena，保留相同操作与断言，底层 buddy/slab 的指针来源告警仍在，不声称形式证明。
   进程对象绑定随 T1.7，用户态 syscall 接线及权限文档随 T1.6，跨进程传输事务随 T1.10。
 
+- T1.3 handle 表内核验证：在真实 16 KiB 内核栈上执行 255 代槽位复用/退休、两级分页、
+  1025 次复制、权限/期限检查、两张表上的分支撤销，以及停止 Scope 分配后的整棵树清理。
+  最后 handle 回调重入表查询和 shutdown，检查 preempt_count 为 0；保留内部能力快照时
+  逻辑 handle 仍即时关闭，最后释放后 quota、slab、页帧与页表计数均恢复。
+  最终 TCG debug/release（icount）与 HVF debug 各 17 passed / 0 failed；故障注入为
+  18 passed / 1 failed、退出码 1，后续用例继续执行。workspace、host/native clippy、
+  x86_64 裸机核心及 16 文件架构边界检查通过。T1.3 的核心实现与当前验收完成，接着推进
+  T1.4 Scope effect 清理；四 CPU 并发验收和形式验证仍分别随 T1.8/T1.16，M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
