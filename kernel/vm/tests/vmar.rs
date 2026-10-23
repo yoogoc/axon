@@ -1163,3 +1163,53 @@ fn snapshot_waits_for_an_already_detaching_mapping_to_complete_invalidation() {
     drop((space, vmo));
     recovered(backend, owner, source);
 }
+
+#[test]
+fn root_fault_rejects_a_closing_nested_scope_before_its_object_callback_runs() {
+    struct CloseBarrier {
+        header: axon_object::ObjectHeader<TestAllocator>,
+        pause: Arc<Pause>,
+    }
+    impl KernelObject for CloseBarrier {
+        fn base(&self) -> &axon_object::ObjectBase {
+            self.header.base()
+        }
+        fn on_scope_dispose(&self) {
+            self.pause.entered.wait();
+            self.pause.resume.wait();
+        }
+    }
+    let (backend, owner, source) = fixture();
+    let regions = Scope::root(quota(), backend.clone()).unwrap();
+    let space = root(&owner, &source);
+    let nested = space
+        .allocate(&regions, Placement::At(0), 4096, no_entropy)
+        .unwrap();
+    let vmo = Vmo::anonymous(&owner, 4096, source.clone()).unwrap();
+    let map = nested
+        .map(&owner, &vmo, request(0, 4096), no_entropy)
+        .unwrap();
+    let pause = Pause::new();
+    let barrier = regions
+        .create_object(ObjKind::Notification, |header| {
+            Ok(CloseBarrier {
+                header,
+                pause: pause.clone(),
+            })
+        })
+        .unwrap();
+    std::thread::scope(|threads| {
+        let closing = threads.spawn(|| regions.begin_dispose());
+        pause.entered.wait(); // LIFO journal has not yet reached nested VMAR.
+        assert_eq!(regions.info().state, ScopeState::Disposing);
+        assert_eq!(space.lookup(map.range.start).unwrap().info, map);
+        let result = space.fault(map.range.start, FaultAccess::Read);
+        let committed = vmo.vmo_info().committed_pages;
+        pause.resume.wait();
+        closing.join().unwrap();
+        assert_eq!(result, Err(Status::BAD_STATE));
+        assert_eq!(committed, 0);
+    });
+    drop((nested, barrier, regions, vmo, space));
+    recovered(backend, owner, source);
+}

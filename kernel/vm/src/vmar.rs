@@ -284,13 +284,16 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         self.next_id = id.checked_add(1).ok_or(Status::NO_RESOURCES)?;
         Ok(id)
     }
-    fn mapping_id(&self, root: u64, address: u64) -> Result<u64, Status> {
-        self.check(root, false)?;
+    fn mapping_id(&self, root: u64, address: u64, creating: bool) -> Result<u64, Status> {
+        self.check(root, creating)?;
         let mut id = root;
         loop {
             let region = self.region(id)?;
             if region.life.closed.load(Ordering::SeqCst) {
                 return Err(Status::BAD_STATE);
+            }
+            if creating {
+                region.budget.check_active()?;
             }
             let next = *region.entries.find(address).ok_or(Status::NOT_FOUND)?.1;
             match self.nodes.get(next).unwrap() {
@@ -298,6 +301,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                 Node::Mapping(mapping) => {
                     if mapping.undo.cancelled.load(Ordering::SeqCst) {
                         return Err(Status::BAD_STATE);
+                    }
+                    if creating {
+                        mapping.budget.check_active()?;
                     }
                     return Ok(next);
                 }
@@ -643,12 +649,15 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         Ok(info)
     }
     pub fn lookup(&self, address: u64) -> Result<MappingView<A, S>, Status> {
+        self.lookup_inner(address, false)
+    }
+    fn lookup_inner(&self, address: u64, creating: bool) -> Result<MappingView<A, S>, Status> {
         if !self.range.contains(&address) {
             return Err(Status::INVALID_ADDRESS);
         }
         let space = self.space()?;
         let state = space.state.lock();
-        let id = state.mapping_id(self.id, address)?;
+        let id = state.mapping_id(self.id, address, creating)?;
         let Some(Node::Mapping(mapping)) = state.nodes.get(id) else {
             unreachable!()
         };
@@ -661,7 +670,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     /// SHOULD_WAIT asks the trap caller to retry after a concurrent topology or
     /// snapshot change; a stale prepared page is never installed into a new map.
     pub fn fault(&self, address: u64, access: FaultAccess) -> Result<FaultInfo, Status> {
-        let view = self.lookup(address).map_err(|error| {
+        let view = self.lookup_inner(address, true).map_err(|error| {
             if error == Status::NOT_FOUND {
                 Status::INVALID_ADDRESS
             } else {
@@ -679,11 +688,10 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         let prepared = view.vmo.prepare_fault_page(offset, write)?;
         let space = self.space()?;
         let mut state = space.state.lock();
-        let id = state.mapping_id(self.id, address)?;
+        let id = state.mapping_id(self.id, address, true)?;
         if id != view.info.id {
             return Err(Status::SHOULD_WAIT);
         }
-        state.check(self.id, true)?;
         let State { table, nodes, .. } = &mut *state;
         let Some(Node::Mapping(mapping)) = nodes.get_mut(id) else {
             unreachable!()
