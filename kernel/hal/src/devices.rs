@@ -1,0 +1,98 @@
+//! Platform discovery; no privileged operations, also testable on the host.
+use fdt::{Fdt, node::FdtNode};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub base: usize,
+    pub size: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsciMethod {
+    Hvc,
+    Smc,
+}
+
+#[derive(Debug)]
+pub struct Devices<'a> {
+    pub memory_bytes: Option<usize>,
+    pub uart: Region,
+    pub gicd: Region,
+    pub gicr: Region,
+    pub timer_irq: u32,
+    pub psci: PsciMethod,
+    pub bootargs: &'a str,
+}
+
+fn compatible<'b, 'a: 'b>(fdt: &'b Fdt<'a>, name: &str) -> Result<FdtNode<'b, 'a>, &'static str> {
+    fdt.all_nodes()
+        .find(|node| {
+            node.compatible()
+                .is_some_and(|c| c.all().any(|s| s == name))
+        })
+        .ok_or("required device missing from DTB")
+}
+
+fn region(node: FdtNode<'_, '_>, index: usize) -> Result<Region, &'static str> {
+    let reg = node
+        .reg()
+        .and_then(|mut regs| regs.nth(index))
+        .ok_or("missing reg property")?;
+    let region = Region {
+        base: reg.starting_address as usize,
+        size: reg.size.ok_or("missing reg size")?,
+    };
+    if region.size == 0 || region.base.checked_add(region.size).is_none() {
+        return Err("invalid MMIO region");
+    }
+    Ok(region)
+}
+
+pub fn parse<'a>(fdt: &Fdt<'a>) -> Result<Devices<'a>, &'static str> {
+    let gic = compatible(fdt, "arm,gic-v3")?;
+    let timer = compatible(fdt, "arm,armv8-timer")?;
+    let interrupts = timer
+        .property("interrupts")
+        .ok_or("timer interrupts missing")?
+        .value;
+    // ARM timer binding: secure physical, nonsecure physical, virtual, hyp.
+    let cell = |index: usize| -> Result<u32, &'static str> {
+        let bytes = interrupts
+            .get(index * 4..index * 4 + 4)
+            .ok_or("truncated timer interrupts")?;
+        Ok(u32::from_be_bytes(bytes.try_into().unwrap()))
+    };
+    if cell(6)? != 1 || cell(7)? >= 16 {
+        return Err("virtual timer must be a PPI");
+    }
+    let psci = compatible(fdt, "arm,psci-0.2").or_else(|_| compatible(fdt, "arm,psci-1.0"))?;
+    let psci = match psci.property("method").and_then(|p| p.as_str()) {
+        Some("hvc") => PsciMethod::Hvc,
+        Some("smc") => PsciMethod::Smc,
+        _ => return Err("unsupported PSCI method"),
+    };
+    let mut memory_bytes = 0usize;
+    for node in fdt
+        .all_nodes()
+        .filter(|node| node.property("device_type").and_then(|p| p.as_str()) == Some("memory"))
+    {
+        for reg in node.reg().ok_or("missing memory reg")? {
+            memory_bytes = memory_bytes
+                .checked_add(reg.size.ok_or("missing memory size")?)
+                .ok_or("memory size overflow")?;
+        }
+    }
+    Ok(Devices {
+        memory_bytes: (memory_bytes != 0).then_some(memory_bytes),
+        uart: region(compatible(fdt, "arm,pl011")?, 0)?,
+        gicd: region(gic, 0)?,
+        gicr: region(gic, 1)?,
+        timer_irq: 16 + cell(7)?,
+        psci,
+        bootargs: fdt
+            .find_node("/chosen")
+            .and_then(|n| n.property("bootargs"))
+            .and_then(|p| p.as_str())
+            .unwrap_or(""),
+    })
+}

@@ -1,0 +1,8 @@
+#!/bin/sh
+# RustRover's custom debugger field accepts an executable, not arguments.
+# The compound configuration starts QEMU and GDB concurrently: retry the
+# loopback connection while cargo builds the image and QEMU opens its stub.
+# The pending entry breakpoint resolves when the IDE loads the kernel ELF.
+exec "${AXON_GDB:-/opt/homebrew/bin/aarch64-elf-gdb}" -nx \
+    -iex 'set tcp auto-retry on' -iex 'set tcp connect-timeout 120' \
+    -iex 'set breakpoint pending on' -iex 'break kmain' "$@"

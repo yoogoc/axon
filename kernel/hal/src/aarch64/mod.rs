@@ -1,0 +1,21 @@
+pub fn idle() {
+    // SAFETY: privileged instruction, used only in the bare-metal EL1 HAL.
+    unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+}
+pub fn halt() -> ! {
+    loop {
+        idle();
+    }
+}
+pub mod boot;
+pub mod context;
+pub mod cpu;
+pub mod diagnostics;
+mod early;
+pub mod exception;
+mod fault_probe;
+pub mod gicv3;
+pub mod mmu;
+pub mod pl011;
+pub mod psci;
+pub mod timer;

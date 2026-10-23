@@ -1,0 +1,47 @@
+# M0 HAL 接口评审
+
+对应 [M0 §4](roadmap/M0-aarch64-boot.md#4-hal-接口定型贯穿-m0第-6-周评审)。
+本评审固定 M0 的架构边界，并给出 M4 x86_64 后端的对应实现职责；不表示 x86_64 后端已实现。
+
+## 接口与语义
+
+`Arch` 关联引导元数据、线程上下文、页表、IRQ 控制器和定时器，提供 early_init、逻辑 CPU ID、
+ASID 宽度、IRQ 保存/恢复及 idle/halt。内核的 sched、time、irq 通过 `Cpu` 的关联类型访问后端，
+不导入 aarch64 模块，不使用 unsafe 或 target_arch 条件编译。
+
+| 接口 | aarch64 实现 | x86_64 对应职责 | 结论 |
+|---|---|---|---|
+| BootInfo / early_init | Limine 快照、DTB、PL011 | Limine 快照、ACPI、串口 | BootInfo 为关联类型，不要求 x86 提供 DTB/GIC 数据 |
+| ThreadContext | 不透明代数句柄，后端持有栈与 x19–x29/LR/SP | 后端持有栈与 SysV callee-saved GPR、RSP、返回 PC | 核心仅操作句柄；代数和运行状态校验阻止恢复已释放/正在运行的上下文 |
+| PageTable | TTBR1 内核根；M1 增加 TTBR0 用户根 | 进程根共享内核 PML4 项 | map/unmap/protect/translate 不暴露 ARM 描述符或双 TTBR 布局 |
+| 构造页表 | new_kernel 接受拥有所有权的表页存储，失败返回 MapError | 提供相同所有权语义的表页存储 | 可在堆初始化前构造，OOM 不产生半完成映射 |
+| 权限与缓存 | AP/PXN/UXN、MAIR | PTE U/S、R/W、NX、PAT | MapFlags 描述权限和 Normal/Device/Uncached 意图；两端都拒绝 W+X |
+| 地址空间标签 | 运行时检测 8/16 位 ASID | 12 位 PCID（不支持时报告 0） | Arch::asid_bits() 参数化后续标签分配器，标签复用前必须失效 |
+| TLB 失效 | 保守全 EL1 广播 TLBI，覆盖请求的 CpuSet | 逐页/上下文失效，向 CpuSet 发 IPI 并等待完成 | flush 保留范围和 CPU 集合，允许更宽的失效，不允许漏掉目标 CPU |
+| IRQ 空间 | GIC 返回 INTID，当前实现最多 1020 个 | APIC/IOAPIC 的逻辑中断号到向量映射 | IrqNum 为 u32；分发表按 irq_count 创建，不假设 SGI/PPI/SPI 分段 |
+| IPI | ipi_irq 将逻辑类型映射到 SGI，send_ipi 写 SGI1R | 将同一逻辑类型映射到保留向量并写 ICR | 核心不把 IpiKind 强转为硬件中断号 |
+| 中断屏蔽/EOI | GIC enable/disable、IAR1、EOIR1 | IOAPIC/LVT/软件屏蔽及 LAPIC EOI | ack 只返回需要由核心完成 EOI 的真实中断；伪中断返回 None。后端负责无法逐向量硬件屏蔽的 IPI 延后投递 |
+| Timer | CNTVCT/CNTFRQ，TVAL 周期与 CVAL 截止时间 | TSC 频率、TSC-deadline，必要时 APIC 计时器 | 统一使用计数器单位的绝对截止时间；set_timeout 是相对辅助接口 |
+| IRQ 状态 | 保存 DAIF.I | 保存 RFLAGS.IF | IrqState 不可 Send；必须在原 CPU 恢复；持锁时禁止线程切换 |
+| 空闲与终止 | WFI，fatal 路径先屏蔽 IRQ | HLT，fatal 路径 CLI 后 HLT | idle 返回，halt 不返回；调用者决定是否允许 IRQ |
+
+## M0 内的确定性约束
+
+- 单 CPU、128 个上下文槽；ContextId 不是裸栈指针。切换要求 IRQ 已屏蔽且 preempt_count 为 0。
+  create 失败不发布上下文；destroy 只回收已退出且非当前的上下文。
+- PageTable::activate 是唯一明确要求调用方保证活动地址空间连续性的 unsafe 接口。
+  核心仍 `forbid(unsafe_code)`；原始地址解引用、汇编、MMIO 和分配器内存操作留在 HAL/kmem。
+- SpinLock 保存和恢复 IRQ 状态；Once 单次发布后只读，不在发布期间执行用户回调。
+- M0 的 IPI 目标支持本 CPU、CPU0、其他 CPU 广播；其他逻辑 CPU 返回 UnsupportedCpu。
+  CPU ID 是逻辑编号，不能将 MPIDR affinity 直接用于通用调度数组索引。
+
+## 后续阶段的实现边界
+
+以下是 roadmap 明确推迟的实现，不是 M0 接口中的未决选项：
+
+- M1 加入 CPU 拓扑、每 CPU 的抢占计数/上下文/异常栈，替换单核运行状态。
+  当前异常入口临时占用 TPIDR_EL1/TPIDRRO_EL0，须与 M1 的 CPU-local 入口区一并改造。
+- M1 增加用户地址空间、ASID 分配及 tickless 策略；现在的接口已保留标签、CPU 集合和绝对截止时间。
+- M4 实现上述 x86_64 映射，包括 IPI 完成确认和共享内核页表项；不能把 ARM 广播失效的实现直接复用。
+
+验证入口：`cargo test -p axon-hal`、`cargo xtask test`；`cargo xtask check-arch` 检查核心边界。

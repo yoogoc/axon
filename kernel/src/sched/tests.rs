@@ -1,0 +1,68 @@
+use super::*;
+use alloc::vec;
+use core::sync::atomic::AtomicU64;
+
+pub fn self_test() {
+    let before = crate::time::now().0;
+    sleep(Duration::from_millis(500));
+    let elapsed = crate::time::now().0 - before;
+    assert!(
+        (500_000_000..510_000_000).contains(&elapsed),
+        "thread sleep inaccurate: {elapsed} ns"
+    );
+    crate::kprintln!("SLEEP PASS: blocked thread resumed after {elapsed} ns");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let counters = Arc::new([const { AtomicU64::new(0) }; 3]);
+    let mut threads = vec![];
+    for (i, name) in ["worker-a", "worker-b", "worker-c"].into_iter().enumerate() {
+        let stop = stop.clone();
+        let counters = counters.clone();
+        threads.push(spawn(name, 10, move || {
+            let (id, name) = current();
+            crate::kprintln!("thread {} ({name}) running", id.0);
+            let lock = SpinLock::new(());
+            {
+                let _guard = lock.lock();
+                let frozen =
+                    core::array::from_fn::<_, 3, _>(|n| counters[n].load(Ordering::Relaxed));
+                let until = crate::time::now().0 + 30_000_000;
+                while crate::time::now().0 < until {
+                    core::hint::spin_loop();
+                }
+                assert!(sync::preempt_count() > 0);
+                assert_eq!(
+                    core::array::from_fn::<_, 3, _>(|n| counters[n].load(Ordering::Relaxed)),
+                    frozen,
+                    "another thread ran while a spin lock was held"
+                );
+            }
+            // No yield, sleep, locks or syscalls: progress by all three requires
+            // IRQ-return preemption, not cooperative switching.
+            while !stop.load(Ordering::Relaxed) {
+                counters[i].fetch_add(1, Ordering::Relaxed);
+                core::hint::spin_loop();
+            }
+        }));
+    }
+    sleep(Duration::from_millis(300));
+    let counts = core::array::from_fn::<_, 3, _>(|i| counters[i].load(Ordering::Relaxed));
+    assert!(
+        counts.iter().all(|&count| count > 0),
+        "a busy thread starved a peer: {counts:?}"
+    );
+    stop.store(true, Ordering::Relaxed);
+    sleep(Duration::from_millis(50));
+    assert!(threads.into_iter().all(|thread| !is_alive(thread)));
+
+    let boot = current().0;
+    let waker = spawn("block-waker", 10, move || wake(boot));
+    let irq = sync::disable_interrupts();
+    block();
+    sync::restore_interrupts(irq);
+    sleep(Duration::from_millis(10));
+    assert!(!is_alive(waker));
+    crate::kprintln!(
+        "SCHED PASS: three non-yielding threads preempted, counts={counts:?}; exit, block/wake and sleep"
+    );
+}

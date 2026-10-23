@@ -1,6 +1,17 @@
-[package]
-name = "axon"
+[workspace]
+resolver = "3"
+members = ["kernel", "kernel/hal", "kernel/kmem", "kernel/ktest-macros", "xtask"]
+default-members = ["kernel/hal", "kernel/kmem", "xtask"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 
-[dependencies]
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+debug = true

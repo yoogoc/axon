@@ -1,0 +1,85 @@
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path, process::Command};
+
+const VERSION: &str = "12.9.4";
+const SHA256: &str = "847334bc4bc142de996fbd132806b89ed73ac9ab34dbc1e90cfebf1fcc68c2b1";
+
+pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let cache = Path::new("target/limine");
+    fs::create_dir_all(cache)?;
+    let archive = cache.join(format!("limine-{VERSION}.tar.gz"));
+    if !archive.exists() {
+        let temporary = archive.with_extension("download");
+        let url = format!(
+            "https://github.com/Limine-Bootloader/Limine/releases/download/v{VERSION}/limine-binary.tar.gz"
+        );
+        let status = Command::new("curl")
+            .args([
+                "--fail",
+                "--location",
+                "--retry",
+                "3",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "180",
+                "--output",
+            ])
+            .arg(&temporary)
+            .arg(url)
+            .status()?;
+        if !status.success() {
+            return Err("Limine download failed".into());
+        }
+        verify(&fs::read(&temporary)?)?;
+        fs::rename(temporary, &archive)?;
+    }
+    // Verify cached downloads too, before executing or extracting their contents.
+    verify(&fs::read(&archive)?)?;
+    if !Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(cache)
+        .arg("limine-binary/BOOTAA64.EFI")
+        .status()?
+        .success()
+    {
+        return Err("Limine extraction failed".into());
+    }
+    let esp = Path::new("target/esp");
+    fs::create_dir_all(esp.join("EFI/BOOT"))?;
+    fs::create_dir_all(esp.join("boot/limine"))?;
+    fs::copy(
+        cache.join("limine-binary/BOOTAA64.EFI"),
+        esp.join("EFI/BOOT/BOOTAA64.EFI"),
+    )?;
+    let profile = if release { "release" } else { "debug" };
+    fs::copy(
+        format!("target/{}/{profile}/axon-kernel", super::TARGET),
+        esp.join("boot/axon-kernel"),
+    )?;
+    fs::write(
+        esp.join("boot/limine/limine.conf"),
+        format!(
+            "timeout: 0\n/Axon\n    protocol: limine\n    kaslr: no\n    path: boot():/boot/axon-kernel\n    cmdline: {cmdline}\n"
+        ),
+    )?;
+    Ok(())
+}
+
+fn verify(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if actual != SHA256 {
+        return Err(format!("Limine checksum mismatch: expected {SHA256}, got {actual}; remove target/limine/limine-{VERSION}.tar.gz and retry").into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rejects_corrupted_bootloader() {
+        assert!(super::verify(b"corrupt download").is_err());
+    }
+}

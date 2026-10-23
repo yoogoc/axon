@@ -1,0 +1,216 @@
+//! Single-CPU context storage. Register images have permanent, distinct addresses
+//! in UnsafeCells; no Rust reference into an image crosses an assembly switch.
+//! Metadata and stack ownership remain locked only while preparing the switch.
+use super::mmu::KernelStack;
+use crate::sync::{self, SpinLock};
+use core::{
+    cell::UnsafeCell,
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+const CAPACITY: usize = 128;
+#[repr(C)]
+struct Registers {
+    callee: [u64; 12],
+    sp: u64,
+}
+const _: () = assert!(core::mem::offset_of!(Registers, sp) == 96);
+struct Images([UnsafeCell<Registers>; CAPACITY]);
+// SAFETY: M0 executes on one CPU. All access requires IRQs masked and checks the
+// context state; the assembly writer is the sole currently-running context.
+unsafe impl Sync for Images {}
+static IMAGES: Images = Images(
+    [const {
+        UnsafeCell::new(Registers {
+            callee: [0; 12],
+            sp: 0,
+        })
+    }; CAPACITY],
+);
+static META: SpinLock<Bank> = SpinLock::new(Bank {
+    initialized: false,
+    slots: [const { None }; CAPACITY],
+    generations: [0; CAPACITY],
+});
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static CURRENT_NAME: SpinLock<&'static str> = SpinLock::new("boot");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextId {
+    slot: usize,
+    generation: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Ready,
+    Running,
+    Suspended,
+    Dead,
+}
+struct Slot {
+    state: State,
+    stack: Option<KernelStack>,
+    name: &'static str,
+}
+struct Bank {
+    initialized: bool,
+    slots: [Option<Slot>; CAPACITY],
+    generations: [u64; CAPACITY],
+}
+impl Bank {
+    fn slot(&self, id: ContextId) -> &Slot {
+        assert_eq!(self.generations[id.slot], id.generation, "stale context");
+        self.slots[id.slot].as_ref().expect("released context")
+    }
+}
+core::arch::global_asm!(include_str!("context.S"));
+unsafe extern "C" {
+    fn __context_switch(old: *mut Registers, next: *const Registers);
+    fn __context_register_probe(callback: extern "C" fn()) -> u64;
+}
+
+pub fn initialize() -> ContextId {
+    let mut bank = META.lock();
+    assert!(!bank.initialized, "context backend already initialized");
+    bank.initialized = true;
+    bank.slots[0] = Some(Slot {
+        state: State::Running,
+        stack: None,
+        name: "boot",
+    });
+    super::diagnostics::set_stack_bounds(super::diagnostics::boot_stack_bounds());
+    ContextId {
+        slot: 0,
+        generation: bank.generations[0],
+    }
+}
+pub fn create(name: &'static str, entry: extern "C" fn() -> !) -> Option<ContextId> {
+    let mut bank = META.lock();
+    assert!(bank.initialized, "context backend not initialized");
+    let slot = (1..CAPACITY).find(|&slot| bank.slots[slot].is_none())?;
+    let stack = KernelStack::allocate(slot)?;
+    let mut registers = Registers {
+        callee: [0; 12],
+        sp: stack.bounds().end as u64,
+    };
+    registers.callee[11] = entry as *const () as u64;
+    // SAFETY: the slot is unused and cannot be scheduled until metadata is
+    // published. x30 points to a non-returning entry with an aligned empty stack.
+    unsafe {
+        IMAGES.0[slot].get().write(registers);
+    }
+    bank.slots[slot] = Some(Slot {
+        state: State::Ready,
+        stack: Some(stack),
+        name,
+    });
+    Some(ContextId {
+        slot,
+        generation: bank.generations[slot],
+    })
+}
+pub fn switch_to(next: ContextId) {
+    switch(next, false);
+}
+pub fn finish_and_switch_to(next: ContextId) -> ! {
+    switch(next, true);
+    panic!("dead context resumed");
+}
+fn switch(next: ContextId, finish: bool) {
+    assert!(
+        !sync::interrupts_enabled(),
+        "context switch requires masked IRQs"
+    );
+    assert_eq!(
+        sync::preempt_count(),
+        0,
+        "context switch while holding a lock"
+    );
+    let old = CURRENT.load(Ordering::Relaxed);
+    assert_ne!(next.slot, old, "cannot switch to the active context");
+    {
+        let mut bank = META.lock();
+        assert!(
+            matches!(bank.slot(next).state, State::Ready | State::Suspended),
+            "context not runnable"
+        );
+        let old_slot = bank.slots[old].as_mut().expect("missing active context");
+        assert!(old_slot.state == State::Running);
+        old_slot.state = if finish {
+            State::Dead
+        } else {
+            State::Suspended
+        };
+        bank.slots[next.slot].as_mut().unwrap().state = State::Running;
+        CURRENT.store(next.slot, Ordering::Relaxed);
+        *CURRENT_NAME.lock() = bank.slot(next).name;
+        let bounds = bounds_of(bank.slot(next));
+        super::diagnostics::set_stack_bounds(bounds);
+    }
+    // SAFETY: IRQs remain masked; metadata owns both stacks and disallows
+    // running/dead destinations. Images are static UnsafeCells without live
+    // references. The old stack resumes here only after a later switch back.
+    unsafe {
+        __context_switch(IMAGES.0[old].get(), IMAGES.0[next.slot].get());
+    }
+    assert_eq!(CURRENT.load(Ordering::Relaxed), old);
+}
+pub fn destroy(id: ContextId) {
+    let stack = {
+        let mut bank = META.lock();
+        assert_ne!(
+            id.slot,
+            CURRENT.load(Ordering::Relaxed),
+            "cannot free the active stack"
+        );
+        assert!(bank.slot(id).state == State::Dead, "context has not exited");
+        bank.generations[id.slot] = bank.generations[id.slot]
+            .checked_add(1)
+            .expect("context generation exhausted");
+        bank.slots[id.slot].take().unwrap().stack
+    };
+    drop(stack);
+}
+pub fn stack_bounds(id: ContextId) -> Range<usize> {
+    bounds_of(META.lock().slot(id))
+}
+fn bounds_of(slot: &Slot) -> Range<usize> {
+    slot.stack
+        .as_ref()
+        .map_or_else(super::diagnostics::boot_stack_bounds, KernelStack::bounds)
+}
+pub fn current_name() -> &'static str {
+    *CURRENT_NAME.lock()
+}
+pub fn current_id() -> ContextId {
+    let bank = META.lock();
+    let slot = CURRENT.load(Ordering::Relaxed);
+    ContextId {
+        slot,
+        generation: bank.generations[slot],
+    }
+}
+pub fn register_probe(callback: extern "C" fn()) -> bool {
+    // SAFETY: the assembly follows AAPCS64 and restores the original registers;
+    // callback has a valid C ABI and no arguments or return value.
+    unsafe { __context_register_probe(callback) == 1 }
+}
+
+pub fn stack_overflow_probe() -> ! {
+    assert!(
+        META.lock().slots[CURRENT.load(Ordering::Relaxed)]
+            .as_ref()
+            .unwrap()
+            .stack
+            .is_some(),
+        "overflow probe requires a guarded thread stack"
+    );
+    unsafe extern "C" {
+        fn __context_stack_overflow_probe() -> !;
+    }
+    // SAFETY: the owned stack has a mapped body and an unmapped guard page.
+    // The bounded decrement hits that guard; vectors transfer to an emergency
+    // stack before calling the non-returning diagnostic handler.
+    unsafe { __context_stack_overflow_probe() }
+}

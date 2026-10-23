@@ -1,0 +1,9 @@
+[alias]
+xtask = "run --package xtask --"
+
+[target.aarch64-unknown-none-softfloat]
+rustflags = [
+    "-C", "link-arg=-Tkernel/linker/aarch64.ld",
+    "-C", "force-frame-pointers=yes",
+    "-C", "relocation-model=static",
+]

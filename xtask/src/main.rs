@@ -1,0 +1,72 @@
+use std::{env, path::Path, process::Command};
+
+mod check_arch;
+mod image;
+mod qemu;
+mod symbolize;
+mod test;
+
+const TARGET: &str = "aarch64-unknown-none-softfloat";
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("xtask: {error}");
+        let status = error
+            .downcast_ref::<test::TestFailures>()
+            .map_or(1, |failures| failures.0.clamp(1, 255) as i32);
+        std::process::exit(status);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())?;
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("build") if args[1..].iter().all(|arg| arg == "--release") => {
+            build(args.iter().any(|arg| arg == "--release"))?;
+        }
+        Some("run") => {
+            let options = qemu::Options::parse(&args[1..])?;
+            build(options.release)?;
+            image::prepare(options.release, &options.cmdline)?;
+            if !qemu::command(&options)?.status()?.success() {
+                return Err("QEMU failed".into());
+            }
+        }
+        Some("test") => test::run(&args[1..])?,
+        Some("check-arch") if args.len() == 1 => check_arch::run()?,
+        Some("clean") if args.len() == 1 => {
+            for path in ["target/esp", "target/limine"] {
+                match std::fs::remove_dir_all(path) {
+                    Ok(()) => println!("Removed {path}"),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Some("symbolize") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => symbolize::run(args.len() == 2)?,
+        _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] | symbolize [--release] | check-arch | clean".into()),
+    }
+    Ok(())
+}
+
+fn build(release: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut command = Command::new("rustup");
+    command.args([
+        "run",
+        "nightly-2026-10-01",
+        "cargo",
+        "build",
+        "-p",
+        "axon-kernel",
+        "--target",
+        TARGET,
+    ]);
+    if release {
+        command.arg("--release");
+    }
+    if !command.status()?.success() {
+        return Err("kernel build failed".into());
+    }
+    Ok(())
+}

@@ -1,0 +1,73 @@
+#![no_std]
+
+pub mod arch;
+pub use arch::{Arch, ContextError, CpuId, ThreadContext};
+pub mod arm_page_table;
+pub mod devices;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub mod heap;
+pub mod interrupt;
+pub mod ktest;
+pub mod paging;
+pub mod sync;
+pub mod timer;
+pub mod trap;
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub mod aarch64;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::cpu::Cpu;
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::boot;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::context;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::diagnostics;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::exception;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::gicv3::Gic as IrqChip;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::halt;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::idle;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::mmu;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::pl011;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::psci::system_off;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::timer::Timer;
+
+/// Keep ABI glue and assembly in the HAL, outside the safe kernel core.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+#[macro_export]
+macro_rules! kernel_entry {
+    ($entry:path) => {
+        core::arch::global_asm!(
+            ".section .text.boot, \"ax\"",
+            ".global kmain",
+            "kmain:",
+            "msr daifset, #0xf",
+            // No stack access until BSS (including the boot stack) is cleared.
+            "adrp x0, __bss_start",
+            "add x0, x0, :lo12:__bss_start",
+            "adrp x1, __bss_end",
+            "add x1, x1, :lo12:__bss_end",
+            "2: cmp x0, x1",
+            "b.hs 3f",
+            "stp xzr, xzr, [x0], #16",
+            "b 2b",
+            "3: adrp x0, __boot_stack_top",
+            "add x0, x0, :lo12:__boot_stack_top",
+            "msr spsel, #1",
+            "mov sp, x0",
+            "mov x29, xzr",
+            "mov x30, xzr",
+            "b {entry}",
+            entry = sym $entry,
+        );
+    };
+}

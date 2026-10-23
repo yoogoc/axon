@@ -1,0 +1,98 @@
+# 实施与验收记录
+
+执行规则：按 M0 → M6 推进；阶段分支 `codex/mN-*`；提交引用任务编号，
+每个小功能点独立提交；阶段全部验收通过后 `git merge --no-ff` 合并到 `main`。
+尚未运行的验证不得记为通过，外部环境验收单独记录。
+
+## M0（验收通过）
+
+- 分支：`codex/m0-aarch64-boot`
+- T0.1：已提交 `df23190`。固定 nightly 构建、宿主机 workspace check 通过。
+- T0.2：已提交 `7e6e67d`。ELF 入口 `0xffffffff80000000`；分段权限与 64 KiB 栈。
+- T0.3：已提交 `a1924e8`。TCG/GDB 断在 `kmain`，确认切至内核栈并完整读取引导信息。
+- T0.4：已提交 `e794c9f`。TCG/HVF 实际输出横幅和设备信息；设备树/锁测试通过。
+- T0.5：已提交 `231b974`。主动 panic 输出寄存器与 5 层回溯；符号化还原源码行。
+- T0.6：已提交 `0ce9da4`。TCG 的 `brk-test` 返回并保持寄存器；`fault-test` 报告 FAR=`0x400000000000`；`fp-test` 报告 FloatingPoint。
+- T0.7：伙伴分配器已实现；TCG/HVF 均管理约 2010 MiB USABLE RAM，4 KiB/4 MiB 分配释放通过。
+  宿主机覆盖耗尽、拆分、合并、保留空洞、非法参数、所有权、毒值与链表损坏、失败原子性、proptest 随机序列。
+- T0.8：页表引擎已提交 `3575619`；自有 TTBR1、空 TTBR0/EPD0、WXN、PAN 检测、设备窗口与引导内存回收已实现。
+  TCG/HVF 硬件验证：rodata 写入 ESR=`0x9600004f`；HHDM 执行 ESR=`0x8600000e`；
+  `AT S1E1R/W` 验证软件 translate、protect 后写保护和 unmap 后失效；回收约 8173 页。
+- T0.9：按需映射的 64 GiB 虚拟堆窗口已实现；TCG/HVF 的 Box/Vec/BTreeMap 与 10000 次分配释放通过，
+  最终 `used=0 requested=0 live=0`，提交约 768 KiB 页面供复用；宿主机覆盖对齐、碎片与耗尽后扩展。
+- T0.10：GICv3 Distributor、当前 CPU Redistributor、系统寄存器接口与 IRQ 分发表已实现。
+  TCG/HVF 实际 SGI 验证分发、屏蔽、挂起后重新投递与 EOI；分别发现 288/1020 个中断 ID。
+- T0.11：CNTV 虚拟定时器、固定点单调时钟、保留相位的 100 Hz tick 和可取消唤醒队列已实现。
+  TCG/HVF 真实 500 ms 队列唤醒分别约 501.53/510.00 ms（均小于一个 tick 的误差）；
+  第 100 个逻辑 tick 分别约在 1.007/1.003 秒。线程阻塞式 sleep 验收随 T0.12 完成。
+  宿主机覆盖计时换算、极值饱和、同截止时间的多个等待者、取消和 Waker 所有权回收。
+- T0.11 边界修正：复测发现纯周期中断在截止时间刚过 tick 边界时会出现约 510.013 ms 的唤醒；
+  现保留周期 tick，同时按最近队列截止时间缩短 TVAL。TCG/HVF 修正后分别约 504.59/500.003 ms。
+- T0.12 上下文基础：16 KiB 栈、未映射保护页、带代数的上下文句柄与安全退出回收已实现。
+  TCG/HVF 通过 100 次实际栈切换和 x19–x29 保持测试；退出后验证硬件映射消失且物理页数恢复。
+  回溯已跟随当前栈边界；panic 使用当前线程名。
+- T0.12 调度：优先级队列、同级轮转、IRQ 返回抢占、spawn/yield/sleep/block/wake/exit 与空闲线程已实现。
+  TCG/HVF 均通过三个不主动让出 CPU 的工作线程并行取得进展、持锁 30 ms 期间其他线程不执行、
+  退出回收与阻塞唤醒测试；500 ms 线程睡眠分别约 503.74/509.48 ms。
+- T0.12 栈溢出：异常入口先检查剩余栈空间，溢出时转到 64 KiB 应急栈。
+  TCG/HVF 实际递减 SP 并写入保护页，报告 `kernel stack overflow: thread overflow-probe`；
+  TCG 记录 Data Abort ESR=`0x96000047`、FAR/SP=`0xfffffc0000020f40` 和应急栈回溯。
+- T0.13：`#[ktest]` 注册、独立测试线程、预期 panic 匹配、机器可读结果与 PSCI SYSTEM_OFF 已实现。
+  TCG/HVF debug 与 TCG release 均为 11 passed / 0 failed，QEMU 正常退出；覆盖帧分配、页表、堆、
+  IRQ、时钟、上下文、抢占、BRK、FP、非法访问与栈溢出。测试已移出普通启动路径。
+- T0.13 宿主入口：`cargo xtask test` 默认 TCG，120 秒超时会杀死并回收 QEMU；严格校验 BEGIN/结果/
+  SUMMARY 的顺序、名称与计数，空结果和截断日志不能成功。`--inject-failure` 实测为 12 passed /
+  1 failed，失败后继续执行验证用例，退出码为 1；宿主测试覆盖错误结果协议与超时回收。
+- T0.14 HAL：补齐 Once、Arch/ThreadContext，核心通过 Cpu 关联类型使用上下文、IRQ 与 Timer；
+  IRQ 分发表按后端容量分配，IPI 类型通过后端映射到中断号，IrqState 禁止跨线程传递。
+  [HAL 对照评审](../hal-contract.md) 已完成，宿主测试、架构边界检查及 TCG/HVF 11 项 ktest 通过。
+  HAL 功能验收通过。
+- T0.14 clean：清理 ESP 与 Limine 缓存，重复调用成功，保留内核 ELF、Cargo 缓存和日志；
+  恢复已校验归档后重新生成 ESP，HVF 11 项 ktest 通过。宿主 GitHub 下载遇到 TLS 超时；
+  Linux CI 从无缓存环境下载、校验、构建和运行已通过。
+- T0.14 CI：GitHub Actions 工作流已在本地 act 的 Ubuntu 24.04 / Linux arm64 容器完整通过：
+  fmt、workspace 单元测试与 doc test、宿主/内核 clippy、架构边界检查、TCG debug/release ktest
+  各 11 passed，以及注入失败 12 passed / 1 failed 的退出码与后续执行检查。
+  工作流日志 `target/act-m0.log`；无 Git remote，因此这是本地执行工作流的结果，未声称远程状态。
+- T0.14 RustRover：三个共享配置与 GDB/QEMU 启动脚本已实现并实际运行。
+  普通远程调试在 `kernel_main` 第 43 行暂停并显示 BootInfo，在第 115 行单步进入
+  `sched::init` 第 51 行，调用栈与 ContextId 变量可见。组合配置先启动 GDB 再启动 QEMU，
+  连接重试成功，自动断在 `kmain=0xffffffff80000000`；实际进程确认包含 `-nx`。
+  IDE Stop All 后确认 QEMU、xtask 与 GDB 均已结束。复现步骤见 [开发说明](../development.md)。
+- 阶段验收：2026-10-24 全部通过。8 项验收对应上述启动、设备、调度、诊断、测试、
+  IDE 与 HAL 记录；架构边界检查覆盖 6 个核心文件，全部通过。按 `--no-ff` 合并到 main。
+
+### 已确认的环境差异与实现边界
+
+- Limine 固定为 12.9.4，归档 SHA-256 校验后使用；aarch64 要求 base revision 6。
+  QEMU 显式 `virtualization=off`，内核检查 EL1；不接收 EL2/VHE 引导。
+- QEMU 使用 `acpi=off` 才会经 UEFI 提供 DTB。edk2 会移除 DTB 内存节点，
+  此时以 Limine 内存表为准；有 DTB 内存节点时交叉校验。两种 DTB 均有真实 fixture。
+- 协议不保证 MMIO 存在于 HHDM。早期独立 TTBR0 Device-nGnRE 映射已在 T0.8
+  切换到 `0xffff_fe00_0000_0000` 的 ioremap 窗口，低地址遍历关闭。
+- T0.14 启动优化：QEMU 设置 `-boot menu=on,splash-time=0`，移除 edk2 默认 5 秒等待。
+  相同 HVF 配置从 QEMU 进程启动到横幅由 5.351 秒降至 0.248 秒；
+  缓存就绪时，三次完整 `cargo xtask run` 到横幅为 0.960 / 0.563 / 0.545 秒。
+  编译、首次下载及宿主负载影响外层命令耗时；首次在并发下载/IDE 启动时为 1.235 秒。
+  测量 JSON 与串口日志保存在 target，内核启动指标不包含首次下载/编译。
+- RustRover GUI 断点、变量、源码单步与组合启动已验收。没有 Git remote，尚无远程 CI 结果；
+  Linux act 工作流已完整通过。
+- 伙伴分配器返回不可复制的 `FrameBlock` 令牌，释放消耗令牌；错误保留令牌。
+  这是对 roadmap 裸物理地址 API 的安全细化，防止安全内核代码双重释放或跨分配器释放。
+  BOOTLOADER_RECLAIMABLE 已在复制 DTB、内存表、模块元数据和命令行、替换页表后回收。
+- M0 引导快照上限：256 个内存区域、64 个模块、2 MiB DTB、4096 字节命令行；超出明确报错。
+  页表后端最多 128 个表页，耗尽返回 OutOfMemory；4 KiB 描述符限制 PA 至 48 位，未启用 LPA2。
+- `PageTable::new_kernel` 接收拥有所有权的表页分配器并返回 Result，使无堆启动与 OOM 可测试；
+  架构无关接口保留 ASID、CpuSet、map/unmap/protect/translate/activate/flush。
+- GIC 的 M0 IPI 只接受本 CPU、逻辑 CPU0 和广播；其他逻辑 CPU 返回 UnsupportedCpu，
+  M1 建立拓扑后再开放定向跨核 IPI。
+- M0 异常入口暂用 TPIDR_EL1/TPIDRRO_EL0 保存两个临时寄存器完成无栈检查；
+  M1 引入 EL0 与 per-CPU TLS 时须将它整合进 CPU-local 异常入口区，不能直接复用这两个寄存器。
+- ktest 在 panic=abort 配置下终止独立测试线程以记录失败，不执行 Rust 栈展开和局部析构；
+  panic 用例须避免持有待释放资源。持锁或 IRQ 处理内的 panic 不能安全隔离，会终止本次运行，
+  由宿主测试入口按缺失结果/超时判失败。生产 panic 仍停止 CPU。
+- 日志在 `target/m0-*.log`，属可重建本地产物，不提交。
+
+## 后续阶段
+
+M1–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

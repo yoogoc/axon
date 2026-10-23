@@ -1,0 +1,324 @@
+//! AArch64 4-level / 4 KiB descriptor engine, also exercised on the host.
+//! Physical access and TLB maintenance are supplied by the privileged backend.
+use crate::paging::*;
+
+pub const PAGE_SIZE: u64 = 4096;
+const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
+const VALID: u64 = 1;
+const TABLE: u64 = 3;
+const AF: u64 = 1 << 10;
+const PXN: u64 = 1 << 53;
+const UXN: u64 = 1 << 54;
+
+pub trait TableMemory {
+    /// Returns an owned, zeroed, page-aligned physical table page.
+    fn allocate(&mut self) -> Result<u64, MapError>;
+    fn free(&mut self, table: u64);
+    fn read(&self, table: u64, index: usize) -> u64;
+    fn write(&mut self, table: u64, index: usize, value: u64);
+    /// DSB/TLBI/DSB/ISB as required, including break-before-make completion.
+    fn invalidate(&self, range: VRange, cpus: CpuSet);
+    /// # Safety
+    /// Same contract as PageTable::activate; the backend configures the CPU.
+    unsafe fn activate(&mut self, root: u64, asid: Asid);
+}
+
+pub struct ArmPageTable<M: TableMemory> {
+    root: u64,
+    memory: M,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    table: u64,
+    index: usize,
+    descriptor: u64,
+    level: usize,
+}
+
+fn span(level: usize) -> u64 {
+    1 << (39 - 9 * level)
+}
+fn index(va: u64, level: usize) -> usize {
+    ((va >> (39 - 9 * level)) & 511) as usize
+}
+fn is_table(descriptor: u64, level: usize) -> bool {
+    level < 3 && descriptor & 3 == TABLE
+}
+fn canonical(va: u64) -> bool {
+    va >> 48 == 0 || va >> 48 == 0xffff
+}
+
+fn attributes(flags: MapFlags) -> u64 {
+    AF | (if flags.memory == MemoryType::Device {
+        2
+    } else {
+        3
+    } << 8)
+        | (u64::from(!flags.writable) << 7)
+        | (u64::from(flags.user) << 6)
+        | (u64::from(flags.user) << 11)
+        | if !flags.executable || flags.user {
+            PXN
+        } else {
+            0
+        }
+        | if !flags.executable || !flags.user {
+            UXN
+        } else {
+            0
+        }
+        | match flags.memory {
+            MemoryType::Normal => 0,
+            MemoryType::Device => 1 << 2,
+            MemoryType::Uncached => 2 << 2,
+        }
+}
+fn flags(descriptor: u64) -> MapFlags {
+    let user = descriptor & (1 << 6) != 0;
+    MapFlags {
+        writable: descriptor & (1 << 7) == 0,
+        executable: descriptor & if user { UXN } else { PXN } == 0,
+        user,
+        memory: match (descriptor >> 2) & 7 {
+            1 => MemoryType::Device,
+            2 => MemoryType::Uncached,
+            _ => MemoryType::Normal,
+        },
+    }
+}
+
+fn validate_range(va: u64, size: usize) -> Result<(), MapError> {
+    if size == 0 || va & 4095 != 0 || size & 4095 != 0 {
+        return Err(MapError::InvalidAddress);
+    }
+    let last = va
+        .checked_add(size as u64 - 1)
+        .ok_or(MapError::InvalidAddress)?;
+    if !canonical(va) || !canonical(last) || va >> 48 != 0xffff || last >> 48 != 0xffff {
+        return Err(MapError::InvalidAddress);
+    }
+    Ok(())
+}
+
+impl<M: TableMemory> ArmPageTable<M> {
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+    pub fn memory(&self) -> &M {
+        &self.memory
+    }
+    pub fn memory_mut(&mut self) -> &mut M {
+        &mut self.memory
+    }
+
+    fn walk(&self, va: u64) -> Result<Entry, MapError> {
+        let mut table = self.root;
+        for level in 0..4 {
+            let index = index(va, level);
+            let descriptor = self.memory.read(table, index);
+            if !is_table(descriptor, level) {
+                if descriptor & VALID != 0
+                    && (level == 0 || (level == 3 && descriptor & 3 != TABLE))
+                {
+                    return Err(MapError::CorruptTable);
+                }
+                return Ok(Entry {
+                    table,
+                    index,
+                    descriptor,
+                    level,
+                });
+            }
+            table = descriptor & ADDRESS;
+        }
+        unreachable!()
+    }
+
+    fn replace(&mut self, entry: Entry, value: u64, va: u64) {
+        let page = va & !4095;
+        // Invalidate the old descriptor before changing PA, size or attributes.
+        if entry.descriptor & VALID != 0 {
+            self.memory.write(entry.table, entry.index, 0);
+            self.memory
+                .invalidate(page..page.saturating_add(PAGE_SIZE), u64::MAX);
+        }
+        if value != 0 {
+            self.memory.write(entry.table, entry.index, value);
+            self.memory
+                .invalidate(page..page.saturating_add(PAGE_SIZE), u64::MAX);
+        }
+    }
+
+    fn map_leaf(
+        &mut self,
+        va: u64,
+        pa: u64,
+        remaining: u64,
+        flags: MapFlags,
+    ) -> Result<u64, MapError> {
+        loop {
+            let entry = self.walk(va)?;
+            if entry.descriptor & VALID != 0 {
+                return Err(MapError::AlreadyMapped);
+            }
+            let bytes = span(entry.level);
+            if entry.level > 0
+                && va & (bytes - 1) == 0
+                && pa & (bytes - 1) == 0
+                && remaining >= bytes
+            {
+                let kind = if entry.level == 3 { TABLE } else { VALID };
+                self.replace(entry, pa | attributes(flags) | kind, va);
+                return Ok(bytes);
+            }
+            let child = self.memory.allocate()?;
+            self.replace(entry, child | TABLE, va);
+        }
+    }
+
+    fn split(&mut self, entry: Entry, va: u64) -> Result<(), MapError> {
+        let child = self.memory.allocate()?;
+        let base = entry.descriptor & ADDRESS;
+        let next = entry.level + 1;
+        let attrs = entry.descriptor & !ADDRESS & !3;
+        let kind = if next == 3 { TABLE } else { VALID };
+        for i in 0..512 {
+            self.memory
+                .write(child, i, (base + i as u64 * span(next)) | attrs | kind);
+        }
+        self.replace(entry, child | TABLE, va);
+        Ok(())
+    }
+
+    // Split partial blocks and verify the whole interval before modifying any
+    // mapping permissions. OOM may refine table structure but preserves mappings.
+    fn prepare(&mut self, va: u64, size: usize) -> Result<(), MapError> {
+        validate_range(va, size)?;
+        let mut done = 0;
+        while done < size as u64 {
+            let address = va + done;
+            let entry = self.walk(address)?;
+            if entry.descriptor & VALID == 0 {
+                return Err(MapError::NotMapped);
+            }
+            let bytes = span(entry.level);
+            if address & (bytes - 1) != 0 || size as u64 - done < bytes {
+                self.split(entry, address)?;
+            } else {
+                done += bytes;
+            }
+        }
+        Ok(())
+    }
+
+    fn prune(&mut self, table: u64, level: usize) -> bool {
+        let mut empty = true;
+        for i in 0..512 {
+            let descriptor = self.memory.read(table, i);
+            if descriptor & VALID == 0 {
+                continue;
+            }
+            if is_table(descriptor, level) && self.prune(descriptor & ADDRESS, level + 1) {
+                self.memory.write(table, i, 0);
+                self.memory.invalidate(0..u64::MAX, u64::MAX);
+                self.memory.free(descriptor & ADDRESS);
+            } else {
+                empty = false;
+            }
+        }
+        empty
+    }
+}
+
+impl<M: TableMemory> PageTable for ArmPageTable<M> {
+    type Memory = M;
+    fn new_kernel(mut memory: M) -> Result<Self, MapError> {
+        let root = memory.allocate()?;
+        Ok(Self { root, memory })
+    }
+
+    fn map(&mut self, va: u64, pa: u64, size: usize, flags: MapFlags) -> Result<(), MapError> {
+        validate_range(va, size)?;
+        flags.validate()?;
+        if pa & 4095 != 0
+            || pa
+                .checked_add(size as u64 - 1)
+                .is_none_or(|last| last >= 1 << 48)
+        {
+            return Err(MapError::InvalidAddress);
+        }
+        // Preflight collisions, skipping entire unmapped table slots.
+        let mut done = 0;
+        while done < size as u64 {
+            let entry = self.walk(va + done)?;
+            if entry.descriptor & VALID != 0 {
+                return Err(MapError::AlreadyMapped);
+            }
+            done += (span(entry.level) - ((va + done) & (span(entry.level) - 1)))
+                .min(size as u64 - done);
+        }
+        done = 0;
+        while done < size as u64 {
+            match self.map_leaf(va + done, pa + done, size as u64 - done, flags) {
+                Ok(bytes) => done += bytes,
+                Err(error) => {
+                    if done != 0 {
+                        self.unmap(va, done as usize)
+                            .expect("rollback of fresh mappings");
+                    }
+                    self.prune(self.root, 0);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap(&mut self, va: u64, size: usize) -> Result<(), MapError> {
+        self.prepare(va, size)?;
+        let mut done = 0;
+        while done < size as u64 {
+            let entry = self.walk(va + done)?;
+            self.replace(entry, 0, va + done);
+            done += span(entry.level);
+        }
+        self.prune(self.root, 0);
+        Ok(())
+    }
+
+    fn protect(&mut self, va: u64, size: usize, flags: MapFlags) -> Result<(), MapError> {
+        flags.validate()?;
+        self.prepare(va, size)?;
+        let mut done = 0;
+        while done < size as u64 {
+            let entry = self.walk(va + done)?;
+            let descriptor = (entry.descriptor & (ADDRESS | 3)) | attributes(flags);
+            self.replace(entry, descriptor, va + done);
+            done += span(entry.level);
+        }
+        Ok(())
+    }
+
+    fn translate(&self, va: u64) -> Option<(u64, MapFlags)> {
+        if !canonical(va) || va >> 48 != 0xffff {
+            return None;
+        }
+        let entry = self.walk(va).ok()?;
+        (entry.descriptor & VALID != 0).then(|| {
+            (
+                (entry.descriptor & ADDRESS) + (va & (span(entry.level) - 1)),
+                flags(entry.descriptor),
+            )
+        })
+    }
+    unsafe fn activate(&mut self, asid: Asid) {
+        // SAFETY: the caller upholds the PageTable activation contract.
+        unsafe {
+            self.memory.activate(self.root, asid);
+        }
+    }
+    fn flush(&self, range: VRange, cpus: CpuSet) {
+        self.memory.invalidate(range, cpus);
+    }
+}

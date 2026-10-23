@@ -396,14 +396,18 @@ pub trait ArchTimer {
 
 ## 6. 验收标准
 
-- [ ] `cargo xtask run`（HVF）启动后 1 秒内串口出现启动横幅
-- [ ] 打印内存总量、设备列表、GIC 与定时器信息
-- [ ] 3 个以上内核线程在抢占下交替运行，`sleep` 正确
-- [ ] 内核 FP 使用、栈溢出、非法访问均有可读诊断
-- [ ] `cargo xtask test` 全部通过，CI 绿
-- [ ] RustRover 中可断在 `kmain` 并单步进入调度器代码
-- [ ] HAL trait 评审完成，x86_64 对照表无未决项
-- [ ] 内核核心代码（`sched`、`time`、`irq`）不含任何 `cfg(target_arch)`
+- [x] `cargo xtask run`（HVF）启动后 1 秒内串口出现启动横幅
+- [x] 打印内存总量、设备列表、GIC 与定时器信息
+- [x] 3 个以上内核线程在抢占下交替运行，`sleep` 正确
+- [x] 内核 FP 使用、栈溢出、非法访问均有可读诊断
+- [x] `cargo xtask test` 全部通过，CI 绿
+- [x] RustRover 中可断在 `kmain` 并单步进入调度器代码
+- [x] HAL trait 评审完成，x86_64 对照表无未决项
+- [x] 内核核心代码（`sched`、`time`、`irq`）不含任何 `cfg(target_arch)`
+
+
+2026-10-24 验收通过。测试环境、启动测量口径、HAL 评审、IDE 操作与 Linux act 工作流结果见
+[实施与验收记录](PROGRESS.md#m0验收通过)。当前没有 Git remote，未声称已有远程 CI 状态。
 
 ---
 

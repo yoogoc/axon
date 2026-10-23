@@ -1,0 +1,53 @@
+name: Kernel
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  aarch64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and firmware
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm qemu-efi-aarch64
+      - name: Install pinned Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Host tests
+        run: cargo test --workspace
+      - name: Host lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Kernel lint
+        run: cargo clippy -p axon-kernel --target aarch64-unknown-none-softfloat -- -D warnings
+      - name: Architecture boundary
+        run: cargo xtask check-arch
+      - name: Kernel tests (TCG)
+        run: cargo xtask test
+      - name: Kernel tests (release)
+        run: cargo xtask test --release
+      - name: Verify test failures propagate
+        run: |
+          set +e
+          cargo xtask test --inject-failure
+          result=$?
+          set -e
+          test "$result" -eq 1
+          grep -q '^KTEST PASS framework::after_failure' target/ktest-tcg-debug-injected-failure.log
+          grep -q '^KTEST SUMMARY passed=12 failed=1' target/ktest-tcg-debug-injected-failure.log
+      - name: Upload serial logs
+        if: always() && !env.ACT
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-serial
+          path: target/ktest-*.log
+          if-no-files-found: ignore

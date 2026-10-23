@@ -1,0 +1,5 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="Kernel Remote Debug" type="RsRemoteRunConfiguration" debuggerKind="USER_GDB" userDebuggerPath="$PROJECT_DIR$/scripts/aarch64-gdb" remoteCommand="localhost:1234" symbolFile="$PROJECT_DIR$/target/aarch64-unknown-none-softfloat/debug/axon-kernel" sysroot="">
+    <method v="2" />
+  </configuration>
+</component>

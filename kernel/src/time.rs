@@ -1,0 +1,134 @@
+use alloc::{sync::Arc, task::Wake};
+use axon_hal::{
+    Arch, Cpu,
+    interrupt::{IrqController, IrqNum},
+    sync::{Once, SpinLock},
+    timer::{ArchTimer, TimeScale},
+};
+use axon_kernel::timequeue::{Instant, TimerId, TimerQueue};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::task::Waker;
+
+type Timer = <Cpu as Arch>::Timer;
+
+const HZ: u64 = 100;
+static CLOCK: Once<(TimeScale, u64)> = Once::new();
+static PERIOD: AtomicU32 = AtomicU32::new(0);
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static NEXT_TICK: AtomicU64 = AtomicU64::new(0);
+static QUEUE: SpinLock<TimerQueue> = SpinLock::new(TimerQueue::new());
+
+pub fn init(irq: u32) {
+    Timer::stop();
+    let frequency = Timer::ticks_per_sec();
+    let period = frequency / HZ;
+    assert!(period > 0 && period <= i32::MAX as u64);
+    CLOCK
+        .set((
+            TimeScale::new(frequency).expect("invalid counter frequency"),
+            Timer::now_ticks(),
+        ))
+        .unwrap_or_else(|_| panic!("clock already initialized"));
+    PERIOD.store(period as u32, Ordering::Relaxed);
+    crate::irq::register(IrqNum(irq), tick).expect("timer IRQ already registered");
+    crate::irq::chip().enable(IrqNum(irq)).expect("timer PPI");
+    log::info!("timer: frequency={frequency} Hz, tick={HZ} Hz, IRQ={irq}");
+    NEXT_TICK.store(Timer::now_ticks() + period, Ordering::Relaxed);
+    Timer::set_timeout(period as u32);
+}
+pub fn now() -> Instant {
+    let &(scale, epoch) = CLOCK.get().expect("clock not initialized");
+    Instant(scale.to_ns(Timer::now_ticks().wrapping_sub(epoch)))
+}
+pub fn enqueue(deadline: Instant, waker: Waker) -> TimerId {
+    let irq = axon_hal::sync::disable_interrupts();
+    let id = QUEUE.lock().insert(deadline, waker);
+    arm_next();
+    axon_hal::sync::restore_interrupts(irq);
+    id
+}
+pub fn cancel(id: TimerId) {
+    // Drop the removed Waker after releasing the lock, just as with wake().
+    let waker = QUEUE.lock().cancel(id);
+    drop(waker);
+}
+fn tick() {
+    let period = u64::from(PERIOD.load(Ordering::Relaxed));
+    let counter = Timer::now_ticks();
+    let expected = NEXT_TICK.load(Ordering::Relaxed);
+    // Keep the original phase instead of accumulating handler/host wakeup
+    // latency every period. A delayed CPU accounts for missed logical ticks.
+    let elapsed = if counter >= expected {
+        1 + (counter - expected) / period
+    } else {
+        0
+    };
+    let next = expected + elapsed * period;
+    NEXT_TICK.store(next, Ordering::Relaxed);
+    let previous = TICKS.fetch_add(elapsed, Ordering::Relaxed);
+    let count = previous + elapsed;
+    if elapsed != 0 {
+        crate::sched::request_reschedule();
+    }
+    let now = now();
+    loop {
+        let waker = QUEUE.lock().pop_due(now);
+        match waker {
+            Some(waker) => waker.wake(),
+            None => break,
+        }
+    }
+    if count / HZ != previous / HZ {
+        log::debug!("tick={count} time={} ns", now.0);
+    }
+    arm_next();
+}
+fn arm_next() {
+    let mut deadline = NEXT_TICK.load(Ordering::Relaxed);
+    let first = QUEUE.lock().next_deadline();
+    if let Some(first) = first {
+        let &(scale, epoch) = CLOCK.get().unwrap();
+        deadline = deadline.min(epoch.saturating_add(scale.ticks_ceil(first.0)));
+    }
+    // Preserve 100 Hz periodic ticks, but do not round a sleep deadline to the
+    // following tick: at a tick boundary even tiny IRQ latency would otherwise
+    // make the sleep error exceed one full tick.
+    Timer::set_timeout(
+        deadline
+            .saturating_sub(Timer::now_ticks())
+            .clamp(1, i32::MAX as u64) as u32,
+    );
+}
+struct Probe(AtomicBool);
+impl Wake for Probe {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+pub fn self_test() {
+    let probe = Arc::new(Probe(AtomicBool::new(false)));
+    let cancelled = Arc::new(Probe(AtomicBool::new(false)));
+    let start = now();
+    let deadline = Instant(start.0 + 500_000_000);
+    enqueue(deadline, probe.clone().into());
+    let id = enqueue(deadline, cancelled.clone().into());
+    cancel(id);
+    let mut previous = start;
+    while !probe.0.load(Ordering::Acquire) {
+        let current = now();
+        assert!(current >= previous, "clock went backwards");
+        previous = current;
+        assert!(current.0 < start.0 + 2_000_000_000, "timer queue timed out");
+        core::hint::spin_loop();
+    }
+    let elapsed = now().0 - start.0;
+    assert!(elapsed >= 500_000_000);
+    assert!(
+        elapsed < 510_000_000,
+        "wake latency exceeded one tick: {elapsed} ns"
+    );
+    assert!(!cancelled.0.load(Ordering::Acquire));
+    crate::kprintln!(
+        "TIMER PASS: monotonic clock, 500 ms wake queue elapsed={elapsed} ns, cancellation"
+    );
+}

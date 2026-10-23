@@ -1,0 +1,51 @@
+use axon_ktest_macros::ktest;
+
+#[ktest]
+fn buddy_split_merge() {
+    axon_hal::mmu::frame_self_test();
+}
+#[ktest]
+fn page_table_permissions() {
+    let (write, execute) = axon_hal::mmu::self_test();
+    assert_ne!(write, 0);
+    assert_ne!(execute, 0);
+}
+#[ktest]
+fn heap_stress() {
+    crate::memory_test::heap_stress();
+}
+#[ktest]
+fn gic_dispatch() {
+    crate::irq::self_test();
+}
+#[ktest]
+fn monotonic_timer_queue() {
+    crate::time::self_test();
+}
+#[ktest]
+fn context_registers_and_guard() {
+    crate::context_test::run(axon_hal::context::current_id());
+}
+#[ktest]
+fn preemption_and_sleep() {
+    crate::sched::self_test();
+}
+#[ktest]
+fn breakpoint_return() {
+    assert_eq!(
+        axon_hal::exception::breakpoint_probe(),
+        0x1234_5678_9abc_def0
+    );
+}
+#[ktest(should_panic = "synchronous exception DataAbort")]
+fn unmapped_access() {
+    axon_hal::exception::invalid_access_probe();
+}
+#[ktest(should_panic = "synchronous exception FloatingPoint")]
+fn forbidden_fp() {
+    axon_hal::exception::floating_point_probe();
+}
+#[ktest(should_panic = "kernel stack overflow:")]
+fn stack_guard_overflow() {
+    axon_hal::context::stack_overflow_probe();
+}
