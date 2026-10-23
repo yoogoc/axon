@@ -27,6 +27,10 @@ fn kernel_objects_and_last_handle() {
     crate::object_test::run();
 }
 #[ktest]
+fn handle_generations_and_rcu_ownership() {
+    crate::handle_test::run();
+}
+#[ktest]
 fn gic_dispatch() {
     crate::irq::self_test();
 }

@@ -13,6 +13,8 @@ mod context_test;
 #[cfg(target_os = "none")]
 mod exception;
 #[cfg(target_os = "none")]
+mod handle_test;
+#[cfg(target_os = "none")]
 mod irq;
 #[cfg(target_os = "none")]
 mod ktest;

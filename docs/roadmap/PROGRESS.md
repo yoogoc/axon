@@ -196,6 +196,14 @@
   Send/Sync 编译失败测试约束非线程安全负载；workspace 测试、host/native clippy、
   x86_64 裸机核心检查及 13 文件架构边界检查通过。四 CPU 硬件并发验收仍随 T1.8。
 
+- T1.3 基础内核验证：实际执行 255 代编码与 RCU 快照替换，保留最早和最新的读方引用，
+  核对 IRQ 屏蔽状态恢复、Scope 停止分配、最后弱引用收费及回收。所有销毁回调均在锁外执行，
+  最终配额、slab 统计、空闲页帧与页表数量恢复原值。
+  TCG debug/release（icount）及 HVF debug 各 15 passed / 0 failed；故障注入为
+  16 passed / 1 failed、退出码 1，后续用例继续运行。
+  本轮完成 handle/Rights 表示、代数退休策略和无锁读取原语；能力派生树、两级 handle 表、
+  权限/到期检查及跨表撤销尚待实现，T1.3 与 M1 整体均未验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
