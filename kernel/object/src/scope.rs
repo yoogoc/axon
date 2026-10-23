@@ -9,13 +9,47 @@ use axon_hal::sync::SpinLock;
 use axon_kmem::accounted::{
     self, AccountedArc, AccountedBox, BlockAllocator, Budget, BudgetAllocator, OwnerAllocator,
 };
-use core::alloc::AllocError;
+use core::{alloc::AllocError, ops::Deref};
 
 pub type ScopedArc<T, A> = AccountedArc<T, A, Option<Charge<A>>>;
 pub type ScopedBox<T, A> = AccountedBox<T, A, Option<Charge<A>>>;
 pub type ScopedWeak<T, A> = Weak<T, OwnerAllocator<A, Option<Charge<A>>>>;
 pub type ScopeAllocator<A> = BudgetAllocator<A, ScopeBudget<A>>;
-type AccountRef<A> = ScopedArc<Account<A>, A>;
+/// Account storage is charged to its parent. Always extract the payload before
+/// releasing its parent link: this frees the allocation receipt while the
+/// payload still protects that parent, then walks uniquely-owned parents
+/// iteratively. A deep chain ending in an arbitrary resource's final weak Arc
+/// must not recursively destroy a thousand accounting allocations.
+struct AccountRef<A: BlockAllocator>(Option<ScopedArc<Account<A>, A>>);
+impl<A: BlockAllocator> AccountRef<A> {
+    fn new(account: ScopedArc<Account<A>, A>) -> Self {
+        Self(Some(account))
+    }
+}
+impl<A: BlockAllocator> Clone for AccountRef<A> {
+    fn clone(&self) -> Self {
+        Self(Some(self.0.as_ref().unwrap().clone()))
+    }
+}
+impl<A: BlockAllocator> Deref for AccountRef<A> {
+    type Target = Account<A>;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().unwrap()
+    }
+}
+impl<A: BlockAllocator> Drop for AccountRef<A> {
+    fn drop(&mut self) {
+        let mut next = self.0.take();
+        while let Some(account) = next {
+            let Some(mut account) = accounted::arc_into_inner(account) else {
+                break;
+            };
+            account.refund_empty();
+            next = account.parent.take().and_then(|mut parent| parent.0.take());
+            drop(account); // parent is detached; Drop cannot recurse up the tree
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeState {
@@ -67,9 +101,7 @@ impl<A: BlockAllocator> Account<A> {
             Status::BAD_STATE
         }
     }
-}
-impl<A: BlockAllocator> Drop for Account<A> {
-    fn drop(&mut self) {
+    fn refund_empty(&self) {
         // Receipts and child accounts retain this account. Reaching the last
         // owner therefore implies there are no outstanding resource charges.
         let ledger = {
@@ -80,6 +112,12 @@ impl<A: BlockAllocator> Drop for Account<A> {
         if let Some(ledger) = ledger {
             self.return_budget(ledger);
         }
+    }
+}
+impl<A: BlockAllocator> Drop for Account<A> {
+    fn drop(&mut self) {
+        // Also handles a provisional Account whose Arc allocation failed.
+        self.refund_empty();
     }
 }
 
@@ -174,6 +212,7 @@ impl<A: BlockAllocator> Scope<A> {
             BudgetAllocator::new(backend.clone(), ScopeBudget { account: None }),
         )
         .map_err(|_| Status::NO_MEMORY)?;
+        let account = AccountRef::new(account);
         // Fixed root control metadata, like the root quota account, belongs to
         // bootstrap. Journal records themselves are charged to this account.
         let effects = accounted::try_arc(
@@ -212,6 +251,7 @@ impl<A: BlockAllocator> Scope<A> {
         // child budget. The allocator separately rolls back its byte charge.
         let account = accounted::try_arc(value, self.allocator())
             .map_err(|_| self.account.allocation_error())?;
+        let account = AccountRef::new(account);
         // Charge fixed child control metadata to the parent, otherwise its own
         // permanent control block would prevent the child from reaching zero.
         let effects =

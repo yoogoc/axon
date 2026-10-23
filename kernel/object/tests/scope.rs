@@ -224,3 +224,39 @@ fn disposal_races_cannot_publish_an_unaccounted_allocation() {
     scope.try_finish_dispose().unwrap();
     assert_eq!(scope.allocate_arc(42u64).err(), Some(Status::BAD_STATE));
 }
+
+#[test]
+fn deep_account_chain_reclaims_from_a_final_weak_allocation_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let depth = if cfg!(miri) { 16 } else { 1000 };
+            let backend = if cfg!(miri) {
+                TestAllocator::with_order(6)
+            } else {
+                TestAllocator::new()
+            };
+            let before = backend.stats();
+            let mut scopes = Vec::with_capacity(depth + 1);
+            scopes
+                .push(Scope::root(Quota::kernel_bytes(4 * 1024 * 1024), backend.clone()).unwrap());
+            for _ in 0..depth {
+                let parent = scopes.last().unwrap();
+                let bytes = parent.info().quota.available.kernel_bytes - 4096;
+                scopes.push(parent.child(Quota::kernel_bytes(bytes)).unwrap());
+            }
+            let data = scopes.last().unwrap().allocate_arc([0xa5u8; 64]).unwrap();
+            let weak = Arc::downgrade(&data);
+            drop(scopes);
+            assert_eq!(*data, [0xa5; 64]);
+            drop(data);
+            assert!(weak.upgrade().is_none());
+            assert_ne!(backend.stats(), before);
+            drop(weak); // this one receipt releases the entire ancestor-account chain
+            assert_eq!(backend.stats(), before);
+            assert_eq!(backend.owners(), 1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
