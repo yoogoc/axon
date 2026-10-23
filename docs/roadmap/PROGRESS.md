@@ -427,6 +427,14 @@
   TCG/HVF debug 内核回归各 22 passed / 0 failed；用户根当前仅验证软件引擎，实际
   TTBR0、页表物理存储及 Scope 记账、VMO/VMAR、ASID 和 EL0 缺页尚待实现。
 
+- T1.5 页表所有权回收：页表 owner 在所有 CPU 已停用后析构，先请求完整翻译失效，
+  再按固定四层上限归还中间表与根表；保留 VMO 所有的数据页，不依赖新分配。
+  新增混合 1 GiB/2 MiB/4 KiB 映射销毁、每个分配失败位置的准确回收，以及 1000 个
+  稀疏映射在 64 KiB 宿主栈上销毁的测试，记录失效/分配/释放顺序，核对每张表仅归还
+  一次且根最后释放。共 13 项页表测试通过 debug/release；workspace、host/native clippy、
+  x86_64 裸机核心、格式与架构边界检查通过，TCG debug 回归 22 passed / 0 failed。
+  这是存储后端上的所有权验证；真实用户页表页的 Scope 记账与多 CPU 停用协议仍待接入。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

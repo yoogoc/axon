@@ -13,6 +13,8 @@ const UXN: u64 = 1 << 54;
 pub trait TableMemory {
     /// Returns an owned, zeroed, page-aligned physical table page.
     fn allocate(&mut self) -> Result<u64, MapError>;
+    /// Return one owned table page. Leaf data pages belong to the VMO, not this
+    /// table hierarchy, and are never passed here by ArmPageTable.
     fn free(&mut self, table: u64);
     fn read(&self, table: u64, index: usize) -> u64;
     fn write(&mut self, table: u64, index: usize, value: u64);
@@ -243,6 +245,28 @@ impl<M: TableMemory> ArmPageTable<M> {
             }
         }
         empty
+    }
+
+    fn free_tree(&mut self, table: u64, level: usize) {
+        for i in 0..512 {
+            let descriptor = self.memory.read(table, i);
+            self.memory.write(table, i, 0);
+            if descriptor & VALID != 0 && is_table(descriptor, level) {
+                self.free_tree(descriptor & ADDRESS, level + 1);
+            }
+        }
+        self.memory.free(table);
+    }
+}
+
+impl<M: TableMemory> Drop for ArmPageTable<M> {
+    fn drop(&mut self) {
+        // activate's caller must already have stopped every CPU using this
+        // root. With no possible refills, invalidate cached translations before
+        // returning any table storage. Recursion is bounded by four levels;
+        // teardown allocates nothing and does not free mapped VMO data pages.
+        self.memory.invalidate(0..u64::MAX, u64::MAX);
+        self.free_tree(self.root, 0);
     }
 }
 

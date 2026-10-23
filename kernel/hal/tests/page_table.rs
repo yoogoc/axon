@@ -2,7 +2,14 @@ use axon_hal::{
     arm_page_table::{ArmPageTable, TableMemory},
     paging::*,
 };
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    Allocate(u64),
+    Invalidate,
+    Free(u64),
+}
 
 #[derive(Default)]
 struct Memory {
@@ -10,6 +17,7 @@ struct Memory {
     next: u64,
     limit: usize,
     activated: Option<(u64, Asid, TableKind)>,
+    events: Rc<RefCell<Vec<Event>>>,
 }
 impl TableMemory for Memory {
     fn allocate(&mut self) -> Result<u64, MapError> {
@@ -18,10 +26,12 @@ impl TableMemory for Memory {
         }
         self.next += 4096;
         self.pages.insert(self.next, Box::new([0; 512]));
+        self.events.borrow_mut().push(Event::Allocate(self.next));
         Ok(self.next)
     }
     fn free(&mut self, table: u64) {
         assert!(self.pages.remove(&table).is_some());
+        self.events.borrow_mut().push(Event::Free(table));
     }
     fn read(&self, table: u64, index: usize) -> u64 {
         self.pages[&table][index]
@@ -29,7 +39,9 @@ impl TableMemory for Memory {
     fn write(&mut self, table: u64, index: usize, value: u64) {
         self.pages.get_mut(&table).unwrap()[index] = value;
     }
-    fn invalidate(&self, _: VRange, _: CpuSet) {}
+    fn invalidate(&self, _: VRange, _: CpuSet) {
+        self.events.borrow_mut().push(Event::Invalidate);
+    }
     unsafe fn activate(&mut self, root: u64, asid: Asid, kind: TableKind) {
         self.activated = Some((root, asid, kind));
     }
@@ -338,4 +350,100 @@ fn activation_passes_root_asid_and_translation_domain_to_the_backend() {
         }
         assert_eq!(pt.memory().activated, Some((pt.root(), 0xabcd, kind)));
     }
+}
+
+#[test]
+fn dropping_a_nonempty_root_invalidates_before_returning_exactly_its_table_pages() {
+    for (mut pt, va, flags) in [
+        (tables(), VA, MapFlags::KERNEL_RW),
+        (user_tables(), 0x4000_0000, MapFlags::USER_RW),
+    ] {
+        // Mix 1 GiB, 2 MiB and 4 KiB leaves. Their physical data is deliberately
+        // outside the mock's table allocator, which rejects every foreign free.
+        let pa = 0x8000_0000;
+        pt.map(va, pa, 1 << 30, flags).unwrap();
+        pt.map(va + (1 << 30), pa, 1 << 21, flags).unwrap();
+        pt.map(va + (1 << 31), pa, 4096, flags).unwrap();
+        let owned = pt.memory().pages.keys().copied().collect::<Vec<_>>();
+        let root = pt.root();
+        let events = pt.memory().events.clone();
+        events.borrow_mut().clear();
+        // Teardown must not depend on any new table allocation succeeding.
+        pt.memory_mut().limit = 0;
+        drop(pt);
+        let log = events.borrow();
+        assert_eq!(log.first(), Some(&Event::Invalidate));
+        assert_eq!(log.last(), Some(&Event::Free(root)));
+        assert_eq!(log.len(), owned.len() + 1);
+        let mut freed = log[1..]
+            .iter()
+            .map(|event| match event {
+                Event::Free(address) => *address,
+                _ => panic!("teardown allocated or redundantly flushed"),
+            })
+            .collect::<Vec<_>>();
+        freed.sort_unstable();
+        assert_eq!(freed, owned);
+    }
+}
+
+#[test]
+fn root_destruction_after_each_failure_returns_every_successful_table_allocation_once() {
+    for limit in 0..=5 {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let result = ArmPageTable::new_user(Memory {
+            limit,
+            events: events.clone(),
+            ..Memory::default()
+        });
+        if let Ok(mut pt) = result {
+            let _ = pt.map((1 << 21) - 4096, 0x8000_0000, 8192, MapFlags::USER_RW);
+        }
+        let log = events.borrow();
+        let mut allocated = log
+            .iter()
+            .filter_map(|event| match event {
+                Event::Allocate(address) => Some(*address),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut freed = log
+            .iter()
+            .filter_map(|event| match event {
+                Event::Free(address) => Some(*address),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        allocated.sort_unstable();
+        freed.sort_unstable();
+        assert_eq!(allocated, freed);
+    }
+}
+
+#[test]
+fn a_thousand_sparse_mappings_destroy_on_a_bounded_stack() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let mut pt = user_tables();
+            pt.memory_mut().limit = 2048;
+            for index in 0..1000 {
+                pt.map((index << 21) + 4096, 0x8000_0000, 4096, MapFlags::USER_RW)
+                    .unwrap();
+            }
+            let count = pt.memory().pages.len();
+            assert!(count >= 1000);
+            let root = pt.root();
+            let events = pt.memory().events.clone();
+            events.borrow_mut().clear();
+            pt.memory_mut().limit = 0;
+            drop(pt);
+            let log = events.borrow();
+            assert_eq!(log.len(), count + 1);
+            assert_eq!(log.first(), Some(&Event::Invalidate));
+            assert_eq!(log.last(), Some(&Event::Free(root)));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
