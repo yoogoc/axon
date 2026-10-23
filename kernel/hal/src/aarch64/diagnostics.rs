@@ -32,15 +32,35 @@ pub fn cpu_id() -> u64 {
     mpidr & 0xff
 }
 
-/// Walk only complete, aligned records inside the current (boot) stack.
-/// Scheduler integration replaces these bounds when switching kernel threads.
-pub fn backtrace(mut visit: impl FnMut(usize)) {
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+static STACK_LOW: AtomicUsize = AtomicUsize::new(0);
+static STACK_HIGH: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn boot_stack_bounds() -> Range<usize> {
     unsafe extern "C" {
         static __boot_stack_bottom: u8;
         static __boot_stack_top: u8;
     }
-    let low = core::ptr::addr_of!(__boot_stack_bottom) as usize;
-    let high = core::ptr::addr_of!(__boot_stack_top) as usize;
+    core::ptr::addr_of!(__boot_stack_bottom) as usize
+        ..core::ptr::addr_of!(__boot_stack_top) as usize
+}
+pub(super) fn set_stack_bounds(bounds: Range<usize>) {
+    STACK_LOW.store(bounds.start, Ordering::Relaxed);
+    STACK_HIGH.store(bounds.end, Ordering::Relaxed);
+}
+
+/// Read only complete, aligned records inside the current live stack.
+pub fn backtrace(mut visit: impl FnMut(usize)) {
+    let mut low = STACK_LOW.load(Ordering::Relaxed);
+    let mut high = STACK_HIGH.load(Ordering::Relaxed);
+    if low == 0 {
+        let bounds = boot_stack_bounds();
+        low = bounds.start;
+        high = bounds.end;
+    }
     let mut frame: usize;
     // SAFETY: read x29 without changing any state.
     unsafe {

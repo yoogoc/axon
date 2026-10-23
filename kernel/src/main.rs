@@ -9,6 +9,8 @@ extern crate alloc;
 #[cfg(target_os = "none")]
 mod console;
 #[cfg(target_os = "none")]
+mod context_test;
+#[cfg(target_os = "none")]
 mod exception;
 #[cfg(target_os = "none")]
 mod irq;
@@ -119,6 +121,7 @@ fn kernel_main() -> ! {
     irq::self_test();
     time::init(devices.timer_irq);
     time::self_test();
+    context_test::run();
     for arg in boot.cmdline().split_whitespace() {
         match arg {
             "brk-test" => {

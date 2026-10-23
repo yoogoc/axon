@@ -395,3 +395,60 @@ pub fn registers() -> (u64, u64, u64) {
     }
     (ttbr1, tcr, sctlr)
 }
+
+const STACK_BASE: u64 = 0xffff_fc00_0000_0000;
+const STACK_STRIDE: u64 = 0x10000;
+pub const STACK_SIZE: usize = 16 * 1024;
+
+/// Owned mappings for a kernel stack. Only the context backend can allocate or
+/// release these; it checks that a stack is no longer active before dropping it.
+pub(super) struct KernelStack {
+    bottom: u64,
+    frames: Option<FrameBlock>,
+}
+impl KernelStack {
+    pub(super) fn allocate(slot: usize) -> Option<Self> {
+        assert!(slot < 128);
+        let bottom = STACK_BASE + slot as u64 * STACK_STRIDE + 4096;
+        let mut memory = MEMORY.lock();
+        let pt = memory.as_mut()?;
+        assert!(pt.translate(bottom - 4096).is_none(), "stack guard mapped");
+        let frames = pt
+            .memory_mut()
+            .frames
+            .alloc_frames(2)
+            .expect("frame corruption")?;
+        let pa = frames.address() as u64;
+        if pt.map(bottom, pa, STACK_SIZE, MapFlags::KERNEL_RW).is_err() {
+            pt.memory_mut()
+                .frames
+                .free_frames(frames)
+                .expect("stack rollback");
+            return None;
+        }
+        // SAFETY: the stack's new mappings and physical block are exclusively
+        // owned. It has not yet been installed into any runnable context.
+        unsafe {
+            core::ptr::write_bytes(bottom as *mut u8, 0, STACK_SIZE);
+        }
+        Some(Self {
+            bottom,
+            frames: Some(frames),
+        })
+    }
+    pub(super) fn bounds(&self) -> core::ops::Range<usize> {
+        self.bottom as usize..self.bottom as usize + STACK_SIZE
+    }
+}
+impl Drop for KernelStack {
+    fn drop(&mut self) {
+        let mut memory = MEMORY.lock();
+        let pt = memory.as_mut().expect("MMU not initialized");
+        pt.unmap(self.bottom, STACK_SIZE)
+            .expect("unmap kernel stack");
+        pt.memory_mut()
+            .frames
+            .free_frames(self.frames.take().unwrap())
+            .expect("free kernel stack");
+    }
+}

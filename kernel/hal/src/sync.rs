@@ -13,6 +13,22 @@ pub fn preempt_count() -> u32 {
 
 pub struct IrqState(u64);
 
+pub fn interrupts_enabled() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    {
+        let state: u64;
+        // SAFETY: read the local CPU's interrupt mask.
+        unsafe {
+            core::arch::asm!("mrs {}, daif", out(reg) state, options(nomem, nostack));
+        }
+        state & (1 << 7) == 0
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+    {
+        true
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn enable_interrupts() {
     assert_eq!(

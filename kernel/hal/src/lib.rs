@@ -16,6 +16,8 @@ pub mod aarch64;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::boot;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::context;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::diagnostics;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::exception;

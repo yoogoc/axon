@@ -7,14 +7,16 @@ static PANICKING: AtomicBool = AtomicBool::new(false);
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
+    let _irq = axon_hal::sync::disable_interrupts();
     let print = axon_hal::pl011::emergency_print;
     if PANICKING.swap(true, Ordering::SeqCst) {
         print(format_args!("DOUBLE PANIC: stopping CPU\n"));
         axon_hal::halt();
     }
     print(format_args!(
-        "PANIC: {info}\nCPU={} thread=boot\n",
-        axon_hal::diagnostics::cpu_id()
+        "PANIC: {info}\nCPU={} thread={}\n",
+        axon_hal::diagnostics::cpu_id(),
+        axon_hal::context::current_name()
     ));
     let regs = axon_hal::diagnostics::registers();
     print(format_args!(
