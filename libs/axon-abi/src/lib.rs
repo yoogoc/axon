@@ -5,7 +5,10 @@ mod handle;
 mod object;
 mod time;
 pub use handle::{Handle, Rights};
-pub use object::{Koid, OBJECT_LAST_HANDLE_CLOSED, ObjInfoTopic, ObjKind, ObjectInfo, signals};
+pub use object::{
+    Koid, OBJECT_LAST_HANDLE_CLOSED, OBJECT_SCOPE_CLOSED, ObjInfoTopic, ObjKind, ObjectInfo,
+    signals,
+};
 pub use time::Instant;
 
 /// Signed syscall result: zero succeeds, negative values are errors. Unknown

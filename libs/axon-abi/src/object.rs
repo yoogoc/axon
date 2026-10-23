@@ -57,6 +57,9 @@ pub enum ObjInfoTopic {
     Basic = 1,
 }
 pub const OBJECT_LAST_HANDLE_CLOSED: u32 = 1;
+/// The owning Scope has permanently withdrawn object authority. Resource
+/// cleanup may still be in flight; signals::DISPOSED marks its hook completion.
+pub const OBJECT_SCOPE_CLOSED: u32 = 1 << 1;
 
 /// Snapshot counters may change immediately after inspection. All fields have
 /// fixed wire widths; padding is avoided so copies never expose kernel bytes.

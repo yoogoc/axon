@@ -145,7 +145,10 @@ impl<A: BlockAllocator> CapNode<A> {
     /// Each lookup samples trusted monotonic time and checks validity before
     /// permissions, so revoked/expired handles consistently return BAD_HANDLE.
     pub fn check(&self, now: Instant, required: Rights) -> Result<(), Status> {
-        if self.revoked.load(Ordering::Acquire) || self.grant.expired(now) {
+        if self.revoked.load(Ordering::Acquire)
+            || self.grant.expired(now)
+            || self.object.base().scope_closed()
+        {
             return Err(Status::BAD_HANDLE);
         }
         if !self.grant.rights.contains(required) {

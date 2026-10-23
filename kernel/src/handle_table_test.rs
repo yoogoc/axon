@@ -180,11 +180,22 @@ pub fn run() {
     }
     assert_eq!((a.info().live, b.info().live), (1026, 0));
     assert_eq!(remote.info().quota.used.handles, 0);
-    remote.begin_dispose();
-    owner.begin_dispose();
+    // Scope disposal now automatically closes its registered handles. Exhaust
+    // byte budgets instead to keep this test focused on allocation-free cap
+    // revocation; Scope-driven cleanup has its own integration test.
+    let remote_budget = remote
+        .reserve(Quota::kernel_bytes(
+            remote.info().quota.available.kernel_bytes,
+        ))
+        .unwrap();
+    let owner_budget = owner
+        .reserve(Quota::kernel_bytes(
+            owner.info().quota.available.kernel_bytes,
+        ))
+        .unwrap();
     assert_eq!(
         a.duplicate(&owner, anchor, crate::time::now()),
-        Err(Status::BAD_STATE)
+        Err(Status::NO_MEMORY)
     );
     assert_eq!(
         a.revoke(anchor, crate::time::now()),
@@ -208,10 +219,13 @@ pub fn run() {
     assert_eq!(DESTROYED.load(Ordering::Relaxed), destroyed + 1);
     let weak = REENTER.lock().take();
     drop(weak);
+    drop((remote_budget, owner_budget));
     assert_eq!(remote.info().quota.used, Quota::ZERO);
+    remote.begin_dispose();
     remote.try_finish_dispose().unwrap();
     drop(remote);
     assert_eq!(owner.info().quota.used, Quota::ZERO);
+    owner.begin_dispose();
     owner.try_finish_dispose().unwrap();
     drop(owner);
     assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);

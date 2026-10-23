@@ -1,6 +1,8 @@
-//! Scope allocation ownership and quota lifecycle. Effect registration and
-//! asynchronous disposer orchestration build on these atomic transitions.
-use crate::quota::{Quota, QuotaInfo, QuotaLedger, Reservation};
+//! Scope allocation ownership, quota lifecycle and reversible registrations.
+use crate::{
+    effect::{EffectEntry, EffectRegistration, Journal},
+    quota::{Quota, QuotaInfo, QuotaLedger, Reservation},
+};
 use alloc::sync::Weak;
 use axon_abi::{Koid, Status};
 use axon_hal::sync::SpinLock;
@@ -28,6 +30,7 @@ pub struct ScopeInfo {
     pub state: ScopeState,
     pub quota: QuotaInfo,
     pub pending_charges: usize,
+    pub effects: usize,
 }
 struct AccountState {
     ledger: Option<QuotaLedger>,
@@ -149,6 +152,7 @@ impl<A: BlockAllocator> Budget for ScopeBudget<A> {
 
 pub struct Scope<A: BlockAllocator> {
     account: AccountRef<A>,
+    effects: ScopedArc<Journal<A>, A>,
 }
 impl<A: BlockAllocator> Scope<A> {
     /// Privileged bootstrap root. Its fixed accounting metadata is uncharged;
@@ -167,10 +171,17 @@ impl<A: BlockAllocator> Scope<A> {
         };
         let account = accounted::try_arc(
             value,
+            BudgetAllocator::new(backend.clone(), ScopeBudget { account: None }),
+        )
+        .map_err(|_| Status::NO_MEMORY)?;
+        // Fixed root control metadata, like the root quota account, belongs to
+        // bootstrap. Journal records themselves are charged to this account.
+        let effects = accounted::try_arc(
+            Journal::new(account_allocator(&account)),
             BudgetAllocator::new(backend, ScopeBudget { account: None }),
         )
         .map_err(|_| Status::NO_MEMORY)?;
-        Ok(Self { account })
+        Ok(Self { account, effects })
     }
     pub fn child(&self, limit: Quota) -> Result<Self, Status> {
         let koid = crate::identity::next()?;
@@ -201,15 +212,15 @@ impl<A: BlockAllocator> Scope<A> {
         // child budget. The allocator separately rolls back its byte charge.
         let account = accounted::try_arc(value, self.allocator())
             .map_err(|_| self.account.allocation_error())?;
-        Ok(Self { account })
+        // Charge fixed child control metadata to the parent, otherwise its own
+        // permanent control block would prevent the child from reaching zero.
+        let effects =
+            accounted::try_arc(Journal::new(account_allocator(&account)), self.allocator())
+                .map_err(|_| self.account.allocation_error())?;
+        Ok(Self { account, effects })
     }
     pub fn allocator(&self) -> BudgetAllocator<A, ScopeBudget<A>> {
-        BudgetAllocator::new(
-            self.account.backend.clone(),
-            ScopeBudget {
-                account: Some(self.account.clone()),
-            },
-        )
+        account_allocator(&self.account)
     }
     pub fn id(&self) -> Koid {
         self.account.koid
@@ -230,6 +241,7 @@ impl<A: BlockAllocator> Scope<A> {
         reserve(&self.account, amount)
     }
     pub fn info(&self) -> ScopeInfo {
+        let effects = self.effects.len();
         let state = self.account.inner.lock();
         ScopeInfo {
             koid: self.id(),
@@ -240,6 +252,7 @@ impl<A: BlockAllocator> Scope<A> {
                 .map_or(Koid::INVALID, |parent| parent.koid),
             state: state.phase,
             pending_charges: state.charges,
+            effects,
             quota: state.ledger.as_ref().map_or(
                 QuotaInfo {
                     limit: self.account.limit,
@@ -252,16 +265,37 @@ impl<A: BlockAllocator> Scope<A> {
             ),
         }
     }
-    /// Reject further resource reservations. Existing receipts remain valid.
-    pub fn begin_dispose(&self) {
-        let mut state = self.account.inner.lock();
-        if state.phase == ScopeState::Active {
-            state.phase = ScopeState::Disposing;
+    /// Register a reversible resource after its fallible preparation and before
+    /// publishing it. A racing disposal either owns this record or rejects it.
+    pub fn register_effect(&self, entry: EffectEntry<A>) -> Result<EffectRegistration<A>, Status> {
+        if let EffectEntry::Object(object) = &entry
+            && object.base().info().scope != self.id()
+        {
+            return Err(Status::INVALID_ARGS);
         }
+        Journal::register(&self.effects, entry)
+    }
+    /// Reject new reservations/registrations and undo local effects in reverse
+    /// order. Existing receipts remain valid until their resources are released.
+    pub fn begin_dispose(&self) {
+        self.effects.stop(|| {
+            let mut state = self.account.inner.lock();
+            if state.phase == ScopeState::Active {
+                state.phase = ScopeState::Disposing;
+            }
+        });
+        self.effects.drain();
     }
     /// Completion is deferred while resources/child accounts remain. Effect
     /// disposal must release those owners before completing this transition.
     pub fn try_finish_dispose(&self) -> Result<(), Status> {
+        if !self.effects.drain() {
+            return Err(if self.account.inner.lock().phase == ScopeState::Active {
+                Status::BAD_STATE
+            } else {
+                Status::SHOULD_WAIT
+            });
+        }
         let ledger = {
             let mut state = self.account.inner.lock();
             match state.phase {
@@ -282,6 +316,14 @@ impl<A: BlockAllocator> Scope<A> {
         self.account.inner.lock().phase = ScopeState::Disposed;
         Ok(())
     }
+}
+fn account_allocator<A: BlockAllocator>(account: &AccountRef<A>) -> ScopeAllocator<A> {
+    BudgetAllocator::new(
+        account.backend.clone(),
+        ScopeBudget {
+            account: Some(account.clone()),
+        },
+    )
 }
 impl<A: BlockAllocator> Drop for Scope<A> {
     fn drop(&mut self) {

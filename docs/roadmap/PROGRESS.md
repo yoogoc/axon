@@ -269,6 +269,26 @@
   x86_64 裸机核心及 16 文件架构边界检查通过。T1.3 的核心实现与当前验收完成，接着推进
   T1.4 Scope effect 清理；四 CPU 并发验收和形式验证仍分别随 T1.8/T1.16，M1 尚未整体验收或合并。
 
+- T1.4 本层 effect 清理：新增 Scope 自有 journal 与强持有目标的 EffectEntry，登记 token 只
+  弱引用 journal，配额凭据不持有 journal，避免资源与 Scope 形成强引用环。记录按创建顺序
+  登记、逆序撤销；正常关闭可取消登记，空表立即归还存储。根控制元数据属于 bootstrap，
+  子控制元数据向父 Scope 收费，记录存储仍向自身收费；两次子构造分配的失败均完整回滚。
+  begin_dispose 在同一登记锁内停止新登记并切换账户状态，再在锁外迭代撤销。重入或并发清理
+  不递归执行回调，try_finish_dispose 等待当前清理和所有收费归零后才完成。
+  handle 表已自动登记实际条目，Scope 清理会删除所属 handle，并保留其他 Scope 的有效副本。
+  因 journal 强持有 provisional 条目，插入失败现在显式取消登记，防止未发布条目留在 Scope。
+  Object effect 保留对象并触发单次 on_scope_dispose；原子终止位与 handle 计数共用状态字，
+  禁止终止后取得新租约，能力查询返回 BAD_HANDLE。最后 handle 回调保持独立；DISPOSING /
+  DISPOSED 信号分别标记清理钩子执行与完成，ObjectInfo 新增 OBJECT_SCOPE_CLOSED 位。
+  Object 登记核对所属 Scope。Mapping/SlotPublish/Intercept/IrqBind 已提供类型化撤销记录，
+  具体子系统后端随各自任务接入，未声称已经实现 VMAR 或 Slot。
+  7 项 effect 宿主测试覆盖 1000 条混合记录逆序清理、取消复用、OOM、小栈重入、强弱引用、
+  1000 个真实 handle 的跨 Scope 隔离、32 轮登记/销毁竞态和直接丢弃 Scope 后完整回收。
+  debug/release、对象终止状态单测及 ABI 布局检查通过；直接丢弃用例另经 Miri 通过无泄漏，
+  使用 256 KiB arena，底层指针来源告警仍在，不作为形式证明。
+  本轮完成本层 journal 和 handle 自动登记；对象/能力根自动登记、子 Scope 逆序遍历、
+  Notification disposer 的 ack/deadline 及进程/映射整体验收仍待实现，T1.4 尚未完成。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

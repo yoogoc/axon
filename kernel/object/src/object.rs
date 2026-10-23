@@ -3,12 +3,16 @@ use crate::{
     scope::{Charge, Scope, ScopedArc},
     signal::SignalState,
 };
-use axon_abi::{Koid, OBJECT_LAST_HANDLE_CLOSED, ObjInfoTopic, ObjKind, ObjectInfo, Status};
+use axon_abi::{
+    Koid, OBJECT_LAST_HANDLE_CLOSED, OBJECT_SCOPE_CLOSED, ObjInfoTopic, ObjKind, ObjectInfo,
+    Status, signals,
+};
 use axon_kmem::accounted::BlockAllocator;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const CLOSED: u64 = 1 << 63;
-const HANDLE_MASK: u64 = CLOSED - 1;
+const SCOPE_CLOSED: u64 = 1 << 62;
+const HANDLE_MASK: u64 = SCOPE_CLOSED - 1;
 
 /// Object implementations embed ObjectHeader and return its base. Identity is
 /// immutable; implementations normally override only the last-handle hook.
@@ -28,6 +32,10 @@ pub trait KernelObject: Send + Sync + 'static {
         self.base().info()
     }
     fn on_last_handle_closed(&self) {}
+    /// Terminate this object's resources when its owning Scope is disposed.
+    /// Called once, outside all Scope locks, after new authority is withdrawn.
+    /// Existing leases can still close and invoke on_last_handle_closed later.
+    fn on_scope_dispose(&self) {}
 }
 
 pub type ObjectRef<A> = ScopedArc<dyn KernelObject, A>;
@@ -57,17 +65,24 @@ impl ObjectBase {
             kind: self.kind,
             signals: self.signals.load(),
             handles: handles & HANDLE_MASK,
-            flags: if handles & CLOSED != 0 {
+            flags: (if handles & CLOSED != 0 {
                 OBJECT_LAST_HANDLE_CLOSED
+            } else {
+                0
+            }) | if handles & SCOPE_CLOSED != 0 {
+                OBJECT_SCOPE_CLOSED
             } else {
                 0
             },
         }
     }
+    pub fn scope_closed(&self) -> bool {
+        self.handles.load(Ordering::Acquire) & SCOPE_CLOSED != 0
+    }
     fn acquire_handle(&self) -> Result<(), Status> {
         self.handles
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                if state & CLOSED != 0 || state == HANDLE_MASK {
+                if state & (CLOSED | SCOPE_CLOSED) != 0 || state == HANDLE_MASK {
                     None
                 } else {
                     Some(state + 1)
@@ -75,7 +90,7 @@ impl ObjectBase {
             })
             .map(|_| ())
             .map_err(|state| {
-                if state & CLOSED != 0 {
+                if state & (CLOSED | SCOPE_CLOSED) != 0 {
                     Status::BAD_HANDLE
                 } else {
                     Status::NO_RESOURCES
@@ -85,18 +100,32 @@ impl ObjectBase {
     fn release_handle(&self) -> bool {
         let mut old = self.handles.load(Ordering::Acquire);
         loop {
-            assert!(old != 0 && old & CLOSED == 0, "handle count underflow");
+            let count = old & HANDLE_MASK;
+            assert!(count != 0 && old & CLOSED == 0, "handle count underflow");
             // The last release publishes terminal closure in the same CAS as
             // removing the last handle. An internal Arc cannot reopen it.
-            let next = if old == 1 { CLOSED } else { old - 1 };
+            let next = if count == 1 {
+                (old & SCOPE_CLOSED) | CLOSED
+            } else {
+                old - 1
+            };
             match self
                 .handles
                 .compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return old == 1,
+                Ok(_) => return count == 1,
                 Err(current) => old = current,
             }
         }
+    }
+}
+
+pub(crate) fn dispose_in_scope(object: &dyn KernelObject) {
+    let base = object.base();
+    if base.handles.fetch_or(SCOPE_CLOSED, Ordering::AcqRel) & SCOPE_CLOSED == 0 {
+        base.signals.update(0, signals::DISPOSING);
+        object.on_scope_dispose();
+        base.signals.update(signals::DISPOSING, signals::DISPOSED);
     }
 }
 
@@ -201,5 +230,48 @@ mod tests {
         assert!(base.release_handle());
         assert_eq!(base.acquire_handle(), Err(Status::BAD_HANDLE));
         assert_eq!(base.info().flags, OBJECT_LAST_HANDLE_CLOSED);
+    }
+    #[test]
+    fn scope_termination_withdraws_new_authority_without_forging_last_handle_close() {
+        use core::sync::atomic::AtomicUsize;
+        struct Probe {
+            base: ObjectBase,
+            disposed: AtomicUsize,
+        }
+        impl KernelObject for Probe {
+            fn base(&self) -> &ObjectBase {
+                &self.base
+            }
+            fn on_scope_dispose(&self) {
+                assert!(self.base.scope_closed());
+                assert_eq!(self.base.acquire_handle(), Err(Status::BAD_HANDLE));
+                assert_ne!(self.signals().load() & signals::DISPOSING, 0);
+                self.disposed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let object = Probe {
+            base: ObjectBase::new(
+                Koid::from_raw(1).unwrap(),
+                Koid::from_raw(2).unwrap(),
+                ObjKind::Endpoint,
+            ),
+            disposed: AtomicUsize::new(0),
+        };
+        object.base.acquire_handle().unwrap();
+        object.base.acquire_handle().unwrap();
+        dispose_in_scope(&object);
+        dispose_in_scope(&object);
+        assert_eq!(object.disposed.load(Ordering::Relaxed), 1);
+        assert_eq!(object.info().flags, OBJECT_SCOPE_CLOSED);
+        assert_eq!(object.info().handles, 2);
+        assert_eq!(object.signals().load() & signals::DISPOSING, 0);
+        assert_ne!(object.signals().load() & signals::DISPOSED, 0);
+        assert!(!object.base.release_handle());
+        assert!(object.base.release_handle());
+        assert_eq!(
+            object.info().flags,
+            OBJECT_SCOPE_CLOSED | OBJECT_LAST_HANDLE_CLOSED
+        );
+        assert_eq!(object.base.acquire_handle(), Err(Status::BAD_HANDLE));
     }
 }

@@ -11,6 +11,7 @@
 use crate::{
     ObjectHandle,
     capability::{CapNode, CapRef, Grant, Membership, RevocationTarget, RevokeStats},
+    effect::{EffectEntry, EffectRegistration},
     handle_value::{
         HANDLE_CAPACITY, HANDLE_PAGE_ENTRIES, HandleCodec, HandleParts, SlotGeneration,
     },
@@ -131,9 +132,17 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
             state: SpinLock::new(EntryState {
                 lease: None,
                 membership: None,
+                effect: None,
             }),
         })?;
-        self.publish(owner, &entry, now)
+        let result = self.publish(owner, &entry, now);
+        if result.is_err() {
+            // A successful Scope registration owns the provisional entry.
+            // Explicit rollback must cancel it; dropping only our Arc would
+            // leave that unpublished entry alive in the Scope journal.
+            entry.close();
+        }
+        result
     }
 
     fn check_owner(&self, owner: &Scope<A>) -> Result<(), Status> {
@@ -194,6 +203,12 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
         let target: ScopedArc<dyn RevocationTarget, A> = entry.clone();
         let membership = CapNode::register(&entry.cap, &target, now)?;
         entry.state.lock().membership = Some(membership);
+        // Scope registration and capability registration both precede publish
+        // under the table lock. Either cleanup path waits for commit/rollback
+        // and then removes the exact entry. Callbacks never take this lock
+        // while holding either registration journal's lock.
+        let effect = owner.register_effect(EffectEntry::Handle(target))?;
+        entry.state.lock().effect = Some(effect);
         let prepared = page.cells[slot_index]
             .prepare(entry.clone())
             .map_err(|_| Status::NO_MEMORY)?;
@@ -397,6 +412,7 @@ impl<A: BlockAllocator> TableInner<A> {
 struct EntryState<A: BlockAllocator> {
     lease: Option<ObjectHandle<A>>,
     membership: Option<Membership<A>>,
+    effect: Option<EffectRegistration<A>>,
 }
 struct Entry<A: BlockAllocator> {
     cap: CapRef<A>,
@@ -407,13 +423,18 @@ struct Entry<A: BlockAllocator> {
 }
 impl<A: BlockAllocator> Entry<A> {
     fn close(&self) -> bool {
-        let (lease, membership) = {
+        let (lease, membership, effect) = {
             let mut state = self.state.lock();
             self.live.store(false, Ordering::Release);
-            (state.lease.take(), state.membership.take())
+            (
+                state.lease.take(),
+                state.membership.take(),
+                state.effect.take(),
+            )
         };
         let closed = lease.is_some();
         drop(membership);
+        drop(effect);
         drop(lease);
         closed
     }

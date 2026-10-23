@@ -89,6 +89,17 @@ fn child_construction_failure_returns_delegated_budget_and_metadata_charge() {
     backend.fail(false);
     assert_eq!(root.info(), before);
     assert_eq!(backend.stats(), frames);
+    // A child now prepares both quota-account and effect-journal control
+    // allocations. Failure of either must refund the complete delegation.
+    let owners = backend.owners();
+    for successful_allocations in 0..2 {
+        backend.fail_after(successful_allocations);
+        assert_eq!(root.child(quota(1024)).err(), Some(Status::NO_MEMORY));
+        backend.fail_after(usize::MAX);
+        assert_eq!(root.info(), before);
+        assert_eq!(backend.stats(), frames);
+        assert_eq!(backend.owners(), owners);
+    }
 }
 
 #[test]

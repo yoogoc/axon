@@ -1,4 +1,4 @@
-use axon_abi::{Koid, ObjKind, ObjectInfo};
+use axon_abi::{Koid, OBJECT_LAST_HANDLE_CLOSED, OBJECT_SCOPE_CLOSED, ObjKind, ObjectInfo};
 
 #[test]
 fn object_info_wire_layout_has_no_padding_and_validates_discriminants() {
@@ -9,6 +9,8 @@ fn object_info_wire_layout_has_no_padding_and_validates_discriminants() {
     assert_eq!(core::mem::offset_of!(ObjectInfo, handles), 24);
     assert_eq!(core::mem::offset_of!(ObjectInfo, kind), 32);
     assert_eq!(core::mem::offset_of!(ObjectInfo, flags), 36);
+    assert_eq!(OBJECT_LAST_HANDLE_CLOSED, 1);
+    assert_eq!(OBJECT_SCOPE_CLOSED, 2);
     for value in 1..=13 {
         assert_eq!(ObjKind::from_raw(value).unwrap() as u32, value);
     }
