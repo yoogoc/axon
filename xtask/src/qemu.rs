@@ -107,6 +107,9 @@ pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>>
             "-no-reboot",
             "-net",
             "none",
+            // edk2 otherwise waits five seconds before its default boot entry.
+            "-boot",
+            "menu=on,splash-time=0",
         ]);
     if options.gdb {
         command.args(["-s", "-S"]);

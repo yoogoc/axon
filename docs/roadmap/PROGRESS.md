@@ -64,8 +64,11 @@
   此时以 Limine 内存表为准；有 DTB 内存节点时交叉校验。两种 DTB 均有真实 fixture。
 - 协议不保证 MMIO 存在于 HHDM。早期独立 TTBR0 Device-nGnRE 映射已在 T0.8
   切换到 `0xffff_fe00_0000_0000` 的 ioremap 窗口，低地址遍历关闭。
-- HVF 本次从 `xtask run` 到设备信息约 6 秒（含构建/镜像准备/UEFI），
-  **尚不能验收“启动后 1 秒内横幅”**；T0.14 需分段测量和优化。
+- T0.14 启动优化：QEMU 设置 `-boot menu=on,splash-time=0`，移除 edk2 默认 5 秒等待。
+  相同 HVF 配置从 QEMU 进程启动到横幅由 5.351 秒降至 0.248 秒；
+  缓存就绪时，三次完整 `cargo xtask run` 到横幅为 0.960 / 0.563 / 0.545 秒。
+  编译、首次下载及宿主负载影响外层命令耗时；首次在并发下载/IDE 启动时为 1.235 秒。
+  测量 JSON 与串口日志保存在 target，内核启动指标不包含首次下载/编译。
 - RustRover GUI 尚未验收；当前仅验证命令行 GDB。没有 Git remote，尚无远程 CI 结果。
 - 伙伴分配器返回不可复制的 `FrameBlock` 令牌，释放消耗令牌；错误保留令牌。
   这是对 roadmap 裸物理地址 API 的安全细化，防止安全内核代码双重释放或跨分配器释放。
