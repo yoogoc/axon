@@ -6,6 +6,6 @@ pub fn halt() -> ! {
 }
 pub mod boot;
 pub mod diagnostics;
-pub mod early;
+mod early;
 pub mod exception;
 pub mod pl011;

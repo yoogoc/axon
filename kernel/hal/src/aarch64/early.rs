@@ -10,8 +10,8 @@ static mut L2: Table = Table([0; 512]);
 /// Install temporary device mappings in the unused lower address space.
 /// Boot is single-threaded, with interrupts masked. T0.8 replaces these with
 /// the kernel's ioremap window before enabling userspace.
-pub fn devices(boot: &BootInfo, devices: &Devices<'_>) {
-    let physical = |va: u64| va - boot.virtual_base + boot.physical_base;
+pub(super) fn devices(boot: &BootInfo, devices: &Devices<'_>) {
+    let physical = |va: u64| va - boot.virtual_base() + boot.physical_base();
     // SAFETY: static tables belong to the kernel; their physical addresses are
     // derived from Limine's contiguous image mapping. No aliases escape.
     unsafe {

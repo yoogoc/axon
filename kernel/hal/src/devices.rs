@@ -24,7 +24,7 @@ pub struct Devices<'a> {
     pub bootargs: &'a str,
 }
 
-fn compatible<'a>(fdt: &'a Fdt<'a>, name: &str) -> Result<FdtNode<'a, 'a>, &'static str> {
+fn compatible<'b, 'a: 'b>(fdt: &'b Fdt<'a>, name: &str) -> Result<FdtNode<'b, 'a>, &'static str> {
     fdt.all_nodes()
         .find(|node| {
             node.compatible()
@@ -48,7 +48,7 @@ fn region(node: FdtNode<'_, '_>, index: usize) -> Result<Region, &'static str> {
     Ok(region)
 }
 
-pub fn parse<'a>(fdt: &'a Fdt<'a>) -> Result<Devices<'a>, &'static str> {
+pub fn parse<'a>(fdt: &Fdt<'a>) -> Result<Devices<'a>, &'static str> {
     let gic = compatible(fdt, "arm,gic-v3")?;
     let timer = compatible(fdt, "arm,armv8-timer")?;
     let interrupts = timer

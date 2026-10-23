@@ -15,17 +15,15 @@ axon_hal::kernel_entry!(kernel_main);
 #[cfg(target_os = "none")]
 fn kernel_main() -> ! {
     let boot = axon_hal::boot::information();
-    let fdt = boot.device_tree();
-    let devices = axon_hal::devices::parse(&fdt).expect("platform discovery failed");
-    axon_hal::early::devices(&boot, &devices);
-    console::init(boot.cmdline);
+    let devices = boot.initialize_console();
+    console::init(boot.cmdline());
     axon_hal::exception::install(exception::handle);
     kprintln!("Axon M0 — aarch64 kernel");
     log::info!(
         "EL{} SCTLR={:#x} HHDM={:#x}",
-        boot.current_el,
-        boot.sctlr,
-        boot.hhdm
+        boot.current_el(),
+        boot.sctlr(),
+        boot.hhdm()
     );
     log::info!("memory: usable={} MiB", boot.usable_bytes() / (1024 * 1024));
     if let Some(bytes) = devices.memory_bytes {
@@ -49,8 +47,29 @@ fn kernel_main() -> ! {
         devices.psci,
         devices.bootargs
     );
-    log::debug!("kernel command line: {:?}", boot.cmdline);
-    for arg in boot.cmdline.split_whitespace() {
+    log::debug!("kernel command line: {:?}", boot.cmdline());
+    let mut frames = boot.take_frames();
+    let initial = frames.stats();
+    log::info!(
+        "frames: total={} free={} blocks={:?}",
+        initial.total_pages,
+        initial.free_pages,
+        initial.free_blocks
+    );
+    let page = frames
+        .alloc_frames(0)
+        .expect("frame corruption")
+        .expect("no free frame");
+    let large = frames
+        .alloc_frames(10)
+        .expect("frame corruption")
+        .expect("no 4 MiB block");
+    assert_eq!(frames.stats().free_pages + 1025, initial.free_pages);
+    frames.free_frames(page).expect("page free failed");
+    frames.free_frames(large).expect("large block free failed");
+    assert_eq!(frames.stats().free_pages, initial.free_pages);
+    kprintln!("FRAMES PASS: split, allocate and coalesce");
+    for arg in boot.cmdline().split_whitespace() {
         match arg {
             "brk-test" => {
                 assert_eq!(
@@ -65,7 +84,7 @@ fn kernel_main() -> ! {
         }
     }
     if boot
-        .cmdline
+        .cmdline()
         .split_whitespace()
         .any(|arg| arg == "panic-test")
     {
