@@ -47,8 +47,10 @@ dependencies = [
 name = "axon-kernel"
 version = "0.1.0"
 dependencies = [
+ "axon-abi",
  "axon-hal",
  "axon-ktest-macros",
+ "axon-object",
  "log",
 ]
 

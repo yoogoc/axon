@@ -19,6 +19,10 @@ fn slab_reclaims_frames() {
     axon_hal::slab::self_test();
 }
 #[ktest]
+fn scoped_allocations_reclaim_quota_and_frames() {
+    crate::scope_test::run();
+}
+#[ktest]
 fn gic_dispatch() {
     crate::irq::self_test();
 }

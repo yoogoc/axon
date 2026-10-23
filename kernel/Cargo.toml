@@ -12,5 +12,7 @@ bench = false
 
 [target.'cfg(target_os = "none")'.dependencies]
 axon-hal = { path = "hal" }
+axon-object = { path = "object" }
+axon-abi = { path = "../libs/axon-abi" }
 axon-ktest-macros = { path = "ktest-macros" }
 log = "0.4.28"

@@ -25,6 +25,8 @@ mod panic;
 #[cfg(target_os = "none")]
 mod sched;
 #[cfg(target_os = "none")]
+mod scope_test;
+#[cfg(target_os = "none")]
 mod time;
 
 #[cfg(target_os = "none")]
