@@ -138,6 +138,13 @@ fn kernel_main() -> ! {
             }
             "fault-test" => axon_hal::exception::invalid_access_probe(),
             "fp-test" => axon_hal::exception::floating_point_probe(),
+            "stack-test" => {
+                sched::spawn("overflow-probe", 10, || {
+                    axon_hal::context::stack_overflow_probe()
+                });
+                sched::sleep(core::time::Duration::from_secs(1));
+                panic!("stack overflow probe returned without a fault");
+            }
             _ => {}
         }
     }

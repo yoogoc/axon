@@ -17,6 +17,13 @@ pub fn handle(frame: &mut TrapFrame, vector: u64) {
 
 fn handle_sync(frame: &mut TrapFrame, vector: u64) {
     let class = trap::decode(frame.esr);
+    if class == ExceptionClass::DataAbort && axon_hal::diagnostics::in_stack_guard(frame.far) {
+        panic!(
+            "kernel stack overflow: thread {} FAR={:#x}",
+            axon_hal::context::current_name(),
+            frame.far
+        );
+    }
     if class == ExceptionClass::Breakpoint {
         log::debug!("BRK caught at {:#x}, returning past instruction", frame.elr);
         frame.elr += 4;

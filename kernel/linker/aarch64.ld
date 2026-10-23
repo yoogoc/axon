@@ -39,6 +39,9 @@ SECTIONS {
         __boot_stack_bottom = .;
         . += 64K;
         __boot_stack_top = .;
+        __emergency_stack_bottom = .;
+        . += 64K;
+        __emergency_stack_top = .;
         __bss_end = .;
     } :data
     . = ALIGN(4096);

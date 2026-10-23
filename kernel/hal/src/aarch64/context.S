@@ -20,6 +20,12 @@ __context_switch:
     mov sp, x2
     ret
 
+.global __context_stack_overflow_probe
+__context_stack_overflow_probe:
+    sub sp, sp, #512
+    str xzr, [sp]
+    b __context_stack_overflow_probe
+
 // Exercise every callee-saved GPR across an arbitrary callback, including one
 // that switches stacks. Restore the caller's original values before returning.
 .global __context_register_probe

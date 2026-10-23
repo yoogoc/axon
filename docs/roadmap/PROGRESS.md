@@ -33,7 +33,10 @@
   回溯已跟随当前栈边界；panic 使用当前线程名。
 - T0.12 调度：优先级队列、同级轮转、IRQ 返回抢占、spawn/yield/sleep/block/wake/exit 与空闲线程已实现。
   TCG/HVF 均通过三个不主动让出 CPU 的工作线程并行取得进展、持锁 30 ms 期间其他线程不执行、
-  退出回收与阻塞唤醒测试；500 ms 线程睡眠分别约 503.74/509.48 ms。栈溢出诊断尚待实现。
+  退出回收与阻塞唤醒测试；500 ms 线程睡眠分别约 503.74/509.48 ms。
+- T0.12 栈溢出：异常入口先检查剩余栈空间，溢出时转到 64 KiB 应急栈。
+  TCG/HVF 实际递减 SP 并写入保护页，报告 `kernel stack overflow: thread overflow-probe`；
+  TCG 记录 Data Abort ESR=`0x96000047`、FAR/SP=`0xfffffc0000020f40` 和应急栈回溯。
 - T0.13–T0.14：待实现（xtask 的 build/run/symbolize 已随前置任务落地）。
 - 阶段验收：未通过，未合并。
 
@@ -57,6 +60,8 @@
   架构无关接口保留 ASID、CpuSet、map/unmap/protect/translate/activate/flush。
 - GIC 的 M0 IPI 只接受本 CPU、逻辑 CPU0 和广播；其他逻辑 CPU 返回 UnsupportedCpu，
   M1 建立拓扑后再开放定向跨核 IPI。
+- M0 异常入口暂用 TPIDR_EL1/TPIDRRO_EL0 保存两个临时寄存器完成无栈检查；
+  M1 引入 EL0 与 per-CPU TLS 时须将它整合进 CPU-local 异常入口区，不能直接复用这两个寄存器。
 - 日志在 `target/m0-*.log`，属可重建本地产物，不提交。
 
 ## 后续阶段

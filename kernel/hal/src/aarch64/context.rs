@@ -79,6 +79,7 @@ pub fn initialize() -> ContextId {
         stack: None,
         name: "boot",
     });
+    super::diagnostics::set_stack_bounds(super::diagnostics::boot_stack_bounds());
     ContextId {
         slot: 0,
         generation: bank.generations[0],
@@ -186,4 +187,22 @@ pub fn register_probe(callback: extern "C" fn()) -> bool {
     // SAFETY: the assembly follows AAPCS64 and restores the original registers;
     // callback has a valid C ABI and no arguments or return value.
     unsafe { __context_register_probe(callback) == 1 }
+}
+
+pub fn stack_overflow_probe() -> ! {
+    assert!(
+        META.lock().slots[CURRENT.load(Ordering::Relaxed)]
+            .as_ref()
+            .unwrap()
+            .stack
+            .is_some(),
+        "overflow probe requires a guarded thread stack"
+    );
+    unsafe extern "C" {
+        fn __context_stack_overflow_probe() -> !;
+    }
+    // SAFETY: the owned stack has a mapped body and an unmapped guard page.
+    // The bounded decrement hits that guard; vectors transfer to an emergency
+    // stack before calling the non-returning diagnostic handler.
+    unsafe { __context_stack_overflow_probe() }
 }

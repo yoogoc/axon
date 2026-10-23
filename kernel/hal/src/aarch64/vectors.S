@@ -4,6 +4,20 @@
 __exception_vectors:
 .macro VECTOR number
     .balign 128
+    // M0 reserves TPIDR_EL1 and TPIDRRO_EL0 as entry scratch registers. There
+    // is no EL0 or per-CPU TLS yet; M1 must integrate this with its CPU-local
+    // entry area. No access to an exhausted stack occurs before this check.
+    msr tpidr_el1, x0
+    msr tpidrro_el0, x1
+    adrp x0, {stack_low}
+    ldr x0, [x0, :lo12:{stack_low}]
+    cbz x0, 1f
+    add x0, x0, #288
+    mov x1, sp
+    cmp x1, x0
+    b.lo stack_overflow_entry
+1:  mrs x0, tpidr_el1
+    mrs x1, tpidrro_el0
     sub sp, sp, #288
     stp x0, x1, [sp]
     mov x0, #\number
@@ -13,6 +27,17 @@ __exception_vectors:
     VECTOR \number
 .endr
 .balign 2048
+
+stack_overflow_entry:
+    msr daifset, #0xf
+    mov x2, x1
+    adrp x0, __emergency_stack_top
+    add x0, x0, :lo12:__emergency_stack_top
+    mov sp, x0
+    mov x29, xzr
+    mov x30, xzr
+    mov x0, x2
+    b {overflow}
 
 exception_entry:
     stp x2, x3, [sp, #16]

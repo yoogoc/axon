@@ -3,7 +3,16 @@ use crate::{sync::SpinLock, trap::TrapFrame};
 type Handler = fn(&mut TrapFrame, u64);
 static HANDLER: SpinLock<Option<Handler>> = SpinLock::new(None);
 
-core::arch::global_asm!(include_str!("vectors.S"), handler = sym dispatch);
+core::arch::global_asm!(include_str!("vectors.S"), handler = sym dispatch,
+    stack_low = sym super::diagnostics::STACK_LOW, overflow = sym stack_overflow);
+
+extern "C" fn stack_overflow(sp: usize) -> ! {
+    super::diagnostics::set_stack_bounds(super::diagnostics::emergency_stack_bounds());
+    panic!(
+        "kernel stack overflow: thread {} SP={sp:#x}",
+        super::context::current_name()
+    );
+}
 
 pub fn install(handler: Handler) {
     *HANDLER.lock() = Some(handler);

@@ -36,7 +36,7 @@ use core::{
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
 };
-static STACK_LOW: AtomicUsize = AtomicUsize::new(0);
+pub(super) static STACK_LOW: AtomicUsize = AtomicUsize::new(0);
 static STACK_HIGH: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn boot_stack_bounds() -> Range<usize> {
@@ -50,6 +50,18 @@ pub(super) fn boot_stack_bounds() -> Range<usize> {
 pub(super) fn set_stack_bounds(bounds: Range<usize>) {
     STACK_LOW.store(bounds.start, Ordering::Relaxed);
     STACK_HIGH.store(bounds.end, Ordering::Relaxed);
+}
+pub fn in_stack_guard(address: u64) -> bool {
+    let low = STACK_LOW.load(Ordering::Relaxed);
+    low != 0 && (low.saturating_sub(4096)..low).contains(&(address as usize))
+}
+pub(super) fn emergency_stack_bounds() -> Range<usize> {
+    unsafe extern "C" {
+        static __emergency_stack_bottom: u8;
+        static __emergency_stack_top: u8;
+    }
+    core::ptr::addr_of!(__emergency_stack_bottom) as usize
+        ..core::ptr::addr_of!(__emergency_stack_top) as usize
 }
 
 /// Read only complete, aligned records inside the current live stack.
