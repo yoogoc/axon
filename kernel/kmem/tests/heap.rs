@@ -8,7 +8,7 @@ fn alignment_fragmentation_and_accounting() {
     // SAFETY: this leaked fixture has static lifetime and is exclusively used
     // through the heap after obtaining its raw pointer.
     unsafe {
-        heap.init(ram.as_mut_ptr().cast(), ram.len() * size_of::<usize>());
+        heap.init(ram.as_mut_ptr().cast(), std::mem::size_of_val(ram));
     }
     let mut live = Vec::new();
     for align in [1, 8, 16, 64, 4096, 8192] {
