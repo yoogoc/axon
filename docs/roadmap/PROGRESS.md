@@ -447,6 +447,20 @@
   （256 KiB arena，102.15 秒，仍有 11 项底层指针来源告警）。完整 AddressSpace/VMAR
   的操作门控和 effect 联动尚待接入，底层存储目前只拒绝新增页的配额申请。
 
+- T1.5 物理页与 TTBR0 后端：HAL 的页令牌从真实伙伴分配器取得并清零 RAM，提供有界
+  表项读写，析构先归还物理帧；用户上下文安装 TTBR0 并开启低地址翻译，保留 TTBR1。
+  原始操作仅在 HAL 中，VM 记账核心保持 forbid(unsafe_code)。目前保守使用全 EL1
+  广播失效，ASID 分配/按范围失效与多 CPU 激活停用仍待后续完成。
+  新增内核测试构建 1000 个稀疏映射及 48 位用户区最高页，CPU AT S1E0R/W 验证读写、
+  只读、空页与内核地址拒绝、降权、解映射和重映射；探测期间不进入 EL0，退出后核对
+  TTBR0/TTBR1/TCR/SCTLR/PAR 和 IRQ 状态恢复。耗尽全部剩余配额后销毁表，quota、slab、
+  物理帧和内核页表数量完全恢复。TCG debug/release 各 23 passed / 0 failed；故障注入
+  24 passed / 1 failed、退出码 1，后续用例执行正常。
+  HVF 新页表用例两次均通过，但完整套件为 22 passed / 1 failed：既有 500 ms 睡眠分别
+  测得 511.080334 / 516.005708 ms，超过 510 ms 上限。第二次未并发运行 Miri/编译，
+  失败日志保存为 target/scoped-user-tables-hvf[-isolated]-sleep-overrun.log；保留原验收
+  阈值，继续检查期限编程与唤醒延迟，不能将此结果记作 HVF 全套通过。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

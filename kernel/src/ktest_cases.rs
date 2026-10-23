@@ -11,6 +11,10 @@ fn page_table_permissions() {
     assert_ne!(execute, 0);
 }
 #[ktest]
+fn user_tables_scope_accounting_and_hardware_permissions() {
+    crate::user_table_test::run();
+}
+#[ktest]
 fn heap_stress() {
     crate::memory_test::heap_stress();
 }

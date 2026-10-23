@@ -58,3 +58,10 @@ ASID 宽度、IRQ 保存/恢复及 idle/halt。内核的 sched、time、irq 通�
 - ARM 页表 owner 析构先请求完整失效，再按最多四层的深度归还全部中间表与根页。
   不分配新表，也不释放叶映射的数据页。此时所有 CPU 必须已经停用该根，禁止边析构
   边产生新的硬件页表遍历；实际地址空间管理器负责满足 activate 的生命周期约束。
+- M1 的用户后端现使用独立的 RAM 页令牌与可增长存储，TTBR0 安装保留 TTBR1 和其他
+  TCR 配置。ASID 位与 A1/EPD0 的含义按
+  [Arm TTBR0_EL1 定义](https://support.arm.com/documentation/101433/0102/Register-descriptions/AArch64-system-registers/TTBR0-EL1--Translation-Table-Base-Register-0--EL1)
+  和 [Arm Cortex-A53 寄存器手册](https://documentation-service.arm.com/static/5e9075f9c8052b1608761519)
+  实现；目前采用保守的全 EL1 广播失效，按 ASID/范围优化仍待 T1.5 后续接入。
+  诊断探测使用保留的 ASID 0，IRQ 屏蔽期间借用页表，AT S1E0R/W 仅检查翻译和权限，
+  随后还原 TTBR0/TCR/PAR 并失效临时翻译；不执行 EL0 代码，不代替进程激活与多核停用协议。

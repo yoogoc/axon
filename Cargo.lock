@@ -51,6 +51,7 @@ dependencies = [
  "axon-hal",
  "axon-ktest-macros",
  "axon-object",
+ "axon-vm",
  "log",
 ]
 

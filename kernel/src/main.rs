@@ -46,6 +46,8 @@ mod scope_test;
 mod scope_tree_test;
 #[cfg(target_os = "none")]
 mod time;
+#[cfg(target_os = "none")]
+mod user_table_test;
 
 #[cfg(target_os = "none")]
 #[alloc_error_handler]
