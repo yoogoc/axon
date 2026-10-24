@@ -3,7 +3,10 @@ use axon_object::{ObjectHandle, scope::ScopeState, scope_object::ScopeObject};
 use core::time::Duration;
 type Controller = ScopeObject<SlabAllocator>;
 
-fn until(mut ready: impl FnMut() -> bool) -> Result {
+pub(super) fn until(ready: impl FnMut() -> bool) -> Result {
+    until_every(Duration::from_millis(1), ready)
+}
+pub(super) fn until_every(interval: Duration, mut ready: impl FnMut() -> bool) -> Result {
     let end = crate::time::now().0.saturating_add(2_000_000_000);
     while !ready() {
         if crate::time::now().0 >= end {
@@ -15,7 +18,7 @@ fn until(mut ready: impl FnMut() -> bool) -> Result {
         if masked {
             sync::enable_interrupts();
         }
-        crate::sched::sleep(Duration::from_millis(1));
+        crate::sched::sleep(interval);
         if masked {
             let _ = sync::disable_interrupts();
         }

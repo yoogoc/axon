@@ -671,6 +671,10 @@ mod dispose;
 pub fn dispose_test() {
     check(dispose::case);
 }
+mod scope_tree;
+pub fn scope_tree_test() {
+    scope_tree::run();
+}
 fn check(case: fn(&Scope<SlabAllocator>) -> Result) {
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();

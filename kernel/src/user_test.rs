@@ -419,4 +419,5 @@ pub use state_calls::process_start_test;
 pub use state_calls::run as state_calls_test;
 pub use state_calls::scope_create_test;
 pub use state_calls::scope_info_test;
+pub use state_calls::scope_tree_test;
 pub use state_calls::supervision_test;

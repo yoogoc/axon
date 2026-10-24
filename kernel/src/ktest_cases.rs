@@ -111,6 +111,10 @@ fn user_scope_dispose_waits_for_reclamation_and_cancels_without_owning_work() {
     crate::user_test::dispose_test();
 }
 #[ktest]
+fn user_scope_process_tree_reclaims_thousand_objects_mappings_and_handles() {
+    crate::user_test::scope_tree_test();
+}
+#[ktest]
 fn fault_wait_supply_mapping_revoke_and_scope_reaping() {
     crate::paged_vmo_test::fault_wait_test();
 }
