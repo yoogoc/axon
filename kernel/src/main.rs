@@ -49,7 +49,11 @@ mod sched;
 #[cfg(target_os = "none")]
 mod scope_capability_test;
 #[cfg(target_os = "none")]
+mod scope_disposal;
+#[cfg(target_os = "none")]
 mod scope_disposal_test;
+#[cfg(target_os = "none")]
+mod scope_driver_test;
 #[cfg(target_os = "none")]
 mod scope_test;
 #[cfg(target_os = "none")]
@@ -159,6 +163,7 @@ fn kernel_main() -> ! {
     let boot_context = axon_hal::context::initialize();
     sched::init(boot_context);
     time::init(devices.timer_irq);
+    scope_disposal::init().expect("Scope disposal service");
     axon_hal::sync::enable_interrupts();
     if boot.cmdline().split_whitespace().any(|arg| arg == "ktest") {
         let inject_failure = boot

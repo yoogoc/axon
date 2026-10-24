@@ -151,6 +151,10 @@ fn scope_disposer_ack_and_deadline() {
     crate::scope_disposal_test::run();
 }
 #[ktest]
+fn scope_disposal_service_outlives_callers_and_reclaims_jobs() {
+    crate::scope_driver_test::run();
+}
+#[ktest]
 fn kernel_objects_and_last_handle() {
     crate::object_test::run();
 }

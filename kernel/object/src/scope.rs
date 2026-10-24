@@ -13,9 +13,11 @@ use core::{alloc::AllocError, ops::Deref};
 
 mod completion;
 mod disposal;
+mod driver;
 mod tree;
 pub use completion::{DisposalArm, DisposalWait};
 pub use disposal::DisposalInfo;
+pub use driver::DisposalQueue;
 
 pub type ScopedArc<T, A> = AccountedArc<T, A, Option<Charge<A>>>;
 pub type ScopedBox<T, A> = AccountedBox<T, A, Option<Charge<A>>>;
@@ -292,6 +294,14 @@ impl<A: BlockAllocator> ScopeControl<A> {
     pub fn request_dispose(&self, deadline: Instant, now: Instant) -> Result<(), Status> {
         self.with_node(|scope| scope.request_dispose(deadline, now))?
     }
+    pub fn request_dispose_on(
+        &self,
+        queue: &ScopedArc<DisposalQueue<A>, A>,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<(), Status> {
+        self.with_node(|scope| DisposalQueue::request(queue, scope, deadline, now))?
+    }
     pub fn ack_dispose(&self, now: Instant) -> Result<(), Status> {
         self.with_node(|scope| scope.ack_dispose(now))?
     }
@@ -370,11 +380,17 @@ impl<A: BlockAllocator> Scope<A> {
             BudgetAllocator::new(backend.clone(), ScopeBudget { account: None }),
         )
         .map_err(|_| Status::NO_MEMORY)?;
+        let job = accounted::try_arc(
+            driver::Job::new(),
+            BudgetAllocator::new(backend.clone(), ScopeBudget { account: None }),
+        )
+        .map_err(|_| Status::NO_MEMORY)?;
         let node = accounted::try_arc(
-            tree::Node::new(account.clone(), effects, None),
+            tree::Node::new(account.clone(), effects, None, job.clone()),
             BudgetAllocator::new(backend, ScopeBudget { account: None }),
         )
         .map_err(|_| Status::NO_MEMORY)?;
+        job.bind_source(&node);
         Ok(Self {
             account,
             node,
@@ -418,11 +434,19 @@ impl<A: BlockAllocator> Scope<A> {
         let effects =
             accounted::try_arc(Journal::new(account_allocator(&account)), self.allocator())
                 .map_err(|_| self.account.allocation_error())?;
+        let job = accounted::try_arc(driver::Job::new(), self.allocator())
+            .map_err(|_| self.account.allocation_error())?;
         let node = accounted::try_arc(
-            tree::Node::new(account.clone(), effects, Some(self.node.clone())),
+            tree::Node::new(
+                account.clone(),
+                effects,
+                Some(self.node.clone()),
+                job.clone(),
+            ),
             self.allocator(),
         )
         .map_err(|_| self.account.allocation_error())?;
+        job.bind_source(&node);
         tree::Node::register_child(&self.node, &node)?;
         Ok(Self {
             account,

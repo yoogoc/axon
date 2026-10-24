@@ -4,7 +4,7 @@ use crate::{
     KernelObject, ObjectBase, ObjectHeader,
     effect::{EffectEntry, EffectRegistration},
     notification::Notification,
-    scope::{DisposalArm, Scope, ScopeControl, ScopeInfo, ScopedArc},
+    scope::{DisposalArm, DisposalQueue, Scope, ScopeControl, ScopeInfo, ScopedArc},
 };
 use axon_abi::{Instant, Koid, ObjKind, Status};
 use axon_hal::sync::SpinLock;
@@ -115,6 +115,14 @@ impl<A: BlockAllocator> ScopeObject<A> {
     }
     pub fn request_dispose(&self, deadline: Instant, now: Instant) -> Result<(), Status> {
         self.control.request_dispose(deadline, now)
+    }
+    pub fn request_dispose_on(
+        &self,
+        queue: &ScopedArc<DisposalQueue<A>, A>,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<(), Status> {
+        self.control.request_dispose_on(queue, deadline, now)
     }
     pub fn ack_dispose(&self, now: Instant) -> Result<(), Status> {
         self.control.ack_dispose(now)

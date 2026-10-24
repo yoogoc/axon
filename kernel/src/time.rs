@@ -72,6 +72,7 @@ fn tick() {
         crate::sched::request_reschedule();
     }
     let now = now();
+    crate::scope_disposal::on_timer(now);
     loop {
         let waker = QUEUE.lock().pop_due(now);
         match waker {
@@ -86,7 +87,12 @@ fn tick() {
 }
 fn arm_next() {
     let mut deadline = NEXT_TICK.load(Ordering::Relaxed);
-    let first = QUEUE.lock().next_deadline();
+    let queued = QUEUE.lock().next_deadline();
+    let service = crate::scope_disposal::next_deadline();
+    let first = match (queued, service) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     if let Some(first) = first {
         let &(scale, epoch) = CLOCK.get().unwrap();
         deadline = deadline.min(epoch.saturating_add(scale.ticks_ceil(first.0)));
@@ -96,6 +102,12 @@ fn arm_next() {
     // An already elapsed deadline fires immediately. Periodic ticks retain
     // their original phase, and a queued sleep can still shorten the interval.
     Timer::set_deadline(deadline);
+}
+/// Refresh after the permanent disposal worker changes its preallocated alarm.
+/// The caller masks IRQs for its complete alarm/check-to-block transaction.
+pub fn refresh_deadline() {
+    assert!(!axon_hal::sync::interrupts_enabled());
+    arm_next();
 }
 struct Probe(AtomicBool);
 impl Wake for Probe {

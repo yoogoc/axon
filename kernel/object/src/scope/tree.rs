@@ -4,6 +4,7 @@ use super::{
     Account, AccountRef, Journal, ScopeAllocator, ScopeState, ScopedArc, ScopedWeak,
     account_allocator,
     disposal::{DisposalInfo, Grace, Request},
+    driver::Job,
 };
 use crate::{
     notification::Notification,
@@ -30,6 +31,7 @@ pub(super) struct Node<A: BlockAllocator> {
     driving: AtomicBool,
     rerun: AtomicBool,
     drained: AtomicBool,
+    job: ScopedArc<Job<A>, A>,
 }
 impl<A: BlockAllocator> Node<A> {
     pub(super) fn borrow_scope(node: &NodeRef<A>) -> super::Scope<A> {
@@ -44,6 +46,7 @@ impl<A: BlockAllocator> Node<A> {
         account: AccountRef<A>,
         effects: ScopedArc<Journal<A>, A>,
         parent: Option<NodeRef<A>>,
+        job: ScopedArc<Job<A>, A>,
     ) -> Self {
         Self {
             children: SpinLock::new(Registry::new_in(account_allocator(&account))),
@@ -57,6 +60,7 @@ impl<A: BlockAllocator> Node<A> {
             rerun: AtomicBool::new(false),
             drained: AtomicBool::new(false),
             grace: SpinLock::new(Grace::new()),
+            job,
         }
     }
     fn id(&self) -> Koid {
@@ -73,6 +77,12 @@ impl<A: BlockAllocator> Node<A> {
     }
     pub(super) fn disposal_info(&self) -> DisposalInfo {
         self.grace.lock().info
+    }
+    pub(super) fn drained(&self) -> bool {
+        self.drained.load(Ordering::SeqCst)
+    }
+    pub(super) fn job(&self) -> &ScopedArc<Job<A>, A> {
+        &self.job
     }
     pub(super) fn set_disposer(
         &self,
@@ -110,7 +120,7 @@ impl<A: BlockAllocator> Node<A> {
     pub(super) fn request(&self, request: Request) {
         // children → journal → grace/account, never grace and account together.
         // Notification delivery and object callbacks hold none of these locks.
-        let _children = self.children.lock();
+        let children = self.children.lock();
         let mut changed = false;
         self.effects.stop(|| {
             changed = self.grace.lock().request(request);
@@ -122,19 +132,30 @@ impl<A: BlockAllocator> Node<A> {
         if changed {
             self.rerun.store(true, Ordering::SeqCst);
         }
+        drop(children);
+        if changed {
+            self.job.changed();
+        }
     }
     pub(super) fn advance(&self, now: Instant) {
-        if self.grace.lock().advance(now) {
+        let changed = self.grace.lock().advance(now);
+        if changed {
             self.rerun.store(true, Ordering::SeqCst);
+            self.job.changed();
         }
     }
     pub(super) fn acknowledge(&self, now: Instant) -> Result<(), Status> {
-        let _children = self.children.lock();
+        let children = self.children.lock();
         if self.account.inner.lock().phase == ScopeState::Active {
             return Err(Status::BAD_STATE);
         }
-        if self.grace.lock().acknowledge(now) {
+        let changed = self.grace.lock().acknowledge(now);
+        if changed {
             self.rerun.store(true, Ordering::SeqCst);
+        }
+        drop(children);
+        if changed {
+            self.job.changed();
         }
         Ok(())
     }
@@ -256,6 +277,7 @@ impl<A: BlockAllocator> Node<A> {
                     );
                     current.account.inner.lock().logical_done = true;
                     current.drained.store(true, Ordering::SeqCst);
+                    current.job.changed();
                 }
                 current.unlink_parent();
                 Account::finish_ready(&current.account);
@@ -344,6 +366,7 @@ impl<A: BlockAllocator> Drop for Walk<A> {
 }
 impl<A: BlockAllocator> Drop for Node<A> {
     fn drop(&mut self) {
+        self.job.changed();
         self.unlink_parent();
         // A live child retains a strong parent, so final destruction cannot
         // orphan a live child. Receipts only retain Accounts, never tree nodes.
