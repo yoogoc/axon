@@ -29,6 +29,8 @@ use core::{
 type Table =
     UserPageTable<ScopedTablePages<SlabAllocator, RamTablePages>, ScopeAllocator<SlabAllocator>>;
 type Region = Vmar<SlabAllocator, RamFrames, Table>;
+mod fault_wait;
+pub use fault_wait::run as fault_wait_test;
 fn owner() -> Scope<SlabAllocator> {
     Scope::root(
         Quota {

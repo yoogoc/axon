@@ -932,6 +932,23 @@
   分页器等待、proc_start bootstrap handle、异常 Port 与 FP 状态读写仍待继续，
   M1 尚未整体验收或合并。详见[线程生命周期](../kernel/thread.md)。
 
+- T1.5/T1.7 复合缺页等待：VMAR 新增 arm_fault/FaultWait，将映射组变化与 VMO
+  供页/转换等待组合；先在地址空间锁内核对身份/权限并登记映射，再于锁外登记
+  VMO，即使两次登记间发生解除映射，也保留已通知状态。部分 unmap/protect 在
+  提交前预留通知批次，提交后锁外唤醒；完整解除、祖先销毁与映射 Scope 关闭在
+  锁外释放节点时关闭队列。每个映射组及 RAM VMO 的队列由对应 Scope 记账，
+  失败/取消退还全部登记。VMO 的通用 arm_fault 也覆盖匿名 CoW 失效窗口；转换
+  完成或关闭后通知，物理 VMO 不登记 RAM 等待。已就绪的映射/VMO 无需分配即可
+  返回重试提示，配额耗尽不会阻止这个路径。新增 5 项宿主测试覆盖供页与 Port
+  背压、六种撤销、匿名 CoW、逐次分配失败、取消及两次登记间的解除映射；最后
+  一项经 Miri 通过，仍有既有分配器整数转指针警告，非 strict-provenance 验证。
+  原生任务实际阻塞至供页、部分解除、降权、根销毁或映射 Scope 关闭，核对重试
+  结果及 Scope 配额/页帧/slab/页表全回收。TCG debug/release、HVF debug 各
+  44 passed / 0 failed；框架注入 45 passed / 1 intentional failure、退出码 1，
+  after_failure 通过。workspace、host/native clippy、x86_64 裸机核心、39 文件
+  架构检查及格式检查通过。这补齐持续用户执行循环所需的阻塞协议；EL0 生产
+  循环、thread_exit syscall 及异常 Port 接线仍待继续，M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

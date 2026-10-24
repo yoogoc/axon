@@ -74,6 +74,10 @@ fn thread_objects_el0_kick_stop_and_scope_reaping() {
     crate::thread_test::run();
 }
 #[ktest]
+fn fault_wait_supply_mapping_revoke_and_scope_reaping() {
+    crate::paged_vmo_test::fault_wait_test();
+}
+#[ktest]
 fn physical_vmo_resource_and_mmio_revocation() {
     crate::physical_vmo_test::run();
 }

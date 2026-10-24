@@ -4,7 +4,7 @@
 use crate::{
     radix::Radix,
     region_map::{PreparedRegion, RegionMap},
-    vmo::{FaultPage, Vmo},
+    vmo::{FaultPage, Vmo, VmoArm, VmoWait},
     vmo_mapping::{MappingRegistration, MappingRevoke},
 };
 use alloc::{sync::Arc, vec::Vec};
@@ -21,6 +21,7 @@ use axon_object::{
     KernelObject, ObjectBase, ObjectHeader,
     effect::{EffectEntry, EffectRegistration, EffectTarget},
     scope::{Scope, ScopeAllocator, ScopeBudget, ScopedArc, ScopedBox, ScopedWeak},
+    wait::{WaitQueue, WaitRegistration, Waiter, WakeRef},
 };
 use core::{
     ops::Range,
@@ -74,6 +75,22 @@ pub struct MappingView<A: BlockAllocator, S: FrameSource> {
     pub info: MappingInfo,
     pub vmo: ScopedArc<Vmo<A, S>, A>,
 }
+/// A wake only asks the caller to retry fault resolution. Every source is
+/// canceled on Drop; the registrations do not directly retain a mapping/VMO.
+#[must_use = "retain until the fault is retried or canceled"]
+pub struct FaultWait<A: BlockAllocator> {
+    mapping: WaitRegistration<A>,
+    vmo: VmoWait<A>,
+}
+impl<A: BlockAllocator> FaultWait<A> {
+    pub fn notified(&self) -> bool {
+        self.mapping.notified() || self.vmo.notified()
+    }
+}
+pub enum FaultArm<A: BlockAllocator> {
+    Ready,
+    Pending(FaultWait<A>),
+}
 struct Life {
     closed: AtomicBool,
     linked: AtomicBool,
@@ -115,6 +132,7 @@ struct Mapping<
     budget: ScopeBudget<A>,
     scope_registration: Option<EffectRegistration<A>>,
     _vmo_registration: MappingRegistration<A, S>,
+    waiters: ScopedArc<WaitQueue<A>, A>,
 }
 enum Node<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + Send + 'static>
 {
@@ -219,6 +237,15 @@ fn map_error(error: MapError) -> Status {
         MapError::AlreadyMapped => Status::ALREADY_EXISTS,
         MapError::NotMapped => Status::NOT_FOUND,
         MapError::CorruptTable | MapError::Closed => Status::BAD_STATE,
+    }
+}
+fn check_access(flags: MapFlags, access: FaultAccess) -> Result<(), Status> {
+    if (access == FaultAccess::Write && !flags.writable)
+        || (access == FaultAccess::Execute && !flags.executable)
+    {
+        Err(Status::ACCESS_DENIED)
+    } else {
+        Ok(())
     }
 }
 fn placement<A: BlockAllocator>(
@@ -744,6 +771,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             budget: owner.budget(),
             scope_registration: None,
             _vmo_registration: vmo_registration,
+            waiters: WaitQueue::new(owner)?,
         })?;
         state
             .nodes
@@ -807,11 +835,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             }
         })?;
         let write = access == FaultAccess::Write;
-        if (write && !view.info.flags.writable)
-            || (access == FaultAccess::Execute && !view.info.flags.executable)
-        {
-            return Err(Status::ACCESS_DENIED);
-        }
+        check_access(view.info.flags, access)?;
         let va = address & !(PAGE_SIZE as u64 - 1);
         let offset = view.info.vmo_offset + va - view.info.range.start;
         let prepared = view.vmo.prepare_fault_page(offset, write)?;
@@ -872,6 +896,60 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                 }
                 Ok(result)
             })
+    }
+    /// Arm after fault() returned SHOULD_WAIT. The mapping condition lock
+    /// covers identity/permissions and subscription; VMO readiness is checked
+    /// afterward under its own lock. A removal/rewrite in between notifies the
+    /// first registration, so an obsolete VMO wait cannot strand this fault.
+    pub fn arm_fault(
+        &self,
+        owner: &Scope<A>,
+        address: u64,
+        access: FaultAccess,
+        target: WakeRef<A>,
+    ) -> Result<FaultArm<A>, Status> {
+        // A completed supply/coherence transition needs no waiter allocation.
+        // Ready is only a retry hint; a concurrent topology change is rechecked
+        // by fault(), so this preflight need not retain a mapping lease.
+        let view = self.lookup_inner(address, true).map_err(|error| {
+            if error == Status::NOT_FOUND {
+                Status::INVALID_ADDRESS
+            } else {
+                error
+            }
+        })?;
+        check_access(view.info.flags, access)?;
+        let offset =
+            view.info.vmo_offset + (address & !(PAGE_SIZE as u64 - 1)) - view.info.range.start;
+        if view.vmo.fault_retryable(offset) {
+            return Ok(FaultArm::Ready);
+        }
+        drop(view);
+        let waiter = Waiter::new(owner, target.clone())?;
+        let space = self.space()?;
+        let (vmo, offset, mapping_wait) = {
+            let state = space.state.lock();
+            let id = state.mapping_id(self.id, address, true).map_err(|error| {
+                if error == Status::NOT_FOUND {
+                    Status::INVALID_ADDRESS
+                } else {
+                    error
+                }
+            })?;
+            let mapping = state.mapping(id)?;
+            let info = mapping.segments.find(address).unwrap().1;
+            check_access(info.flags, access)?;
+            let offset = info.vmo_offset + (address & !(PAGE_SIZE as u64 - 1)) - info.range.start;
+            let registration = WaitQueue::subscribe(&mapping.waiters, &waiter)?;
+            (mapping.vmo.clone(), offset, registration)
+        };
+        match vmo.arm_fault(owner, offset, target)? {
+            VmoArm::Ready => Ok(FaultArm::Ready),
+            VmoArm::Pending(vmo) => Ok(FaultArm::Pending(FaultWait {
+                mapping: mapping_wait,
+                vmo,
+            })),
+        }
     }
     /// Read-only software view of the current leaf, for diagnostics.
     pub fn translate(&self, address: u64) -> Result<Option<(u64, MapFlags)>, Status> {
@@ -987,6 +1065,14 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                 .err()
                 .unwrap_or(Status::NO_MEMORY)
         })?;
+        let mut changed_waits = Vec::new_in(state.allocator.clone());
+        changed_waits.try_reserve_exact(plans.len()).map_err(|_| {
+            state
+                .budget
+                .check_active()
+                .err()
+                .unwrap_or(Status::NO_MEMORY)
+        })?;
         // Commit point. Source ownership is stable across every fragment, so
         // racing Scope/VMO revocation still finds all replacements after unlock.
         state.check(self.id, true)?;
@@ -1008,6 +1094,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                 unreachable!()
             };
             let parent = mapping.parent;
+            changed_waits.push(mapping.waiters.take_all());
             assert_eq!(
                 mapping.segments.remove(plan.old.range.start).unwrap().1,
                 plan.old
@@ -1039,6 +1126,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             }
         }
         drop(state);
+        for wake in changed_waits {
+            wake.wake();
+        }
         // Registration cancellation, final VMO ownership and page release are
         // outside the space lock and after all hardware invalidations complete.
         drop((retired_pins, retired_groups, plans));

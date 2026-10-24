@@ -5,6 +5,8 @@ mod execution;
 mod ranges;
 #[path = "../../object/tests/support/mod.rs"]
 mod support;
+#[path = "vmar/wait.rs"]
+mod wait;
 use axon_abi::{Instant, ObjKind, Rights, Status};
 use axon_hal::{
     frame::{Frame, FrameError, FrameSource, PAGE_SIZE, check_range},

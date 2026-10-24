@@ -33,7 +33,6 @@ pub(crate) struct View<A: BlockAllocator, F: Frame> {
     pub pager: ScopedArc<Pager<A, F>, A>,
     pub offset: u64, // pages in the original pager's coordinate system
     pub root: bool,
-    pub waiters: ScopedArc<WaitQueue<A>, A>, // this VMO's close/coherence transition
 }
 pub(crate) enum Request<A: BlockAllocator, F: Frame> {
     Ready(PageRef<A, F>),
