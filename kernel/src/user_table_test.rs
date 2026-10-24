@@ -186,3 +186,16 @@ pub fn user_copy() {
         "USER COPY PASS: PAN-preserving LDTRB/STTRB, exact fixups, bounds, permissions, partial faults and full recovery"
     );
 }
+
+pub fn el0() {
+    let frames = axon_hal::mmu::frame_stats().free_pages;
+    let slabs = axon_hal::slab::stats(0).unwrap();
+    let tables = axon_hal::mmu::table_count();
+    axon_hal::user_context::self_test();
+    assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
+    assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);
+    assert_eq!(axon_hal::mmu::table_count(), tables);
+    crate::kprintln!(
+        "EL0 PASS: integer/TLS/stack state, SVC return, translation/permission retry, NX, privilege, FP trap, bad SP, IRQ and full recovery"
+    );
+}

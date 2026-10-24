@@ -24,6 +24,8 @@ pub mod pl011;
 pub mod psci;
 pub mod timer;
 pub mod tlb;
+pub mod user_context;
+mod user_context_test;
 pub mod user_copy;
 mod user_copy_test;
 pub mod user_tables;

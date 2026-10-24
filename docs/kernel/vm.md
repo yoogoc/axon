@@ -51,8 +51,8 @@ RAM 映射保存每个已安装叶项的 PageRef，MMIO 映射只记录物理身
 实际资源全部归还。新页已归 VMO 所有而 PTE 安装失败时，保留合法的 VMO 提交页，
 回滚未发布的页引用索引；失败的快照准备不改变现存 PTE、内容和配额。
 
-VMAR 接口还未接 EL0 异常分发，也不提供持久页表激活。HAL 已接入单 CPU 的受管
-ASID 与 TTBR0；VMAR/调度器的所有者保留、远端 CPU 停用、跨 CPU 的定向 TLB 完成
+VMAR 接口还未接 EL0 异常分发，也不提供持久页表激活。HAL 已支持实际 EL0 运行/
+陷入返回及单 CPU 的受管 ASID 与 TTBR0；VMAR/调度器的所有者保留、远端 CPU 停用、跨 CPU 的定向 TLB 完成
 和用户态 fork 验收仍待后续接入。`PageRef::address` 仅提供物理身份，
 不授权绕过 VMAR 安装任意可写映射。
 

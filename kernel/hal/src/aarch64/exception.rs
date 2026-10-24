@@ -33,7 +33,10 @@ pub fn install(handler: Handler) {
     }
 }
 
-extern "C" fn dispatch(frame: &mut TrapFrame, vector: u64) {
+pub(super) extern "C" fn dispatch(frame: &mut TrapFrame, vector: u64) {
+    if super::user_context::exit(frame, vector) {
+        return;
+    }
     if super::user_copy::recover(frame, vector) {
         return;
     }

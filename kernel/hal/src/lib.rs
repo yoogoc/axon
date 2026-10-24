@@ -8,6 +8,7 @@ pub use arch::{Arch, ContextError, CpuId, ThreadContext};
 pub mod arm_page_table;
 pub mod arm_tlb;
 pub mod arm_user_access;
+pub mod arm_user_context;
 pub mod asid;
 pub mod devices;
 pub mod frame;
@@ -56,6 +57,8 @@ pub use aarch64::pl011;
 pub use aarch64::psci::system_off;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::timer::Timer;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::user_context;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::user_copy;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]

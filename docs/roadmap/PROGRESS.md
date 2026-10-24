@@ -777,6 +777,22 @@
   clippy、x86_64 裸机核心、32 文件架构边界及格式检查通过。当前仍只有 BSP，
   实际 EL0 运行、每 CPU 调度状态和从核初始化尚待接线。
 
+- T1.6 EL0 整数运行：HAL 新增恢复 x0–x30、SP_EL0、PC、NZCV 和用户 TLS 的
+  ERET 入口，任一 EL0 异常回到原内核调用点并返回状态/事件。PC/SP 范围与对齐
+  先检查；不可信 flags 只能设置 NZCV，不能选择 EL1、屏蔽中断或开启 UAO。
+  CPU 入口区登记当前内核栈上的返回记录，退出校验位置，保存用户状态后清除，
+  恢复内核 callee-saved 寄存器、TLS、SP_EL0 和 IRQ 屏蔽状态。EL1 异常保持原路径；
+  IRQ/FIQ 和非访存事件不暴露过期 ESR/FAR，SError 保留有效 syndrome。
+  4 项宿主用例覆盖清零初态、边界/对齐、不可信 PSTATE 的每一位和陷入分类。
+  原生 RX 代码实际执行三个 SVC、TLS 指令和栈读写；读缺页/RO 写故障经直接改表后
+  重试同一指令成功，还覆盖 NX、未定义/特权指令、FP 陷入、SP=0 的安全陷入及
+  用户循环 IRQ 返回。IRQ 分发前停用根，恢复执行前重新安装，退出后页帧/slab/
+  内核页表数量恢复。TCG debug/release、HVF debug 各 36 passed / 0 failed；框架
+  注入为 37 passed / 1 intentional failure、退出码 1，after_failure 通过。
+  workspace、HAL release、host/native clippy、x86_64 裸机核心、32 文件架构边界
+  和格式检查通过。此项为真实 EL0 的 HAL 验收；VMAR/Process 安全封装、syscall
+  生成/分发、异常 Port 与惰性 FP/SIMD 保存仍待接线，M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

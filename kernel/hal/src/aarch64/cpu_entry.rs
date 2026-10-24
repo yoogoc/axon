@@ -18,6 +18,7 @@ pub(super) struct Entry {
     // and context restore updates this shadow before publishing the register.
     tpidrro: UnsafeCell<u64>,
     cpu_id: usize,
+    user_return: UnsafeCell<usize>,
 }
 // SAFETY: scratch and TLS shadow are only accessed by the owning CPU with IRQs
 // masked. Stack bounds are atomic; this first entry is exclusively the BSP's.
@@ -29,15 +30,18 @@ static BOOT: Entry = Entry {
     emergency_top: AtomicUsize::new(0),
     tpidrro: UnsafeCell::new(0),
     cpu_id: 0,
+    user_return: UnsafeCell::new(0),
 };
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub(super) const STACK_LOW: usize = core::mem::offset_of!(Entry, stack_low);
 pub(super) const EMERGENCY_TOP: usize = core::mem::offset_of!(Entry, emergency_top);
 pub(super) const TPIDRRO: usize = core::mem::offset_of!(Entry, tpidrro);
+pub(super) const USER_RETURN: usize = core::mem::offset_of!(Entry, user_return);
 const _: () = {
     assert!(core::mem::offset_of!(Entry, scratch) == 0);
     assert!(STACK_LOW == 16 && EMERGENCY_TOP == 32 && TPIDRRO == 40);
+    assert!(USER_RETURN == 56);
 };
 
 pub(super) fn initialize() {
@@ -69,6 +73,17 @@ fn current() -> &'static Entry {
     unsafe {
         core::arch::asm!("mrs {}, tpidr_el1", out(reg) pointer, options(nomem, nostack));
         &*pointer
+    }
+}
+pub(super) fn user_return() -> usize {
+    // SAFETY: owning CPU, IRQ-masked kernel execution. Assembly publishes the
+    // pointer to its retained return record before entering EL0.
+    unsafe { current().user_return.get().read_volatile() }
+}
+pub(super) fn clear_user_return() {
+    // SAFETY: called on the owning CPU before returning to the kernel caller.
+    unsafe {
+        current().user_return.get().write_volatile(0);
     }
 }
 pub(super) fn cpu_id() -> usize {
