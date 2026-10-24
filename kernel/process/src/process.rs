@@ -1,0 +1,178 @@
+//! Process containers own a handle table and root VMAR in a delegated Scope.
+//! The returned Scope owner lives outside the objects that its journal owns.
+use axon_abi::{Koid, ObjKind, Status, signals};
+use axon_hal::{frame::FrameSource, paging::PageTable, sync::SpinLock};
+use axon_kmem::accounted::BlockAllocator;
+use axon_object::{
+    KernelObject, ObjectBase, ObjectHeader,
+    handle_table::HandleTable,
+    quota::Quota,
+    scope::{Scope, ScopeBudget, ScopeControl, ScopedArc},
+};
+use axon_vm::vmar::Vmar;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessState {
+    Created,
+    Terminating,
+    Terminated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub koid: Koid,
+    pub scope: Koid,
+    pub state: ProcessState,
+    /// The first termination request wins. Scope disposal uses CANCELED.
+    pub exit_code: Option<i64>,
+}
+
+pub struct ProcessResources<
+    A: BlockAllocator + Send + Sync + 'static,
+    S: FrameSource,
+    P: PageTable + Send + 'static,
+> {
+    pub root_vmar: ScopedArc<Vmar<A, S, P>, A>,
+    pub handles: ScopedArc<HandleTable<A>, A>,
+}
+impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + Send + 'static> Clone
+    for ProcessResources<A, S, P>
+{
+    fn clone(&self) -> Self {
+        Self {
+            root_vmar: self.root_vmar.clone(),
+            handles: self.handles.clone(),
+        }
+    }
+}
+
+struct State<
+    A: BlockAllocator + Send + Sync + 'static,
+    S: FrameSource,
+    P: PageTable + Send + 'static,
+> {
+    phase: ProcessState,
+    exit_code: Option<i64>,
+    resources: Option<ProcessResources<A, S, P>>,
+}
+
+pub struct Process<
+    A: BlockAllocator + Send + Sync + 'static,
+    S: FrameSource,
+    P: PageTable + Send + 'static,
+> {
+    state: SpinLock<State<A, S, P>>,
+    control: ScopeControl<A>,
+    budget: ScopeBudget<A>,
+    name: [u8; 64],
+    name_len: u8,
+    header: ObjectHeader<A>,
+}
+
+/// Keep `scope` until its ownership has been transferred to the supervisor's
+/// Scope object. Dropping it disposes the process, even if other process/root
+/// references survive. Neither of those references is a Scope lifecycle owner.
+pub struct CreatedProcess<
+    A: BlockAllocator + Send + Sync + 'static,
+    S: FrameSource,
+    P: PageTable + Send + 'static,
+> {
+    pub process: ScopedArc<Process<A, S, P>, A>,
+    pub root_vmar: ScopedArc<Vmar<A, S, P>, A>,
+    pub scope: Scope<A>,
+}
+
+impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + Send + 'static>
+    Process<A, S, P>
+{
+    /// Kernel constructor after parent-Scope authority has been checked. The
+    /// memory factory must build the page-table backend using this child Scope.
+    /// All provisional ownership is disposed on failure before publication.
+    pub fn create(
+        parent: &Scope<A>,
+        quota: Quota,
+        name: &str,
+        salt: u8,
+        memory: impl FnOnce(&Scope<A>) -> Result<P::Memory, Status>,
+    ) -> Result<CreatedProcess<A, S, P>, Status> {
+        if name.len() > 64 || name.as_bytes().contains(&0) {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut stored_name = [0; 64];
+        stored_name[..name.len()].copy_from_slice(name.as_bytes());
+        let scope = parent.child(quota)?;
+        let root_vmar = Vmar::root(&scope, memory(&scope)?)?;
+        let handles = scope.allocate_arc(HandleTable::new(&scope, salt)?)?;
+        let process = scope.create_object(ObjKind::Process, |header| {
+            Ok(Self {
+                state: SpinLock::new(State {
+                    phase: ProcessState::Created,
+                    exit_code: None,
+                    resources: Some(ProcessResources {
+                        root_vmar: root_vmar.clone(),
+                        handles,
+                    }),
+                }),
+                control: scope.control(),
+                budget: scope.budget(),
+                name: stored_name,
+                name_len: name.len() as u8,
+                header,
+            })
+        })?;
+        Ok(CreatedProcess {
+            process,
+            root_vmar,
+            scope,
+        })
+    }
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..usize::from(self.name_len)]).unwrap()
+    }
+    pub fn process_info(&self) -> ProcessInfo {
+        let state = self.state.lock();
+        ProcessInfo {
+            koid: self.koid(),
+            scope: self.header.base().info().scope,
+            state: state.phase,
+            exit_code: state.exit_code,
+        }
+    }
+    /// A lease does not keep the process runnable. Termination explicitly
+    /// destroys/shuts down these resources, including already returned leases.
+    pub fn resources(&self) -> Result<ProcessResources<A, S, P>, Status> {
+        let state = self.state.lock();
+        self.budget.check_active()?;
+        state.resources.clone().ok_or(Status::BAD_STATE)
+    }
+    /// Idempotent forced termination. No process lock is held during handle
+    /// callbacks, address-space retirement or recursive Scope disposal. A racing
+    /// caller observes Terminating and does not publish premature completion.
+    pub fn terminate(&self, exit_code: i64) {
+        let resources = {
+            let mut state = self.state.lock();
+            if state.phase != ProcessState::Created {
+                return;
+            }
+            state.phase = ProcessState::Terminating;
+            state.exit_code = Some(exit_code);
+            state.resources.take().unwrap()
+        };
+        resources.root_vmar.destroy();
+        resources.handles.shutdown();
+        self.control.begin_dispose();
+        drop(resources);
+        self.state.lock().phase = ProcessState::Terminated;
+        self.signals().update(0, signals::TERMINATED);
+    }
+}
+impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + Send + 'static>
+    KernelObject for Process<A, S, P>
+{
+    fn base(&self) -> &ObjectBase {
+        self.header.base()
+    }
+    fn on_scope_dispose(&self) {
+        self.terminate(Status::CANCELED.as_raw());
+    }
+}

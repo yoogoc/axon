@@ -874,6 +874,26 @@
   完整 syscall 集仍待后续实现。详见[用户运行](../kernel/user-execution.md)。
   M1 尚未整体验收或合并。
 
+- T1.7 进程资源容器：新增安全的 axon-process 层，Process::create 从父 Scope
+  委派配额，创建独立根 VMAR、handle 表与 Process KernelObject，返回进程、
+  根 VMAR 及子 Scope 生命周期所有者。Process 只持 ScopeControl 弱引用，避免自身 journal
+  所有权环；丢弃 Scope 所有者或关闭父 Scope 会终止仍被外部 Arc 保留的进程。
+  名称限制 64 UTF-8 字节并拒绝 NUL，工厂和各次分配失败均回滚临时子 Scope。
+  显式终止先在进程锁内转入 Terminating/移走资源，在锁外销毁根、关闭 handle
+  表并强制关闭 Scope，最后发布 Terminated。首次退出码保留，回调重入/并发
+  请求不能提前发布完成。此前取出的资源引用随之失效，物理页可先于元数据 Arc
+  释放。6 项宿主测试覆盖配额与身份、逐次失败回滚、禁用分配后的终止、Scope
+  所有者丢弃、父关闭/创建竞争和终止回调重入。并发终止/回调重入用例经 Miri
+  通过；Miri 使用 512 KiB 测试堆，仍有现有 buddy/slab 整数转指针的 provenance
+  警告，非 strict-provenance 验证。原生用例在实际进程资源中映射
+  RX 用户代码、进入 EL0 返回 SVC，然后终止 1,000 个对象/handle，核对旧引用
+  失效、退出码以及 Scope/委派配额、页帧/slab/页表全回收。TCG debug/release、
+  HVF debug 各 41 passed / 0 failed；框架注入 42 passed / 1 intentional failure，
+  退出码 1、after_failure 通过。workspace、host/native clippy、含 process 的
+  x86_64 裸机核心、36 文件架构边界与格式检查通过。此项是进程创建/资源终止
+  基础，Thread/调度器接线、proc_start、用户 syscall、异常 Port 与寄存器管理
+  尚待继续，M1 尚未整体验收或合并。详见[进程容器](../kernel/process.md)。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

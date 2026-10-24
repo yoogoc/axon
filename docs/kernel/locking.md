@@ -3,6 +3,15 @@
 当前为单 CPU 内核加宿主并发验证；ticket 锁、每 CPU preempt_count 和 lockdep
 仍随 T1.8 接入。本文件记录已实现路径的次序，不代表多核锁验收已完成。
 
+## 进程与 Scope
+
+进程容器在自己的状态锁内只检查/取得资源引用或发布 Terminating 并移走资源。
+Scope 配额是叶锁；资源检查可以在进程锁内短暂读取它。显式终止在释放进程锁后
+才销毁根 VMAR、关闭 handle 表和请求 Scope 销毁，handle 关闭回调可以重入进程
+查询或终止。只有首次终止的清理者发布 Terminated；重入者不得提前发布完成。
+Process 的 ScopeControl 仅持弱节点；调用时临时升级并沿 Scope 既有的迭代驱动
+执行销毁，不持有进程锁，也不创建新的 Scope 生命周期所有者。
+
 ## VMAR / VMO
 
 - VMAR 的 `space` 短锁仅取得或移走地址空间强引用，必须在获取地址空间锁前释放。

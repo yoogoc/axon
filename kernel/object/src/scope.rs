@@ -253,7 +253,41 @@ pub struct Scope<A: BlockAllocator> {
     account: AccountRef<A>,
     node: tree::NodeRef<A>,
 }
+
+/// Non-owning kernel lifecycle control. Objects in a Scope may retain this
+/// weak link without retaining their own journal and creating an ownership
+/// cycle. The original Scope owner still determines the lifetime of authority.
+pub struct ScopeControl<A: BlockAllocator> {
+    node: ScopedWeak<tree::Node<A>, A>,
+}
+impl<A: BlockAllocator> Clone for ScopeControl<A> {
+    fn clone(&self) -> Self {
+        Self {
+            node: self.node.clone(),
+        }
+    }
+}
+impl<A: BlockAllocator> ScopeControl<A> {
+    /// Request forced disposal, without manufacturing another Scope owner.
+    /// An expired control already has no live Scope to terminate. Callbacks
+    /// follow the same iterative, reentrant disposal protocol as Scope itself.
+    pub fn begin_dispose(&self) {
+        if let Some(node) = self.node.upgrade() {
+            node.request(disposal::Request {
+                deadline: Instant(0),
+                now: Instant(0),
+                forced: true,
+            });
+            tree::Node::drive(&node);
+        }
+    }
+}
 impl<A: BlockAllocator> Scope<A> {
+    pub fn control(&self) -> ScopeControl<A> {
+        ScopeControl {
+            node: alloc::sync::Arc::downgrade(&self.node),
+        }
+    }
     /// Privileged bootstrap root. Its fixed accounting metadata is uncharged;
     /// all descendants' accounting metadata is charged to their parent Scope.
     pub fn root(limit: Quota, backend: A) -> Result<Self, Status> {

@@ -1,0 +1,12 @@
+[package]
+name = "axon-process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axon-abi = { path = "../../libs/axon-abi" }
+axon-hal = { path = "../hal" }
+axon-kmem = { path = "../kmem" }
+axon-object = { path = "../object" }
+axon-vm = { path = "../vm" }

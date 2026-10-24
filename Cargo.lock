@@ -54,6 +54,7 @@ dependencies = [
  "axon-hal",
  "axon-ktest-macros",
  "axon-object",
+ "axon-process",
  "axon-syscall",
  "axon-vm",
  "log",
@@ -84,6 +85,17 @@ dependencies = [
  "axon-hal",
  "axon-kmem",
  "proptest",
+]
+
+[[package]]
+name = "axon-process"
+version = "0.1.0"
+dependencies = [
+ "axon-abi",
+ "axon-hal",
+ "axon-kmem",
+ "axon-object",
+ "axon-vm",
 ]
 
 [[package]]

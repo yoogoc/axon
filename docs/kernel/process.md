@@ -1,0 +1,39 @@
+# 进程容器与 Scope 生命周期
+
+`axon-process` 位于对象层与 VM 层之上，保持 `no_std` 和 `forbid(unsafe_code)`。
+Process 是可进入能力表的 `KernelObject`，拥有委派 Scope 中的根 VMAR 和独立
+handle 表。代码不依赖架构寄存器或原生调度器，页表后端由调用方提供。
+
+内核构造器 `Process::create(parent, quota, name, salt, memory_factory)` 从父 Scope
+委派配额，用新的子 Scope 创建根表、handle 表和 Process 对象。它返回
+`CreatedProcess { process, root_vmar, scope }`；三者中的对象与根表均记账到子 Scope，
+表页存储工厂也必须使用传入的子 Scope 记账。名称最多 64 个 UTF-8 字节，拒绝 NUL；
+盐由调用方提供。构造失败时关闭临时子 Scope，撤销已登记对象，归还委派配额。
+创建与父 Scope 关闭竞争时，不会留下活动的新进程。
+
+返回的 `scope` 是生命周期所有者，必须保留或转交监督者的 Scope 对象。只保留
+Process/root 的 Arc 不延长 Scope 权限的存活；丢弃 Scope 所有者会关闭整个进程。
+Process 仅保留 `ScopeControl` 的弱节点引用，能请求强制销毁，但不会形成
+`Scope journal → Process → Scope journal` 的强引用环。失效后的控制引用可以
+安全地重复调用。控制引用与对象弱引用仍可能保留分配收据，最终配额清空需要
+这些元数据引用也被释放。
+
+`resources()` 返回根 VMAR 与 handle 表的引用，同时检查子 Scope 仍活动及进程
+尚未终止。这个引用不是运行权限的永久凭证。显式 `terminate(code)` 的第一个
+调用者在进程锁内记录退出码、转入 Terminating 并取走资源；它在锁外先销毁根
+VMAR，再关闭 handle 表和强制关闭 Scope。完成后发布 Terminated 与 TERMINATED
+信号。重复或重入的终止请求保留第一个退出码，不能替正在清理的调用者提前发布
+完成信号。此前取出的根 VMAR 与 handle 表会同步失效，数据/表页可先于对象元数据
+的最后一个 Arc 被回收。Scope 自身的关闭钩子使用 CANCELED 作为退出码。
+
+当前容器处于 Created / Terminating / Terminated 三态，还没有启动线程的接口。
+原生测试中的 EL0 运行直接使用这个容器持有的 VMAR，验证资源归属和退出后的失效。
+Thread 对象、调度器接线、proc_start 的 bootstrap handle、用户态 proc_create /
+thread_* syscall、异常 Port 和寄存器管理继续按 T1.7 实现；不能把容器创建等同于
+完整的进程启动验收。
+
+宿主测试覆盖作用域归属、名称/配额拒绝、逐次分配失败回滚、创建途中关闭父 Scope、
+Scope 所有者丢弃、禁用分配后的终止、并发终止和 handle 关闭回调重入。原生测试
+建立真实用户代码映射，进入 EL0 并返回 SVC，然后终止含 1,000 个 Notification
+对象及 handle 的进程，验证旧引用失效、退出码稳定以及 handle/物理页配额、委派
+配额、页帧/slab/页表全部回收。

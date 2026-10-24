@@ -62,6 +62,10 @@ fn vmar_owned_el0_faults_syscall_and_retirement() {
     crate::vmar_test::execution::run();
 }
 #[ktest]
+fn process_scope_owned_resources_and_termination() {
+    crate::process_test::run();
+}
+#[ktest]
 fn physical_vmo_resource_and_mmio_revocation() {
     crate::physical_vmo_test::run();
 }
