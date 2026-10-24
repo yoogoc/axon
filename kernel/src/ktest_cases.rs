@@ -95,6 +95,10 @@ fn user_exception_syscalls_binding_recovery_and_supervisor_loss() {
     crate::user_test::supervision_test();
 }
 #[ktest]
+fn user_scope_create_syscall_quota_rollback_and_nested_ownership() {
+    crate::user_test::scope_create_test();
+}
+#[ktest]
 fn fault_wait_supply_mapping_revoke_and_scope_reaping() {
     crate::paged_vmo_test::fault_wait_test();
 }

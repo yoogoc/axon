@@ -13,6 +13,7 @@ struct Backend {
     processes: Vec<(Handle, [u64; 6])>,
     process_starts: Vec<[u64; 6]>,
     exception_calls: Vec<(&'static str, Handle, u64)>,
+    scopes: Vec<(Handle, [u64; 4])>,
 }
 impl Backend {
     fn operation(&mut self, name: &'static str, handle: Handle) -> Result<(), Status> {
@@ -21,6 +22,19 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn scope_create(
+        &mut self,
+        parent: Handle,
+        kernel_bytes: u64,
+        objects: u64,
+        handles: u64,
+        phys_pages: u64,
+    ) -> Result<Handle, Status> {
+        self.scopes
+            .push((parent, [kernel_bytes, objects, handles, phys_pages]));
+        self.operation("scope_create", parent)?;
+        Ok(Handle::from_raw(u32::MAX))
+    }
     fn proc_bind_exception_port(&mut self, process: Handle, port: Handle) -> Result<(), Status> {
         self.exception_calls
             .push(("bind", process, u64::from(port.as_raw())));
@@ -175,7 +189,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [14, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [15, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -269,10 +283,11 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::PROC_START,
             number::PROC_BIND_EXCEPTION_PORT,
             number::THREAD_RESUME_EXCEPTION,
+            number::SCOPE_CREATE,
         ],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     );
-    assert_eq!(syscall::CALLS.len(), 14);
+    assert_eq!(syscall::CALLS.len(), 15);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -291,6 +306,7 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[12].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[12].rights[1].rights, Rights::SIGNAL);
     assert_eq!(syscall::CALLS[13].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[14].rights[0].rights, Rights::MANAGE);
     for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([
         (0, Rights::MANAGE),
         (1, Rights::MANAGE),
@@ -299,6 +315,51 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
         assert_eq!(requirement.argument, argument);
         assert_eq!(requirement.rights, rights);
     }
+}
+
+#[test]
+fn scope_creation_preserves_full_quota_words_and_returns_one_handle() {
+    let mut backend = Backend::default();
+    let parent = Handle::from_raw(0xfedc_ba98);
+    let quota = [u64::MAX, 1 << 63, (1 << 32) + 7, 0x1234_5678_9abc_def0];
+    let call = request::scope_create(parent, quota[0], quota[1], quota[2], quota[3]);
+    assert_eq!(call.number, number::SCOPE_CREATE);
+    assert_eq!(
+        call.args,
+        [
+            parent.as_raw() as u64,
+            quota[0],
+            quota[1],
+            quota[2],
+            quota[3],
+            0,
+            0,
+            0
+        ]
+    );
+    let reply = dispatch(&mut backend, call);
+    assert_eq!(reply, Reply::success([u32::MAX as u64, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(
+        response::scope_create(reply),
+        Ok(Handle::from_raw(u32::MAX))
+    );
+    assert_eq!(backend.scopes, [(parent, quota)]);
+    let mut bad = call;
+    bad.args[0] |= 1 << 32;
+    assert_eq!(
+        dispatch(&mut backend, bad),
+        Reply::error(Status::INVALID_ARGS)
+    );
+    assert_eq!(backend.scopes.len(), 1);
+    backend.error = Some(Status::NO_MEMORY);
+    assert_eq!(
+        dispatch(&mut backend, call),
+        Reply::error(Status::NO_MEMORY)
+    );
+    assert_eq!(
+        response::scope_create(Reply::success([1 << 32, 0, 0, 0, 0, 0, 0])),
+        Err(Status::BAD_STATE)
+    );
 }
 
 #[test]

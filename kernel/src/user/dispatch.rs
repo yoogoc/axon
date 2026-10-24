@@ -32,6 +32,17 @@ struct Running<'a, H> {
     exit: bool,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn scope_create(
+        &mut self,
+        parent: Handle,
+        kernel_bytes: u64,
+        objects: u64,
+        handles: u64,
+        phys_pages: u64,
+    ) -> Result<Handle, Status> {
+        self.basic
+            .scope_create(parent, kernel_bytes, objects, handles, phys_pages)
+    }
     fn proc_bind_exception_port(&mut self, process: Handle, port: Handle) -> Result<(), Status> {
         self.processes.bind_exception_port(process, port)
     }

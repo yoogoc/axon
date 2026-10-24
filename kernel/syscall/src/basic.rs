@@ -1,7 +1,7 @@
-use crate::Handler;
+use crate::{Handler, ScopeCalls};
 use axon_abi::{Handle, Instant, Status};
 use axon_kmem::accounted::BlockAllocator;
-use axon_object::{handle_table::HandleTable, scope::Scope};
+use axon_object::{handle_table::HandleTable, quota::Quota, scope::Scope};
 
 /// Borrow the caller's handle table and its accounting owner for dispatch.
 /// This is not a process runnable-state token: the process loop must separately
@@ -27,6 +27,25 @@ impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler for Basic<'_, A, C> {
+    fn scope_create(
+        &mut self,
+        parent: Handle,
+        kernel_bytes: u64,
+        objects: u64,
+        handles: u64,
+        phys_pages: u64,
+    ) -> Result<Handle, Status> {
+        ScopeCalls::new(self.table, (self.clock)()).create(
+            self.owner,
+            parent,
+            Quota {
+                kernel_bytes,
+                objects,
+                handles,
+                phys_pages,
+            },
+        )
+    }
     fn proc_bind_exception_port(&mut self, _: Handle, _: Handle) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }

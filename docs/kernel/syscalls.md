@@ -29,6 +29,7 @@ crate。`axon-syscall` 同样禁止 unsafe，纳入 `xtask check-arch`。
 | 11 | `proc_start(process, thread, entry, sp, arg0, bootstrap_handle) -> ()` | process/thread MANAGE，bootstrap_handle TRANSFER | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、NO_RESOURCES、CANCELED |
 | 12 | `proc_bind_exception_port(process, port) -> ()` | process MANAGE，非 INVALID port SIGNAL | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、PEER_CLOSED |
 | 13 | `thread_resume_exception(thread, sequence) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED |
+| 14 | `scope_create(parent, kernel_bytes, objects, handles, phys_pages) -> Handle` | MANAGE | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、NO_RESOURCES |
 
 `clock_get` 表示从启动单调时钟纪元起的纳秒数。所有调用还包含共同错误
 `INVALID_ARGS`、`BAD_STATE`、`NOT_SUPPORTED`。数字显式指定，不依赖文件中的排序；
@@ -261,3 +262,25 @@ sequence 保留完整 u64。仅 Blocked、已投递、未回复且序号匹配�
 同时验证错误回复、重复报告拒绝、字节配额耗尽下解除及 Port 最后关闭，后两者均
 使未完成监督的目标以 PEER_CLOSED 终止并回收资源。Port 队列的用户读取/等待
 接口继续随 T1.11 接入；本项原生验收仍由内核测试读取报告队列。
+
+## 创建 Scope
+
+编号 14 的 `scope_create` 从实际父 ScopeObject 所管理的 Scope 委派子配额，需要
+父 handle 的 MANAGE。四个配额维度以完整 u64 放在 x1–x4；超出任一可用维度返回
+NO_MEMORY。空配额合法：新子 Scope 自身不创建进程、对象、页表或 handle 表，
+全部委派额度保持可用。父 Scope 已关闭时返回 BAD_STATE；权限检查先于委派。
+
+子 Scope 的固定控制块、ScopeObject、能力树及父登记均由父 Scope 记账，返回
+handle 的表项与逻辑 handle 额度由调用者 Scope 承担。即使委派额度足够，父仍
+必须保留构造这些元数据的字节/对象额度，调用者也需有可用的表项资源。所有准备
+完成后插入一个控制 handle；任何失败都关闭新子 Scope、撤销父登记并归还委派
+配额，不留下隐藏子节点。可复用 journal/table 元数据容量沿用既有规则。
+
+成功在 x1 返回 Rights::ALL、badge=0、无额外期限的 Scope handle，x2–x7 清零。
+该 handle 可以继续授权 scope_create/proc_create；最后一个逻辑 handle 关闭会
+强制停止整个被管理子树，撤销嵌套 Scope 和导出能力。普通 duplicate 的非最后
+关闭不触发停止。此调用无用户指针和供页等待，Basic 与原生适配器共享实现。
+
+宿主遍历 40 个失败注入位置，核对权限、空子 Scope、独立记账与失败回收。真实
+EL0 覆盖四维超额、父元数据/调用者表项配额不足及重复回滚、空配额、嵌套委派、
+重复控制句柄的最后关闭和后代能力撤销，最终检查所有配额、页帧、slab 与页表。

@@ -79,3 +79,8 @@ deadline、ack 与完成检查。查询和处置允许在 Disposing 后继续，
 验证包括逐次分配/发布失败、保留控制 handle 时子配额归还、最后关闭撤销导出
 handle、disposer ack/deadline、根视图语义及父销毁竞争；1,000 层拥有控制对象在
 根所有者 Drop 后完全回收。原生重复创建/处置/关闭 64 次并检查页帧/slab/配额。
+
+`scope_create` 已提供独立子 Scope 的用户入口，按四维完整配额委派并返回一个
+控制 handle；无需先创建 Process。支持空配额和嵌套创建，父承担控制元数据，
+调用者承担表项，失败回收整个临时子节点，见[Scope 创建调用](syscalls.md#创建-scope)。
+Scope 查询、disposer 与处置等待的用户接口继续接入。

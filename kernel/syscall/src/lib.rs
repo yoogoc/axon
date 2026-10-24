@@ -9,6 +9,8 @@ mod thread;
 pub use thread::{ThreadCalls, UserMemory};
 mod process;
 pub use process::ProcessCalls;
+mod scope;
+pub use scope::ScopeCalls;
 include!(concat!(env!("OUT_DIR"), "/syscalls.rs"));
 
 /// Dispatch an already-classified native syscall exit. The process loop owns
