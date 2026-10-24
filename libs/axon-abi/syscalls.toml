@@ -86,3 +86,13 @@ args = [{ name = "process", type = "handle" }, { name = "name", type = "u64" }, 
 returns = [{ name = "thread", type = "handle" }]
 rights = [{ arg = "process", flags = ["MANAGE"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+# Quota dimensions are full u64 words in x1-x4; name is an address/byte length.
+# All three fresh handles become visible together and return in x1-x3.
+[[syscall]]
+number = 10
+name = "proc_create"
+args = [{ name = "parent_scope", type = "handle" }, { name = "kernel_bytes", type = "u64" }, { name = "objects", type = "u64" }, { name = "handles", type = "u64" }, { name = "phys_pages", type = "u64" }, { name = "name", type = "u64" }, { name = "name_len", type = "u64" }]
+returns = [{ name = "process", type = "handle" }, { name = "root_vmar", type = "handle" }, { name = "scope", type = "handle" }]
+rights = [{ arg = "parent_scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]

@@ -25,6 +25,7 @@ crate。`axon-syscall` 同样禁止 unsafe，纳入 `xtask check-arch`。
 | 7 | `thread_kick(thread) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED |
 | 8 | `thread_start(thread, entry, sp, arg0, arg1) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED、CANCELED |
 | 9 | `thread_create(process, name, name_len) -> Handle` | MANAGE | BAD_HANDLE、ACCESS_DENIED、INVALID_ADDRESS、NO_MEMORY、NO_RESOURCES、SHOULD_WAIT、CANCELED、PEER_CLOSED |
+| 10 | `proc_create(parent_scope, kernel_bytes, objects, handles, phys_pages, name, name_len) -> (process, root_vmar, scope)` | MANAGE | 同上 |
 
 `clock_get` 表示从启动单调时钟纪元起的纳秒数。所有调用还包含共同错误
 `INVALID_ARGS`、`BAD_STATE`、`NOT_SUPPORTED`。数字显式指定，不依赖文件中的排序；
@@ -128,7 +129,7 @@ clock_get 的 EL0 往返：运行返回后才构造寄存器视图并调用 Basi
 [持续执行循环](user-execution.md)把 SVC、缺页、IRQ 和 Runner 生命周期连在一起。
 它借用调用进程的 Scope/handle 表，分发后检查退出请求，仅结束当前线程；最后一个
 线程退出才销毁进程 Scope。[线程状态和 kick](thread-state.md)也由同一原生适配器
-分发；线程创建见后文，进程创建/启动与异常监督相关用户调用仍待实现。
+分发；线程与进程创建见后文，proc_start 与异常监督相关用户调用仍待实现。
 
 ## 启动已创建的线程
 
@@ -173,3 +174,32 @@ Thread、预备任务、内核栈和能力树归目标进程 Scope；调用者�
 关闭/撤销的进程 handle 不能在重试时发布新线程。原生测试覆盖跨页中文、空名、
 64 字节边界、坏 UTF-8/NUL、权限和错误类型、调用者 handle/目标对象/物理页/字节
 配额耗尽、重复失败回滚、供页/取消/关闭，以及创建后实际启动。最终核对全部资源。
+
+## 创建进程
+
+编号 10 的 `proc_create` 将父 Scope handle 放在 x0，四个配额维度（内核字节、
+对象、handle、物理页）依次放在 x1–x4，名称地址/字节长度放在 x5/x6；配额维度
+均保留完整 u64。名称使用与 thread_create 相同的 0–64 字节 UTF-8/NUL 规则。
+类型化父 ScopeObject 的 MANAGE 检查先于名称复制，完整读取成功后才委派子配额。
+不足或不能创建空进程基本资源的配额返回 NO_MEMORY，不留下子 Scope。
+
+新 Process、根 VMAR、页表存储、独立空 handle 表及两棵对象能力树归子 Scope。
+管理子生命周期的 ScopeObject 与其能力树归父 Scope；调用者的三条表项/逻辑
+handle 则计入调用者，不从新进程的 handle 额度扣除。父 Scope 须在委派预算后
+保留创建控制对象的资源。任何对象/能力/表项分配失败都会关闭临时子 Scope、
+移除父控制记录并取消整组返回表项，委派额度全部归还；可复用元数据容量沿用
+既有容器规则。构造器没有跨用户等待保留临时资源。
+
+成功以 `insert_new_caps` 同时发布三个 handle，x1/x2/x3 依次返回 Process、根
+VMAR、子 Scope 控制对象；x4–x7 清零。它们各为 Rights::ALL、badge=0、无额外
+到期时间。Process 初始为 Created、无线程，根 VMAR 未映射用户程序，需后续装载
+和启动。Scope handle 的最后关闭会销毁子 Scope 并撤销 Process/root/thread
+导出能力；保留内部对象存储不延长子运行权限。普通 Process/root handle 关闭
+遵循其对象语义，生命周期仍由 Scope 管理。
+
+名称供页后重新检查父 handle 与被管理 Scope 的活跃状态；kick 返回 CANCELED，
+等待中关闭父 handle 返回 BAD_HANDLE，父 handle 仍在但管理的 Scope 已关闭则
+返回 BAD_STATE。Basic 未接原生进程后端时拒绝。宿主逐次注入构造与三句柄发布
+的分配失败；真实 EL0 覆盖配额维度、仅余 0/1/2 个调用者 handle、跨页中文/空名/
+64 字节、错误输入/权限/类型、供页/取消/关闭/父销毁，以及在新进程中创建线程后
+通过 Scope 关闭回收。proc_start 的 bootstrap handle 交接仍待后续实现。

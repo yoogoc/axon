@@ -6,12 +6,20 @@ use axon_abi::{
     Handle, Instant, Status,
     syscall::{Call, Reply},
 };
-use axon_hal::{data_frames::RamFrames, slab::SlabAllocator, user_context::State};
-use axon_object::{handle_table::HandleTable, scope::Scope};
-use axon_syscall::{Basic, Handler, ThreadCalls, dispatch};
+use axon_hal::{
+    data_frames::RamFrames,
+    slab::SlabAllocator,
+    table_pages::TablePages,
+    user_context::State,
+    user_tables::{RamTablePages, UserContext},
+};
+use axon_object::{handle_table::HandleTable, quota::Quota, scope::Scope};
+use axon_syscall::{Basic, Handler, ProcessCalls, ThreadCalls, dispatch};
+use axon_vm::table_pages::ScopedTablePages;
 
 type Threads<'a> =
     ThreadCalls<'a, SlabAllocator, RamFrames, Table, crate::sched::Task<State>, Memory<'a>>;
+type Processes<'a> = ProcessCalls<'a, SlabAllocator, RamFrames, Table, Memory<'a>>;
 pub(super) enum Outcome {
     Complete { reply: Reply, exit: bool },
     Pending(Missing),
@@ -20,9 +28,40 @@ struct Running<'a, H> {
     owner: &'a Scope<SlabAllocator>,
     basic: H,
     threads: Threads<'a>,
+    processes: Processes<'a>,
     exit: bool,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn proc_create(
+        &mut self,
+        parent_scope: Handle,
+        kernel_bytes: u64,
+        objects: u64,
+        handles: u64,
+        phys_pages: u64,
+        name: u64,
+        name_len: u64,
+    ) -> Result<(Handle, Handle, Handle), Status> {
+        self.processes.create(
+            self.owner,
+            parent_scope,
+            Quota {
+                kernel_bytes,
+                objects,
+                handles,
+                phys_pages,
+            },
+            name,
+            name_len,
+            |owner| {
+                Ok(TablePages::new(
+                    ScopedTablePages::new(owner, RamTablePages),
+                    UserContext::default(),
+                    owner.allocator(),
+                ))
+            },
+        )
+    }
     fn thread_create(
         &mut self,
         process: Handle,
@@ -89,14 +128,21 @@ pub(super) fn call(
     root: &Region,
     call: Call,
 ) -> Result<Outcome, Status> {
+    let now = crate::time::now();
     let mut handler = Running {
         owner,
         basic: Basic::new(owner, table, crate::time::now)?,
-        threads: Threads::new(table, crate::time::now(), Memory::new(root)),
+        threads: Threads::new(table, now, Memory::new(root)),
+        processes: Processes::new(table, now, now.0 as u8, Memory::new(root)),
         exit: false,
     };
     let reply = dispatch(&mut handler, call);
-    if let Some(missing) = handler.threads.memory().pending {
+    if let Some(missing) = handler
+        .threads
+        .memory()
+        .pending
+        .or(handler.processes.memory().pending)
+    {
         return Ok(Outcome::Pending(missing));
     }
     Ok(Outcome::Complete {

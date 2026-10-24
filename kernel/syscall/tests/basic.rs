@@ -113,6 +113,7 @@ fn rights_expiry_and_stale_handles_are_checked_by_real_operations() {
         request::thread_kick(root),
         request::thread_start(root, 4096, 8192, 1, 2),
         request::thread_create(root, 0, 0),
+        request::proc_create(root, 0, 0, 0, 0, 0, 0),
     ] {
         assert_eq!(
             dispatch(&mut handler, call),

@@ -1149,6 +1149,21 @@
   核心、46 文件架构边界和格式检查通过。proc_create 的三句柄返回接线继续实施，
   M1 未整体验收或合并。
 
+- T1.7 proc_create 用户调用：追加编号 10，父 Scope MANAGE 授权先于名称复制，
+  四个完整 u64 配额维度以寄存器传入；完整名称验证后才构造独立子 Scope/进程。
+  Process、根 VMAR/页表、空 handle 表与对象能力归子 Scope，控制对象/能力归父
+  Scope，三个返回表项与 handle 配额归调用者。新对象批次最后原子发布 Process /
+  root_vmar / Scope；失败关闭整个构造器并归还委派额度，不遗留部分能力。新增
+  2 项宿主用例逐次注入 64 个分配位置并验证身份、初始状态、完整回收、权限与输入
+  优先级；线格式覆盖全宽配额/地址、三返回值、非法高位与错误清零。新增真实 EL0
+  ktest 覆盖跨页中文/空名/64 字节、错误名称/地址/类型/权限、四维配额不足、父委派
+  后无控制对象额度、调用者仅余 0/1/2 个 handle 的重复回滚、分页供给/kick/关闭
+  句柄/父 Scope 销毁重试，以及新进程创建线程后关闭 Scope 撤销整组资源。
+  TCG debug/release、HVF debug 各 51 passed / 0 failed；故障注入 52 passed /
+  1 intentional failure、退出码 1，after_failure 通过。workspace、host/native
+  clippy、x86_64 裸机核心、47 文件架构边界和格式检查通过。proc_start 的启动
+  handle 交接、异常监督用户调用及 M1 其余任务继续实现，M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

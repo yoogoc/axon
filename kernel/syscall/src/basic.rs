@@ -27,6 +27,18 @@ impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler for Basic<'_, A, C> {
+    fn proc_create(
+        &mut self,
+        _: Handle,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> Result<(Handle, Handle, Handle), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn thread_create(&mut self, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
         Err(Status::BAD_STATE)
     }

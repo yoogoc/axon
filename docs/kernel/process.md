@@ -31,7 +31,7 @@ VMAR，再关闭 handle 表和强制关闭 Scope。资源清理及全部线程�
 不能把仍有执行端的进程提前标为 Terminated。最后一个线程确认退出时，在同一进程锁
 内关闭新线程登记，再于锁外销毁资源，避免新创建者插入退出与清理之间的空隙。
 详见[Thread 生命周期](thread.md)。thread_create/start/exit/kick 与整数/FP 状态
-读写已接入用户调用。proc_start 的 bootstrap handle、用户态 proc_create 和异常
+读写与 proc_create 已接入用户调用。proc_start 的 bootstrap handle 和异常
 监督的用户接口仍按 T1.7 继续；不能把内核对象接线等同于完整的进程启动验收。
 
 宿主测试覆盖作用域归属、名称/配额拒绝、逐次分配失败回滚、创建途中关闭父 Scope、
@@ -72,7 +72,8 @@ handle 关闭时取出子 Scope 所有者和登记，在锁外驱动销毁/撤�
 控制对象通过弱 ScopeControl 提供临时活跃借用、查询、设置 disposer、请求/推进
 deadline、ack 与完成检查。查询和处置允许在 Disposing 后继续，活跃分配借用则
 拒绝。调用期间仅短暂升级节点，无控制对象锁跨资源回调或调度等待。权限检查和
-定时器/等待接线仍由后续 syscall 层负责；当前接口不能单独证明 proc_create 完成。
+定时器/等待接线仍由后续 Scope syscall 层负责；proc_create 已通过这个控制对象
+管理新子 Scope，并原子返回 Process、根 VMAR 和控制 handle，见[进程创建调用](syscalls.md#创建进程)。
 
 验证包括逐次分配/发布失败、保留控制 handle 时子配额归还、最后关闭撤销导出
 handle、disposer ack/deadline、根视图语义及父销毁竞争；1,000 层拥有控制对象在
