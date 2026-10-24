@@ -18,6 +18,8 @@ struct Memory {
     limit: usize,
     activated: Option<(u64, Asid, TableKind)>,
     events: Rc<RefCell<Vec<Event>>>,
+    invalidations: RefCell<Vec<VRange>>,
+    cached: RefCell<BTreeMap<u64, (u64, MapFlags)>>,
 }
 impl TableMemory for Memory {
     fn allocate(&mut self) -> Result<u64, MapError> {
@@ -39,8 +41,12 @@ impl TableMemory for Memory {
     fn write(&mut self, table: u64, index: usize, value: u64) {
         self.pages.get_mut(&table).unwrap()[index] = value;
     }
-    fn invalidate(&self, _: VRange, _: CpuSet) {
+    fn invalidate(&self, range: VRange, _: CpuSet) {
         self.events.borrow_mut().push(Event::Invalidate);
+        self.cached
+            .borrow_mut()
+            .retain(|address, _| !range.contains(address));
+        self.invalidations.borrow_mut().push(range);
     }
     unsafe fn activate(&mut self, root: u64, asid: Asid, kind: TableKind) {
         self.activated = Some((root, asid, kind));
@@ -74,6 +80,77 @@ fn descriptor(pt: &ArmPageTable<Memory>, va: u64) -> u64 {
         table = entry & 0x0000_ffff_ffff_f000;
     }
     unreachable!()
+}
+
+fn cached_translation(pt: &ArmPageTable<Memory>, va: u64) -> Option<(u64, MapFlags)> {
+    assert_eq!(va & 4095, 0);
+    if let Some(result) = pt.memory().cached.borrow().get(&va) {
+        return Some(*result);
+    }
+    let result = pt.translate(va)?;
+    pt.memory().cached.borrow_mut().insert(va, result);
+    Some(result)
+}
+
+#[test]
+fn whole_block_permission_changes_invalidate_cached_subpages_across_the_block() {
+    for bytes in [1 << 21, 1 << 30] {
+        let mut pt = user_tables();
+        let base = 1 << 30;
+        pt.map(base, 0, bytes, MapFlags::USER_RW).unwrap();
+        let addresses = [base, base + bytes as u64 / 2, base + bytes as u64 - 4096];
+        for address in addresses {
+            assert_eq!(
+                cached_translation(&pt, address).unwrap().1,
+                MapFlags::USER_RW
+            );
+        }
+        pt.protect(base, bytes, MapFlags::USER_RO).unwrap();
+        for address in addresses {
+            assert_eq!(
+                cached_translation(&pt, address).unwrap().1,
+                MapFlags::USER_RO
+            );
+        }
+    }
+}
+
+#[test]
+fn splitting_a_block_breaks_and_publishes_its_entire_descriptor_extent() {
+    let mut pt = user_tables();
+    let base = 1 << 30;
+    pt.map(base, 0, 1 << 30, MapFlags::USER_RW).unwrap();
+    pt.memory().invalidations.borrow_mut().clear();
+    let page = base + (1 << 21) + 4096;
+    pt.protect(page, 4096, MapFlags::USER_RO).unwrap();
+    let ranges = pt.memory().invalidations.borrow();
+    assert_eq!(
+        &ranges[..2],
+        &[base..base + (1 << 30), base..base + (1 << 30)]
+    );
+    assert_eq!(
+        &ranges[2..4],
+        &[
+            base + (1 << 21)..base + (2 << 21),
+            base + (1 << 21)..base + (2 << 21)
+        ]
+    );
+    assert_eq!(&ranges[4..], &[page..page + 4096, page..page + 4096]);
+}
+
+#[test]
+fn block_unmap_invalidates_remote_subpages_even_when_its_parent_table_stays_live() {
+    let mut pt = user_tables();
+    let base = 1 << 30;
+    pt.map(base, 0, 2 << 30, MapFlags::USER_RW).unwrap();
+    let tail = base + (1 << 30) - 4096;
+    assert!(cached_translation(&pt, tail).is_some());
+    pt.unmap(base, 1 << 30).unwrap();
+    assert_eq!(cached_translation(&pt, tail), None);
+    assert_eq!(
+        pt.translate(base + (1 << 30)),
+        Some((1 << 30, MapFlags::USER_RW))
+    );
 }
 
 #[test]

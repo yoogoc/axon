@@ -153,17 +153,20 @@ impl<M: TableMemory> ArmPageTable<M> {
     }
 
     fn replace(&mut self, entry: Entry, value: u64, va: u64) {
-        let page = va & !4095;
+        // A cached block may be represented by several smaller translations.
+        // Replacing/splitting its descriptor must invalidate the entire slot,
+        // including walk caches, not merely the faulting 4 KiB address.
+        let bytes = span(entry.level);
+        let start = va & !(bytes - 1);
+        let range = start..start.saturating_add(bytes);
         // Invalidate the old descriptor before changing PA, size or attributes.
         if entry.descriptor & VALID != 0 {
             self.memory.write(entry.table, entry.index, 0);
-            self.memory
-                .invalidate(page..page.saturating_add(PAGE_SIZE), u64::MAX);
+            self.memory.invalidate(range.clone(), u64::MAX);
         }
         if value != 0 {
             self.memory.write(entry.table, entry.index, value);
-            self.memory
-                .invalidate(page..page.saturating_add(PAGE_SIZE), u64::MAX);
+            self.memory.invalidate(range, u64::MAX);
         }
     }
 
