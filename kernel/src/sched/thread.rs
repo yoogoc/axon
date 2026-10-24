@@ -2,7 +2,7 @@ use super::{ContextId, PreparedTask, SCHEDULER, ThreadId, ThreadState, prepare_i
 use axon_abi::Status;
 use axon_hal::{ContextError, UserFpContext, slab::SlabAllocator, user::UserRegisters};
 use axon_object::scope::Scope;
-use axon_process::{ThreadFpRuntime, ThreadRuntime};
+use axon_process::{ThreadFpRuntime, ThreadRuntime, ThreadStartRuntime};
 use core::marker::PhantomData;
 
 /// Scheduler ownership used by Process/Thread. The entry captures the unique
@@ -50,6 +50,14 @@ impl<R: UserRegisters> ThreadFpRuntime for Task<R> {
     }
     fn write_fp(id: ThreadId, state: &Self::FpState) -> Result<(), Status> {
         with_stopped(id, |context| context.write_fp(state))
+    }
+}
+impl<R: UserRegisters> ThreadStartRuntime for Task<R> {
+    fn try_start_with(
+        &mut self,
+        commit: &mut impl FnMut() -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        self.prepared.try_start_with(commit)
     }
 }
 fn with_stopped<T>(

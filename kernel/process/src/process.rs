@@ -255,6 +255,22 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             _ => Err(Status::BAD_STATE),
         }
     }
+    /// Serialize the sole initial launch with other thread starts/termination.
+    /// The callback is a trusted leaf commit under this state lock; it must not
+    /// allocate, drop resource owners, block, or reenter the Process.
+    pub(crate) fn start_initial(
+        &self,
+        commit: impl FnOnce() -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        let mut state = self.state.lock();
+        self.budget.check_active()?;
+        if state.phase != ProcessState::Created {
+            return Err(Status::BAD_STATE);
+        }
+        commit()?;
+        state.phase = ProcessState::Running;
+        Ok(())
+    }
     pub(crate) fn detach_thread(&self, code: i64) {
         let resources = {
             let mut state = self.state.lock();

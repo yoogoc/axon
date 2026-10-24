@@ -75,6 +75,15 @@ Copy 数据，不在持锁复制时运行 Clone/Drop 回调。Thread 的完成�
 kick/通知检查和 block 都处于同一 IRQ 屏蔽段；任何 Scope/VMAR/VMO 锁均不跨 block。
 Runner 完成也在锁外释放，随后正常返回调度 trampoline，避免跳过确认与析构。
 
+可选 `ThreadStartRuntime::try_start_with` 提供初始启动的受限叶事务：Thread 运行时
+→ Thread 状态 → Process 状态 → 调度 → 按 ID 排序的 handle 表 → Scope 配额。
+后端先完成全部失败检查，再调用引用借入的无分配提交函数；提交失败保留预备后端
+及 Created 状态，成功后必须不可失败地入就绪队列。回调设置整数镜像/Ready，
+Process 随后标 Running；即使其他 CPU 已选中任务，Runner 仍须等 Thread 锁释放。
+回调不得阻塞、析构资源或重入生命周期。成功后的空后端、handle 转移 guard 和源
+lease 都在外层锁释放后销毁；不会出现调度锁内 Runner/对象回调。原有消耗式
+ThreadRuntime::start 仍在锁外运行，失败取消其执行端。
+
 可选 `ThreadFpRuntime` 的 FP 读写是单独的叶接口：Thread 状态锁 → 调度锁 →
 HAL META → FP bank。Thread 锁跨完整复制，串行化 Runner 恢复和停止；调度锁
 验证完整 ID 并固定对应上下文；允许已经被 wake 排入 Ready 队列、但公开状态

@@ -25,6 +25,19 @@ pub trait ThreadRuntime: Send + 'static {
     fn wake(id: Self::Id);
 }
 
+/// Optional transactional initial-start backend. Called under Thread/Process
+/// locks: preflight and publication are leaf operations and must not allocate,
+/// block, invoke destructors/callbacks, or reenter those objects. `commit` is
+/// called at most once, after every backend failure check. On Err the backend
+/// remains unstarted and owned by the Thread; after commit succeeds publication
+/// must be infallible and the backend becomes inert (safe to Drop outside locks).
+pub trait ThreadStartRuntime: ThreadRuntime {
+    fn try_start_with(
+        &mut self,
+        commit: &mut impl FnMut() -> Result<(), Status>,
+    ) -> Result<(), Status>;
+}
+
 /// Optional stopped FP access. Unlike the lifecycle calls above, these leaf
 /// operations execute under Thread's state lock to serialize with resume/stop.
 /// Implementations must not allocate, block, schedule, call callbacks, or reenter the
@@ -260,6 +273,48 @@ impl<
             runtime.take().ok_or(Status::BAD_STATE)?
         };
         runtime.start()
+    }
+
+    /// Initial process launch after both Process/Thread MANAGE checks. The
+    /// supplied process must own this thread and still be Created. The caller
+    /// prepares every allocation before entering here; commit is an allocation-
+    /// free leaf transaction and all of its cleanup guards remain in the caller
+    /// until this method returns. A failed check/commit preserves Created state.
+    pub fn start_initial(
+        &self,
+        process: &Process<A, S, P>,
+        registers: R::Registers,
+        commit: &mut impl FnMut() -> Result<(), Status>,
+    ) -> Result<(), Status>
+    where
+        R: ThreadStartRuntime,
+    {
+        if !core::ptr::eq(process, self.shared.process.as_ref()) {
+            return Err(Status::INVALID_ARGS);
+        }
+        R::validate(&registers)?;
+        let retired = {
+            let mut runtime = self.runtime.lock();
+            let mut state = self.shared.state.lock();
+            self.shared.budget.check_active()?;
+            if state.phase != ThreadState::Created {
+                return Err(Status::BAD_STATE);
+            }
+            let backend = runtime.as_mut().ok_or(Status::BAD_STATE)?;
+            self.shared.process.start_initial(|| {
+                backend.try_start_with(&mut || {
+                    commit()?;
+                    state.registers = Some(registers);
+                    state.phase = ThreadState::Ready;
+                    Ok(())
+                })
+            })?;
+            runtime.take()
+        };
+        // Successful publication disarmed the backend. Even its inert capture
+        // destruction stays outside Thread, Process and scheduler locks.
+        drop(retired);
+        Ok(())
     }
     /// Request stop; only runner completion publishes TERMINATED. An unstarted
     /// task is canceled immediately, while a published task is woken to stop.

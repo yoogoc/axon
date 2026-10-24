@@ -155,6 +155,19 @@ impl PreparedTask {
         self.id
     }
     pub fn start(mut self) -> Result<ThreadId, Status> {
+        self.try_start_with(&mut || Ok(()))?;
+        Ok(self.id)
+    }
+    /// All failure checks precede a leaf commit under SCHEDULER. Err leaves the
+    /// task prepared; Ok disarms it after infallible ready-queue publication.
+    /// The caller owns the callback and its cleanup guards outside this lock.
+    pub fn try_start_with(
+        &mut self,
+        commit: &mut impl FnMut() -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        if !self.armed {
+            return Err(Status::BAD_STATE);
+        }
         let mut global = SCHEDULER.lock();
         let scheduler = global.as_mut().ok_or(Status::BAD_STATE)?;
         let thread = scheduler.get_mut(self.id).ok_or(Status::BAD_STATE)?;
@@ -162,6 +175,7 @@ impl PreparedTask {
         if let Some(budget) = &thread.budget {
             budget.check_active()?;
         }
+        commit()?;
         let priority = thread.priority;
         thread.state = ThreadState::Ready;
         scheduler
@@ -170,7 +184,7 @@ impl PreparedTask {
             .expect("admitted ready slot occupied");
         self.armed = false;
         NEED_RESCHED.store(true, Ordering::Relaxed);
-        Ok(self.id)
+        Ok(())
     }
 }
 impl Drop for PreparedTask {

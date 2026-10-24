@@ -177,7 +177,88 @@ pub fn prepared_self_test() {
     let tables = axon_hal::mmu::table_count();
     let result = exercise();
     assert_eq!(result, Ok(()));
+    assert_eq!(transactional(), Ok(()));
     assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
     assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);
     assert_eq!(axon_hal::mmu::table_count(), tables);
+}
+
+fn transactional() -> Result {
+    let owner = Scope::root(quota(), SlabAllocator).map_err(|_| "transaction task Scope")?;
+    let parent = current().0;
+    let before_calls = CALLS.load(Ordering::Relaxed);
+    let probe = Probe(0);
+    let mut task = prepare_in(&owner, "transactional-start", 10, move || {
+        let _irq = sync::disable_interrupts();
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        drop(probe);
+        wake(parent);
+    })
+    .map_err(|_| "transaction task prepare")?;
+    let id = task.id();
+    let charged = owner.info().quota.used;
+    let irq = sync::disable_interrupts();
+    let mut commits = 0;
+    let rejected = task.try_start_with(&mut || {
+        commits += 1;
+        Err(Status::NO_MEMORY)
+    });
+    let preserved = rejected == Err(Status::NO_MEMORY)
+        && owner.info().quota.used == charged
+        && SCHEDULER.lock().as_ref().unwrap().get(id).unwrap().state == ThreadState::Created;
+    let held = owner
+        .reserve(Quota::kernel_bytes(
+            owner.info().quota.available.kernel_bytes,
+        ))
+        .map_err(|_| "transaction task exhausted bytes")?;
+    let started = task.try_start_with(&mut || {
+        commits += 1;
+        Ok(())
+    });
+    let duplicate = task.try_start_with(&mut || {
+        commits += 1;
+        Ok(())
+    });
+    drop(task);
+    if started.is_ok() {
+        block();
+    }
+    sync::restore_interrupts(irq);
+    drop(held);
+    let passed = preserved
+        && started.is_ok()
+        && duplicate == Err(Status::BAD_STATE)
+        && commits == 2
+        && !is_alive(id)
+        && CALLS.load(Ordering::Relaxed) == before_calls + 1
+        && owner.info().quota.used == Quota::ZERO;
+    drop(owner);
+
+    let owner = Scope::root(quota(), SlabAllocator).map_err(|_| "transaction closed Scope")?;
+    let probe = Probe(0);
+    let mut task = prepare_in(&owner, "transaction-closed", 10, move || {
+        drop(probe);
+    })
+    .map_err(|_| "transaction closed task")?;
+    let id = task.id();
+    owner.begin_dispose();
+    let mut called = false;
+    let result = task.try_start_with(&mut || {
+        called = true;
+        Ok(())
+    });
+    let retained = is_alive(id) && owner.try_finish_dispose() == Err(Status::SHOULD_WAIT);
+    drop(task);
+    let finished = owner.try_finish_dispose();
+    let closed = !called
+        && result == Err(Status::BAD_STATE)
+        && retained
+        && finished.is_ok()
+        && owner.info().quota.used == Quota::ZERO;
+    drop(owner);
+    if passed && closed && DROP_SAFE.load(Ordering::Relaxed) {
+        Ok(())
+    } else {
+        Err("transactional task publication or cleanup")
+    }
 }

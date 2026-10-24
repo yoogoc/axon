@@ -32,3 +32,10 @@ Drop 自动调用 cancel。cancel 仅接受从未进入过的 Ready 上下文，
 在 Scope 关闭时被取消或唤醒，由执行端确认停止。它通过 HAL UserRegisters 检查
 整数状态，无需了解架构寄存器布局。直接调用 prepare_in 的内核任务仍需自行处理
 运行中的停止请求。SMP 每 CPU 队列、迁移、MCS 预算及远程停止分别随 T1.8/T1.9 实现。
+
+`PreparedTask::try_start_with(&mut commit)` 在调度锁内完成预备身份/Scope 检查后，
+调用借入的无分配叶提交函数；函数返回错误时保留任务和所有收据供重试，成功后
+只进行不可失败的 Ready 入队并解除取消义务。已发布实例再次调用返回 BAD_STATE。
+回调及其资源 guard 由外层持有，不在调度锁内销毁。`PreparedTask::start` 使用空
+提交函数并保持原有消耗式错误回收行为；`Task<R>` 的可选 ThreadStartRuntime
+则保留失败实例给 Thread，用于原子初始进程启动。后端失败检查不能放在提交之后。

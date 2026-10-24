@@ -1,6 +1,6 @@
 use super::*;
 use axon_object::scope::ScopedArc;
-use axon_process::{Thread, ThreadRunner, ThreadRuntime, ThreadState};
+use axon_process::{Thread, ThreadRunner, ThreadRuntime, ThreadStartRuntime, ThreadState};
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -43,6 +43,28 @@ impl ThreadRuntime for Runtime {
         WAKES.fetch_add(1, Ordering::Relaxed);
     }
 }
+impl ThreadStartRuntime for Runtime {
+    fn try_start_with(
+        &mut self,
+        commit: &mut impl FnMut() -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        if self.fail {
+            return Err(Status::NO_RESOURCES);
+        }
+        if self.runner.is_none() || self.gate.is_some() {
+            return Err(Status::BAD_STATE);
+        }
+        let mut sink = self.sink.lock().unwrap();
+        if sink.is_some() {
+            return Err(Status::BAD_STATE);
+        }
+        commit()?;
+        *sink = self.runner.take();
+        Ok(())
+    }
+}
+#[path = "thread/initial_start.rs"]
+mod initial_start;
 fn make(created: &Created, fail: bool) -> (ScopedArc<UserThread, TestAllocator>, Sink) {
     let sink = Arc::new(Mutex::new(None));
     let thread = UserThread::create(&created.scope, &created.process, "线程-worker", |runner| {

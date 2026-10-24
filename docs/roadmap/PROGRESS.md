@@ -1178,6 +1178,19 @@
   x86_64 裸机核心、48 文件架构边界与格式检查通过。同表移动及 IPC 多句柄事务
   随 T1.10，proc_start 接线继续实施，M1 未整体验收或合并。
 
+- T1.7 初始进程启动事务：新增可选 `ThreadStartRuntime::try_start_with` 与
+  `Thread::start_initial`，核对真实所属进程、寄存器、活跃 Scope 及双方 Created。
+  后端先完成全部失败检查，再调用无分配叶提交；成功后不可失败地发布 Ready，
+  进程转入 Running 后才释放 Thread 锁供 Runner 执行。失败保留预备运行时和
+  Created 状态，可重试且不消费外部启动 handle。锁序为 Thread 运行时/状态 →
+  Process → 调度 → 有序 handle 表 → Scope；空后端及外层交接 guard 均在锁外
+  析构，原有消耗式 ThreadRuntime::start 行为保留。3 项宿主用例覆盖错误输入、
+  后端拒绝、交接失败重试、禁用分配后的实际 handle 移动及并发唯一初始启动。
+  原生预备任务验收覆盖失败后保持 Created、额度耗尽后提交、重复提交拒绝、真实
+  运行/退出、Scope 关闭后的保留与显式取消。TCG debug/release、HVF debug 各
+  51 passed / 0 failed；workspace、host/native clippy、x86_64 裸机核心、48 文件
+  架构边界与格式检查通过。proc_start 用户调用接线仍待完成，M1 未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
