@@ -6,3 +6,16 @@
 mod basic;
 pub use basic::Basic;
 include!(concat!(env!("OUT_DIR"), "/syscalls.rs"));
+
+/// Dispatch an already-classified native syscall exit. The process loop owns
+/// scheduling/address-space lifetime and excludes restricted-mode events.
+pub fn dispatch_context(
+    handler: &mut impl Handler,
+    context: &mut (impl axon_hal::user::SyscallContext + ?Sized),
+) {
+    let call = axon_abi::syscall::Call {
+        number: context.number(),
+        args: context.arguments(),
+    };
+    context.complete(dispatch(handler, call).registers);
+}

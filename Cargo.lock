@@ -99,6 +99,7 @@ name = "axon-syscall"
 version = "0.1.0"
 dependencies = [
  "axon-abi",
+ "axon-hal",
  "axon-kmem",
  "axon-object",
  "axon-syscall-gen",

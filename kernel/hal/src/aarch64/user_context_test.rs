@@ -13,6 +13,7 @@ use crate::{
     sync,
     table_pages::TablePages,
     trap::{ExceptionClass, TrapFrame},
+    user::SyscallContext,
 };
 const CODE: u64 = 0x4000_0000;
 const STACK: u64 = 0x5000_0000;
@@ -124,7 +125,16 @@ fn exercise() -> Result {
     state.tpidr = 0x1234;
     state.tpidrro = 0x5678;
     let expected = state.clone();
-    syscall(resume(&mut table, &mut state)?, 0x1234)?;
+    let event = resume(&mut table, &mut state)?;
+    syscall(event, 0x1234)?;
+    check!(
+        state
+            .native_syscall(event)
+            .ok_or("SVC immediate rejected")?
+            .number(),
+        expected.x[8],
+        "SVC immediate became the call number"
+    );
     check!(state.x, expected.x, "initial user GPR image");
     check!(state.pc, CODE + 4, "SVC continuation PC");
     check!(state.sp, expected.sp, "user stack entry");

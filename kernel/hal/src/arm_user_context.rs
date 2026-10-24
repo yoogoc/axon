@@ -41,6 +41,30 @@ impl State {
     pub fn return_pstate(&self, pan: bool) -> u64 {
         (self.flags & NZCV) | (u64::from(pan) << 22)
     }
+    /// An AArch64 SVC creates this view. The instruction's immediate is ignored:
+    /// the call number always comes from x8, never from the syndrome.
+    /// The execution loop must separately exclude Linux restricted-mode exits.
+    pub fn native_syscall(&mut self, event: Trap) -> Option<NativeCall<'_>> {
+        if event.kind == Kind::Synchronous(ExceptionClass::SystemCall)
+            && event.syndrome & !0xffff == (0x15 << 26) | (1 << 25)
+        {
+            Some(NativeCall(self))
+        } else {
+            None
+        }
+    }
+}
+pub struct NativeCall<'a>(&'a mut State);
+impl crate::user::SyscallContext for NativeCall<'_> {
+    fn number(&self) -> u64 {
+        self.0.x[8]
+    }
+    fn arguments(&self) -> [u64; 8] {
+        self.0.x[..8].try_into().unwrap()
+    }
+    fn complete(&mut self, registers: [u64; 8]) {
+        self.0.x[..8].copy_from_slice(&registers);
+    }
 }
 const _: () = {
     assert!(core::mem::size_of::<State>() == 288);

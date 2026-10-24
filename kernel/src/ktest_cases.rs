@@ -122,6 +122,10 @@ fn syscall_clock_and_handle_authority() {
     crate::handle_table_test::syscall();
 }
 #[ktest]
+fn syscall_el0_registers_and_capability_roundtrip() {
+    crate::syscall_test::run();
+}
+#[ktest]
 fn gic_dispatch() {
     crate::irq::self_test();
 }

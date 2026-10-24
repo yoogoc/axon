@@ -171,3 +171,45 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[3].rights[0].rights, Rights::REVOKE);
     assert_eq!(syscall::CALLS[2].rights[0].argument, 0);
 }
+
+#[test]
+fn context_dispatch_uses_full_number_and_updates_only_result_words() {
+    use axon_hal::user::SyscallContext;
+    struct Context {
+        call: Call,
+        completed: Option<[u64; 8]>,
+    }
+    impl SyscallContext for Context {
+        fn number(&self) -> u64 {
+            self.call.number
+        }
+        fn arguments(&self) -> [u64; 8] {
+            self.call.args
+        }
+        fn complete(&mut self, words: [u64; 8]) {
+            assert!(self.completed.replace(words).is_none());
+        }
+    }
+    let mut backend = Backend::default();
+    for call in [
+        request::handle_dup(Handle::from_raw(123)),
+        Call {
+            number: (1 << 32) | number::HANDLE_DUP,
+            args: [123; 8],
+        },
+    ] {
+        let mut context = Context {
+            call,
+            completed: None,
+        };
+        axon_syscall::dispatch_context(&mut backend, &mut context);
+        assert_eq!(context.call, call);
+        let expected = if call.number == number::HANDLE_DUP {
+            [0, u32::MAX as u64, 0, 0, 0, 0, 0, 0]
+        } else {
+            Reply::error(Status::NOT_SUPPORTED).registers
+        };
+        assert_eq!(context.completed, Some(expected));
+    }
+    assert_eq!(backend.calls, [("dup", Handle::from_raw(123))]);
+}

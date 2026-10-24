@@ -92,3 +92,57 @@ fn only_aarch64_el0_exits_are_captured_and_unrelated_syndrome_registers_are_hidd
         })
     );
 }
+
+#[test]
+fn native_syscall_view_preserves_every_non_result_register_and_the_continuation() {
+    use axon_hal::user::SyscallContext;
+    let mut state = State::new(0x1004, 0x2000, 0, 0);
+    state.x = core::array::from_fn(|i| u64::MAX - i as u64);
+    state.flags = NZCV;
+    state.tpidr = 0x1234;
+    state.tpidrro = 0x5678;
+    let mut expected = state.clone();
+    let event = Trap::from_el0(8, 0, (0x15 << 26) | (1 << 25), 0).unwrap();
+    let mut call = state.native_syscall(event).unwrap();
+    assert_eq!(call.number(), expected.x[8]);
+    assert_eq!(call.arguments(), expected.x[..8]);
+    let results = core::array::from_fn(|i| 0xabc0 + i as u64);
+    call.complete(results);
+    expected.x[..8].copy_from_slice(&results);
+    assert_eq!(state, expected);
+}
+
+#[test]
+fn malformed_svc_and_fault_events_cannot_enter_the_native_dispatcher() {
+    let mut state = State::new(0x1004, 0x2000, 1, 2);
+    let before = state.clone();
+    let svc = (0x15 << 26) | (1 << 25);
+    for (vector, syndrome) in [
+        (8, 0x15 << 26),
+        (8, svc | (1 << 16)),
+        (8, svc | (1 << 32)),
+        (8, (0x24 << 26) | (1 << 25)),
+        (9, svc),
+        (10, svc),
+        (11, svc),
+    ] {
+        let event = Trap::from_el0(vector, 0, syndrome, 0).unwrap();
+        assert!(state.native_syscall(event).is_none());
+        assert_eq!(state, before);
+    }
+}
+
+#[test]
+fn svc_immediate_never_selects_the_call_number() {
+    use axon_hal::user::SyscallContext;
+    let mut state = State::new(0x1004, 0x2000, 1, 2);
+    state.x[8] = (1 << 32) | 123;
+    for immediate in 0..=u16::MAX {
+        let event =
+            Trap::from_el0(8, 0, (0x15 << 26) | (1 << 25) | u64::from(immediate), 0).unwrap();
+        assert_eq!(
+            state.native_syscall(event).unwrap().number(),
+            (1 << 32) | 123
+        );
+    }
+}

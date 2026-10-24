@@ -1,5 +1,6 @@
 //! Run an owned EL0 integer context until its next exception, then return to
 //! the same kernel continuation with IRQs masked. The caller handles the event.
+pub use super::syscall_probe::syscall_probe;
 pub use crate::arm_user_context::{Error, Kind, State, Trap};
 use crate::{sync, trap::TrapFrame};
 

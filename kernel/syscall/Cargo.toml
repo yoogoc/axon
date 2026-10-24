@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 axon-abi = { path = "../../libs/axon-abi" }
+axon-hal = { path = "../hal" }
 axon-kmem = { path = "../kmem" }
 axon-object = { path = "../object" }
 

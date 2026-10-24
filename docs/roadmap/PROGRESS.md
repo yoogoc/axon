@@ -822,6 +822,22 @@
   架构检查和格式检查通过。此项为内核分发器到能力表的接线，尚未接真实 EL0 SVC；
   Basic 不替代 Process 可运行状态/地址空间所有权，M1 尚未整体验收或合并。
 
+- T1.6 原生 SVC 寄存器接线：HAL 提供经 AArch64 SVC 分类得到的 SyscallContext
+  借用视图，读取完整 x8 与 x0–x7，只写回 x0–x7，保留 PC/SP/TLS/NZCV 及其他
+  寄存器。SVC 立即数不参与调用号选择；宿主遍历全部 65,536 个立即数，原生
+  既有用例也检查 SVC #0x1234。核心 dispatch_context 保持无架构分支和 unsafe，
+  将视图接到生成分发器及真实 Basic 处理器，硬件已推进 PC 后不再次递增。
+  新增 HAL 固定程序诊断独占 RX 代码/RW 栈/受管根，实际 SVC→分发→ERET→STP→
+  BRK，读取用户实际写入 RAM 的八个结果；处理器及 IRQ 分发前停用根，恢复时
+  重装，退出校验内核状态与根表先于 RAM 释放。新的原生用例覆盖四个 syscall、
+  全八寄存器回复、权限拒绝、高位调用号/handle、错误清零、配额失败回滚、重复
+  关闭、撤销后失效及 Scope/页帧/slab/页表回收。TCG debug/release、HVF debug
+  各 38 passed / 0 failed；框架注入 39 passed / 1 intentional failure、退出码 1，
+  after_failure 通过。workspace、host/native clippy、x86_64 裸机核心、34 文件
+  架构检查通过。真实 SVC 使用 HAL 固定用户程序，尚非 bootfs 加载的 Process /
+  axon-sys 程序；生产执行循环、VMAR 所有权、用户内存 syscall 与惰性 FP/SIMD
+  仍待实现，M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
