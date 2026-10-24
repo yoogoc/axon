@@ -170,6 +170,12 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     pub fn resources(&self) -> Result<ProcessResources<A, S, P>, Status> {
         let state = self.state.lock();
         self.budget.check_live()?;
+        if matches!(
+            state.phase,
+            ProcessState::Terminating | ProcessState::Terminated
+        ) {
+            return Err(Status::BAD_STATE);
+        }
         state.resources.clone().ok_or(Status::BAD_STATE)
     }
     /// Trusted binding operation after process MANAGE / Port SIGNAL authority
@@ -206,14 +212,15 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     pub fn terminate(&self, exit_code: i64) {
         let (resources, binding) = {
             let mut state = self.state.lock();
-            if matches!(
-                state.phase,
-                ProcessState::Terminating | ProcessState::Terminated
-            ) {
+            // A last runner may have closed admission while an existing Scope
+            // disposal still waits for child grace. Its resources remain here
+            // for this journal callback (or a later explicit forced request).
+            // Once taken, reentrant/concurrent cleanup callers must not help.
+            if state.resources.is_none() {
                 return;
             }
             state.phase = ProcessState::Terminating;
-            state.exit_code = Some(exit_code);
+            state.exit_code.get_or_insert(exit_code);
             (state.resources.take().unwrap(), state.exception.take())
         };
         self.cleanup(resources, binding);
@@ -290,7 +297,14 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                 // thread; a new creator cannot slip in before termination.
                 state.phase = ProcessState::Terminating;
                 state.exit_code = Some(code);
-                Some((state.resources.take().unwrap(), state.exception.take()))
+                if self.budget.check_active().is_ok() {
+                    Some((state.resources.take().unwrap(), state.exception.take()))
+                } else {
+                    // Preserve an already committed disposal, including child
+                    // grace and reverse journal order. Runner cancellation is
+                    // an acknowledgement, not a new forced-disposal request.
+                    None
+                }
             } else {
                 None
             }

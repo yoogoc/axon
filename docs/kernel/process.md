@@ -18,7 +18,7 @@ Process 仅保留 `ScopeControl` 的弱节点引用，能请求强制销毁或�
 安全地重复调用。控制引用与对象弱引用仍可能保留分配收据，最终配额清空需要
 这些元数据引用也被释放。
 
-`resources()` 返回根 VMAR 与 handle 表的引用，同时检查子 Scope 仍活动及进程
+`resources()` 返回根 VMAR 与 handle 表的引用，同时检查 Scope 仍允许使用现有资源及进程
 尚未终止。这个引用不是运行权限的永久凭证。显式 `terminate(code)` 的第一个
 调用者在进程锁内记录退出码、转入 Terminating 并取走资源；它在锁外先销毁根
 VMAR，再关闭 handle 表和强制关闭 Scope。资源清理及全部线程停止确认后发布 Terminated 与 TERMINATED
@@ -30,6 +30,11 @@ VMAR，再关闭 handle 表和强制关闭 Scope。资源清理及全部线程�
 计数，首次启动转入 Running；线程入口被撤销或执行端退出时各确认一次。进程终止
 不能把仍有执行端的进程提前标为 Terminated。最后一个线程确认退出时，在同一进程锁
 内关闭新线程登记，再于锁外销毁资源，避免新创建者插入退出与清理之间的空隙。
+如果此时 Scope 已进入 Disposing，进程保留 Terminating 和第一个退出码，把资源
+清理交给原有 Scope journal；线程停止确认不会重新发起强制销毁、跳过父子宽限期
+或提前清理父层资源。子 Scope 逆序完成 effect 撤销后，进程的 Scope 回调取走剩余资源，
+完成清理再发布 Terminated。此期间 `resources()` 拒绝新租约；显式 `terminate`
+仍能取走尚未清理的资源并强制完成，保持第一个退出码。
 详见[Thread 生命周期](thread.md)。thread_create/start/exit/kick 与整数/FP 状态
 读写及 proc_create/proc_start 已接入用户调用。proc_start 将握手 handle 的消费
 与初始任务发布组成事务，见[启动进程](syscalls.md#启动进程并交接握手-handle)。

@@ -63,6 +63,8 @@ impl ThreadStartRuntime for Runtime {
         Ok(())
     }
 }
+#[path = "thread/disposal.rs"]
+mod disposal;
 #[path = "thread/initial_start.rs"]
 mod initial_start;
 fn make(created: &Created, fail: bool) -> (ScopedArc<UserThread, TestAllocator>, Sink) {
