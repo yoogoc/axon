@@ -21,16 +21,18 @@ Process 仅保留 `ScopeControl` 的弱节点引用，能请求强制销毁，�
 `resources()` 返回根 VMAR 与 handle 表的引用，同时检查子 Scope 仍活动及进程
 尚未终止。这个引用不是运行权限的永久凭证。显式 `terminate(code)` 的第一个
 调用者在进程锁内记录退出码、转入 Terminating 并取走资源；它在锁外先销毁根
-VMAR，再关闭 handle 表和强制关闭 Scope。完成后发布 Terminated 与 TERMINATED
+VMAR，再关闭 handle 表和强制关闭 Scope。资源清理及全部线程停止确认后发布 Terminated 与 TERMINATED
 信号。重复或重入的终止请求保留第一个退出码，不能替正在清理的调用者提前发布
 完成信号。此前取出的根 VMAR 与 handle 表会同步失效，数据/表页可先于对象元数据
 的最后一个 Arc 被回收。Scope 自身的关闭钩子使用 CANCELED 作为退出码。
 
-当前容器处于 Created / Terminating / Terminated 三态，还没有启动线程的接口。
-原生测试中的 EL0 运行直接使用这个容器持有的 VMAR，验证资源归属和退出后的失效。
-Thread 对象、调度器接线、proc_start 的 bootstrap handle、用户态 proc_create /
-thread_* syscall、异常 Port 和寄存器管理继续按 T1.7 实现；不能把容器创建等同于
-完整的进程启动验收。
+容器现有 Created / Running / Terminating / Terminated 四态。Thread 创建登记活动
+计数，首次启动转入 Running；线程入口被撤销或执行端退出时各确认一次。进程终止
+不能把仍有执行端的进程提前标为 Terminated。最后一个线程确认退出时，在同一进程锁
+内关闭新线程登记，再于锁外销毁资源，避免新创建者插入退出与清理之间的空隙。
+详见[Thread 生命周期](thread.md)。proc_start 的 bootstrap handle、用户态
+proc_create / thread_* syscall、生产执行循环、异常 Port 和 FP 状态管理仍按
+T1.7 继续；不能把内核对象接线等同于完整的进程启动验收。
 
 宿主测试覆盖作用域归属、名称/配额拒绝、逐次分配失败回滚、创建途中关闭父 Scope、
 Scope 所有者丢弃、禁用分配后的终止、并发终止和 handle 关闭回调重入。原生测试

@@ -16,7 +16,7 @@ fn initial_user_state_exposes_only_the_two_explicit_bootstrap_arguments() {
 fn entry_validation_rejects_kernel_null_tagged_and_unaligned_addresses_without_mutation() {
     for pc in [0, 4092, 4097, USER_END, 0xffff_ffff_8000_0000, u64::MAX] {
         let state = State::new(pc, 0x3000, 1, 2);
-        let before = state.clone();
+        let before = state;
         assert_eq!(state.validate(), Err(Error::InvalidPc));
         assert_eq!(state, before);
     }
@@ -101,7 +101,7 @@ fn native_syscall_view_preserves_every_non_result_register_and_the_continuation(
     state.flags = NZCV;
     state.tpidr = 0x1234;
     state.tpidrro = 0x5678;
-    let mut expected = state.clone();
+    let mut expected = state;
     let event = Trap::from_el0(8, 0, (0x15 << 26) | (1 << 25), 0).unwrap();
     let mut call = state.native_syscall(event).unwrap();
     assert_eq!(call.number(), expected.x[8]);
@@ -115,7 +115,7 @@ fn native_syscall_view_preserves_every_non_result_register_and_the_continuation(
 #[test]
 fn malformed_svc_and_fault_events_cannot_enter_the_native_dispatcher() {
     let mut state = State::new(0x1004, 0x2000, 1, 2);
-    let before = state.clone();
+    let before = state;
     let svc = (0x15 << 26) | (1 << 25);
     for (vector, syndrome) in [
         (8, 0x15 << 26),

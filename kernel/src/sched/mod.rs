@@ -27,6 +27,8 @@ mod tests;
 pub use tests::self_test;
 mod prepared_tests;
 pub use prepared_tests::prepared_self_test;
+mod thread;
+pub use thread::Task;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadState {

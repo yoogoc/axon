@@ -142,6 +142,10 @@ impl<A: BlockAllocator> ObjectHeader<A> {
     pub fn base(&self) -> &ObjectBase {
         &self.base
     }
+    /// Execution owners may share this header with the public object wrapper.
+    pub fn signals(&self) -> &SignalState {
+        &self.base.signals
+    }
 }
 impl<A: BlockAllocator + Send + Sync + 'static> Scope<A> {
     /// Uniform object constructor. Reserve object count before invoking the

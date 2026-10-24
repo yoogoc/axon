@@ -109,7 +109,7 @@ fn exercise(
     state.flags = 0xa000_0000;
     state.tpidr = 0x1234;
     state.tpidrro = 0x5678;
-    let initial = state.clone();
+    let initial = state;
     let event = resume(&mut table, &mut state)?;
     managed_asid::deactivate_current();
     if state.x != initial.x || state.pc != CODE + 4 || state.sp != initial.sp {

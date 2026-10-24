@@ -124,7 +124,7 @@ fn exercise() -> Result {
     state.flags = u64::MAX; // Must not turn EL0 into EL1 or mask its IRQs.
     state.tpidr = 0x1234;
     state.tpidrro = 0x5678;
-    let expected = state.clone();
+    let expected = state;
     let event = resume(&mut table, &mut state)?;
     syscall(event, 0x1234)?;
     check!(
@@ -277,7 +277,7 @@ fn exercise() -> Result {
         0,
         "user SP was not captured independently of kernel SP"
     );
-    let invalid = state.clone();
+    let invalid = state;
     // SAFETY: validation must reject this bad SP without changing the root or TLS.
     check!(
         unsafe { user_context::run(&mut state) },

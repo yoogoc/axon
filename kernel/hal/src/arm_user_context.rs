@@ -4,7 +4,7 @@ pub const NZCV: u64 = 0xf000_0000;
 pub const USER_END: u64 = 1 << 48;
 
 #[repr(C)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
     pub x: [u64; 31],
     pub sp: u64,
@@ -14,6 +14,11 @@ pub struct State {
     pub flags: u64,
     pub tpidr: u64,
     pub tpidrro: u64,
+}
+impl crate::user::UserRegisters for State {
+    fn valid(&self) -> bool {
+        self.validate().is_ok()
+    }
 }
 impl State {
     pub const fn new(pc: u64, sp: u64, arg0: u64, arg1: u64) -> Self {

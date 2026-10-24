@@ -70,6 +70,10 @@ fn scoped_scheduler_prepare_cancel_start_and_reap() {
     crate::sched::prepared_self_test();
 }
 #[ktest]
+fn thread_objects_el0_kick_stop_and_scope_reaping() {
+    crate::thread_test::run();
+}
+#[ktest]
 fn physical_vmo_resource_and_mmio_revocation() {
     crate::physical_vmo_test::run();
 }

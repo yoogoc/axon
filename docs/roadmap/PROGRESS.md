@@ -911,6 +911,27 @@
   对象、用户执行循环与 kick 仍待接入，M1 尚未整体验收或合并。
   详见[任务准备与回滚](../kernel/scheduler.md)。
 
+- T1.7 Thread 对象与调度接线：axon-process 新增 Scope 所有的 Thread、唯一
+  ThreadRunner 与可信 ThreadRuntime 后端协议，sched::Task 适配上一项的准备/
+  发布/撤销接口。对象与执行端共享头部/状态但不互持 Thread Arc，避免入口闭环；
+  创建检查同进程 Scope/名称，所有分配及最终 journal 发布失败均归还活动登记。
+  Created→Ready→Running/Blocked→Stopping→Terminated，停止请求保留首个退出码，
+  只有执行端完成/取消才发布 TERMINATED。kick 锁存后唤醒，BSP 以 IRQ 屏蔽覆盖
+  park、条件检查与阻塞。Blocked 整数寄存器可读写，HAL UserRegisters 验证 PC/SP，
+  Copy 快照避免持锁调用 Clone/Drop。进程增加 Running 和活动线程计数，清理完成且
+  全部线程确认后才终止；最后线程退出与拒绝新登记在同一锁内完成，锁外清理资源。
+  7 项新增宿主测试覆盖生命周期/寄存器/kick、无分配退出、逐次分配失败、准备与
+  发布期间 Scope 关闭、后端启动失败及最后退出/新创建竞争；发布前关闭 Scope
+  用例经 Miri 通过，仍有既有分配器整数转指针警告，非 strict-provenance 验证。
+  原生通过真实 Thread/调度上下文进入 EL0，完成 SVC 后阻塞、整数修改、kick 恢复、
+  FP/TLS 保留、显式线程/进程终止、未启动取消，核对首个退出码、确认前无终止信号
+  及配额/页帧/slab/页表回收。TCG debug/release、HVF debug 各 43 passed / 0 failed；
+  框架注入 44 passed / 1 intentional failure、退出码 1，after_failure 通过。
+  workspace、host/native clippy、x86_64 裸机核心、39 文件架构检查和格式检查通过。
+  此项是内核 Thread 生命周期，诊断 SVC 尚非 thread_* 用户 ABI；生产执行循环、
+  分页器等待、proc_start bootstrap handle、异常 Port 与 FP 状态读写仍待继续，
+  M1 尚未整体验收或合并。详见[线程生命周期](../kernel/thread.md)。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

@@ -1,0 +1,48 @@
+# Thread 对象与执行端确认
+
+`Thread::create(owner, process, name, prepare)` 在所属进程的同一 Scope 中创建
+KernelObject。外部提供可信调度后端，核心保持架构无关；名称最多 64 个 UTF-8 字节，
+拒绝 NUL 和其他 Scope。创建先登记进程活动线程，再准备共享状态与唯一 ThreadRunner，
+最后登记 Scope 对象所有权。分配、后端准备或最终登记失败都会撤销任务并归还活动
+计数，失败的对象不会留在 journal 中。
+
+对象持有未启动后端，后端入口持有 Runner；Runner 只持共享状态与 Process 引用，
+不持 Thread 对象或 Scope 生命周期所有者。这个方向避免了对象与自身入口的强引用
+环。共享头部、寄存器快照及所有调度资源均由 Scope 计费。只关闭句柄不终止线程，
+其生命周期仍由进程 Scope 和显式停止控制。
+
+状态流转如下：
+
+- Created：任务已准备但尚未发布，wake 无法启动；丢弃后端即可取消。
+- Ready：start 检查 HAL 整数状态与 Scope，消费后端并发布一次。
+- Running：唯一 Runner 取走寄存器，执行端独占；此时不能读写寄存器快照。
+- Blocked：Runner 在内核停用用户根后保存整数快照，允许监督者读写。
+- Stopping：停止请求保留第一个退出码，唤醒已发布任务，但尚未发出 TERMINATED。
+- Terminated：Runner 退出或取消完成，发布信号并归还进程活动登记。
+
+`kick` 锁存一个待消费标志并发出 wake 提示，不终止线程。执行端必须将 park、
+检查 stopping/kick 和调度阻塞放在同一原子交接内；当前 BSP 使用 IRQ 屏蔽。
+提前到达的 kick 在下一次检查中被消费，多个 kick 可以合并。中断等待后由实际
+等待操作向调用者返回 CANCELED，其他普通唤醒仍需重查资源条件。
+
+`read_state` / `write_state` 目前只处理 Blocked 状态下的整数快照，写入经过 HAL
+验证；输入无效时不修改原快照。它们是可信内核接口，INSPECT/MANAGE 权限检查需由
+后续 syscall 层完成。FP/SIMD 镜像仍绑定 HAL 上下文，尚未加入调试读写接口。
+
+进程记录尚未完成的 Runner 数，包括准备中的线程。首次启动转入 Running；最后
+一个 Runner 退出会关闭进程 Scope。显式进程终止先使地址空间和 handle 表失效，
+再请求全部线程停止；只有资源清理和所有 Runner 确认都完成后才发布进程终止信号。
+Runner 确认表示不会再执行用户代码。调度 trampoline 随后切出并回收内核栈，栈的
+配额收据会继续阻止 Scope 完成，因此进程终止信号不等同于全部内核存储已经释放。
+执行循环必须正常返回或先消费 Runner；不能持有它直接调用不返回的 sched::exit，
+否则跳过 Rust 析构会遗失完成确认和资源所有权。
+
+宿主测试覆盖创建的每次分配失败、后端失败、其他 Scope/名称拒绝、状态/寄存器
+操作、kick、停止确认、禁止分配的退出、两处创建/启动发布窗口与 Scope 关闭竞争，
+以及最后线程退出与新线程登记竞争。原生测试通过真实 sched::Task 和 VMAR 进入
+EL0，检查 SVC 后阻塞、整数状态修改、kick 恢复、FP/TLS 保留、显式线程/进程终止
+及取消未启动任务，最后核对配额、物理页、slab 和页表回收。
+
+原生验收中的 SVC 是诊断边界，使用固定指令程序。生产用户执行循环、分页器等待、
+异常 Port、生成的 thread_* syscall、proc_start 启动 handle 事务及 FP 状态读写
+尚待接入。SMP 的远程唤醒/停止与活动地址空间协议随 T1.8 实现。

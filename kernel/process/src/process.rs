@@ -14,6 +14,7 @@ use axon_vm::vmar::Vmar;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessState {
     Created,
+    Running,
     Terminating,
     Terminated,
 }
@@ -25,6 +26,7 @@ pub struct ProcessInfo {
     pub state: ProcessState,
     /// The first termination request wins. Scope disposal uses CANCELED.
     pub exit_code: Option<i64>,
+    pub threads: usize,
 }
 
 pub struct ProcessResources<
@@ -54,6 +56,8 @@ struct State<
     phase: ProcessState,
     exit_code: Option<i64>,
     resources: Option<ProcessResources<A, S, P>>,
+    threads: usize,
+    cleanup_done: bool,
 }
 
 pub struct Process<
@@ -112,6 +116,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                         root_vmar: root_vmar.clone(),
                         handles,
                     }),
+                    threads: 0,
+                    cleanup_done: false,
                 }),
                 control: scope.control(),
                 budget: scope.budget(),
@@ -136,6 +142,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             scope: self.header.base().info().scope,
             state: state.phase,
             exit_code: state.exit_code,
+            threads: state.threads,
         }
     }
     /// A lease does not keep the process runnable. Termination explicitly
@@ -151,19 +158,75 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     pub fn terminate(&self, exit_code: i64) {
         let resources = {
             let mut state = self.state.lock();
-            if state.phase != ProcessState::Created {
+            if matches!(
+                state.phase,
+                ProcessState::Terminating | ProcessState::Terminated
+            ) {
                 return;
             }
             state.phase = ProcessState::Terminating;
             state.exit_code = Some(exit_code);
             state.resources.take().unwrap()
         };
+        self.cleanup(resources);
+    }
+    fn cleanup(&self, resources: ProcessResources<A, S, P>) {
         resources.root_vmar.destroy();
         resources.handles.shutdown();
         self.control.begin_dispose();
         drop(resources);
-        self.state.lock().phase = ProcessState::Terminated;
-        self.signals().update(0, signals::TERMINATED);
+        let mut state = self.state.lock();
+        state.cleanup_done = true;
+        self.finish_if_ready(&mut state);
+    }
+    fn finish_if_ready(&self, state: &mut State<A, S, P>) {
+        if state.phase == ProcessState::Terminating && state.cleanup_done && state.threads == 0 {
+            state.phase = ProcessState::Terminated;
+            self.signals().update(0, signals::TERMINATED);
+        }
+    }
+    pub(crate) fn attach_thread(&self, owner: &Scope<A>) -> Result<(), Status> {
+        if owner.id() != self.header.base().info().scope {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut state = self.state.lock();
+        self.budget.check_active()?;
+        if !matches!(state.phase, ProcessState::Created | ProcessState::Running) {
+            return Err(Status::BAD_STATE);
+        }
+        state.threads = state.threads.checked_add(1).ok_or(Status::NO_RESOURCES)?;
+        Ok(())
+    }
+    pub(crate) fn thread_started(&self) -> Result<(), Status> {
+        let mut state = self.state.lock();
+        self.budget.check_active()?;
+        match state.phase {
+            ProcessState::Created | ProcessState::Running => {
+                state.phase = ProcessState::Running;
+                Ok(())
+            }
+            _ => Err(Status::BAD_STATE),
+        }
+    }
+    pub(crate) fn detach_thread(&self, code: i64) {
+        let resources = {
+            let mut state = self.state.lock();
+            assert!(state.threads > 0);
+            state.threads -= 1;
+            self.finish_if_ready(&mut state);
+            if state.threads == 0 && state.phase == ProcessState::Running {
+                // Close admission under the same lock as removing the last
+                // thread; a new creator cannot slip in before termination.
+                state.phase = ProcessState::Terminating;
+                state.exit_code = Some(code);
+                state.resources.take()
+            } else {
+                None
+            }
+        };
+        if let Some(resources) = resources {
+            self.cleanup(resources);
+        }
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + Send + 'static>

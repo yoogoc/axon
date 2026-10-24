@@ -28,6 +28,7 @@ Drop 自动调用 cancel。cancel 仅接受从未进入过的 Ready 上下文，
 同槽复用后的旧 wake、正常运行/阻塞/回收和 Scope 关闭后启动失败；最终检查 Scope
 配额、物理页、slab 与页表全额归还。
 
-此接口是 T1.7 Thread 接线的基础。Scope 关闭后尚未发布的任务会被拒绝启动，但
-运行中的 scoped task 尚未自动停止：Thread 对象还需接入退出/kick 和停止确认。
-SMP 每 CPU 队列、迁移、MCS 预算及远程停止分别随 T1.8/T1.9 实现。
+`sched::Task<R>` 将该接口适配到[Thread 对象](thread.md)，入口捕获唯一 ThreadRunner，
+在 Scope 关闭时被取消或唤醒，由执行端确认停止。它通过 HAL UserRegisters 检查
+整数状态，无需了解架构寄存器布局。直接调用 prepare_in 的内核任务仍需自行处理
+运行中的停止请求。SMP 每 CPU 队列、迁移、MCS 预算及远程停止分别随 T1.8/T1.9 实现。

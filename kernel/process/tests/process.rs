@@ -16,6 +16,8 @@ use axon_object::{
 use axon_process::{CreatedProcess, Process, ProcessState};
 use std::sync::{Arc, Barrier};
 use support::TestAllocator;
+#[path = "process/thread.rs"]
+mod thread;
 
 struct Source;
 struct NoFrame;
