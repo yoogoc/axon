@@ -979,6 +979,12 @@
   proc/thread syscall、启动 handle 事务、FP 状态读写及 M1 其他任务仍待继续，
   本阶段尚未整体验收或合并。详见[持续用户执行](../kernel/user-execution.md)。
 
+- T1.7 异常报文与 HAL 元数据：新增 ExceptionKind/ExceptionReport，以既有 56 字节
+  PortPacket 承载线程 koid、非零恢复序号、类别、syndrome、address、pc，拒绝错误
+  包类型、零标识与未知类别。HAL 提取原始故障 PC，区分读/写/取指、对齐、断点、
+  未定义指令与其他同步异常；FnV 和非访存事件不导出过期 FAR。ABI 报文往返与
+  拒绝测试、9 项 HAL user_context 测试通过，监督状态机及执行循环另行提交。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

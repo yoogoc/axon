@@ -37,3 +37,21 @@ pub enum UserEvent {
     /// Platform FIQ/SError policy remains a fatal kernel diagnostic.
     Fatal,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserExceptionKind {
+    UndefinedInstruction,
+    ReadFault,
+    WriteFault,
+    ExecuteFault,
+    Alignment,
+    Breakpoint,
+    Other,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserException {
+    pub kind: UserExceptionKind,
+    pub syndrome: u64,
+    pub address: u64,
+    pub pc: u64,
+}

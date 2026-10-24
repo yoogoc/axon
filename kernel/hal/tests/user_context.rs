@@ -201,3 +201,35 @@ fn only_supported_lower_el_memory_faults_reach_vmar() {
         );
     }
 }
+
+#[test]
+fn exception_reports_preserve_fault_pc_and_syndrome_but_hide_invalid_far() {
+    use axon_hal::user::UserExceptionKind as ReportKind;
+    let state = State::new(0x1234, 0x4000, 0, 0);
+    for (esr, kind, address) in [
+        (0, ReportKind::UndefinedInstruction, 0),
+        ((0x24 << 26) | 4, ReportKind::ReadFault, 0x5555),
+        ((0x24 << 26) | 4 | (1 << 6), ReportKind::WriteFault, 0x5555),
+        ((0x20 << 26) | 4, ReportKind::ExecuteFault, 0x5555),
+        ((0x24 << 26) | 0x21, ReportKind::Alignment, 0x5555),
+        (0x22 << 26, ReportKind::Alignment, 0),
+        (0x26 << 26, ReportKind::Alignment, 0),
+        (0x3c << 26, ReportKind::Breakpoint, 0),
+        ((0x24 << 26) | 0x10 | (1 << 10), ReportKind::ReadFault, 0),
+        (0x3f << 26, ReportKind::Other, 0),
+    ] {
+        let trap = Trap::from_el0(8, 0, esr, 0x5555).unwrap();
+        let report = state.exception_info(trap).unwrap();
+        assert_eq!(
+            (report.kind, report.syndrome, report.address, report.pc),
+            (kind, esr, address, 0x1234)
+        );
+    }
+    for (vector, esr) in [(8, (0x15 << 26) | (1 << 25)), (9, 0), (10, 0), (11, 0)] {
+        assert!(
+            state
+                .exception_info(Trap::from_el0(vector, 0, esr, 0x5555).unwrap())
+                .is_none()
+        );
+    }
+}

@@ -46,6 +46,42 @@ impl State {
     pub fn return_pstate(&self, pan: bool) -> u64 {
         (self.flags & NZCV) | (u64::from(pan) << 22)
     }
+    /// Capture report metadata without exposing the native register layout to
+    /// core supervision. Non-synchronous events and valid SVCs are not reports.
+    pub fn exception_info(&self, event: Trap) -> Option<crate::user::UserException> {
+        use crate::user::{UserEvent, UserException, UserExceptionKind as ReportKind};
+        let Kind::Synchronous(class) = event.kind else {
+            return None;
+        };
+        if event.event() == UserEvent::Syscall {
+            return None;
+        }
+        let kind = match class {
+            ExceptionClass::UnknownInstruction => ReportKind::UndefinedInstruction,
+            ExceptionClass::InstructionAbort => ReportKind::ExecuteFault,
+            ExceptionClass::DataAbort if event.syndrome & 0x3f == 0x21 => ReportKind::Alignment,
+            ExceptionClass::DataAbort if event.syndrome & (1 << 6) != 0 => ReportKind::WriteFault,
+            ExceptionClass::DataAbort => ReportKind::ReadFault,
+            ExceptionClass::Other(0x22 | 0x26) => ReportKind::Alignment,
+            ExceptionClass::Breakpoint => ReportKind::Breakpoint,
+            _ => ReportKind::Other,
+        };
+        let address = if matches!(
+            class,
+            ExceptionClass::InstructionAbort | ExceptionClass::DataAbort
+        ) && event.syndrome & (1 << 10) == 0
+        {
+            event.address
+        } else {
+            0
+        };
+        Some(UserException {
+            kind,
+            syndrome: event.syndrome,
+            address,
+            pc: self.pc,
+        })
+    }
     /// An AArch64 SVC creates this view. The instruction's immediate is ignored:
     /// the call number always comes from x8, never from the syndrome.
     /// The execution loop must separately exclude Linux restricted-mode exits.

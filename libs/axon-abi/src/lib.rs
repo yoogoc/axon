@@ -4,11 +4,13 @@
 // Generated code uses the same absolute type names inside and outside this crate.
 extern crate self as axon_abi;
 
+mod exception;
 mod handle;
 mod object;
 mod port;
 pub mod syscall;
 mod time;
+pub use exception::{ExceptionKind, ExceptionReport};
 pub use handle::{Handle, Rights};
 pub use object::{
     Koid, OBJECT_LAST_HANDLE_CLOSED, OBJECT_SCOPE_CLOSED, ObjInfoTopic, ObjKind, ObjectInfo,
