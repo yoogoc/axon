@@ -766,6 +766,17 @@
   确认真实 LDTRB/STTRB 指令与两个只读修复记录对应。当前为 unsafe HAL 边界，
   进程/调度器所有权封装、EL0 异常与 syscall 的 ABI 状态转换仍待接线。
 
+- T1.6 EL0 入口前置：TPIDR_EL1 永久指向 BSP 的 CPU 入口区，保存当前内核栈
+  边界、应急栈顶、逻辑 CPU ID 和入口暂存空间；异常入口不再覆盖该 CPU 指针。
+  TPIDRRO_EL0 暂存 x0 后立即从内核影子恢复，再检查栈和保存完整帧，避免破坏
+  用户只读 TLS。上下文切换保存两个用户 TLS 寄存器，恢复前维护影子，新上下文
+  从零开始。两上下文 100 次往返与 200 次 BRK 验证 x0–x30、CPU 指针和独立 TLS，
+  退出后恢复调用者 TLS 并归还栈；保护页溢出和抢占等既有路径继续通过。
+  TCG debug/release 与 HVF debug 各 35 passed / 0 failed；框架注入 36 passed /
+  1 intentional failure，退出码 1，after_failure 通过。workspace、host/native
+  clippy、x86_64 裸机核心、32 文件架构边界及格式检查通过。当前仍只有 BSP，
+  实际 EL0 运行、每 CPU 调度状态和从核初始化尚待接线。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

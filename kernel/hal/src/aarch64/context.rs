@@ -14,8 +14,14 @@ const CAPACITY: usize = 128;
 struct Registers {
     callee: [u64; 12],
     sp: u64,
+    tpidr: u64,
+    tpidrro: u64,
 }
-const _: () = assert!(core::mem::offset_of!(Registers, sp) == 96);
+const _: () = {
+    assert!(core::mem::offset_of!(Registers, sp) == 96);
+    assert!(core::mem::offset_of!(Registers, tpidr) == 104);
+    assert!(core::mem::offset_of!(Registers, tpidrro) == 112);
+};
 struct Images([UnsafeCell<Registers>; CAPACITY]);
 // SAFETY: M0 executes on one CPU. All access requires IRQs masked and checks the
 // context state; the assembly writer is the sole currently-running context.
@@ -25,6 +31,8 @@ static IMAGES: Images = Images(
         UnsafeCell::new(Registers {
             callee: [0; 12],
             sp: 0,
+            tpidr: 0,
+            tpidrro: 0,
         })
     }; CAPACITY],
 );
@@ -64,7 +72,8 @@ impl Bank {
         self.slots[id.slot].as_ref().expect("released context")
     }
 }
-core::arch::global_asm!(include_str!("context.S"));
+core::arch::global_asm!(include_str!("context.S"), tpidrro = const super::cpu_entry::TPIDRRO);
+pub use super::cpu_entry::{set_user_tls, user_tls};
 unsafe extern "C" {
     fn __context_switch(old: *mut Registers, next: *const Registers);
     fn __context_register_probe(callback: extern "C" fn()) -> u64;
@@ -93,6 +102,8 @@ pub fn create(name: &'static str, entry: extern "C" fn() -> !) -> Option<Context
     let mut registers = Registers {
         callee: [0; 12],
         sp: stack.bounds().end as u64,
+        tpidr: 0,
+        tpidrro: 0,
     };
     registers.callee[11] = entry as *const () as u64;
     // SAFETY: the slot is unused and cannot be scheduled until metadata is

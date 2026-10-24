@@ -10,6 +10,7 @@ pub fn halt() -> ! {
 pub mod boot;
 pub mod context;
 pub mod cpu;
+mod cpu_entry;
 pub mod data_frames;
 pub mod diagnostics;
 mod early;

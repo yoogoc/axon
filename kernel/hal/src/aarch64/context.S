@@ -10,6 +10,14 @@ __context_switch:
     stp x29, x30, [x0, #80]
     mov x2, sp
     str x2, [x0, #96]
+    mrs x2, tpidr_el0
+    mrs x3, tpidrro_el0
+    stp x2, x3, [x0, #104]
+    ldp x2, x3, [x1, #104]
+    mrs x4, tpidr_el1
+    str x3, [x4, #{tpidrro}]
+    msr tpidr_el0, x2
+    msr tpidrro_el0, x3
     ldp x19, x20, [x1, #0]
     ldp x21, x22, [x1, #16]
     ldp x23, x24, [x1, #32]

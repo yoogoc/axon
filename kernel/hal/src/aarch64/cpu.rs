@@ -19,9 +19,8 @@ impl Arch for Cpu {
         boot.initialize_console();
     }
     fn cpu_id() -> CpuId {
-        // Only the BSP runs in M0; its logical ID is independent of MPIDR's
-        // physical affinity. M1 replaces this with the discovered CPU topology.
-        CpuId(0)
+        // Entry initialization assigns the logical ID independently of MPIDR.
+        CpuId(super::cpu_entry::cpu_id() as u32)
     }
     fn asid_bits() -> u8 {
         let mmfr0: u64;

@@ -4,7 +4,9 @@ type Handler = fn(&mut TrapFrame, u64);
 static HANDLER: Once<Handler> = Once::new();
 
 core::arch::global_asm!(include_str!("vectors.S"), handler = sym dispatch,
-    stack_low = sym super::diagnostics::STACK_LOW, overflow = sym stack_overflow);
+    stack_low = const super::cpu_entry::STACK_LOW,
+    emergency_top = const super::cpu_entry::EMERGENCY_TOP,
+    tpidrro = const super::cpu_entry::TPIDRRO, overflow = sym stack_overflow);
 
 extern "C" fn stack_overflow(sp: usize) -> ! {
     super::diagnostics::set_stack_bounds(super::diagnostics::emergency_stack_bounds());
@@ -15,6 +17,7 @@ extern "C" fn stack_overflow(sp: usize) -> ! {
 }
 
 pub fn install(handler: Handler) {
+    super::cpu_entry::initialize();
     HANDLER
         .set(handler)
         .unwrap_or_else(|_| panic!("exception handler already installed"));
@@ -52,6 +55,25 @@ pub fn breakpoint_probe() -> u64 {
         core::arch::asm!("brk #0", inout("x10") marker, options(nostack));
     }
     marker
+}
+
+/// Verify all general registers plus the permanent CPU pointer and user TLS
+/// across synchronous exception entry, normal kernel handling and ERET.
+pub fn register_probe() -> bool {
+    unsafe extern "C" {
+        fn __exception_register_probe() -> u64;
+    }
+    let (before, after): (u64, u64);
+    let tls = super::cpu_entry::user_tls();
+    // SAFETY: this assembly preserves the callee-saved ABI and uses the normal
+    // BRK handler. No user addresses or arbitrary instructions are executed.
+    let intact = unsafe {
+        core::arch::asm!("mrs {}, tpidr_el1", out(reg) before, options(nomem, nostack));
+        let intact = __exception_register_probe() == 1;
+        core::arch::asm!("mrs {}, tpidr_el1", out(reg) after, options(nomem, nostack));
+        intact
+    };
+    intact && before == after && super::cpu_entry::user_tls() == tls
 }
 
 pub fn invalid_access_probe() {

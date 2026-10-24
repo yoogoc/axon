@@ -4,20 +4,24 @@
 __exception_vectors:
 .macro VECTOR number
     .balign 128
-    // M0 reserves TPIDR_EL1 and TPIDRRO_EL0 as entry scratch registers. There
-    // is no EL0 or per-CPU TLS yet; M1 must integrate this with its CPU-local
-    // entry area. No access to an exhausted stack occurs before this check.
-    msr tpidr_el1, x0
+    // TPIDR_EL1 is permanent CPU-local storage. TPIDRRO_EL0 is temporarily
+    // borrowed only until its kernel-owned shadow is restored below. No stack
+    // memory is touched before the guard check; entry storage is always mapped.
+    msr tpidrro_el0, x0
+    mrs x0, tpidr_el1
+    str x1, [x0, #8]
+    mrs x1, tpidrro_el0
+    str x1, [x0]
+    ldr x1, [x0, #{tpidrro}]
     msr tpidrro_el0, x1
-    adrp x0, {stack_low}
-    ldr x0, [x0, :lo12:{stack_low}]
-    cbz x0, 1f
+    ldr x0, [x0, #{stack_low}]
     add x0, x0, #288
     mov x1, sp
     cmp x1, x0
     b.lo stack_overflow_entry
-1:  mrs x0, tpidr_el1
-    mrs x1, tpidrro_el0
+    mrs x0, tpidr_el1
+    ldr x1, [x0, #8]
+    ldr x0, [x0]
     sub sp, sp, #288
     stp x0, x1, [sp]
     mov x0, #\number
@@ -31,8 +35,8 @@ __exception_vectors:
 stack_overflow_entry:
     msr daifset, #0xf
     mov x2, x1
-    adrp x0, __emergency_stack_top
-    add x0, x0, :lo12:__emergency_stack_top
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #{emergency_top}]
     mov sp, x0
     mov x29, xzr
     mov x30, xzr
@@ -89,3 +93,34 @@ exception_entry:
     ldp x0, x1, [sp]
     add sp, sp, #288
     eret
+
+.balign 16
+.global __exception_register_probe
+__exception_register_probe:
+    sub sp, sp, #112
+    stp x19, x20, [sp]
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x26, [sp, #48]
+    stp x27, x28, [sp, #64]
+    stp x29, x30, [sp, #80]
+    str x18, [sp, #96]
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+        mov x\n, #\n
+    .endr
+    brk #0
+    cmp x0, #0
+    cset x0, eq
+    .irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+        cmp x\n, #\n
+        csel x0, x0, xzr, eq
+    .endr
+    ldp x19, x20, [sp]
+    ldp x21, x22, [sp, #16]
+    ldp x23, x24, [sp, #32]
+    ldp x25, x26, [sp, #48]
+    ldp x27, x28, [sp, #64]
+    ldp x29, x30, [sp, #80]
+    ldr x18, [sp, #96]
+    add sp, sp, #112
+    ret
