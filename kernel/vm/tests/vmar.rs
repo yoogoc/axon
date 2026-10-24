@@ -1,4 +1,6 @@
 #![feature(allocator_ext)]
+#[path = "vmar/execution.rs"]
+mod execution;
 #[path = "vmar/ranges.rs"]
 mod ranges;
 #[path = "../../object/tests/support/mod.rs"]
@@ -37,6 +39,7 @@ struct Stats {
     frame_pause: Mutex<Option<Arc<Pause>>>,
     map_pause: Mutex<Option<Arc<Pause>>>,
     unmap_pause: Mutex<Option<Arc<Pause>>>,
+    run_pause: Mutex<Option<Arc<Pause>>>,
 }
 struct Pause {
     entered: Barrier,
@@ -198,6 +201,29 @@ impl PageTable for Tables {
     fn flush(&self, _: VRange, _: CpuSet) {}
 }
 type Region = Vmar<TestAllocator, Source, Tables>;
+impl PageTableRun<Data> for Tables {
+    type UserState = u64;
+    type Trap = (u64, u8);
+    fn check_run_entry() -> Result<(), UserRunError> {
+        Ok(())
+    }
+    fn run_owned<'a>(
+        &mut self,
+        state: &mut u64,
+        mut resolve: impl FnMut(u64) -> Option<&'a Data>,
+    ) -> Result<Self::Trap, UserRunError> {
+        Pause::stop(&self.stats.run_pause);
+        for (&va, &(pa, _)) in &self.leaves {
+            if resolve(va).is_none_or(|frame| frame.address() != pa) {
+                return Err(UserRunError::InvalidBacking);
+            }
+        }
+        let frame = resolve(*state).ok_or(UserRunError::InvalidBacking)?;
+        let mut value = [0];
+        frame.read(0, &mut value).unwrap();
+        Ok((frame.address(), value[0]))
+    }
+}
 fn quota() -> Quota {
     Quota {
         objects: 4096,

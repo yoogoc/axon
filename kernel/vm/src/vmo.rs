@@ -28,6 +28,9 @@ pub struct CommittedPage<A: BlockAllocator, F: Frame> {
     _charge: Charge<A>, // RAM is returned before its physical-page receipt.
 }
 impl<A: BlockAllocator, F: Frame> CommittedPage<A, F> {
+    pub(crate) fn frame(&self) -> &F {
+        &self.frame
+    }
     /// Physical identity for mapping. A lease alone does not grant permission
     /// to install writable PTEs: VMAR must coordinate CoW and TLB invalidation.
     pub fn address(&self) -> u64 {

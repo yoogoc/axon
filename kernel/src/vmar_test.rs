@@ -17,6 +17,7 @@ use axon_vm::{
     vmo::Vmo,
 };
 
+pub mod execution;
 pub mod ranges;
 
 type Table =

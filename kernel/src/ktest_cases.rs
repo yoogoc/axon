@@ -58,6 +58,10 @@ fn vmar_partial_ranges_and_hardware_permissions() {
     crate::vmar_test::ranges::run();
 }
 #[ktest]
+fn vmar_owned_el0_faults_syscall_and_retirement() {
+    crate::vmar_test::execution::run();
+}
+#[ktest]
 fn physical_vmo_resource_and_mmio_revocation() {
     crate::physical_vmo_test::run();
 }

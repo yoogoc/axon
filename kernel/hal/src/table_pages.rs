@@ -38,6 +38,9 @@ impl<P: TablePageSource, C, A: Allocator + Clone> TablePages<P, C, A> {
 impl<P: TablePageSource, C: TableContext, A: Allocator + Clone> TableMemory
     for TablePages<P, C, A>
 {
+    fn contains_table(&self, table: PAddr) -> bool {
+        self.position(table).is_ok()
+    }
     fn allocate(&mut self) -> Result<PAddr, MapError> {
         // Prepare the page before metadata: a failed reserve drops it and its
         // charge, while a failed page allocation never grows metadata.

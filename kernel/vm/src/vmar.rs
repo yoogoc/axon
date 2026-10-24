@@ -11,7 +11,9 @@ use alloc::{sync::Arc, vec::Vec};
 use axon_abi::{Koid, ObjKind, Status, signals};
 use axon_hal::{
     frame::{FrameSource, PAGE_SIZE},
-    paging::{MapError, MapFlags, PageTable, PageTableProbe, TranslationProbe},
+    paging::{
+        MapError, MapFlags, PageTable, PageTableProbe, PageTableRun, TranslationProbe, UserRunError,
+    },
     sync::SpinLock,
 };
 use axon_kmem::accounted::BlockAllocator;
@@ -134,8 +136,8 @@ struct State<
     S: FrameSource,
     P: PageTable + Send + 'static,
 > {
-    // Hardware must stop using the root before final AddressSpace destruction.
-    // No persistent activation is exposed yet. Table drops before any records.
+    // A run holds this lock through one user episode and stops the root before
+    // releasing it. Table drops before any records on final destruction.
     table: Option<P>,
     nodes: Radix<Node<A, S, P>, A>,
     next_id: u64,
@@ -1103,5 +1105,57 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTableProb
             .as_mut()
             .ok_or(Status::BAD_STATE)?
             .probe(address))
+    }
+}
+
+impl<A, S, P> Vmar<A, S, P>
+where
+    A: BlockAllocator + Send + Sync + 'static,
+    S: FrameSource,
+    P: PageTableRun<S::Frame> + Send + 'static,
+{
+    /// Run this root until the next user trap. The caller masks IRQs before
+    /// entry and handles the returned event before unmasking. No lock or active
+    /// root escapes this method; fault resolution, syscall handling, scheduling
+    /// and Scope disposal happen afterward. Child VMARs cannot execute a root.
+    /// Each user thread must have a distinct HAL thread context (including FP).
+    pub fn run(&self, user: &mut P::UserState) -> Result<P::Trap, Status> {
+        fn error(error: UserRunError) -> Status {
+            match error {
+                UserRunError::InvalidState => Status::INVALID_ARGS,
+                UserRunError::Busy | UserRunError::InvalidBacking => Status::BAD_STATE,
+                UserRunError::Unavailable => Status::NOT_SUPPORTED,
+                UserRunError::Table(error) => map_error(error),
+            }
+        }
+        P::check_run_entry().map_err(error)?;
+        if self.id != 1 {
+            return Err(Status::BAD_STATE);
+        }
+        let space = self.space()?;
+        let mut state = space.state.lock();
+        state.check(1, true)?;
+        let State { table, nodes, .. } = &mut *state;
+        table
+            .as_mut()
+            .ok_or(Status::BAD_STATE)?
+            .run_owned(user, |address| {
+                let mut id = 1;
+                loop {
+                    match nodes.get(id)? {
+                        Node::Region(region) => {
+                            id = *region.entries.find(address)?.1;
+                        }
+                        Node::Mapping(mapping) => {
+                            let offset = address.checked_sub(mapping.info.range.start)?;
+                            return match mapping.pins.get(offset / PAGE_SIZE as u64)? {
+                                FaultPage::Ram(page) => Some(page.frame()),
+                                FaultPage::Mmio(_) => None,
+                            };
+                        }
+                    }
+                }
+            })
+            .map_err(error)
     }
 }

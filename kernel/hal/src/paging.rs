@@ -25,6 +25,53 @@ pub trait TablePageSource {
     fn allocate(&self) -> Result<Self::Page, MapError>;
 }
 
+pub(crate) mod sealed {
+    pub trait ResidentTablePage {}
+}
+/// A HAL-owned physical table page. Safe test backends may implement TablePage,
+/// but cannot claim this proof and therefore cannot enter user execution.
+pub trait ResidentTablePage: TablePage + sealed::ResidentTablePage {}
+
+/// Attach accounting/lifetime metadata without replacing a page's storage or
+/// access methods. The page is released before its receipt.
+/// Wrapping a simulated page cannot create physical ownership:
+/// ```compile_fail
+/// use axon_hal::paging::{TablePage, ResidentTablePage, RetainedTablePage};
+/// struct Fake;
+/// impl TablePage for Fake {
+///     fn address(&self) -> u64 { 0x1000 }
+///     fn read(&self, _: usize) -> u64 { 0 }
+///     fn write(&mut self, _: usize, _: u64) {}
+/// }
+/// fn physical<T: ResidentTablePage>(_: T) {}
+/// physical(RetainedTablePage::new(Fake, ()));
+/// ```
+pub struct RetainedTablePage<P, R> {
+    page: P,
+    _receipt: R,
+}
+impl<P, R> RetainedTablePage<P, R> {
+    pub fn new(page: P, receipt: R) -> Self {
+        Self {
+            page,
+            _receipt: receipt,
+        }
+    }
+}
+impl<P: TablePage, R> TablePage for RetainedTablePage<P, R> {
+    fn address(&self) -> PAddr {
+        self.page.address()
+    }
+    fn read(&self, index: usize) -> u64 {
+        self.page.read(index)
+    }
+    fn write(&mut self, index: usize, value: u64) {
+        self.page.write(index, value);
+    }
+}
+impl<P: ResidentTablePage, R> sealed::ResidentTablePage for RetainedTablePage<P, R> {}
+impl<P: ResidentTablePage, R> ResidentTablePage for RetainedTablePage<P, R> {}
+
 /// Privileged translation operations, independent of page ownership/accounting.
 pub trait TableContext {
     fn invalidate(&self, range: VRange, cpus: CpuSet);
@@ -136,4 +183,35 @@ pub struct TranslationProbe {
 /// leaves the tested address space active after returning.
 pub trait PageTableProbe: PageTable {
     fn probe(&mut self, address: VAddr) -> TranslationProbe;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserRunError {
+    InvalidState,
+    Busy,
+    Unavailable,
+    InvalidBacking,
+    Table(MapError),
+}
+
+/// One synchronous user episode. No callbacks, scheduling or fault handling
+/// run until the root has been stopped and this method has returned. The caller
+/// retains each resolved frame for the entire borrow, and handles returned IRQs
+/// before unmasking them. Each user thread needs its own HAL thread context.
+pub trait PageTableRun<F: crate::frame::Frame>: PageTable {
+    type UserState;
+    type Trap;
+    /// Check the caller's entry conditions before acquiring the address-space
+    /// lock. Native execution requires IRQs masked and no preexisting locks.
+    fn check_run_entry() -> Result<(), UserRunError>;
+    /// The address-space lock may remain held only until the next user trap.
+    /// Implementations must validate every installed mapping against retained
+    /// physical ownership before allowing user instructions to execute.
+    fn run_owned<'a>(
+        &mut self,
+        state: &mut Self::UserState,
+        resolve: impl FnMut(VAddr) -> Option<&'a F>,
+    ) -> Result<Self::Trap, UserRunError>
+    where
+        F: 'a;
 }

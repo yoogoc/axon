@@ -41,9 +41,21 @@ unsafe extern "C" {
 /// FP/SIMD belongs to the current kernel thread context: use one such context
 /// per user thread, not several user threads sharing only integer State values.
 pub unsafe fn run(state: &mut State) -> Result<Trap, Error> {
+    // SAFETY: the public caller retains the root and data; no locks permitted.
+    unsafe { run_with_preempt(state, 0) }
+}
+
+/// Internal owned runner: at most the VMAR lock spans this synchronous episode.
+/// All user exceptions return here before any core callback can acquire it;
+/// first-use FP recovery takes only the independent HAL context/FP leaf locks.
+/// # Safety
+/// Same memory and context ownership contract as run(). The retained lock must
+/// be dropped after stopping the root and before handling the returned event.
+pub(super) unsafe fn run_with_preempt(state: &mut State, preempt: u32) -> Result<Trap, Error> {
     state.validate()?;
     if sync::interrupts_enabled()
-        || sync::preempt_count() != 0
+        || preempt > 1
+        || sync::preempt_count() != preempt
         || super::cpu_entry::user_return() != 0
     {
         return Err(Error::Busy);

@@ -5,6 +5,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 pub struct RamFrame {
     block: Option<FrameBlock>,
 }
+impl crate::frame::sealed::UserFrame for RamFrame {}
+impl crate::frame::UserFrame for RamFrame {}
 impl RamFrame {
     fn byte(&self, offset: usize) -> &AtomicU8 {
         let pointer = self.block.as_ref().unwrap().mapped_address() as *mut u8;

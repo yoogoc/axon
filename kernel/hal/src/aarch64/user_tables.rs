@@ -8,6 +8,8 @@ use core::alloc::Allocator;
 pub struct RamTablePage {
     frame: Option<FrameBlock>,
 }
+impl crate::paging::sealed::ResidentTablePage for RamTablePage {}
+impl ResidentTablePage for RamTablePage {}
 impl TablePage for RamTablePage {
     fn address(&self) -> PAddr {
         self.frame.as_ref().unwrap().address() as u64
@@ -129,6 +131,67 @@ pub(super) unsafe fn install_root(root: PAddr, asid: Asid) {
     }
 }
 pub type UserPageTable<P, A> = ArmPageTable<TablePages<P, UserContext, A>>;
+
+impl<P, A, F> PageTableRun<F> for UserPageTable<P, A>
+where
+    P: TablePageSource,
+    P::Page: ResidentTablePage,
+    A: Allocator + Clone,
+    F: crate::frame::UserFrame,
+{
+    type UserState = super::user_context::State;
+    type Trap = super::user_context::Trap;
+
+    fn check_run_entry() -> Result<(), UserRunError> {
+        if sync::interrupts_enabled() || sync::preempt_count() != 0 {
+            Err(UserRunError::Busy)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn run_owned<'a>(
+        &mut self,
+        state: &mut Self::UserState,
+        mut resolve: impl FnMut(VAddr) -> Option<&'a F>,
+    ) -> Result<Self::Trap, UserRunError>
+    where
+        F: 'a,
+    {
+        state.validate().map_err(|_| UserRunError::InvalidState)?;
+        let preempt = sync::preempt_count();
+        if sync::interrupts_enabled() || preempt > 1 || super::cpu_entry::user_return() != 0 {
+            return Err(UserRunError::Busy);
+        }
+        let info = super::managed_asid::info().ok_or(UserRunError::Unavailable)?;
+        if info.active_root.is_some() {
+            return Err(UserRunError::Busy);
+        }
+        self.validate_user_pages(|va, pa| resolve(va).is_some_and(|frame| frame.address() == pa))?;
+        // The source is sealed: table words reside in real exclusive HAL RAM.
+        // Every leaf was matched to a sealed RAM frame whose borrow spans this
+        // call; no user mapping can alias Rust references or device storage.
+        // IRQ masking and the synchronous trap return retain both owners until
+        // the stop guard has removed this root, before any core callback runs.
+        unsafe { self.activate_managed() }.map_err(|_| UserRunError::Unavailable)?;
+        struct Stop;
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                super::managed_asid::deactivate_current();
+            }
+        }
+        let _stop = Stop;
+        // SAFETY: ownership was validated above; root removal precedes return.
+        unsafe { super::user_context::run_with_preempt(state, preempt) }.map_err(
+            |error| match error {
+                super::user_context::Error::InvalidPc
+                | super::user_context::Error::InvalidStack => UserRunError::InvalidState,
+                super::user_context::Error::Busy => UserRunError::Busy,
+                super::user_context::Error::NoAddressSpace => UserRunError::Unavailable,
+            },
+        )
+    }
+}
 
 impl<P: TablePageSource, A: Allocator + Clone> UserPageTable<P, A> {
     /// Install using the system ASID pool, without a flush on each switch.

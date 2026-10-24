@@ -854,6 +854,26 @@
   架构边界和格式检查通过。FP 所有权当前绑定 BSP 的固定上下文 bank；Thread 的
   Scope 接线与 SMP 每 CPU 拥有者/迁移保存仍待 T1.7/T1.8，M1 尚未整体验收或合并。
 
+- T1.5/T1.6 VMAR 安全用户运行：新增架构无关 PageTableRun 与根 VMAR 的单次运行
+  接口，保留地址空间/映射帧至异常返回。HAL 封闭 UserFrame/ResidentTablePage
+  证明真实 RAM 所有权，Scope 收据经 RetainedTablePage 透明保留证明；模拟地址
+  后端不能借安全 API 执行用户指令。安装前校验完整页表及每个叶的保留帧，拒绝
+  外来根/子表、循环、额外描述符位、设备/非缓存/块页和未拥有的物理叶。运行只
+  保留地址空间锁，异常返回先停用受管根再释放锁，随后才执行缺页、SVC、IRQ/
+  调度或关闭。原始 unsafe 入口仍拒绝持锁，内部专用入口仅允许一个锁。
+  新增 3 项页表校验、2 项 VMAR 宿主测试及 2 项封闭类型编译失败用例；并发关闭
+  Scope 等待当前运行片段，表页和数据页在返回前保持存活。5 项新增行为测试经
+  Miri 通过；VMAR 测试仍有现有 buddy/slab 整数转指针的 provenance 警告，非
+  strict-provenance 验证。原生实际 VMAR/VMO 代码完成 FP 首次使用、代码/数据/
+  CoW 写/栈缺页、clock_get SVC→EL0 写回、用户循环 IRQ、代码 Scope 撤销与
+  根关闭后拒绝运行，核对根停用、锁释放及页帧/slab/页表全回收。TCG debug/
+  release、HVF debug 各 40 passed / 0 failed；框架注入 41 passed / 1 intentional
+  failure，退出码 1，after_failure 通过。workspace、host/native clippy、x86_64
+  裸机核心、34 文件架构检查与格式检查通过。当前 BSP 每次运行全表校验，地址
+  空间内执行串行；Process/Thread、分页器阻塞循环、SMP 活动引用/远程停止和
+  完整 syscall 集仍待后续实现。详见[用户运行](../kernel/user-execution.md)。
+  M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

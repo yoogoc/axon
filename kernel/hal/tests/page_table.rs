@@ -3,6 +3,8 @@ use axon_hal::{
     paging::*,
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+#[path = "page_table/ownership.rs"]
+mod ownership;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
@@ -23,6 +25,9 @@ struct Memory {
     cached: RefCell<BTreeMap<u64, (u64, MapFlags)>>,
 }
 impl TableMemory for Memory {
+    fn contains_table(&self, table: u64) -> bool {
+        self.pages.contains_key(&table)
+    }
     fn allocate(&mut self) -> Result<u64, MapError> {
         if self.pages.len() == self.limit {
             return Err(MapError::OutOfMemory);

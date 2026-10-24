@@ -100,3 +100,7 @@ Scope 配额、页帧、slab、页表回收。另以非零模式验证全部八�
 宿主验证全部 65,536 个 SVC 立即数始终读取 x8；既有 EL0 用例也检查实际
 `svc #0x1234` 的视图。此处使用 HAL 中的固定用户程序，尚非 bootfs 加载的
 Process/axon-sys 用户库；其启动、生命周期和完整 syscall 集继续按 M1 实现。
+
+VMAR 的[安全用户运行入口](user-execution.md)现另外通过实际 VMO 代码/栈完成
+clock_get 的 EL0 往返：运行返回后才构造寄存器视图并调用 Basic，写回后重入。
+需求缺页与 CoW 通过 VMAR 修复；每次分发前均验证根已停用、抢占计数为零。

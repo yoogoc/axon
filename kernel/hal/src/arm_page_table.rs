@@ -11,6 +11,11 @@ const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 
 pub trait TableMemory {
+    /// Ownership query for validating a root before safe user execution. A
+    /// backend which does not support execution can keep the rejecting default.
+    fn contains_table(&self, _table: u64) -> bool {
+        false
+    }
     /// Returns an owned, zeroed, page-aligned physical table page.
     fn allocate(&mut self) -> Result<u64, MapError>;
     /// Return one owned table page. Leaf data pages belong to the VMO, not this
@@ -110,6 +115,61 @@ fn validate_range(kind: TableKind, va: u64, size: usize) -> Result<(), MapError>
 }
 
 impl<M: TableMemory> ArmPageTable<M> {
+    /// Validate the complete hierarchy, including non-present entries, before
+    /// executing untrusted instructions. Only canonical user normal-RAM 4 KiB
+    /// leaves are accepted. Every child must belong to this memory backend;
+    /// traversal has a fixed maximum depth even if descriptors are corrupted.
+    /// The callback proves each leaf's retained data-page ownership separately.
+    pub fn validate_user_pages(
+        &self,
+        mut retained: impl FnMut(VAddr, PAddr) -> bool,
+    ) -> Result<(), UserRunError> {
+        if self.kind != TableKind::User {
+            return Err(UserRunError::Table(MapError::InvalidFlags));
+        }
+        self.validate_user_level(self.root, 0, 0, &mut retained)
+    }
+    fn validate_user_level(
+        &self,
+        table: PAddr,
+        base: VAddr,
+        level: usize,
+        retained: &mut impl FnMut(VAddr, PAddr) -> bool,
+    ) -> Result<(), UserRunError> {
+        let corrupt = UserRunError::Table(MapError::CorruptTable);
+        if !self.memory.contains_table(table) {
+            return Err(corrupt);
+        }
+        for index in 0..512 {
+            let descriptor = self.memory.read(table, index);
+            if descriptor == 0 {
+                continue;
+            }
+            let pa = descriptor & ADDRESS;
+            let va = base + index as u64 * span(level);
+            if is_table(descriptor, level) {
+                if descriptor != pa | TABLE {
+                    return Err(corrupt);
+                }
+                self.validate_user_level(pa, va, level + 1, retained)?;
+            } else {
+                let flags = flags(descriptor);
+                if level != 3
+                    || !contains(TableKind::User, va)
+                    || !flags.user
+                    || flags.memory != MemoryType::Normal
+                    || flags.validate().is_err()
+                    || descriptor != pa | attributes(flags) | TABLE
+                {
+                    return Err(corrupt);
+                }
+                if !retained(va, pa) {
+                    return Err(UserRunError::InvalidBacking);
+                }
+            }
+        }
+        Ok(())
+    }
     fn new(mut memory: M, kind: TableKind) -> Result<Self, MapError> {
         let root = memory.allocate()?;
         Ok(Self { root, memory, kind })

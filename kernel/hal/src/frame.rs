@@ -27,6 +27,26 @@ pub trait FrameSource: Send + Sync + 'static {
     fn allocate_zeroed(&self) -> Result<Self::Frame, FrameError>;
 }
 
+pub(crate) mod sealed {
+    pub trait UserFrame {}
+}
+
+/// HAL-owned normal RAM with no ordinary Rust references to its payload.
+/// Unlike `Frame`, this sealed contract proves that `address()` names retained
+/// physical storage which may safely be accessed by untrusted user instructions.
+/// ```compile_fail
+/// use axon_hal::frame::{Frame, FrameError, UserFrame};
+/// struct Fake;
+/// impl Frame for Fake {
+///     fn address(&self) -> u64 { 0x1000 }
+///     fn read(&self, _: usize, _: &mut [u8]) -> Result<(), FrameError> { Ok(()) }
+///     fn write(&self, _: usize, _: &[u8]) -> Result<(), FrameError> { Ok(()) }
+///     fn sync_executable(&self) {}
+/// }
+/// impl UserFrame for Fake {}
+/// ```
+pub trait UserFrame: Frame + sealed::UserFrame {}
+
 pub fn check_range(offset: usize, len: usize) -> Result<(), FrameError> {
     if offset.checked_add(len).is_some_and(|end| end <= PAGE_SIZE) {
         Ok(())
