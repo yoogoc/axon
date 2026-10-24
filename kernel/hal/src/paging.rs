@@ -28,6 +28,9 @@ pub trait TablePageSource {
 /// Privileged translation operations, independent of page ownership/accounting.
 pub trait TableContext {
     fn invalidate(&self, range: VRange, cpus: CpuSet);
+    /// Stop any managed installations before invalidation and page reclamation.
+    /// Raw unsafe activations still obey their caller's lifetime contract.
+    fn retire(&mut self, _root: PAddr, _kind: TableKind) {}
     /// # Safety
     /// Same contract as PageTable::activate, including keeping the entire tree
     /// alive until all CPUs have stopped using it.

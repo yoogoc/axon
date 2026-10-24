@@ -26,6 +26,10 @@ impl<P: TablePageSource, C, A: Allocator + Clone> TablePages<P, C, A> {
     pub fn context(&self) -> &C {
         &self.context
     }
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    pub(crate) fn context_mut(&mut self) -> &mut C {
+        &mut self.context
+    }
     fn position(&self, address: PAddr) -> Result<usize, usize> {
         self.pages
             .binary_search_by_key(&address, TablePage::address)
@@ -68,6 +72,9 @@ impl<P: TablePageSource, C: TableContext, A: Allocator + Clone> TableMemory
     }
     fn invalidate(&self, range: VRange, cpus: CpuSet) {
         self.context.invalidate(range, cpus);
+    }
+    fn retire(&mut self, root: PAddr, kind: TableKind) {
+        self.context.retire(root, kind);
     }
     unsafe fn activate(&mut self, root: PAddr, asid: Asid, kind: TableKind) {
         assert!(self.position(root).is_ok(), "foreign root page");

@@ -117,6 +117,7 @@ fn kernel_main() -> ! {
         initial.free_blocks
     );
     let reclaimed = axon_hal::mmu::initialize(&boot, frames);
+    axon_hal::managed_asid::initialize().expect("user ASID namespace");
     let (root, tcr, sctlr) = axon_hal::mmu::registers();
     log::info!(
         "MMU: TTBR1={root:#x} TCR={tcr:#x} SCTLR={sctlr:#x} tables={} reclaimed={} pages",

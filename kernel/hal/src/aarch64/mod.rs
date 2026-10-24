@@ -16,6 +16,8 @@ mod early;
 pub mod exception;
 mod fault_probe;
 pub mod gicv3;
+pub mod managed_asid;
+mod managed_asid_test;
 pub mod mmu;
 pub mod pl011;
 pub mod psci;

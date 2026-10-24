@@ -160,3 +160,16 @@ pub fn live_tlb() {
         "USER TLB PASS: live LDTRB/STTRB, RO write fault, physical replacement, VAE1IS/ASIDE1IS and full recovery"
     );
 }
+
+pub fn asids() {
+    let frames = axon_hal::mmu::frame_stats().free_pages;
+    let slabs = axon_hal::slab::stats(0).unwrap();
+    let tables = axon_hal::mmu::table_count();
+    axon_hal::managed_asid::self_test();
+    assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
+    assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);
+    assert_eq!(axon_hal::mmu::table_count(), tables);
+    crate::kprintln!(
+        "ASID PASS: tagged TTBR0, inactive protection, repeated rollover, high identifiers and retirement before reclamation"
+    );
+}

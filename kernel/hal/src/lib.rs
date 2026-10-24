@@ -45,6 +45,8 @@ pub use aarch64::halt;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::idle;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::managed_asid;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::mmu;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::pl011;

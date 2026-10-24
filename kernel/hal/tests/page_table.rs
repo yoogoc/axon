@@ -7,6 +7,7 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     Allocate(u64),
+    Retire(u64, TableKind),
     Invalidate,
     Free(u64),
 }
@@ -47,6 +48,9 @@ impl TableMemory for Memory {
             .borrow_mut()
             .retain(|address, _| !range.contains(address));
         self.invalidations.borrow_mut().push(range);
+    }
+    fn retire(&mut self, root: u64, kind: TableKind) {
+        self.events.borrow_mut().push(Event::Retire(root, kind));
     }
     unsafe fn activate(&mut self, root: u64, asid: Asid, kind: TableKind) {
         self.activated = Some((root, asid, kind));
@@ -443,16 +447,17 @@ fn dropping_a_nonempty_root_invalidates_before_returning_exactly_its_table_pages
         pt.map(va + (1 << 31), pa, 4096, flags).unwrap();
         let owned = pt.memory().pages.keys().copied().collect::<Vec<_>>();
         let root = pt.root();
+        let kind = pt.kind();
         let events = pt.memory().events.clone();
         events.borrow_mut().clear();
         // Teardown must not depend on any new table allocation succeeding.
         pt.memory_mut().limit = 0;
         drop(pt);
         let log = events.borrow();
-        assert_eq!(log.first(), Some(&Event::Invalidate));
+        assert_eq!(log[..2], [Event::Retire(root, kind), Event::Invalidate]);
         assert_eq!(log.last(), Some(&Event::Free(root)));
-        assert_eq!(log.len(), owned.len() + 1);
-        let mut freed = log[1..]
+        assert_eq!(log.len(), owned.len() + 2);
+        let mut freed = log[2..]
             .iter()
             .map(|event| match event {
                 Event::Free(address) => *address,
@@ -516,8 +521,11 @@ fn a_thousand_sparse_mappings_destroy_on_a_bounded_stack() {
             pt.memory_mut().limit = 0;
             drop(pt);
             let log = events.borrow();
-            assert_eq!(log.len(), count + 1);
-            assert_eq!(log.first(), Some(&Event::Invalidate));
+            assert_eq!(log.len(), count + 2);
+            assert_eq!(
+                log[..2],
+                [Event::Retire(root, TableKind::User), Event::Invalidate]
+            );
             assert_eq!(log.last(), Some(&Event::Free(root)));
         })
         .unwrap()

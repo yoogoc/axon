@@ -19,6 +19,10 @@ fn user_tlb_live_permissions_and_targeted_invalidation() {
     crate::user_table_test::live_tlb();
 }
 #[ktest]
+fn managed_asids_switch_roll_over_and_retire_roots() {
+    crate::user_table_test::asids();
+}
+#[ktest]
 fn anonymous_vmo_lazy_pages_and_scope_reclamation() {
     crate::vmo_test::run();
 }

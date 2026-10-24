@@ -20,6 +20,8 @@ pub trait TableMemory {
     fn write(&mut self, table: u64, index: usize, value: u64);
     /// DSB/TLBI/DSB/ISB as required, including break-before-make completion.
     fn invalidate(&self, range: VRange, cpus: CpuSet);
+    /// Stop managed installations before invalidation and page reclamation.
+    fn retire(&mut self, _root: u64, _kind: TableKind) {}
     /// # Safety
     /// Same contract as PageTable::activate; the backend configures the CPU.
     unsafe fn activate(&mut self, root: u64, asid: Asid, kind: TableKind);
@@ -114,6 +116,9 @@ impl<M: TableMemory> ArmPageTable<M> {
     }
     pub fn root(&self) -> u64 {
         self.root
+    }
+    pub fn kind(&self) -> TableKind {
+        self.kind
     }
     pub fn memory(&self) -> &M {
         &self.memory
@@ -264,10 +269,12 @@ impl<M: TableMemory> ArmPageTable<M> {
 
 impl<M: TableMemory> Drop for ArmPageTable<M> {
     fn drop(&mut self) {
-        // activate's caller must already have stopped every CPU using this
-        // root. With no possible refills, invalidate cached translations before
+        // Managed contexts stop their installations here; raw activate's caller
+        // must already have stopped every CPU using this root. With no possible
+        // refills, invalidate cached translations before
         // returning any table storage. Recursion is bounded by four levels;
         // teardown allocates nothing and does not free mapped VMO data pages.
+        self.memory.retire(self.root, self.kind);
         self.memory.invalidate(0..u64::MAX, u64::MAX);
         self.free_tree(self.root, 0);
     }

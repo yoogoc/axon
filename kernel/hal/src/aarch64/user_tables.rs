@@ -51,47 +51,114 @@ impl TablePageSource for RamTablePages {
 #[derive(Default)]
 pub struct UserContext {
     history: UserHistory,
+    binding: crate::asid::Context,
+    managed_root: Option<PAddr>,
 }
 impl TableContext for UserContext {
     fn invalidate(&self, range: VRange, _: CpuSet) {
         // Broadcast is a safe superset of the caller's CPU mask. ASID zero is
-        // the diagnostic namespace; managed tags share this range policy later.
-        super::tlb::invalidate(self.history.plan(range));
+        // the diagnostic namespace; managed tags use the same range policy.
+        let raw = self.history.plan(range.clone());
+        if let Some(tag) = self.binding.tag() {
+            if raw == crate::arm_tlb::Plan::All {
+                super::tlb::invalidate(raw);
+                return;
+            }
+            let managed = crate::arm_tlb::for_asid(tag.hardware(), range);
+            if raw != crate::arm_tlb::Plan::Publish && raw != managed {
+                super::tlb::invalidate(raw);
+            }
+            super::tlb::invalidate(managed);
+        } else {
+            super::tlb::invalidate(raw);
+        }
+    }
+    fn retire(&mut self, root: PAddr, kind: TableKind) {
+        if self.binding.tag().is_some() {
+            assert_eq!(kind, TableKind::User);
+            assert_eq!(self.managed_root, Some(root));
+            super::managed_asid::retire(&self.binding, root);
+        }
     }
     unsafe fn activate(&mut self, root: PAddr, asid: Asid, kind: TableKind) {
-        use crate::Arch;
         assert_eq!(kind, TableKind::User);
         assert!(
-            !sync::interrupts_enabled(),
-            "pin CPU before installing TTBR0"
+            super::managed_asid::info().is_none(),
+            "raw ASID installation cannot bypass the managed namespace"
         );
-        assert!(root & 4095 == 0 && root < 1 << 48);
-        assert!(crate::Cpu::asid_bits() == 16 || asid <= 255);
-        let tcr: u64;
-        // SAFETY: privileged register reads; caller retains all live mappings.
+        // SAFETY: raw activation's caller owns namespace and table lifetimes.
         unsafe {
-            core::arch::asm!("mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack));
-        }
-        assert_eq!(tcr & 0x3f, 16, "48-bit TTBR0 required");
-        assert_eq!(
-            tcr & ((3 << 14) | (1 << 22)),
-            0,
-            "4 KiB granule and TTBR0 ASID required"
-        );
-        // TTBR1 and every unrelated TCR field remain unchanged. ASID zero is
-        // reserved for kernel/diagnostic use; user ASID allocation follows later.
-        unsafe {
-            core::arch::asm!(
-                "dsb ishst", "msr ttbr0_el1, {root}", "isb",
-                "msr tcr_el1, {tcr}", "isb",
-                root = in(reg) (root | (u64::from(asid) << 48)),
-                tcr = in(reg) (tcr & !(1 << 7)), options(nostack));
+            install_root(root, asid);
         }
         super::tlb::all();
         self.history.activated(asid);
     }
 }
+
+/// # Safety
+/// The caller owns the root and ASID namespace and keeps the CPU pinned through
+/// the installation. No cached tag may refer to a different live hierarchy.
+pub(super) unsafe fn install_root(root: PAddr, asid: Asid) {
+    use crate::Arch;
+    assert!(
+        !sync::interrupts_enabled(),
+        "pin CPU before installing TTBR0"
+    );
+    assert!(root != 0 && root & 4095 == 0 && root < 1 << 48);
+    assert!(crate::Cpu::asid_bits() == 16 || asid <= 255);
+    let tcr: u64;
+    // SAFETY: EL1 register access; the caller retains this hierarchy.
+    unsafe {
+        core::arch::asm!("mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack));
+    }
+    assert_eq!(tcr & 0x3f, 16, "48-bit TTBR0 required");
+    assert_eq!(
+        tcr & ((3 << 14) | (1 << 22)),
+        0,
+        "4 KiB granule and TTBR0 ASID required"
+    );
+    assert!(
+        tcr & (1 << 36) != 0 || asid <= 255,
+        "TCR does not enable 16-bit ASIDs"
+    );
+    // ASID and root change together in one register write. Kernel TTBR1 and
+    // unrelated TCR fields remain unchanged. Pool rollover supplies invalidation.
+    unsafe {
+        core::arch::asm!("dsb ishst", "msr ttbr0_el1, {root}", "isb", "msr tcr_el1, {tcr}", "isb",
+            root=in(reg) (root | (u64::from(asid) << 48)), tcr=in(reg) (tcr & !(1 << 7)), options(nostack));
+    }
+}
 pub type UserPageTable<P, A> = ArmPageTable<TablePages<P, UserContext, A>>;
+
+impl<P: TablePageSource, A: Allocator + Clone> UserPageTable<P, A> {
+    /// Install using the system ASID pool, without a flush on each switch.
+    /// # Safety
+    /// The caller masks IRQs and owns this valid physical table hierarchy until
+    /// switching away or retirement. It must not replace its backing/context.
+    /// Retirement stops a current managed root before reclaiming its pages.
+    pub unsafe fn activate_managed(
+        &mut self,
+    ) -> Result<crate::asid::Tag, super::managed_asid::Error> {
+        if self.kind() != TableKind::User {
+            return Err(super::managed_asid::Error::InvalidContext);
+        }
+        let root = self.root();
+        let context = self.memory_mut().context_mut();
+        if context
+            .managed_root
+            .is_some_and(|previous| previous != root)
+        {
+            return Err(super::managed_asid::Error::InvalidContext);
+        }
+        // SAFETY: caller's ownership and pinning cover the managed installation.
+        let tag = unsafe { super::managed_asid::activate(&mut context.binding, root)? };
+        context.managed_root = Some(root);
+        Ok(tag)
+    }
+    pub fn managed_tag(&self) -> Option<crate::asid::Tag> {
+        self.memory().context().binding.tag()
+    }
+}
 
 pub use super::tlb::{Stats as TlbStats, stats as tlb_stats};
 static DIAGNOSTIC: sync::SpinLock<()> = sync::SpinLock::new(());
@@ -168,11 +235,15 @@ pub(super) fn with_active<P: TablePageSource, A: Allocator + Clone, R>(
         par,
         irq: Some(irq),
     };
-    // SAFETY: exclusive table borrow lasts through restoration; kernel TTBR1
-    // stays installed. AT does not dereference any user-supplied physical page.
+    assert_eq!(table.kind(), TableKind::User);
+    // SAFETY: DIAGNOSTIC owns the reserved zero namespace, the exclusive table
+    // borrow lasts through restoration, and managed roots are retained while
+    // temporarily suspended here. No upper-layer callback can retire them.
     unsafe {
-        table.activate(0);
+        install_root(table.root(), 0);
     }
+    super::tlb::all();
+    table.memory_mut().context_mut().history.activated(0);
     action(&mut ActiveTable {
         table,
         not_send: core::marker::PhantomData,
@@ -207,7 +278,7 @@ impl<P: TablePageSource, A: Allocator + Clone> ActiveTable<'_, P, A> {
     }
 }
 
-fn probe_active(address: VAddr) -> TranslationProbe {
+pub(super) fn probe_active(address: VAddr) -> TranslationProbe {
     let (read, write): (u64, u64);
     unsafe {
         core::arch::asm!(

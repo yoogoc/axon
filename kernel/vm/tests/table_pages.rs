@@ -149,6 +149,66 @@ fn physical_pages_and_metadata_are_charged_until_their_actual_storage_returns() 
 }
 
 #[test]
+fn root_retirement_and_tlb_completion_precede_physical_and_quota_reclamation() {
+    use std::sync::Mutex;
+    type Events = Arc<Mutex<Vec<(Option<PAddr>, usize)>>>;
+    struct ManagedContext {
+        source: Source,
+        events: Events,
+        retired: bool,
+    }
+    impl TableContext for ManagedContext {
+        fn retire(&mut self, root: PAddr, kind: TableKind) {
+            assert!(!self.retired);
+            assert_eq!(kind, TableKind::User);
+            self.events
+                .lock()
+                .unwrap()
+                .push((Some(root), self.source.0.live.load(Ordering::Relaxed)));
+            self.retired = true;
+        }
+        fn invalidate(&self, range: VRange, cpus: CpuSet) {
+            if self.retired {
+                assert_eq!(range, 0..u64::MAX);
+                assert_eq!(cpus, u64::MAX);
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((None, self.source.0.live.load(Ordering::Relaxed)));
+            }
+        }
+        unsafe fn activate(&mut self, _: PAddr, _: Asid, _: TableKind) {
+            panic!("host context never activates");
+        }
+    }
+    let (backend, owner, source) = fixture(16);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let context = ManagedContext {
+        source: source.clone(),
+        events: events.clone(),
+        retired: false,
+    };
+    let mut table = ArmPageTable::new_user(TablePages::new(
+        ScopedTablePages::new(&owner, source.clone()),
+        context,
+        owner.allocator(),
+    ))
+    .unwrap();
+    table
+        .map(4096, 0x8000_0000, 4096, MapFlags::USER_RW)
+        .unwrap();
+    let root = table.root();
+    assert_eq!(owner.info().quota.used.phys_pages, 4);
+    owner.begin_dispose();
+    backend.fail(true);
+    source.0.left.store(0, Ordering::Relaxed);
+    drop(table);
+    assert_eq!(*events.lock().unwrap(), [(Some(root), 4), (None, 4)]);
+    assert_eq!(owner.info().state, ScopeState::Disposed);
+    recovered(backend, owner, source);
+}
+
+#[test]
 fn physical_quota_exhaustion_rolls_back_every_intermediate_table() {
     for limit in 0..=5 {
         let (backend, owner, source) = fixture(limit);
