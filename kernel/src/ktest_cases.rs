@@ -38,6 +38,10 @@ fn vmar_faults_cow_and_hardware_revocation() {
     crate::vmar_test::faults();
 }
 #[ktest]
+fn physical_vmo_resource_and_mmio_revocation() {
+    crate::physical_vmo_test::run();
+}
+#[ktest]
 fn heap_stress() {
     crate::memory_test::heap_stress();
 }

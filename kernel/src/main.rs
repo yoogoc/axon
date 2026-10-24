@@ -35,6 +35,8 @@ mod object_test;
 #[cfg(target_os = "none")]
 mod panic;
 #[cfg(target_os = "none")]
+mod physical_vmo_test;
+#[cfg(target_os = "none")]
 mod region_map_test;
 #[cfg(target_os = "none")]
 mod sched;
@@ -148,6 +150,7 @@ fn kernel_main() -> ! {
             .cmdline()
             .split_whitespace()
             .any(|arg| arg == "ktest-fail");
+        physical_vmo_test::initialize(devices.uart);
         ktest::run(devices.psci, inject_failure);
     }
     for arg in boot.cmdline().split_whitespace() {

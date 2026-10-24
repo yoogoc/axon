@@ -1,19 +1,21 @@
 #![feature(allocator_ext)]
 #[path = "../../object/tests/support/mod.rs"]
 mod support;
-use axon_abi::{ObjKind, Status};
+use axon_abi::{Instant, ObjKind, Rights, Status};
 use axon_hal::{
     frame::{Frame, FrameError, FrameSource, PAGE_SIZE, check_range},
     paging::*,
 };
 use axon_object::{
     KernelObject,
+    capability::{CapNode, CapTree, Grant},
     quota::Quota,
+    resource::MmioResource,
     scope::{Charge, Scope, ScopeBudget, ScopeState},
 };
 use axon_vm::{
     vmar::{FaultAccess, MapRequest, Placement, Vmar},
-    vmo::Vmo,
+    vmo::{Vmo, VmoKind},
 };
 use std::sync::{
     Arc, Barrier, Mutex,
@@ -1211,5 +1213,264 @@ fn root_fault_rejects_a_closing_nested_scope_before_its_object_callback_runs() {
         assert_eq!(committed, 0);
     });
     drop((nested, barrier, regions, vmo, space));
+    recovered(backend, owner, source);
+}
+
+fn mmio(
+    owner: &Scope<TestAllocator>,
+    range: core::ops::Range<u64>,
+) -> (
+    axon_object::scope::ScopedArc<MmioResource<TestAllocator>, TestAllocator>,
+    CapTree<TestAllocator>,
+) {
+    let resource = MmioResource::bootstrap(owner, range).unwrap();
+    let tree = CapTree::new(
+        owner,
+        resource.clone(),
+        Grant {
+            rights: Rights::ALL,
+            expiry: None,
+            badge: 0,
+        },
+        Instant(0),
+    )
+    .unwrap();
+    (resource, tree)
+}
+fn device_request(offset: u64, len: u64) -> MapRequest {
+    MapRequest {
+        flags: MapFlags {
+            memory: MemoryType::Device,
+            ..MapFlags::USER_RW
+        },
+        ..request(offset, len)
+    }
+}
+#[test]
+fn physical_vmo_requires_resource_authority_and_cannot_expose_ram_or_executable_aliases() {
+    let (backend, owner, source) = fixture();
+    let space = root(&owner, &source);
+    let (resource, cap) = mmio(&owner, 0x100000..0x110000);
+    let limited = CapTree::new(
+        &owner,
+        resource.clone(),
+        Grant {
+            rights: Rights::MAP,
+            expiry: None,
+            badge: 0,
+        },
+        Instant(0),
+    )
+    .unwrap();
+    let before = owner.info().quota.used;
+    assert_eq!(
+        Vmo::<_, Source>::physical(
+            &owner,
+            &resource,
+            limited.root(),
+            Instant(0),
+            0x102000..0x106000
+        )
+        .err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        Vmo::<_, Source>::physical(
+            &owner,
+            &resource,
+            cap.root(),
+            Instant(0),
+            0x102000..0x112000
+        )
+        .err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    assert_eq!(owner.info().quota.used, before);
+    let physical = Vmo::physical(
+        &owner,
+        &resource,
+        cap.root(),
+        Instant(0),
+        0x102000..0x106000,
+    )
+    .unwrap();
+    assert_eq!(physical.vmo_info().kind, VmoKind::Physical);
+    assert_eq!(physical.vmo_info().committed_pages, 4);
+    assert_eq!(physical.vmo_info().shared_pages, 0);
+    assert_eq!(physical.vmo_info().cow_copies, 0);
+    assert_eq!(physical.vmo_info().shadow_depth, 0);
+    assert_eq!(physical.size(), 16384);
+    assert_eq!(physical.commit_page(0).err(), Some(Status::NOT_SUPPORTED));
+    assert_eq!(physical.write_page(0, &[42]), Err(Status::NOT_SUPPORTED));
+    assert_eq!(
+        physical.clone_cow(&owner, 0, 4096).err(),
+        Some(Status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        space.map(&owner, &physical, request(0, 4096), no_entropy),
+        Err(Status::INVALID_ARGS)
+    );
+    let mut rx = device_request(0, 4096);
+    rx.flags = MapFlags {
+        executable: true,
+        writable: false,
+        ..rx.flags
+    };
+    assert_eq!(
+        space.map(&owner, &physical, rx, no_entropy),
+        Err(Status::INVALID_ARGS)
+    );
+    let mut req = device_request(0, 8192);
+    req.vmo_offset = 4096;
+    let map = space.map(&owner, &physical, req, no_entropy).unwrap();
+    assert_eq!(
+        space.fault(map.range.start, FaultAccess::Execute),
+        Err(Status::ACCESS_DENIED)
+    );
+    for (offset, expected) in [(0, 0x103000), (4096, 0x104000)] {
+        let page = space
+            .fault(map.range.start + offset + 17, FaultAccess::Write)
+            .unwrap();
+        assert_eq!(page.frame, expected);
+        assert_eq!(page.flags, req.flags);
+        assert_eq!(
+            space.translate(map.range.start + offset + 17).unwrap(),
+            Some((expected + 17, req.flags))
+        );
+    }
+    assert_eq!(source.0.frames.load(Ordering::Relaxed), 0);
+    assert_eq!(source.0.code_syncs.load(Ordering::Relaxed), 0);
+    assert_eq!(owner.info().quota.used.phys_pages, 1); // mock root table alone
+    drop((space, physical, resource, cap, limited));
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn physical_creation_is_independent_authority_and_source_scope_revokes_all_device_aliases() {
+    let (backend, owner, source) = fixture();
+    let issuer = Scope::root(quota(), backend.clone()).unwrap();
+    let devices = Scope::root(quota(), backend.clone()).unwrap();
+    let mapper = Scope::root(quota(), backend.clone()).unwrap();
+    let space = root(&owner, &source);
+    let remote = root(&owner, &source);
+    let (resource, cap) = mmio(&issuer, 0x100000..0x110000);
+    let vmo = Vmo::physical(
+        &devices,
+        &resource,
+        cap.root(),
+        Instant(0),
+        0x100000..0x102000,
+    )
+    .unwrap();
+    let first = space
+        .map(&mapper, &vmo, device_request(0, 4096), no_entropy)
+        .unwrap();
+    let second = remote
+        .map(&mapper, &vmo, device_request(0x10000, 4096), no_entropy)
+        .unwrap();
+    space.fault(first.range.start, FaultAccess::Write).unwrap();
+    remote.fault(second.range.start, FaultAccess::Read).unwrap();
+    CapNode::revoke(cap.root(), Instant(0)).unwrap();
+    assert_eq!(
+        Vmo::<_, Source>::physical(
+            &devices,
+            &resource,
+            cap.root(),
+            Instant(0),
+            0x100000..0x101000
+        )
+        .err(),
+        Some(Status::BAD_HANDLE)
+    );
+    issuer.begin_dispose();
+    drop((resource, cap));
+    issuer.try_finish_dispose().unwrap();
+    assert_eq!(issuer.info().quota.used, Quota::ZERO);
+    // A completed creation transferred independent authority to the device Scope.
+    assert_eq!(
+        space
+            .fault(first.range.start, FaultAccess::Write)
+            .unwrap()
+            .frame,
+        0x100000
+    );
+    let ram = Vmo::anonymous(&owner, 4096, source.clone()).unwrap();
+    let sibling = space
+        .map(&owner, &ram, request(0x10000, 4096), no_entropy)
+        .unwrap();
+    let ram_page = space
+        .fault(sibling.range.start, FaultAccess::Write)
+        .unwrap();
+    backend.fail(true); // device revocation must need no new metadata
+    devices.begin_dispose();
+    assert_eq!(space.translate(first.range.start).unwrap(), None);
+    assert_eq!(remote.translate(second.range.start).unwrap(), None);
+    assert_eq!(
+        space.translate(sibling.range.start).unwrap(),
+        Some((ram_page.frame, MapFlags::USER_RW))
+    );
+    assert_eq!(mapper.info().effects, 0);
+    assert!(vmo.vmo_info().closed);
+    assert_eq!(vmo.vmo_info().committed_pages, 0);
+    assert_eq!(source.0.frames.load(Ordering::Relaxed), 1);
+    assert_eq!(devices.info().quota.used.phys_pages, 0);
+    drop((vmo, devices, mapper, issuer, space, remote, ram));
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn physical_metadata_failures_refund_every_provisional_charge_without_allocating_ram() {
+    let (backend, owner, source) = fixture();
+    let space = root(&owner, &source);
+    let (resource, cap) = mmio(&owner, 0x100000..0x110000);
+    for step in 0..2 {
+        let recipient = Scope::root(quota(), backend.clone()).unwrap();
+        backend.fail_after(step);
+        assert_eq!(
+            Vmo::<_, Source>::physical(
+                &recipient,
+                &resource,
+                cap.root(),
+                Instant(0),
+                0x100000..0x110000
+            )
+            .err(),
+            Some(Status::NO_MEMORY)
+        );
+        backend.fail_after(usize::MAX);
+        assert_eq!(recipient.info().quota.used, Quota::ZERO);
+        assert_eq!(recipient.info().effects, 0);
+        drop(recipient);
+    }
+    let vmo = Vmo::physical(
+        &owner,
+        &resource,
+        cap.root(),
+        Instant(0),
+        0x100000..0x110000,
+    )
+    .unwrap();
+    let map = space
+        .map(&owner, &vmo, device_request(0, 4096), no_entropy)
+        .unwrap();
+    let before = owner.info().quota.used;
+    backend.fail(true);
+    assert_eq!(
+        space.fault(map.range.start, FaultAccess::Write),
+        Err(Status::NO_MEMORY)
+    );
+    assert_eq!(space.translate(map.range.start).unwrap(), None);
+    assert_eq!(owner.info().quota.used, before);
+    backend.fail(false);
+    source.0.fail_map.store(true, Ordering::Relaxed);
+    assert_eq!(
+        space.fault(map.range.start, FaultAccess::Write),
+        Err(Status::NO_MEMORY)
+    );
+    assert_eq!(owner.info().quota.used, before);
+    source.0.fail_map.store(false, Ordering::Relaxed);
+    space.fault(map.range.start, FaultAccess::Write).unwrap();
+    assert_eq!(source.0.frames.load(Ordering::Relaxed), 0);
+    drop((space, vmo, resource, cap));
     recovered(backend, owner, source);
 }

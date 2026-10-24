@@ -594,6 +594,25 @@
   构造 OOM 回滚、关闭与最终弱引用；workspace 和 host/native clippy 通过。
   Physical VMO 的映射接线与原生验收在下一提交记录。
 
+- T1.5 Physical VMO：经 Resource(MMIO) 精确能力与区间检查后，创建固定物理区间
+  VMO；新增类型统计，活动设备页数不等同 RAM 分配量。Physical 不持有 FrameSource
+  或 RAM 页树，不清零、不复制、不向伙伴分配器释放设备地址；RAM 提交租约、字节
+  写入及 CoW 返回 NOT_SUPPORTED。VMAR 仅接收与 VMO 一致的内存属性，MMIO 固定
+  Device/XN，禁止 Normal 别名和执行；缺页按子范围偏移发布 PTE，沿用身份复核、
+  Scope/VMO 撤销与失效先于元数据释放的协议。数据区间不收 phys_pages，页表和
+  映射元数据仍由各自 Scope 支付。资源创建能力的后续撤销不追溯撤销已完成的创建；
+  接收方 Scope 负责已创建 Physical VMO 和其跨空间映射的生命周期。
+  3 项新增宿主用例验证权限、偏移/属性、禁止 RAM 操作、跨空间别名、独立创建权限、
+  源 Scope 撤销和构造/页引用/页表 OOM 回滚；VMAR debug/release 共 23 项通过。
+  workspace、host/native clippy、x86_64 裸机、格式及 29 文件架构边界检查通过；跨域
+  设备撤销用例经 Miri 通过无泄漏（62.77 秒，保留 12 项底层整数转指针来源告警）。
+  原生用例从设备树选取 UART MMIO，在零数据页配额下创建 VMO，临时 AT 探测两根
+  页表的 RW/RO Device 别名与关闭后的消失，不访问实际寄存器；耗尽字节预算后
+  完整回收，quota/slab/页帧/内核表数量恢复。TCG debug/release 与 HVF debug 各
+  29 passed / 0 failed；故障注入 30 passed / 1 intentional failure、退出码 1，
+  后续用例继续运行。Paged、部分 unmap/protect、ASID/TLB 与 EL0/用户 syscall
+  接线仍待完成；M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

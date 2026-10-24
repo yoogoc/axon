@@ -1,19 +1,22 @@
-//! Anonymous VMO pages, immutable CoW snapshots, and explicit read-only leases.
+//! Anonymous/physical VMOs, immutable CoW snapshots, and read-only RAM leases.
 use crate::shadow::{Layer, LayerRef, MAX_DEPTH, Parent};
 use crate::{
     radix::Radix,
     vmo_mapping::{MappingRegistration, MappingRevoke},
 };
 use alloc::sync::Arc;
-use axon_abi::{ObjKind, Status};
+use axon_abi::{Instant, ObjKind, Status};
 use axon_hal::{
     frame::{Frame, FrameError, FrameSource, PAGE_SIZE, check_range},
+    paging::MemoryType,
     sync::SpinLock,
 };
 use axon_kmem::accounted::{self, BlockAllocator};
 use axon_object::{
     KernelObject, ObjectBase, ObjectHeader,
+    capability::CapRef,
     quota::Quota,
+    resource::MmioResource,
     scope::{Charge, Scope, ScopeAllocator, ScopeBudget, ScopedArc, ScopedWeak},
 };
 
@@ -40,10 +43,52 @@ impl<A: BlockAllocator, F: Frame> CommittedPage<A, F> {
 /// Read-only kernel access. All mutation goes through the VMO's write path so
 /// a lease retained before cloning cannot silently modify snapshot contents.
 pub type PageRef<A, F> = ScopedArc<CommittedPage<A, F>, A>;
+/// MMIO has no ordinary RAM lease: it is never read, cleared, copied or freed
+/// through Frame. The containing mapping retains its VMO metadata instead.
+pub(crate) enum FaultPage<A: BlockAllocator, F: Frame> {
+    Ram(PageRef<A, F>),
+    Mmio(u64),
+}
+impl<A: BlockAllocator, F: Frame> Clone for FaultPage<A, F> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Ram(page) => Self::Ram(page.clone()),
+            Self::Mmio(address) => Self::Mmio(*address),
+        }
+    }
+}
+impl<A: BlockAllocator, F: Frame> FaultPage<A, F> {
+    pub fn address(&self) -> u64 {
+        match self {
+            Self::Ram(page) => page.address(),
+            Self::Mmio(address) => *address,
+        }
+    }
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ram(left), Self::Ram(right)) => Arc::ptr_eq(left, right),
+            (Self::Mmio(left), Self::Mmio(right)) => left == right,
+            _ => false,
+        }
+    }
+    pub fn sync_executable(&self) {
+        match self {
+            Self::Ram(page) => page.sync_executable(),
+            Self::Mmio(_) => panic!("MMIO is never executable"),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmoKind {
+    Anonymous,
+    Physical,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmoInfo {
+    pub kind: VmoKind,
     pub size: u64,
     /// Visible committed pages, counting each page once across the shadow chain.
+    /// Physical VMOs count the provided device pages, not RAM allocations.
     pub committed_pages: u64,
     /// Visible pages inherited from immutable backing and requiring CoW writes.
     pub shared_pages: u64,
@@ -59,10 +104,12 @@ struct State<A: BlockAllocator, F: Frame> {
     next_mapping: u64,
     changing: bool,
     close_requested: bool,
+    closed: bool,
 }
 pub struct Vmo<A: BlockAllocator, S: FrameSource> {
     state: SpinLock<State<A, S::Frame>>,
-    source: S,
+    source: Option<S>,
+    physical: Option<core::ops::Range<u64>>,
     budget: ScopeBudget<A>,
     allocator: ScopeAllocator<A>,
     size: u64,
@@ -112,8 +159,10 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                     next_mapping: 1,
                     changing: false,
                     close_requested: false,
+                    closed: false,
                 }),
-                source,
+                source: Some(source),
+                physical: None,
                 budget: owner.budget(),
                 allocator: owner.allocator(),
                 size,
@@ -121,24 +170,61 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             })
         })
     }
-    fn active_head<'a>(
-        &self,
-        state: &'a State<A, S::Frame>,
-    ) -> Result<&'a LayerRef<A, S::Frame>, Status> {
-        if self.header.base().scope_closed() {
+    /// Wrap authorized MMIO without allocating or touching its physical pages.
+    /// MANAGE on this exact Resource is required at creation. Device ownership
+    /// remains external; later Resource revocation blocks new creations, while
+    /// this new VMO and its mappings follow their own Scope lifetime.
+    pub fn physical(
+        owner: &Scope<A>,
+        resource: &MmioResource<A>,
+        authority: &CapRef<A>,
+        now: Instant,
+        range: core::ops::Range<u64>,
+    ) -> Result<ScopedArc<Self, A>, Status> {
+        resource.authorize(authority, now, &range)?;
+        let size = range.end - range.start;
+        owner.create_object(ObjKind::Vmo, |header| {
+            Ok(Self {
+                state: SpinLock::new(State {
+                    head: None,
+                    cow_copies: 0,
+                    mappings: Radix::new(owner.allocator()),
+                    next_mapping: 1,
+                    changing: false,
+                    close_requested: false,
+                    closed: false,
+                }),
+                source: None,
+                physical: Some(range),
+                budget: owner.budget(),
+                allocator: owner.allocator(),
+                size,
+                header,
+            })
+        })
+    }
+    pub fn memory_type(&self) -> MemoryType {
+        if self.physical.is_some() {
+            MemoryType::Device
+        } else {
+            MemoryType::Normal
+        }
+    }
+    fn ready(&self, state: &State<A, S::Frame>) -> Result<(), Status> {
+        if self.header.base().scope_closed() || state.closed {
             return Err(Status::BAD_STATE);
         }
-        state.head.as_ref().ok_or(Status::BAD_STATE)
+        if state.changing {
+            return Err(Status::SHOULD_WAIT);
+        }
+        Ok(())
     }
     fn ready_head<'a>(
         &self,
         state: &'a State<A, S::Frame>,
     ) -> Result<&'a LayerRef<A, S::Frame>, Status> {
-        let head = self.active_head(state)?;
-        if state.changing {
-            return Err(Status::SHOULD_WAIT);
-        }
-        Ok(head)
+        self.ready(state)?;
+        state.head.as_ref().ok_or(Status::NOT_SUPPORTED)
     }
     fn invalidate(&self, range: core::ops::Range<u64>) {
         let mut lower = 0;
@@ -170,7 +256,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         target: ScopedWeak<dyn MappingRevoke, A>,
     ) -> Result<MappingRegistration<A, S>, Status> {
         let mut state = this.state.lock();
-        this.ready_head(&state)?;
+        this.ready(&state)?;
         this.budget.check_active()?;
         let id = state.next_mapping;
         state.next_mapping = id.checked_add(1).ok_or(Status::NO_RESOURCES)?;
@@ -200,13 +286,22 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 Ok(())
             });
         }
+        let closed = state.closed || self.header.base().scope_closed();
+        if self.physical.is_some() && !closed {
+            committed_pages = self.size / PAGE_SIZE as u64;
+        }
         VmoInfo {
+            kind: if self.physical.is_some() {
+                VmoKind::Physical
+            } else {
+                VmoKind::Anonymous
+            },
             size: self.size,
             committed_pages,
             shared_pages,
             cow_copies: state.cow_copies,
             shadow_depth: state.head.as_ref().map_or(0, |head| head.depth - 1),
-            closed: state.head.is_none() || self.header.base().scope_closed(),
+            closed,
         }
     }
     fn new_page(
@@ -217,7 +312,12 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             phys_pages: 1,
             ..Quota::ZERO
         })?;
-        let frame = self.source.allocate_zeroed().map_err(frame_error)?;
+        let frame = self
+            .source
+            .as_ref()
+            .expect("RAM source")
+            .allocate_zeroed()
+            .map_err(frame_error)?;
         self.budget.check_active()?;
         if frame.address() & (PAGE_SIZE as u64 - 1) != 0 {
             return Err(Status::INVALID_ADDRESS);
@@ -304,28 +404,47 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         &self,
         offset: u64,
         write: bool,
-    ) -> Result<PageRef<A, S::Frame>, Status> {
-        self.resolve_page(offset, write, None)
+    ) -> Result<FaultPage<A, S::Frame>, Status> {
+        if offset >= self.size {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        if let Some(range) = &self.physical {
+            self.ready(&self.state.lock())?;
+            return Ok(FaultPage::Mmio(
+                range.start + (offset & !(PAGE_SIZE as u64 - 1)),
+            ));
+        }
+        self.resolve_page(offset, write, None).map(FaultPage::Ram)
     }
     /// Revalidate a prepared lease and hold the VMO state lock through PTE
-    /// publication. The caller owns the address-space lock. No revocation
-    /// callback runs here; a concurrent coherence transition asks it to retry.
+    /// publication. No invalidation callback may execute under this lock.
     pub(crate) fn with_fault_page<R>(
         &self,
         offset: u64,
-        expected: &PageRef<A, S::Frame>,
+        expected: &FaultPage<A, S::Frame>,
         write: bool,
-        publish: impl FnOnce(&PageRef<A, S::Frame>, bool) -> Result<R, Status>,
+        publish: impl FnOnce(&FaultPage<A, S::Frame>, bool) -> Result<R, Status>,
     ) -> Result<R, Status> {
         let state = self.state.lock();
+        self.ready(&state)?;
+        if let Some(range) = &self.physical {
+            if offset >= self.size {
+                return Err(Status::INVALID_ADDRESS);
+            }
+            let page = FaultPage::Mmio(range.start + (offset & !(PAGE_SIZE as u64 - 1)));
+            if !page.same(expected) {
+                return Err(Status::SHOULD_WAIT);
+            }
+            return publish(&page, true);
+        }
         let head = self.ready_head(&state)?;
         let index = offset / PAGE_SIZE as u64;
-        let page = head.lookup(index).ok_or(Status::SHOULD_WAIT)?;
+        let page = FaultPage::Ram(head.lookup(index).ok_or(Status::SHOULD_WAIT)?.clone());
         let private = head.pages.get(index).is_some();
-        if !Arc::ptr_eq(page, expected) || (write && !private) {
+        if !page.same(expected) || (write && !private) {
             return Err(Status::SHOULD_WAIT);
         }
-        publish(page, private)
+        publish(&page, private)
     }
     /// Write a byte range contained in one page. Complete validation precedes
     /// allocation/mutation. Empty writes do not commit memory.
@@ -369,7 +488,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         if len == 0 {
             // An empty view must not pin unrelated backing pages or deepen
             // the source's shadow chain.
-            return Self::anonymous(owner, 0, self.source.clone());
+            return Self::anonymous(owner, 0, self.source.as_ref().expect("RAM source").clone());
         }
         let backing = if head.depth == MAX_DEPTH {
             head.collapse(&self.allocator)
@@ -405,8 +524,10 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                     next_mapping: 1,
                     changing: false,
                     close_requested: false,
+                    closed: false,
                 }),
                 source: self.source.clone(),
+                physical: None,
                 budget: owner.budget(),
                 allocator: owner.allocator(),
                 size: len,
@@ -433,7 +554,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         {
             let mut state = self.state.lock();
             state.close_requested = true;
-            if state.changing || state.head.is_none() {
+            if state.changing || state.closed {
                 return;
             }
             state.changing = true;
@@ -441,7 +562,11 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         self.finish_close();
     }
     fn finish_close(&self) {
-        let removed = self.state.lock().head.take();
+        let removed = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            state.head.take()
+        };
         loop {
             let next = self.state.lock().mappings.pop_first();
             let Some((_, target)) = next else { break };

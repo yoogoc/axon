@@ -45,7 +45,7 @@ VMO 页；取得地址空间锁后重新核对永不复用的映射 ID。随后�
 等待回调的 VMO 锁。快照直到失效完成才返回；即便映射已经标记脱离，仍须经过其
 地址空间锁，等待正在进行的硬件失效完成，不能仅看 linked 标志跳过。
 
-映射保存每个已安装叶项的 PageRef。完整撤销及范围失效先完成 HAL unmap/TLB
+RAM 映射保存每个已安装叶项的 PageRef，MMIO 映射只记录物理身份。完整撤销及范围失效先完成 HAL unmap/TLB
 失效，再在地址空间锁外释放页引用。Scope 关闭若遇到正在进行的 VMO 转换，立即
 拒绝新访问，由在途转换完成失效后继续关闭；Scope 的配额/对象凭据保持存活，直到
 实际资源全部归还。新页已归 VMO 所有而 PTE 安装失败时，保留合法的 VMO 提交页，
@@ -79,8 +79,8 @@ VMAR 操作仍须协调生命周期并处理提交失败。已提交节点在 Sc
 
 `Vmar::root` 通过 HAL 构造并拥有用户页表，根区间使用 `PageTable::user_range`。
 `allocate` 可按相对偏移或随机对齐位置预留子 VMAR；父容器把整个子区间视为占用，
-子 VMAR 再维护自己的区间容器。`map` 预留一个 VMO 子范围，检查用户权限、正常 RAM
-类型、页对齐和 W^X；它不提交数据页或安装 PTE。`lookup` 可迭代穿过嵌套 VMAR，
+子 VMAR 再维护自己的区间容器。`map` 预留一个 VMO 子范围，检查用户权限、与 VMO 一致的
+内存类型、页对齐和 W^X；它不提交数据页或安装 PTE。`lookup` 可迭代穿过嵌套 VMAR，
 返回映射身份、区间、VMO 引用、VMO 偏移与权限。`unmap_mapping` 移除一个完整的
 直接映射，部分解映射/权限修改仍待作为地址空间事务实现。
 
@@ -123,3 +123,22 @@ ASID 复用和跨 CPU shootdown 验收；AT 读写探针也不代表已执行 EL
 资源/VMO 获得独立生命周期；之后撤销创建能力会阻止新创建，不追溯删除已创建的
 对象。撤销接收方设备访问应销毁其 Scope，由 VMO 和映射 effect 完成撤销。资源只
 描述权限，不持有 RAM 帧，也不占用 phys_pages 配额；普通对象元数据仍完整记账。
+
+## Physical VMO
+
+`Vmo::physical` 必须提供上述 Resource 与其有效能力，范围必须完整包含在授权
+区间内，不自动向外取整。对象只保存固定物理区间，不建立 RAM 页树，也不持有
+FrameSource；`VmoInfo.kind` 区分 Anonymous/Physical。活动 Physical VMO 的
+committed_pages 是区间中的设备页数，shared_pages、cow_copies 和 shadow_depth
+均为零；该统计不表示实际分配或持有了 RAM。
+
+Physical VMO 仅允许用户 Device/XN 映射。Normal 属性、执行权限、CoW 克隆、RAM
+提交租约及内核字节读写路径均被拒绝，避免错误缓存别名或 MMIO 副作用。缺页按
+VMO 子范围偏移计算物理页，仍经过映射身份和 VMO 生命周期复核；页表页计入地址
+空间 Scope，映射索引计入映射 Scope，设备区间不扣 phys_pages。源 VMO Scope、
+映射 Scope 或 VMAR 关闭时仍须先解除 PTE，再释放元数据，绝不向 RAM 分配器归还
+设备地址。
+
+原生用例使用启动时发现的 UART MMIO 区域，临时 AT 探测两个地址空间的 RW/RO
+别名与关闭后的映射消失；不实际访问设备寄存器。真实驱动访问及用户 syscall 接线
+随后续阶段完成，M2 的 DMA/连续物理内存接口未混入此 MMIO 路径。

@@ -1,17 +1,17 @@
-//! Nested VMAR reservations and lazy mapping ownership. One address-space lock
+//! Nested VMAR reservations, mapping ownership and pinned faults. One address-space lock
 //! serializes topology. A flat radix of nodes keeps destruction iterative even
 //! for deeply nested VMARs; RegionMap stores only scalar child identities.
 use crate::{
     radix::Radix,
     region_map::RegionMap,
-    vmo::{PageRef, Vmo},
+    vmo::{FaultPage, Vmo},
     vmo_mapping::{MappingRegistration, MappingRevoke},
 };
 use alloc::sync::Arc;
 use axon_abi::{Koid, ObjKind, Status, signals};
 use axon_hal::{
     frame::{FrameSource, PAGE_SIZE},
-    paging::{MapError, MapFlags, MemoryType, PageTable, PageTableProbe, TranslationProbe},
+    paging::{MapError, MapFlags, PageTable, PageTableProbe, TranslationProbe},
     sync::SpinLock,
 };
 use axon_kmem::accounted::BlockAllocator;
@@ -106,7 +106,7 @@ struct Mapping<
     info: MappingInfo,
     vmo: ScopedArc<Vmo<A, S>, A>,
     undo: ScopedArc<Undo<A, S, P>, A>,
-    pins: Radix<PageRef<A, S::Frame>, A>,
+    pins: Radix<FaultPage<A, S::Frame>, A>,
     budget: ScopeBudget<A>,
     scope_registration: Option<EffectRegistration<A>>,
     _vmo_registration: MappingRegistration<A, S>,
@@ -572,7 +572,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     ) -> Result<MappingInfo, Status> {
         request.flags.validate().map_err(map_error)?;
         if !request.flags.user
-            || request.flags.memory != MemoryType::Normal
+            || request.flags.memory != vmo.memory_type()
             || request.vmo_offset & (PAGE_SIZE as u64 - 1) != 0
         {
             return Err(Status::INVALID_ARGS);
@@ -711,10 +711,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                     flags,
                 };
                 if let Some(pin) = mapping.pins.get(index) {
-                    assert!(
-                        Arc::ptr_eq(pin, page),
-                        "VMO change must invalidate stale pins"
-                    );
+                    assert!(pin.same(page), "VMO change must invalidate stale pins");
                     let (physical, previous) =
                         table.translate(va).expect("pin requires an installed leaf");
                     assert_eq!(physical, page.address());
