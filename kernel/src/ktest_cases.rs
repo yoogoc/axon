@@ -15,6 +15,10 @@ fn user_tables_scope_accounting_and_hardware_permissions() {
     crate::user_table_test::run();
 }
 #[ktest]
+fn user_tlb_live_permissions_and_targeted_invalidation() {
+    crate::user_table_test::live_tlb();
+}
+#[ktest]
 fn anonymous_vmo_lazy_pages_and_scope_reclamation() {
     crate::vmo_test::run();
 }

@@ -1,5 +1,7 @@
 //! Owned RAM table pages and TTBR0 installation. Scope policy lives above HAL.
-use crate::{arm_page_table::ArmPageTable, paging::*, sync, table_pages::TablePages};
+use crate::{
+    arm_page_table::ArmPageTable, arm_tlb::UserHistory, paging::*, sync, table_pages::TablePages,
+};
 use axon_kmem::buddy::FrameBlock;
 use core::alloc::Allocator;
 
@@ -48,18 +50,13 @@ impl TablePageSource for RamTablePages {
 
 #[derive(Default)]
 pub struct UserContext {
-    installed: bool,
+    history: UserHistory,
 }
 impl TableContext for UserContext {
-    fn invalidate(&self, _: VRange, _: CpuSet) {
-        // Conservative broadcast until ASID/range retirement is integrated.
-        // This is also the descriptor publication barrier before first install.
-        unsafe {
-            core::arch::asm!("dsb ishst", options(nostack));
-            if self.installed {
-                flush_all();
-            }
-        }
+    fn invalidate(&self, range: VRange, _: CpuSet) {
+        // Broadcast is a safe superset of the caller's CPU mask. ASID zero is
+        // the diagnostic namespace; managed tags share this range policy later.
+        super::tlb::invalidate(self.history.plan(range));
     }
     unsafe fn activate(&mut self, root: PAddr, asid: Asid, kind: TableKind) {
         use crate::Arch;
@@ -89,19 +86,15 @@ impl TableContext for UserContext {
                 "msr tcr_el1, {tcr}", "isb",
                 root = in(reg) (root | (u64::from(asid) << 48)),
                 tcr = in(reg) (tcr & !(1 << 7)), options(nostack));
-            flush_all();
         }
-        self.installed = true;
-    }
-}
-unsafe fn flush_all() {
-    // SAFETY: EL1 broadcast invalidation; barriers complete it before reuse.
-    unsafe {
-        core::arch::asm!("tlbi vmalle1is", "dsb ish", "isb", options(nostack));
+        super::tlb::all();
+        self.history.activated(asid);
     }
 }
 pub type UserPageTable<P, A> = ArmPageTable<TablePages<P, UserContext, A>>;
 
+pub use super::tlb::{Stats as TlbStats, stats as tlb_stats};
+static DIAGNOSTIC: sync::SpinLock<()> = sync::SpinLock::new(());
 pub use crate::paging::TranslationProbe;
 
 impl<P: TablePageSource, A: Allocator + Clone> PageTableProbe for UserPageTable<P, A> {
@@ -128,6 +121,20 @@ pub fn probe<P: TablePageSource, A: Allocator + Clone>(
     table: &mut UserPageTable<P, A>,
     address: VAddr,
 ) -> TranslationProbe {
+    with_active(table, |active| active.probe(address))
+}
+
+/// Temporarily keep a root installed while exercising updates and probes. The
+/// exclusive borrow prevents freeing its tables; the CPU cannot schedule away.
+/// Only AT probes are exposed, never arbitrary user-memory dereferences.
+pub(super) fn with_active<P: TablePageSource, A: Allocator + Clone, R>(
+    table: &mut UserPageTable<P, A>,
+    action: impl FnOnce(&mut ActiveTable<'_, P, A>) -> R,
+) -> R {
+    // ASID zero is shared, so diagnostic windows serialize across all CPUs.
+    // The lock also pins the context; HAL-only callbacks must not recurse or
+    // call back into address-space/VMO owners while holding this leaf lock.
+    let _pinned = DIAGNOSTIC.lock();
     let irq = sync::disable_interrupts();
     let (ttbr0, tcr, par): (u64, u64, u64);
     // SAFETY: read-only EL1 register snapshot.
@@ -149,7 +156,7 @@ pub fn probe<P: TablePageSource, A: Allocator + Clone>(
             unsafe {
                 core::arch::asm!("dsb ishst", "msr ttbr0_el1, {root}", "isb", "msr tcr_el1, {tcr}", "isb",
                     root=in(reg) self.ttbr0, tcr=in(reg) self.tcr, options(nostack));
-                flush_all();
+                super::tlb::all();
                 core::arch::asm!("msr par_el1, {}", in(reg) self.par, options(nostack));
             }
             sync::restore_interrupts(self.irq.take().unwrap());
@@ -166,6 +173,41 @@ pub fn probe<P: TablePageSource, A: Allocator + Clone>(
     unsafe {
         table.activate(0);
     }
+    action(&mut ActiveTable {
+        table,
+        not_send: core::marker::PhantomData,
+    })
+}
+
+pub(super) struct ActiveTable<'a, P: TablePageSource, A: Allocator + Clone> {
+    table: &'a mut UserPageTable<P, A>,
+    not_send: core::marker::PhantomData<*mut ()>,
+}
+impl<P: TablePageSource, A: Allocator + Clone> ActiveTable<'_, P, A> {
+    pub fn map(
+        &mut self,
+        va: VAddr,
+        pa: PAddr,
+        size: usize,
+        flags: MapFlags,
+    ) -> Result<(), MapError> {
+        self.table.map(va, pa, size, flags)
+    }
+    pub fn unmap(&mut self, va: VAddr, size: usize) -> Result<(), MapError> {
+        self.table.unmap(va, size)
+    }
+    pub fn protect(&mut self, va: VAddr, size: usize, flags: MapFlags) -> Result<(), MapError> {
+        self.table.protect(va, size, flags)
+    }
+    pub fn flush(&self, range: VRange) {
+        self.table.flush(range, u64::MAX);
+    }
+    pub fn probe(&self, address: VAddr) -> TranslationProbe {
+        probe_active(address)
+    }
+}
+
+fn probe_active(address: VAddr) -> TranslationProbe {
     let (read, write): (u64, u64);
     unsafe {
         core::arch::asm!(
@@ -178,4 +220,8 @@ pub fn probe<P: TablePageSource, A: Allocator + Clone>(
         read: decode(read),
         write: decode(write),
     }
+}
+
+pub fn tlb_self_test() {
+    super::user_tlb_test::run();
 }

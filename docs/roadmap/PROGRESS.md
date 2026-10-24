@@ -708,6 +708,23 @@
   回归还验证父表保持存活时的块删除不会遗留其他子页；16 项页表 debug/release
   用例全部通过。此修正是启用按地址失效的前提。
 
+- T1.5 ARM 用户定向失效：UserContext 跟踪安装历史，单一硬件 ASID 的小范围
+  （最多 64 页）使用无 TTL 提示的 VAE1IS，包含遍历缓存；大范围/整树使用
+  ASIDE1IS。曾通过原始接口安装多个标签的根保守使用 VMALLE1IS，不能只失效最后
+  一个标签。描述符写入与失效以 DSB ISHST → TLBI → DSB ISH/ISB 完成交接。
+  新增 4 项宿主用例验证范围边缘、完整 16 位编号编码、阈值和多标签历史；连同
+  16 项页表回归、workspace、HAL release、host/native clippy、x86_64 裸机核心、
+  32 文件架构边界与格式检查全部通过。
+  零 ASID 诊断窗口改为全局串行并固定 CPU，独占根表直到恢复；HAL 原生用例在
+  同一次安装内，用自有 RAM 的 LDTRB/STTRB 填充翻译，降权后捕获精确写权限异常，
+  再解映射并改用另一物理页，读到新字节。维护计数确认窗口内没有全局刷新或重新
+  安装，另外验证按页/整 ASID 路径。临时省略 VAE1IS 的反向实验确实捕获仍可写的
+  旧翻译；验收失败先恢复根表和释放资源再报错，其余 32 项用例继续通过。
+  正常实现恢复后，TCG debug/release 与 HVF debug 各 33 passed / 0 failed；框架
+  故障注入为 34 passed / 1 intentional failure、退出码 1，after_failure 通过。
+  真实页帧、slab 和内核页表数量完整恢复。这是单 CPU 定向失效验收；ASID 池与
+  TTBR0 绑定、编号回卷硬件验收、运行中根表停用和跨 CPU 完成仍待后续接线。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

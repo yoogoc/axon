@@ -20,4 +20,6 @@ pub mod mmu;
 pub mod pl011;
 pub mod psci;
 pub mod timer;
+pub mod tlb;
 pub mod user_tables;
+mod user_tlb_test;

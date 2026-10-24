@@ -147,3 +147,16 @@ pub fn run() {
         "USER TABLE PASS: 1000 sparse mappings, TTBR0 EL0 permissions, quota rollback and full frame recovery"
     );
 }
+
+pub fn live_tlb() {
+    let frames = axon_hal::mmu::frame_stats().free_pages;
+    let slabs = axon_hal::slab::stats(0).unwrap();
+    let tables = axon_hal::mmu::table_count();
+    user_tables::tlb_self_test();
+    assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
+    assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);
+    assert_eq!(axon_hal::mmu::table_count(), tables);
+    crate::kprintln!(
+        "USER TLB PASS: live LDTRB/STTRB, RO write fault, physical replacement, VAE1IS/ASIDE1IS and full recovery"
+    );
+}
