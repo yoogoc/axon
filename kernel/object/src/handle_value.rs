@@ -80,7 +80,9 @@ impl SlotGeneration {
         Ok(next)
     }
     /// Prepare a fallible insertion without consuming a generation. The table
-    /// must hold its write lock until committing with issue().
+    /// serializes reservation/issue under its write lock. A batch may release
+    /// the lock while reserving a slot with a hidden entry, then must revalidate
+    /// that exact entry and this preview before committing with issue().
     pub fn preview(&self) -> Result<NonZeroU8, Status> {
         let next = self.last.checked_add(1).ok_or(Status::NO_RESOURCES)?;
         Ok(NonZeroU8::new(next).unwrap())

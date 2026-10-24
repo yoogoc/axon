@@ -121,20 +121,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
     ) -> Result<Handle, Status> {
         self.check_owner(owner)?;
         cap.check(now, Rights::NONE)?;
-        // Keep this owner outside the write-lock scope. Failed allocation of
-        // an RCU publication may drop a cloned entry, but never its last owner
-        // (and therefore never an ObjectHandle or callback under the table lock).
-        let entry = owner.allocate_arc(Entry {
-            cap: cap.clone(),
-            table: Arc::downgrade(&self.inner),
-            handle: AtomicU32::new(Handle::INVALID.as_raw()),
-            live: AtomicBool::new(false),
-            state: SpinLock::new(EntryState {
-                lease: None,
-                membership: None,
-                effect: None,
-            }),
-        })?;
+        let entry = self.prepare_entry(owner, cap, None)?;
         let result = self.publish(owner, &entry, now);
         if result.is_err() {
             // A successful Scope registration owns the provisional entry.
@@ -143,6 +130,100 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
             entry.close();
         }
         result
+    }
+
+    /// Atomically expose handles for a factory's fresh, unpublished objects.
+    /// No input object may already have a logical handle. The factory owns
+    /// publication exclusively (no concurrent publishers of these objects).
+    /// The caller must roll back its whole factory on error: temporary leases
+    /// may invoke last-close hooks while removed. This is not the transfer API.
+    /// Lookup/explicit close cannot observe any member before all are ready.
+    /// Rollback removes exact entries without consuming unpublished generations;
+    /// bounded table/registry capacity may remain for reuse, as with insert_cap.
+    pub fn insert_new_caps<const N: usize>(
+        &self,
+        owner: &Scope<A>,
+        caps: [&CapRef<A>; N],
+        now: Instant,
+    ) -> Result<[Handle; N], Status> {
+        self.check_owner(owner)?;
+        let mut handles = [Handle::INVALID; N];
+        if N == 0 {
+            return Ok(handles);
+        }
+        for cap in caps {
+            cap.check(now, Rights::NONE)?;
+            let info = cap.object().info();
+            if info.handles != 0 || info.flags != 0 {
+                return Err(Status::BAD_STATE);
+            }
+        }
+        let visible = owner.allocate_arc(AtomicBool::new(false))?;
+        let mut pending: PendingHandles<A, N> = PendingHandles {
+            entries: core::array::from_fn(|_| None),
+            committed: false,
+        };
+        for (index, cap) in caps.into_iter().enumerate() {
+            pending.entries[index] = Some(self.prepare_entry(owner, cap, Some(visible.clone()))?);
+            handles[index] = self.publish(owner, pending.entries[index].as_ref().unwrap(), now)?;
+        }
+        {
+            let mut state = self.inner.write.lock();
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(Status::BAD_STATE);
+            }
+            // A Scope/revoker can remove a hidden member between insertions.
+            // Serialize final membership checks and generation consumption with
+            // removal, then make every surviving cell visible with one store.
+            for (entry, handle) in pending.entries.iter().zip(handles) {
+                let entry = entry.as_ref().unwrap();
+                if !entry.live.load(Ordering::Acquire) {
+                    return Err(Status::BAD_HANDLE);
+                }
+                entry.cap.check(now, Rights::NONE)?;
+                let parts = self.inner.codec.decode(handle)?;
+                if state.pages[parts.page()][parts.slot()]
+                    .generation
+                    .preview()?
+                    != parts.generation
+                {
+                    return Err(Status::BAD_STATE);
+                }
+            }
+            for handle in handles {
+                let parts = self.inner.codec.decode(handle).unwrap();
+                assert_eq!(
+                    state.pages[parts.page()][parts.slot()].generation.issue(),
+                    Ok(parts.generation)
+                );
+            }
+            visible.store(true, Ordering::Release);
+            pending.committed = true;
+        }
+        Ok(handles)
+    }
+
+    fn prepare_entry(
+        &self,
+        owner: &Scope<A>,
+        cap: &CapRef<A>,
+        publication: Option<ScopedArc<AtomicBool, A>>,
+    ) -> Result<EntryRef<A>, Status> {
+        // Keep this owner outside the write-lock scope. Failed allocation of
+        // an RCU publication may drop a cloned entry, but never its last owner
+        // (and therefore never an ObjectHandle or callback under the table lock).
+        owner.allocate_arc(Entry {
+            cap: cap.clone(),
+            table: Arc::downgrade(&self.inner),
+            handle: AtomicU32::new(Handle::INVALID.as_raw()),
+            live: AtomicBool::new(false),
+            publication,
+            state: SpinLock::new(EntryState {
+                lease: None,
+                membership: None,
+                effect: None,
+            }),
+        })
     }
 
     fn check_owner(&self, owner: &Scope<A>) -> Result<(), Status> {
@@ -221,7 +302,9 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
         // Acquire the logical lease only after preparing every allocation. A
         // failed first insertion must not close an object that has never had
         // a published handle. Failure here drops only a retained object clone;
-        // success is followed by infallible publication with no callbacks.
+        // success is followed by infallible cell installation with no callbacks.
+        // A factory batch still hides this lease until its group commits; its
+        // caller owns whole-factory rollback if a later member fails.
         let lease = ObjectHandle::new(entry.cap.object().clone(), owner)?;
         entry.state.lock().lease = Some(lease);
         entry.live.store(true, Ordering::Release);
@@ -232,10 +315,12 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
             assert!(self.inner.pages[page_index].set(page).is_ok());
         }
         let next_free = state.pages[page_index][slot_index].next_free.take();
-        assert_eq!(
-            state.pages[page_index][slot_index].generation.issue(),
-            Ok(generation)
-        );
+        if entry.publication.is_none() {
+            assert_eq!(
+                state.pages[page_index][slot_index].generation.issue(),
+                Ok(generation)
+            );
+        }
         if state.free.is_some() {
             state.free = next_free;
         } else {
@@ -266,6 +351,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
             .ok_or(Status::BAD_HANDLE)?;
         if entry.handle.load(Ordering::Acquire) != handle.as_raw()
             || !entry.live.load(Ordering::Acquire)
+            || !entry.visible()
         {
             return Err(Status::BAD_HANDLE);
         }
@@ -373,6 +459,7 @@ impl<A: BlockAllocator> TableInner<A> {
         // consume its proposed generation, which a later insertion may reuse.
         let current = cell.load()?;
         if current.handle.load(Ordering::Acquire) != handle.as_raw()
+            || (expected.is_none() && !current.visible())
             || expected.is_some_and(|entry| !core::ptr::eq(current.as_ref().as_ref(), entry))
         {
             return None;
@@ -434,9 +521,15 @@ struct Entry<A: BlockAllocator> {
     table: ScopedWeak<TableInner<A>, A>,
     handle: AtomicU32,
     live: AtomicBool,
+    publication: Option<ScopedArc<AtomicBool, A>>,
     state: SpinLock<EntryState<A>>,
 }
 impl<A: BlockAllocator> Entry<A> {
+    fn visible(&self) -> bool {
+        self.publication
+            .as_ref()
+            .is_none_or(|gate| gate.load(Ordering::Acquire))
+    }
     fn close(&self) -> bool {
         let (lease, membership, effect) = {
             let mut state = self.state.lock();
@@ -452,6 +545,20 @@ impl<A: BlockAllocator> Entry<A> {
         drop(effect);
         drop(lease);
         closed
+    }
+}
+
+struct PendingHandles<A: BlockAllocator + Send + Sync + 'static, const N: usize> {
+    entries: [Option<EntryRef<A>>; N],
+    committed: bool,
+}
+impl<A: BlockAllocator + Send + Sync + 'static, const N: usize> Drop for PendingHandles<A, N> {
+    fn drop(&mut self) {
+        if !self.committed {
+            for entry in self.entries.iter().rev().flatten() {
+                entry.revoke();
+            }
+        }
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static> RevocationTarget for Entry<A> {

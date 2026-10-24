@@ -125,6 +125,7 @@ pub fn syscall() {
     assert_eq!(axon_hal::mmu::table_count(), tables);
 }
 pub fn run() {
+    fresh_batch();
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();
     let page_tables = axon_hal::mmu::table_count();
@@ -332,4 +333,99 @@ pub fn run() {
     crate::kprintln!(
         "HANDLE TABLE PASS: 2 levels, 255 generations, authority checks, cross-table revocation and complete reclamation"
     );
+}
+
+fn fresh_batch() {
+    struct BatchObject(ObjectHeader<SlabAllocator>);
+    impl KernelObject for BatchObject {
+        fn base(&self) -> &ObjectBase {
+            self.0.base()
+        }
+        fn on_last_handle_closed(&self) {
+            assert_eq!(axon_hal::sync::preempt_count(), 0);
+        }
+    }
+    fn fresh(owner: &Scope<SlabAllocator>) -> [CapTree<SlabAllocator>; 3] {
+        core::array::from_fn(|_| {
+            let object = owner
+                .create_object(ObjKind::Endpoint, |header| Ok(BatchObject(header)))
+                .unwrap();
+            CapTree::new(owner, object, grant(Rights::ALL, 0), crate::time::now()).unwrap()
+        })
+    }
+    let frames = axon_hal::mmu::frame_stats().free_pages;
+    let slabs = axon_hal::slab::stats(0).unwrap();
+    let owner = Scope::root(
+        Quota {
+            kernel_bytes: 4 << 20,
+            objects: 4,
+            handles: 8,
+            phys_pages: 0,
+        },
+        SlabAllocator,
+    )
+    .unwrap();
+    let table = Table::new(&owner, 3).unwrap();
+    let held = owner
+        .reserve(Quota {
+            handles: 6,
+            ..Quota::ZERO
+        })
+        .unwrap();
+    let mut rolled_back = true;
+    for _ in 0..260 {
+        let child = owner
+            .child(Quota {
+                kernel_bytes: 128 << 10,
+                objects: 3,
+                ..Quota::ZERO
+            })
+            .unwrap();
+        let trees = fresh(&child);
+        let result = table.insert_new_caps(
+            &owner,
+            trees.each_ref().map(CapTree::root),
+            crate::time::now(),
+        );
+        rolled_back &= result == Err(Status::NO_MEMORY);
+        rolled_back &= table.info().live == 0 && table.info().retired == 0;
+        rolled_back &= owner.info().quota.used.handles == 6;
+        rolled_back &= trees
+            .iter()
+            .all(|tree| tree.root().object().info().handles == 0);
+        drop(trees);
+        child.begin_dispose();
+        rolled_back &= child.info().quota.used == Quota::ZERO;
+        child.try_finish_dispose().unwrap();
+    }
+    drop(held);
+    let trees = fresh(&owner);
+    let handles = table
+        .insert_new_caps(
+            &owner,
+            trees.each_ref().map(CapTree::root),
+            crate::time::now(),
+        )
+        .unwrap();
+    let mut published = table.info().live == 3;
+    for (index, handle) in handles.into_iter().enumerate() {
+        let parts = HandleCodec::new(3).decode(handle).unwrap();
+        published &= (parts.index, parts.generation.get()) == (index as u32, 1);
+        published &= table
+            .lookup(handle, crate::time::now(), Rights::ALL)
+            .unwrap()
+            .id()
+            == trees[index].root().id();
+    }
+    for handle in handles {
+        table.close(handle).unwrap();
+    }
+    drop((table, trees));
+    owner.begin_dispose();
+    let reclaimed = owner.info().quota.used == Quota::ZERO;
+    owner.try_finish_dispose().unwrap();
+    drop(owner);
+    assert!(rolled_back && published && reclaimed);
+    assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
+    assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);
 }
