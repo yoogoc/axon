@@ -4,7 +4,7 @@ use crate::{
     KernelObject, ObjectBase, ObjectHeader,
     effect::{EffectEntry, EffectRegistration},
     notification::Notification,
-    scope::{Scope, ScopeControl, ScopeInfo, ScopedArc},
+    scope::{DisposalArm, Scope, ScopeControl, ScopeInfo, ScopedArc},
 };
 use axon_abi::{Instant, Koid, ObjKind, Status};
 use axon_hal::sync::SpinLock;
@@ -92,6 +92,13 @@ impl<A: BlockAllocator> ScopeObject<A> {
     }
     pub fn scope_info(&self) -> Result<ScopeInfo, Status> {
         self.control.info()
+    }
+    pub fn arm_disposal(
+        &self,
+        owner: &Scope<A>,
+        target: crate::wait::WakeRef<A>,
+    ) -> Result<DisposalArm<A>, Status> {
+        self.control.arm_disposal(owner, target)
     }
     /// Trusted operations: the syscall layer checks INSPECT/MANAGE first.
     pub fn with_scope<T>(

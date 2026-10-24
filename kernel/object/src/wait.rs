@@ -33,7 +33,7 @@ impl<A: BlockAllocator> Waiter<A> {
     pub fn notified(&self) -> bool {
         self.notified.load(Ordering::Acquire)
     }
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         if !self.notified.swap(true, Ordering::AcqRel) {
             self.target.wake();
         }

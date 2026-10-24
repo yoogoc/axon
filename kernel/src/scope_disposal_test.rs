@@ -11,7 +11,8 @@ use axon_object::{
     effect::{EffectEntry, EffectTarget},
     notification::Notification,
     quota::Quota,
-    scope::{Scope, ScopeState, ScopedArc},
+    scope::{DisposalArm, DisposalWait, Scope, ScopeState, ScopedArc},
+    wait::WakeTarget,
 };
 use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -38,6 +39,7 @@ enum Job {
         notification: ScopedArc<Notification<SlabAllocator>, SlabAllocator>,
         acknowledge: bool,
         before: usize,
+        completion: DisposalWait<SlabAllocator>,
     },
 }
 struct Worker {
@@ -46,6 +48,25 @@ struct Worker {
     done: AtomicBool,
     stop: AtomicBool,
     finished_at: AtomicU64,
+    awaiting_receipts: AtomicBool,
+    wakes: AtomicUsize,
+}
+struct ThreadWake {
+    thread: ThreadId,
+    state: Arc<Worker>,
+}
+impl WakeTarget for ThreadWake {
+    fn wake(&self) {
+        assert_eq!(sync::preempt_count(), 0);
+        self.state.wakes.fetch_add(1, Ordering::Relaxed);
+        crate::sched::wake(self.thread);
+    }
+}
+fn pending(result: DisposalArm<SlabAllocator>) -> DisposalWait<SlabAllocator> {
+    match result {
+        DisposalArm::Pending(wait) => wait,
+        DisposalArm::Ready => panic!("expected pending Scope completion"),
+    }
 }
 fn work(state: Arc<Worker>) {
     loop {
@@ -70,6 +91,7 @@ fn work(state: Arc<Worker>) {
                 notification,
                 acknowledge,
                 before,
+                completion,
             } => {
                 assert_eq!(notification.try_take(u64::MAX), Ok(signals::DISPOSING));
                 assert_eq!(CLEANED.load(Ordering::Relaxed), before);
@@ -99,6 +121,14 @@ fn work(state: Arc<Worker>) {
                 state
                     .finished_at
                     .store(crate::time::now().0, Ordering::Release);
+                let irq = sync::disable_interrupts();
+                assert!(!completion.notified());
+                state.awaiting_receipts.store(true, Ordering::Release);
+                while !completion.notified() {
+                    crate::sched::block();
+                }
+                sync::restore_interrupts(irq);
+                assert_eq!(target.info().state, ScopeState::Disposed);
             }
         }
         // All job-owned Scope references have dropped before publishing done.
@@ -109,6 +139,7 @@ fn submit(state: &Worker, thread: ThreadId, job: Job) {
     let irq = sync::disable_interrupts();
     state.started.store(false, Ordering::Relaxed);
     state.done.store(false, Ordering::Relaxed);
+    state.awaiting_receipts.store(false, Ordering::Relaxed);
     let previous = state.job.lock().replace(job);
     assert!(previous.is_none());
     crate::sched::wake(thread);
@@ -128,6 +159,8 @@ pub fn run() {
         done: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         finished_at: AtomicU64::new(0),
+        awaiting_receipts: AtomicBool::new(false),
+        wakes: AtomicUsize::new(0),
     });
     let worker_state = state.clone();
     let thread = crate::sched::spawn("scope-disposal-driver", 10, move || work(worker_state));
@@ -162,6 +195,19 @@ pub fn run() {
                 target.info().quota.available.kernel_bytes,
             ))
             .unwrap();
+        let wake = supervisor
+            .allocate_arc(ThreadWake {
+                thread,
+                state: state.clone(),
+            })
+            .unwrap();
+        let before_wakes = state.wakes.load(Ordering::Relaxed);
+        // Canceling one observer must reclaim its storage and leave the live
+        // observer usable even though the source has no remaining byte quota.
+        drop(pending(
+            target.arm_disposal(&supervisor, wake.clone()).unwrap(),
+        ));
+        let completion = pending(target.arm_disposal(&supervisor, wake).unwrap());
         let start = crate::time::now();
         let original_deadline = Instant(
             start.0
@@ -185,6 +231,7 @@ pub fn run() {
                 notification: notification.clone(),
                 acknowledge,
                 before,
+                completion,
             },
         );
         wait(&state.started);
@@ -203,7 +250,8 @@ pub fn run() {
             crate::sched::wake(thread); // caller asks its driver to re-arm
             earlier
         };
-        wait(&state.done);
+        wait(&state.awaiting_receipts);
+        assert!(!state.done.load(Ordering::Acquire));
         let finished = Instant(state.finished_at.load(Ordering::Acquire));
         assert!(
             finished < original_deadline,
@@ -220,7 +268,10 @@ pub fn run() {
         assert_eq!(target.info().state, ScopeState::Disposing);
         drop((data, budget));
         assert_eq!(target.try_finish_dispose(), Err(Status::SHOULD_WAIT));
+        assert_eq!(state.wakes.load(Ordering::Relaxed), before_wakes);
         drop(weak);
+        wait(&state.done);
+        assert_eq!(state.wakes.load(Ordering::Relaxed), before_wakes + 1);
         assert_eq!(target.info().state, ScopeState::Disposed);
         assert_eq!(target.info().quota.used, Quota::ZERO);
         drop((registration, target, notification));
@@ -237,6 +288,6 @@ pub fn run() {
         crate::sched::sleep(Duration::from_millis(1));
     }
     crate::kprintln!(
-        "SCOPE DISPOSER PASS: async acknowledgement, re-armed real deadline and complete receipt reclamation"
+        "SCOPE DISPOSER PASS: async acknowledgement, re-armed deadline, canceled wait and final-receipt wake"
     );
 }

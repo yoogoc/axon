@@ -11,8 +11,10 @@ use axon_kmem::accounted::{
 };
 use core::{alloc::AllocError, ops::Deref};
 
+mod completion;
 mod disposal;
 mod tree;
+pub use completion::{DisposalArm, DisposalWait};
 pub use disposal::DisposalInfo;
 
 pub type ScopedArc<T, A> = AccountedArc<T, A, Option<Charge<A>>>;
@@ -83,6 +85,7 @@ struct AccountState {
 struct Account<A: BlockAllocator> {
     koid: Koid,
     inner: SpinLock<AccountState>,
+    completion: completion::Completion<A>,
     parent: Option<AccountRef<A>>,
     limit: Quota,
     backend: A,
@@ -147,6 +150,7 @@ impl<A: BlockAllocator> Account<A> {
             };
             current.return_budget(ledger);
             current.inner.lock().phase = ScopeState::Disposed;
+            current.completion.take_all().wake();
             let Some(parent) = current.parent.as_ref().cloned() else {
                 return;
             };
@@ -278,6 +282,13 @@ impl<A: BlockAllocator> ScopeControl<A> {
     pub fn info(&self) -> Result<ScopeInfo, Status> {
         self.with_node(Scope::info)
     }
+    pub fn arm_disposal(
+        &self,
+        owner: &Scope<A>,
+        target: crate::wait::WakeRef<A>,
+    ) -> Result<DisposalArm<A>, Status> {
+        self.with_node(|scope| scope.arm_disposal(owner, target))?
+    }
     pub fn request_dispose(&self, deadline: Instant, now: Instant) -> Result<(), Status> {
         self.with_node(|scope| scope.request_dispose(deadline, now))?
     }
@@ -342,6 +353,7 @@ impl<A: BlockAllocator> Scope<A> {
                 logical_done: false,
             }),
             parent: None,
+            completion: completion::Completion::new(),
             limit,
             backend: backend.clone(),
         };
@@ -392,6 +404,7 @@ impl<A: BlockAllocator> Scope<A> {
                 logical_done: false,
             }),
             parent: Some(self.account.clone()),
+            completion: completion::Completion::new(),
             limit,
             backend: self.account.backend.clone(),
         };
@@ -427,6 +440,18 @@ impl<A: BlockAllocator> Scope<A> {
     }
     pub fn id(&self) -> Koid {
         self.account.koid
+    }
+    /// Observe physical completion, after all resource receipts and delegated
+    /// budgets return. Registration does not request or advance disposal.
+    /// Storage belongs to owner, which must cancel its waits when stopping. An
+    /// observer inside this subtree otherwise keeps its own completion pending.
+    /// Ready needs no allocation; Pending may already be notified on return.
+    pub fn arm_disposal(
+        &self,
+        owner: &Scope<A>,
+        target: crate::wait::WakeRef<A>,
+    ) -> Result<DisposalArm<A>, Status> {
+        completion::Completion::arm(&self.account, owner, target)
     }
     pub fn allocate_arc<T>(&self, value: T) -> Result<ScopedArc<T, A>, Status> {
         accounted::try_arc(value, self.allocator()).map_err(|_| self.account.allocation_error())

@@ -1264,6 +1264,23 @@
   49 文件架构边界及格式检查通过。生产 scope_dispose 截止时间驱动与完成等待
   继续实现，Notification 用户等待随 T1.11，M1 未整体验收或合并。
 
+- T1.4 Scope 物理完成通知：新增 Scope/ScopeControl/ScopeObject 的 arm_disposal，
+  已完成返回 Ready，否则返回可取消的 DisposalWait。账户在最后收据和子委派归还、
+  发布 Disposed 后在锁外一次性唤醒；disposer 确认、宽限结束不提前通知。waiter 和
+  链表节点逐项由观察者记账，源只持 waiter 弱引用，guard 不延长 Scope 生命周期；
+  源零额度、耗尽或已 Disposing 均可登记。取消精确移除并在锁外释放，批次迭代
+  析构；自有等待必须随停止取消，避免自己的收据阻止完成。9 项宿主用例覆盖分配
+  失败回滚、头/中/尾取消、不同观察者关闭、无分配 Ready、千个等待者、完成/停止
+  与分配竞争、取消/登记与最后归还竞争、回调重入及 Scope 节点消失后最终唤醒。
+  并发用例宿主运行 64 轮，Miri 运行 8 轮并通过；初次 64 轮 Miri 批次因解释
+  开销在未完成时停止，不计通过。现有整数转指针警告仍在，非严格指针来源验证。
+  原生既有销毁用例改为真实阻塞等待，确认和重设期限后仍等待弱引用收据，最后
+  归还只唤醒有效登记一次，完整回收配额/页帧/slab/页表。TCG debug/release、HVF
+  debug 各 55 passed / 0 failed；故障注入 56 passed / 1 intentional failure、
+  退出码 1，after_failure 通过。workspace、host/native clippy、x86_64 裸机核心、
+  50 文件架构边界及格式检查通过。生产截止时间驱动及 scope_dispose 用户接口
+  继续实施，M1 未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

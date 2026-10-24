@@ -88,3 +88,16 @@ handle、disposer ack/deadline、根视图语义及父销毁竞争；1,000 层�
 `scope_set_disposer` 与 `scope_dispose_ack` 已接入 MANAGE/SIGNAL 授权，前者只允许
 Active 期修改，后者确认已请求的销毁并推进清理；成功确认不等同于资源全部归还。
 生产截止时间驱动与处置完成等待的用户接口继续接入。
+
+内核 `Scope::arm_disposal(observer, wake)` 返回 `Ready` 或可取消的 `DisposalWait`，
+ScopeControl/ScopeObject 也提供相同接口。它只观察最终 `Disposed`，不请求销毁、
+不推进期限；disposer 确认和 effect 清理结束都不足以唤醒，必须等待最后资源收据、
+子账户委派归还。已完成时无需分配，登记与完成竞争时返回 Ready 或已通知的 guard，
+没有检查到入队间的丢失唤醒。登记后即使最后 Scope 所有者和控制节点消失，最后一张
+收据仍会触发通知。
+
+每个 waiter 与链表节点均由观察者 Scope 记账，目标零额度、额度耗尽或 Disposing
+均可登记；关闭首位观察者不会阻止其他观察者继续登记。guard 不持生命周期所有者，
+源只保留 waiter 的弱引用。丢弃 guard 会取消精确节点并释放存储；已经脱离队列的
+唤醒允许与取消竞争，至多通知一次。等待方停止时必须取消：若等待存储属于被销毁的
+子树，它本身也是阻止物理完成的收据，不能等待自己的完成后才释放。
