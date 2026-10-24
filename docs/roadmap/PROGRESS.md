@@ -1049,6 +1049,16 @@
   线程状态 ABI、权限分发和其余 proc/thread 调用仍待继续，未合并 M1。
   详见[用户复制](../kernel/user-access.md)。
 
+- T1.7 寄存器字节格式：固定 General=1 / FloatingPoint=2 选择器与 AArch64
+  288 字节整数、528 字节 FP 镜像，显式小端编解码，不转换用户字节为 Rust 引用。
+  新增 HAL `RegisterImage`，编码保留故障 PC/SP 并只输出 NZCV；解码拒绝非法
+  PC/SP、额外 flags、长度不符或 FP 非零保留字节，完整校验后才返回新值。
+  Q/FPCR/FPSR 全位保留，私有 padding 清零。ABI/HAL 各 2 项新测试覆盖全部
+  字段、非对齐输入、长度穷举、标志位与故障快照；相关 clippy、workspace check、
+  原生内核构建检查及 x86_64 裸机核心检查通过。尚未发布 thread_read_state /
+  thread_write_state 调用号，类型/权限/复制接线继续实现，M1 未整体验收或合并。
+  详见[线程状态格式](../kernel/thread-state.md)。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

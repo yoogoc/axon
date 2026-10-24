@@ -20,6 +20,47 @@ impl crate::user::UserRegisters for State {
         self.validate().is_ok()
     }
 }
+impl crate::user::RegisterImage for State {
+    const BYTE_LEN: usize = axon_abi::thread_state::Arm64GeneralState::BYTE_LEN;
+    fn encode(&self, output: &mut [u8]) -> Result<(), crate::user::RegisterImageError> {
+        if output.len() != Self::BYTE_LEN {
+            return Err(crate::user::RegisterImageError::InvalidSize);
+        }
+        let wire = axon_abi::thread_state::Arm64GeneralState {
+            x: self.x,
+            sp: self.sp,
+            pc: self.pc,
+            flags: self.flags & NZCV,
+            tpidr: self.tpidr,
+            tpidrro: self.tpidrro,
+        };
+        output.copy_from_slice(&wire.to_bytes());
+        Ok(())
+    }
+    fn decode(input: &[u8]) -> Result<Self, crate::user::RegisterImageError> {
+        use crate::user::RegisterImageError;
+        if input.len() != Self::BYTE_LEN {
+            return Err(RegisterImageError::InvalidSize);
+        }
+        let wire = axon_abi::thread_state::Arm64GeneralState::from_bytes(input)
+            .map_err(|_| RegisterImageError::InvalidContents)?;
+        if wire.flags & !NZCV != 0 {
+            return Err(RegisterImageError::InvalidContents);
+        }
+        let state = Self {
+            x: wire.x,
+            sp: wire.sp,
+            pc: wire.pc,
+            flags: wire.flags,
+            tpidr: wire.tpidr,
+            tpidrro: wire.tpidrro,
+        };
+        state
+            .validate()
+            .map_err(|_| RegisterImageError::InvalidContents)?;
+        Ok(state)
+    }
+}
 impl State {
     pub const fn new(pc: u64, sp: u64, arg0: u64, arg1: u64) -> Self {
         let mut x = [0; 31];

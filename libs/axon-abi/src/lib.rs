@@ -9,6 +9,7 @@ mod handle;
 mod object;
 mod port;
 pub mod syscall;
+pub mod thread_state;
 mod time;
 pub use exception::{ExceptionKind, ExceptionReport};
 pub use handle::{Handle, Rights};

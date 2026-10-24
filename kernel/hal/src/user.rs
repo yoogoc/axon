@@ -7,6 +7,21 @@ pub trait UserRegisters: Copy + Send + 'static {
     fn valid(&self) -> bool;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterImageError {
+    InvalidSize,
+    InvalidContents,
+}
+/// Native byte-image codec. No architecture field names escape to core code.
+/// Encoding can expose a faulting PC/SP, which a debugger must be able to read.
+/// Decoding checks the entire image and return policy before producing a value;
+/// it must never partly modify a stopped target. No allocation or callbacks.
+pub trait RegisterImage: Copy + Send + 'static {
+    const BYTE_LEN: usize;
+    fn encode(&self, output: &mut [u8]) -> Result<(), RegisterImageError>;
+    fn decode(input: &[u8]) -> Result<Self, RegisterImageError>;
+}
+
 pub trait SyscallContext {
     /// Complete machine-width number. Never truncate before dispatch.
     fn number(&self) -> u64;

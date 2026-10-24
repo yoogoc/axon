@@ -16,6 +16,33 @@ impl State {
         padding: [0; 2],
     };
 }
+impl crate::user::RegisterImage for State {
+    const BYTE_LEN: usize = axon_abi::thread_state::Arm64FpState::BYTE_LEN;
+    fn encode(&self, output: &mut [u8]) -> Result<(), crate::user::RegisterImageError> {
+        if output.len() != Self::BYTE_LEN {
+            return Err(crate::user::RegisterImageError::InvalidSize);
+        }
+        let mut wire = axon_abi::thread_state::Arm64FpState::ZERO;
+        wire.q = self.q;
+        wire.fpcr = self.fpcr;
+        wire.fpsr = self.fpsr;
+        output.copy_from_slice(&wire.to_bytes());
+        Ok(())
+    }
+    fn decode(input: &[u8]) -> Result<Self, crate::user::RegisterImageError> {
+        use crate::user::RegisterImageError;
+        if input.len() != Self::BYTE_LEN {
+            return Err(RegisterImageError::InvalidSize);
+        }
+        let wire = axon_abi::thread_state::Arm64FpState::from_bytes(input)
+            .map_err(|_| RegisterImageError::InvalidContents)?;
+        let mut state = Self::ZERO;
+        state.q = wire.q;
+        state.fpcr = wire.fpcr;
+        state.fpsr = wire.fpsr;
+        Ok(state)
+    }
+}
 const _: () = {
     assert!(core::mem::size_of::<State>() == 528);
     assert!(core::mem::align_of::<State>() == 16);

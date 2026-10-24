@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+axon-abi = { path = "../../libs/axon-abi" }
 fdt = "=0.1.5"
 
 [target.'cfg(target_os = "none")'.dependencies]

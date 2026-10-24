@@ -41,6 +41,7 @@ dependencies = [
 name = "axon-hal"
 version = "0.1.0"
 dependencies = [
+ "axon-abi",
  "axon-kmem",
  "fdt",
  "limine",
