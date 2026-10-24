@@ -37,3 +37,13 @@ T1.8 的每 CPU 状态、远程停止确认和 shootdown 完成后，才能替�
 用户代码、处理 CoW 写保护和栈缺页，调用真实 clock_get 后由 EL0 写回结果；还
 检查用户循环的 IRQ 返回、代码 Scope 撤销、闭合根拒绝再次执行及页帧/slab/页表
 全部归还。伪造物理叶在安装前被拒绝。
+
+## HAL 用户事件分类
+
+`Trap::event` 提供架构无关的 Syscall、PageFault、Irq、Exception、Fatal 分类，
+核心无需读取 syndrome 位。当前 HAL 仅将 lower-EL 的 translation/access-flag/
+permission fault（4 KiB、48 位地址空间的 0–3 级）交给 VMAR；无效 FAR、S1PTW、
+未知 ISS2、地址宽度、对齐和外部中止均拒绝重试。读写取自数据中止的 WnR，
+指令中止一律是 Execute。分类参考 [Linux arm64 ESR 定义](https://kernel.googlesource.com/pub/scm/linux/kernel/git/arm64/linux/+/f7a5d72edc522b9210521d9b3969eac221eb6ecb/arch/arm64/include/asm/esr.h)。
+SVC 继续严格核对类别与指令长度；FIQ/SError 保留平台致命诊断策略。宿主测试
+遍历 64 个 fault status、两种读写方向和 lower/current EL，并拒绝无效 FAR 等组合。

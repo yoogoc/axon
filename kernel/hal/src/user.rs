@@ -16,3 +16,24 @@ pub trait SyscallContext {
     /// advanced the continuation past the syscall instruction.
     fn complete(&mut self, registers: [u64; 8]);
 }
+
+/// HAL-classified user exits. Core never interprets architecture syndrome bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryAccess {
+    Read,
+    Write,
+    Execute,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserEvent {
+    Syscall,
+    PageFault {
+        address: u64,
+        access: MemoryAccess,
+    },
+    Irq,
+    /// A synchronous user exception without a VM retry policy.
+    Exception,
+    /// Platform FIQ/SError policy remains a fatal kernel diagnostic.
+    Fatal,
+}

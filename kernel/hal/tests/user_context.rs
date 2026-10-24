@@ -146,3 +146,58 @@ fn svc_immediate_never_selects_the_call_number() {
         );
     }
 }
+
+#[test]
+fn only_supported_lower_el_memory_faults_reach_vmar() {
+    use axon_hal::user::{MemoryAccess, UserEvent};
+    for ec in [0x20u64, 0x21, 0x24, 0x25] {
+        for fsc in 0..64 {
+            for write in [0, 1 << 6] {
+                let syndrome = (ec << 26) | (1 << 25) | fsc | write;
+                let event = Trap::from_el0(8, 0, syndrome, 0x1234).unwrap();
+                let expected = if matches!(ec, 0x20 | 0x24) && (4..16).contains(&fsc) {
+                    let access = if ec == 0x20 {
+                        MemoryAccess::Execute
+                    } else if write != 0 {
+                        MemoryAccess::Write
+                    } else {
+                        MemoryAccess::Read
+                    };
+                    UserEvent::PageFault {
+                        address: 0x1234,
+                        access,
+                    }
+                } else {
+                    UserEvent::Exception
+                };
+                assert_eq!(event.event(), expected);
+                for invalid in [1 << 7, 1 << 10, 1 << 32] {
+                    let invalid = Trap {
+                        syndrome: syndrome | invalid,
+                        ..event
+                    };
+                    assert_eq!(invalid.event(), UserEvent::Exception);
+                }
+                assert_eq!(
+                    Trap {
+                        syndrome: syndrome & !(1 << 25),
+                        ..event
+                    }
+                    .event(),
+                    UserEvent::Exception
+                );
+            }
+        }
+    }
+    for vector in [9, 10, 11] {
+        let event = Trap::from_el0(vector, 0, u64::MAX, u64::MAX).unwrap();
+        assert_eq!(
+            event.event(),
+            if vector == 9 {
+                UserEvent::Irq
+            } else {
+                UserEvent::Fatal
+            }
+        );
+    }
+}

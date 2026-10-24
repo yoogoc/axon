@@ -955,6 +955,12 @@
   10 项、Process 13 项及相关 clippy 通过，包含借用期间关闭、记账恢复和展开测试。
   这是持续执行循环的分配入口，尚未新增用户 syscall 或完成 M1。
 
+- T1.7 HAL 用户事件分类：新增架构无关 UserEvent/MemoryAccess；仅将当前受支持
+  的 lower-EL translation/access-flag/permission fault 交给 VMAR，拒绝无效 FAR、
+  S1PTW、未知 ISS2、current-EL 及非分页中止。SVC 判定与寄存器视图共用分类，
+  IRQ 与平台致命异常分别保留。8 项 HAL user_context 测试通过，含 fault status
+  穷举与畸形 syndrome；连续执行循环接线另行提交。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

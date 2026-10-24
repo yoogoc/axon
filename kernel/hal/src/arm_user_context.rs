@@ -50,9 +50,7 @@ impl State {
     /// the call number always comes from x8, never from the syndrome.
     /// The execution loop must separately exclude Linux restricted-mode exits.
     pub fn native_syscall(&mut self, event: Trap) -> Option<NativeCall<'_>> {
-        if event.kind == Kind::Synchronous(ExceptionClass::SystemCall)
-            && event.syndrome & !0xffff == (0x15 << 26) | (1 << 25)
-        {
+        if event.event() == crate::user::UserEvent::Syscall {
             Some(NativeCall(self))
         } else {
             None
@@ -99,6 +97,48 @@ pub struct Trap {
     pub address: u64,
 }
 impl Trap {
+    pub fn event(self) -> crate::user::UserEvent {
+        use crate::user::{MemoryAccess, UserEvent};
+        match self.kind {
+            Kind::Irq => return UserEvent::Irq,
+            Kind::Fiq | Kind::SError => return UserEvent::Fatal,
+            Kind::Synchronous(_) => {}
+        }
+        let esr = self.syndrome;
+        if self.kind == Kind::Synchronous(ExceptionClass::SystemCall)
+            && esr & !0xffff == (0x15 << 26) | (1 << 25)
+        {
+            return UserEvent::Syscall;
+        }
+        // Our 4 KiB, 48-bit EL1 regime handles only lower-EL translation,
+        // access-flag and permission faults at levels 0..3. Do not retry
+        // address-size/alignment/external aborts or an invalid FAR. S1PTW
+        // belongs to a stage-2 walk, not this VMAR. Unknown ISS2 is conservative.
+        let ec = (esr >> 26) & 0x3f;
+        if esr >> 32 != 0
+            || esr & (1 << 25) == 0
+            || esr & ((1 << 10) | (1 << 7)) != 0
+            || !(4..16).contains(&(esr & 0x3f))
+        {
+            return UserEvent::Exception;
+        }
+        let access = match (self.kind, ec) {
+            (Kind::Synchronous(ExceptionClass::InstructionAbort), 0x20) => MemoryAccess::Execute,
+            (Kind::Synchronous(ExceptionClass::DataAbort), 0x24) => {
+                if esr & (1 << 6) != 0 {
+                    MemoryAccess::Write
+                } else {
+                    MemoryAccess::Read
+                }
+            }
+            _ => return UserEvent::Exception,
+        };
+        UserEvent::PageFault {
+            address: self.address,
+            access,
+        }
+    }
+
     /// Classify only AArch64 EL0 entries. ESR is meaningful for synchronous
     /// exceptions and SError; FAR is exposed only for instruction/data aborts.
     pub fn from_el0(vector: u64, pstate: u64, syndrome: u64, far: u64) -> Option<Self> {
