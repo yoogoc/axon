@@ -38,6 +38,10 @@ fn vmar_faults_cow_and_hardware_revocation() {
     crate::vmar_test::faults();
 }
 #[ktest]
+fn vmar_partial_ranges_and_hardware_permissions() {
+    crate::vmar_test::ranges::run();
+}
+#[ktest]
 fn physical_vmo_resource_and_mmio_revocation() {
     crate::physical_vmo_test::run();
 }

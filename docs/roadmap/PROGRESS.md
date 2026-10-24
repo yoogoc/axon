@@ -681,6 +681,14 @@
   workspace、host/native clippy、x86_64 裸机核心、32 文件架构边界、格式检查通过。
   ASID/定向 TLB、EL0 trap 与用户权限/syscall 接线仍待后续完成，M1 尚未整体验收。
 
+- VMAR 范围原生验收：真实 ARM 用户页表验证局部 RO 降权、无覆盖保护回滚、共享页
+  升级 RW 后仍先只读/写时复制，以及重用空洞后原映射 Scope 关闭不误删新映射。
+  在 16 KiB 内核栈构造 1000 层 VMAR、1000 张数据页与 1000 个片段，经跨层范围
+  保护/解映射后保留子预留区；耗尽根域与映射域字节预算，再撤销剩余片段并销毁
+  整棵树，quota、slab、物理帧和内核页表数量恢复到测试前。TCG debug/release、
+  HVF debug 均 32 passed / 0 failed；故障注入 33 passed / 1 intentional failure，
+  退出码 1，after_failure 继续通过。AT 探针仍不替代持久 ASID 或 EL0 执行验收。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

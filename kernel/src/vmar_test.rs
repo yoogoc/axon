@@ -17,6 +17,8 @@ use axon_vm::{
     vmo::Vmo,
 };
 
+pub mod ranges;
+
 type Table =
     UserPageTable<ScopedTablePages<SlabAllocator, RamTablePages>, ScopeAllocator<SlabAllocator>>;
 type Region = Vmar<SlabAllocator, RamFrames, Table>;
