@@ -7,6 +7,7 @@ use super::{
     user_tables::{RamTablePages, UserContext, UserPageTable},
 };
 use crate::{
+    ContextError, UserFpContext,
     arm_fpsimd::State as FpState,
     frame::{Frame, FrameSource},
     paging::{MapFlags, PageTable},
@@ -325,6 +326,70 @@ fn exercise() -> Result {
     }
     Ok(())
 }
+fn inspection() -> Result {
+    let current = context::current_id();
+    let before = fpsimd::stats();
+    if current.read_fp() != Err(ContextError::InvalidState)
+        || current.write_fp(&pattern(99)) != Err(ContextError::InvalidState)
+    {
+        return Err("FP inspection accepted running context");
+    }
+    unchanged(before)?;
+    let a = Worker::new()?;
+    let b = Worker::new()?;
+    if a.0.read_fp() != Ok(FpState::ZERO) {
+        return Err("unstarted context FP image not zero");
+    }
+    a.0.write_fp(&pattern(1)).map_err(|_| "FP initial edit")?;
+    a.step(Command::Check(1))?;
+    // Same-owner writes leave the saved image stale until inspection flushes it.
+    a.step(Command::Write(2))?;
+    let before = fpsimd::stats();
+    if a.0.read_fp() != Ok(pattern(2)) || fpsimd::owner() != Some(a.0) {
+        return Err("FP inspection returned stale image or evicted owner");
+    }
+    let after = fpsimd::stats();
+    if after.saves != before.saves + 1
+        || after.loads != before.loads
+        || after.traps != before.traps
+        || fpsimd::control() != 0
+    {
+        return Err("FP inspection hardware window/transfer count");
+    }
+    a.0.write_fp(&pattern(3)).map_err(|_| "FP owner edit")?;
+    if fpsimd::owner().is_some() {
+        return Err("edited owner can overwrite new FP image");
+    }
+    b.step(Command::Zero)?; // Must not save old A registers over its edit.
+    a.step(Command::Check(3))?;
+    let before = fpsimd::stats();
+    b.0.write_fp(&pattern(4)).map_err(|_| "FP nonowner edit")?;
+    if b.0.read_fp() != Ok(pattern(4)) || fpsimd::owner() != Some(a.0) {
+        return Err("nonowner FP edit/inspection disturbed another owner");
+    }
+    a.step(Command::Check(3))?;
+    unchanged(before)?;
+    b.step(Command::Check(4))?;
+    let old = a.0;
+    drop(a);
+    let c = Worker::new()?;
+    if c.0.slot != old.slot || c.0.generation == old.generation {
+        return Err("FP inspection did not exercise slot reuse");
+    }
+    let before = fpsimd::stats();
+    if old.read_fp() != Err(ContextError::InvalidState)
+        || old.write_fp(&pattern(99)) != Err(ContextError::InvalidState)
+        || c.0.read_fp() != Ok(FpState::ZERO)
+    {
+        return Err("stale FP access changed reused context");
+    }
+    unchanged(before)?;
+    c.step(Command::Zero)?;
+    c.0.write_fp(&pattern(5))
+        .map_err(|_| "FP same-owner edit")?;
+    c.step(Command::Check(5))?; // No intervening FP task may be required.
+    Ok(())
+}
 pub(super) fn run(irq_handler: fn()) -> Result {
     let irq = sync::disable_interrupts();
     if sync::preempt_count() != 0
@@ -341,7 +406,8 @@ pub(super) fn run(irq_handler: fn()) -> Result {
         command: Command::Stop,
         reply: Ok(()),
     });
-    let result = exercise(); // RAII workers stop and retire before IRQ restore
+    // RAII workers stop and retire before IRQ restore, including on failure.
+    let result = exercise().and_then(|()| inspection());
     *DRIVER.lock() = None;
     let kernel_disabled = fpsimd::control() == 0;
     sync::restore_interrupts(irq);

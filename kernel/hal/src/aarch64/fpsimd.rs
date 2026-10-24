@@ -96,6 +96,41 @@ pub(super) fn destroy(id: ContextId) {
     bank.owner.forget(id);
     bank.live[id.slot] = None;
 }
+/// Called only with context META held after checking that id is stopped/live.
+pub(super) fn read(id: ContextId) -> State {
+    let mut bank = BANK.lock();
+    assert_eq!(bank.live[id.slot], Some(id.generation));
+    if bank.owner.owns(id) {
+        // The stopped owner can still have newer values in hardware. Leave its
+        // ownership intact: reading must not introduce a subsequent lazy fault.
+        access(1 << 20);
+        // SAFETY: META pins this generation; BANK excludes image access, IRQs
+        // are masked and the permanent buffer cannot fault or alias Rust data.
+        unsafe { __fpsimd_save(IMAGES.0[id.slot].get()) };
+        access(0);
+        bank.stats.saves = bank.stats.saves.wrapping_add(1);
+    }
+    // SAFETY: protected by BANK; hardware cannot execute while IRQs are masked.
+    unsafe { IMAGES.0[id.slot].get().read() }
+}
+pub(super) fn write(id: ContextId, state: &State) {
+    let mut bank = BANK.lock();
+    assert_eq!(bank.live[id.slot], Some(id.generation));
+    // Revoke only this owner before replacing its image. A subsequent transfer
+    // must never save its old live registers over the supervisor's edit. The
+    // next FP use loads the edited image, even if no other FP task ran meanwhile.
+    bank.owner.forget(id);
+    // Copy fields, keeping private padding zero. FPCR/FPSR are EL0-writable;
+    // preserve all 32 supplied bits in the image. Hardware applies its normal
+    // implemented/RAZ control semantics when this image is next restored.
+    let mut image = State::ZERO;
+    image.q = state.q;
+    image.fpcr = state.fpcr;
+    image.fpsr = state.fpsr;
+    // SAFETY: stopped generation pinned by META, exclusive BANK access. No
+    // reference into the bank escapes and no hardware transfer overlaps this.
+    unsafe { IMAGES.0[id.slot].get().write(image) };
+}
 pub(super) fn prepare_user() {
     assert!(!sync::interrupts_enabled());
     let id = super::context::current_id();

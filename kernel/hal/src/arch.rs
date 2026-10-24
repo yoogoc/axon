@@ -33,6 +33,17 @@ pub trait ThreadContext: Copy + Eq {
     fn destroy(self);
 }
 
+/// Optional FP/SIMD access for a stopped context. Operations pin the full
+/// generation through the transfer, reject running/dead/stale contexts, and
+/// reconcile lazy hardware ownership. They are leaf operations: no allocation,
+/// callbacks, scheduling or locks belonging to the caller. A write replaces the
+/// complete image; architecture-defined control bits retain their EL0 semantics.
+pub trait UserFpContext: ThreadContext {
+    type FpState: Copy + Send + 'static;
+    fn read_fp(self) -> Result<Self::FpState, ContextError>;
+    fn write_fp(self, state: &Self::FpState) -> Result<(), ContextError>;
+}
+
 /// Unpublished context ownership. Dropping rolls back its stack and register
 /// slot; only publish releases that obligation to the scheduler. The raw ID is
 /// deliberately unavailable while automatic cancellation remains armed.

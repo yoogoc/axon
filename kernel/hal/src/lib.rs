@@ -4,7 +4,7 @@
 extern crate alloc;
 
 pub mod arch;
-pub use arch::{Arch, ContextError, CpuId, ThreadContext};
+pub use arch::{Arch, ContextError, CpuId, ThreadContext, UserFpContext};
 pub mod arm_fpsimd;
 pub mod arm_page_table;
 pub mod arm_tlb;

@@ -201,6 +201,24 @@ pub fn cancel(id: ContextId) -> Result<(), crate::ContextError> {
     retire(&mut bank, id);
     Ok(())
 }
+/// Hold metadata across the FP transfer so neither switching nor retirement can
+/// change the stopped context's identity. The callback is internal, leaf-only.
+pub(super) fn with_stopped<T>(
+    id: ContextId,
+    transfer: impl FnOnce() -> T,
+) -> Result<T, crate::ContextError> {
+    let bank = META.lock();
+    if bank.generations.get(id.slot) != Some(&id.generation)
+        || bank
+            .slots
+            .get(id.slot)
+            .and_then(Option::as_ref)
+            .is_none_or(|slot| !matches!(slot.state, State::Ready | State::Suspended))
+    {
+        return Err(crate::ContextError::InvalidState);
+    }
+    Ok(transfer())
+}
 fn retire(bank: &mut Bank, id: ContextId) {
     let generation = bank.generations[id.slot]
         .checked_add(1)

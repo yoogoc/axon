@@ -1010,6 +1010,14 @@
   绑定/Port/恢复用户 syscall、其余 proc/thread syscall、FP 状态读写与 M1 其余
   任务仍待继续，未作阶段整体合并。详见[异常监督](../kernel/exceptions.md)。
 
+- T1.7 HAL FP 状态调试：新增可选 `UserFpContext`，在上下文元数据锁内拒绝
+  running/dead/stale 身份，固定代数后同步惰性 owner 的硬件寄存器。写入只撤销
+  目标 owner，替换全部 Q/FPCR/FPSR 并保持私有 padding 为零，恢复时按硬件的
+  EL0 控制位规则装载。原生诊断覆盖首次使用前编辑、读取最新硬件值、owner/
+  非 owner 编辑、无中间 FP 任务的重新装载、复用后的旧 ID 拒绝和零初始化；
+  宿主 3 项 FP 策略测试、TCG debug 46 passed / 0 failed。Thread 对象及用户
+  syscall 接线继续独立实现，M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

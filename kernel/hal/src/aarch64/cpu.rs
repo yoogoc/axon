@@ -1,6 +1,6 @@
 use super::{boot::BootInfo, context::ContextId, gicv3::Gic, mmu, timer::Timer};
 use crate::{
-    arch::{Arch, ContextError, CpuId, ThreadContext},
+    arch::{Arch, ContextError, CpuId, ThreadContext, UserFpContext},
     sync,
 };
 use core::ops::Range;
@@ -70,5 +70,14 @@ impl ThreadContext for ContextId {
     }
     fn destroy(self) {
         super::context::destroy(self);
+    }
+}
+impl UserFpContext for ContextId {
+    type FpState = crate::arm_fpsimd::State;
+    fn read_fp(self) -> Result<Self::FpState, ContextError> {
+        super::context::with_stopped(self, || super::fpsimd::read(self))
+    }
+    fn write_fp(self, state: &Self::FpState) -> Result<(), ContextError> {
+        super::context::with_stopped(self, || super::fpsimd::write(self, state))
     }
 }
