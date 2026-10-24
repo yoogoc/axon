@@ -1191,6 +1191,20 @@
   51 passed / 0 failed；workspace、host/native clippy、x86_64 裸机核心、48 文件
   架构边界与格式检查通过。proc_start 用户调用接线仍待完成，M1 未整体验收或合并。
 
+- T1.7 proc_start 用户调用：追加编号 11，先授权 Process/Thread MANAGE 与启动
+  handle TRANSFER，再核对所属进程、双方 Created 和入口状态。目标表项由目标
+  Scope 记账，预备失败保留源及 Created 任务；最终将跨表消费与初始任务发布
+  组成不可分割的启动提交，源登记在资源锁外释放。完整保留 grant/badge/expiry，
+  无需 DUP；目标 x0 接收完整 arg0，x1 接收目标本地 handle，其余初始整数状态
+  清零。新增 2 项宿主用例覆盖逐次分配/后端拒绝、权限优先、回滚及 Runner 镜像；
+  线格式检查全部三个 handle 高位与完整参数。新增真实 EL0 ktest 覆盖权限/类型/
+  到期/归属/入口拒绝、目标配额耗尽和重复回滚、完整初始寄存器、源失效、目标
+  实际使用无 DUP 的握手能力、重复启动保留备用 handle，最终全部资源回收。
+  TCG debug/release、HVF debug 各 52 passed / 0 failed；故障注入 53 passed /
+  1 intentional failure、退出码 1，after_failure 通过。workspace、host/native
+  clippy、x86_64 裸机核心、48 文件架构边界与格式检查通过。异常监督用户调用及
+  M1 其余任务继续实现，M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

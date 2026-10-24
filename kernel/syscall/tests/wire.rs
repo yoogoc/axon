@@ -11,6 +11,7 @@ struct Backend {
     state_calls: Vec<(Handle, u32, u64, u64)>,
     starts: Vec<(Handle, [u64; 4])>,
     processes: Vec<(Handle, [u64; 6])>,
+    process_starts: Vec<[u64; 6]>,
 }
 impl Backend {
     fn operation(&mut self, name: &'static str, handle: Handle) -> Result<(), Status> {
@@ -19,6 +20,25 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn proc_start(
+        &mut self,
+        process: Handle,
+        thread: Handle,
+        entry: u64,
+        sp: u64,
+        arg0: u64,
+        bootstrap_handle: Handle,
+    ) -> Result<(), Status> {
+        self.process_starts.push([
+            process.as_raw() as u64,
+            thread.as_raw() as u64,
+            entry,
+            sp,
+            arg0,
+            bootstrap_handle.as_raw() as u64,
+        ]);
+        self.operation("proc_start", process)
+    }
     fn proc_create(
         &mut self,
         parent_scope: Handle,
@@ -145,7 +165,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [11, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [12, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -236,10 +256,11 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::THREAD_START,
             number::THREAD_CREATE,
             number::PROC_CREATE,
+            number::PROC_START,
         ],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     );
-    assert_eq!(syscall::CALLS.len(), 11);
+    assert_eq!(syscall::CALLS.len(), 12);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -255,6 +276,55 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[8].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[9].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[10].rights[0].rights, Rights::MANAGE);
+    for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([
+        (0, Rights::MANAGE),
+        (1, Rights::MANAGE),
+        (5, Rights::TRANSFER),
+    ]) {
+        assert_eq!(requirement.argument, argument);
+        assert_eq!(requirement.rights, rights);
+    }
+}
+
+#[test]
+fn process_start_validates_all_three_handles_and_keeps_full_entry_words() {
+    let mut backend = Backend::default();
+    let args = [
+        0x1234,
+        0xabcd,
+        u64::MAX,
+        1 << 63,
+        0xfedc_ba98_7654_3210,
+        u32::MAX as u64,
+    ];
+    let call = request::proc_start(
+        Handle::from_raw(args[0] as u32),
+        Handle::from_raw(args[1] as u32),
+        args[2],
+        args[3],
+        args[4],
+        Handle::from_raw(args[5] as u32),
+    );
+    assert_eq!(call.number, number::PROC_START);
+    assert_eq!(&call.args[..6], &args);
+    assert_eq!(response::proc_start(dispatch(&mut backend, call)), Ok(()));
+    assert_eq!(backend.process_starts, [args]);
+    for index in [0, 1, 5] {
+        let mut bad = call;
+        bad.args[index] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.process_starts.len(), 1);
+    backend.error = Some(Status::NO_MEMORY);
+    assert_eq!(
+        dispatch(&mut backend, call),
+        Reply::error(Status::NO_MEMORY)
+    );
+    backend.error = None;
+    assert_eq!(dispatch(&mut backend, call), Reply::success([0; 7]));
 }
 
 #[test]

@@ -26,6 +26,7 @@ crate。`axon-syscall` 同样禁止 unsafe，纳入 `xtask check-arch`。
 | 8 | `thread_start(thread, entry, sp, arg0, arg1) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED、CANCELED |
 | 9 | `thread_create(process, name, name_len) -> Handle` | MANAGE | BAD_HANDLE、ACCESS_DENIED、INVALID_ADDRESS、NO_MEMORY、NO_RESOURCES、SHOULD_WAIT、CANCELED、PEER_CLOSED |
 | 10 | `proc_create(parent_scope, kernel_bytes, objects, handles, phys_pages, name, name_len) -> (process, root_vmar, scope)` | MANAGE | 同上 |
+| 11 | `proc_start(process, thread, entry, sp, arg0, bootstrap_handle) -> ()` | process/thread MANAGE，bootstrap_handle TRANSFER | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、NO_RESOURCES、CANCELED |
 
 `clock_get` 表示从启动单调时钟纪元起的纳秒数。所有调用还包含共同错误
 `INVALID_ARGS`、`BAD_STATE`、`NOT_SUPPORTED`。数字显式指定，不依赖文件中的排序；
@@ -129,7 +130,7 @@ clock_get 的 EL0 往返：运行返回后才构造寄存器视图并调用 Basi
 [持续执行循环](user-execution.md)把 SVC、缺页、IRQ 和 Runner 生命周期连在一起。
 它借用调用进程的 Scope/handle 表，分发后检查退出请求，仅结束当前线程；最后一个
 线程退出才销毁进程 Scope。[线程状态和 kick](thread-state.md)也由同一原生适配器
-分发；线程与进程创建见后文，proc_start 与异常监督相关用户调用仍待实现。
+分发；线程与进程创建/启动见后文，异常监督相关用户调用仍待实现。
 
 ## 启动已创建的线程
 
@@ -148,7 +149,7 @@ Basic 没有原生后端时返回 BAD_STATE。
 
 真实 EL0 验收从另一进程线程启动目标，核对权限拒绝、完整 handle/入口/栈检查、
 失败后仍可启动、非零高位 arg1、初始寄存器清零及重复启动不改快照；退出后核对
-所有 Scope 配额与页帧/slab/页表回收。proc_start 启动 handle 事务仍按 T1.7 后续接入。
+所有 Scope 配额与页帧/slab/页表回收。携带握手 handle 的初始进程启动见后文。
 
 ## 创建线程
 
@@ -165,7 +166,7 @@ Thread、预备任务、内核栈和能力树归目标进程 Scope；调用者�
 进程线程登记；重复失败不能累积隐藏任务。允许复用的 journal/table 元数据容量
 沿用容器既有规则，失败不保留对象、能力或逻辑 handle。
 
-成功仅创建 Created 线程，必须另行 thread_start。当前原生调度适配器使用默认
+成功仅创建 Created 线程，必须另行 thread_start 或 proc_start。当前原生调度适配器使用默认
 优先级 20，MCS 配额/配置随 T1.9 接入。关闭成功返回的 handle 不销毁 Scope 所有
 的线程；正常生命周期仍由启动/退出及 Scope 终止管理。Basic 没有原生后端时拒绝。
 
@@ -202,4 +203,31 @@ VMAR、子 Scope 控制对象；x4–x7 清零。它们各为 Rights::ALL、badg
 返回 BAD_STATE。Basic 未接原生进程后端时拒绝。宿主逐次注入构造与三句柄发布
 的分配失败；真实 EL0 覆盖配额维度、仅余 0/1/2 个调用者 handle、跨页中文/空名/
 64 字节、错误输入/权限/类型、供页/取消/关闭/父销毁，以及在新进程中创建线程后
-通过 Scope 关闭回收。proc_start 的 bootstrap handle 交接仍待后续实现。
+通过 Scope 关闭回收。
+
+## 启动进程并交接握手 handle
+
+编号 11 的 `proc_start(process, thread, entry, sp, arg0, bootstrap_handle)` 要求
+实际 Process 与 Thread 的 MANAGE，以及调用者本地 bootstrap handle 的 TRANSFER。
+握手 handle 必须有效，INVALID 不表示空参数；不要求 DUP。先检查三个 handle 的
+权限与类型，再核对线程属于该进程、双方为 Created，以及完整入口寄存器。所属
+进程不符返回 INVALID_ARGS，重复初始启动返回 BAD_STATE。入口/栈沿用 thread_start
+的地址与对齐规则；不读取用户缓冲区、不预取入口或栈，也不会进入供页等待。
+
+调用先在目标进程表中准备隐藏表项，其分配及 handle 额度由目标 Scope 承担。
+准备期间源 handle 仍有效；任何分配、状态或后端检查失败都会撤销隐藏目标，保留
+未消费的源和 Created 任务供重试。并发 close/revoke/Scope 关闭仍正常生效，失败
+不会复活这些已失效的资源。可复用表元数据容量沿用既有规则。
+
+最终在初始启动事务内重查对象/后端及交接条件，移除源并开放目标后不可失败地
+发布任务。交接保留同一对象、rights、badge 与 expiry，不扩大权限或复制逻辑
+handle。外层 guard 在所有资源锁外释放源登记。AArch64 初始 x0 为完整 u64 arg0，
+x1 为目标表中的新 handle，其余整数寄存器、TLS、条件标志清零；FP 使用线程
+创建时的独立上下文。调用者成功回复八个寄存器均为零，源 handle 随后返回
+BAD_HANDLE。成功表示已发布 Ready，不保证调用返回前目标已经执行。
+
+宿主逐次分配和后端拒绝测试核对回滚、权限优先及实际 Runner 镜像。真实 EL0
+验收覆盖错误类型/权限/到期/所属进程/入口、目标配额耗尽与重复失败、完整初始
+寄存器、源消费、原 grant 保留、目标实际使用无 DUP 的握手 handle，以及重复
+启动不消费备用 handle；最终核对 Scope、页帧、slab 和页表回收。Basic 无原生
+后端时返回 BAD_STATE。

@@ -32,6 +32,27 @@ struct Running<'a, H> {
     exit: bool,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn proc_start(
+        &mut self,
+        process: Handle,
+        thread: Handle,
+        entry: u64,
+        sp: u64,
+        arg0: u64,
+        bootstrap_handle: Handle,
+    ) -> Result<(), Status> {
+        self.processes.start::<crate::sched::Task<State>>(
+            self.owner,
+            process,
+            thread,
+            bootstrap_handle,
+            State::new(entry, sp, arg0, 0),
+            |mut state, handle| {
+                state.x[1] = u64::from(handle.as_raw());
+                state
+            },
+        )
+    }
     fn proc_create(
         &mut self,
         parent_scope: Handle,

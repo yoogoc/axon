@@ -413,4 +413,5 @@ pub use fp::run as fp_test;
 mod state_calls;
 pub use state_calls::create_test;
 pub use state_calls::process_create_test;
+pub use state_calls::process_start_test;
 pub use state_calls::run as state_calls_test;

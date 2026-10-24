@@ -1,4 +1,6 @@
 #![feature(allocator_ext)]
+#[path = "process/start.rs"]
+mod start;
 #[path = "../../object/tests/support/mod.rs"]
 mod support;
 use axon_abi::{Handle, Instant, ObjKind, Rights, Status};

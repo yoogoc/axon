@@ -646,6 +646,10 @@ mod process_create;
 pub fn process_create_test() {
     check(process_create::case);
 }
+mod process_start;
+pub fn process_start_test() {
+    check(process_start::case);
+}
 fn check(case: fn(&Scope<SlabAllocator>) -> Result) {
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();

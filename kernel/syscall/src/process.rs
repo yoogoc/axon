@@ -3,13 +3,16 @@ use axon_abi::{Handle, Instant, Rights, Status};
 use axon_hal::{frame::FrameSource, paging::PageTable};
 use axon_kmem::accounted::BlockAllocator;
 use axon_object::{
+    KernelObject,
     capability::{CapTree, Grant},
     handle_table::HandleTable,
     quota::Quota,
     scope::Scope,
     scope_object::ScopeObject,
 };
-use axon_process::{CreatedProcess, Process};
+use axon_process::{
+    CreatedProcess, Process, ProcessState, Thread, ThreadStartRuntime, ThreadState,
+};
 use core::marker::PhantomData;
 
 pub struct ProcessCalls<'a, A: BlockAllocator, S, P, M> {
@@ -39,6 +42,51 @@ where
     }
     pub fn memory(&self) -> &M {
         &self.memory
+    }
+
+    /// Launch a Created process with a transferable bootstrap capability. The
+    /// adapter supplies clean registers and a leaf setter for the target handle.
+    /// The source is consumed only by the successful initial-start transaction.
+    pub fn start<R: ThreadStartRuntime>(
+        &self,
+        caller: &Scope<A>,
+        process: Handle,
+        thread: Handle,
+        bootstrap: Handle,
+        registers: R::Registers,
+        put_bootstrap: impl FnOnce(R::Registers, Handle) -> R::Registers,
+    ) -> Result<(), Status> {
+        if caller.id() != self.table.info().scope {
+            return Err(Status::INVALID_ARGS);
+        }
+        let process =
+            self.table
+                .lookup_object::<Process<A, S, P>>(process, self.now, Rights::MANAGE)?;
+        let thread =
+            self.table
+                .lookup_object::<Thread<A, S, P, R>>(thread, self.now, Rights::MANAGE)?;
+        self.table.lookup(bootstrap, self.now, Rights::TRANSFER)?;
+        let info = thread.thread_info();
+        if info.process != process.koid() {
+            return Err(Status::INVALID_ARGS);
+        }
+        if info.state != ThreadState::Created
+            || process.process_info().state != ProcessState::Created
+        {
+            return Err(Status::BAD_STATE);
+        }
+        R::validate(&registers)?;
+        process.with_scope(|owner| {
+            let resources = process.resources()?;
+            let mut transfer =
+                self.table
+                    .prepare_transfer(bootstrap, &resources.handles, owner, self.now)?;
+            let registers = put_bootstrap(registers, transfer.handle());
+            // Both object states and backend admission are rechecked before
+            // this allocation-free commit. Guard cleanup happens after all of
+            // those locks have been released, on success and every error.
+            thread.start_initial(&process, registers, &mut || transfer.commit(self.now))
+        })
     }
 
     pub fn create(

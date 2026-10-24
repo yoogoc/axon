@@ -59,7 +59,8 @@ EL0，检查 SVC 后阻塞、整数状态修改、kick 恢复、FP/TLS 保留、
 复合等待和 IRQ 调度。详见[用户执行循环](user-execution.md)与[异常监督](exceptions.md)。
 整数/FP 状态读写、kick、启动和创建已接入[用户调用](syscalls.md)。线程创建使用
 `Thread::create_with` 将对象登记、预备任务与返回 handle 纳入可回滚的发布事务；
-发布失败移除 Scope 所有权并确认线程登记退出。proc_start 启动 handle 事务尚待接入。SMP 的
+发布失败移除 Scope 所有权并确认线程登记退出。proc_start 已连接初始启动与握手
+handle 的交接事务。SMP 的
 远程唤醒/停止与活动地址空间协议随 T1.8 实现。
 
 异常挂起仍使用 Blocked，ThreadInfo.exception 给出待处理序号。报告入队前就保存
@@ -85,4 +86,5 @@ EL0，检查 SVC 后阻塞、整数状态修改、kick 恢复、FP/TLS 保留、
 宿主覆盖错误进程/寄存器、交接失败重试、后端拒绝且不触碰提交函数、禁用分配后
 实际搬移 handle 与 Runner 镜像、并发初始启动唯一成功。原生预备任务测试验证
 失败后仍 Created、字节额度耗尽后提交、重复发布拒绝、真实运行/退出，以及 Scope
-关闭时后端保持预备直至外层取消。proc_start 的用户分发与启动握手仍待接入。
+关闭时后端保持预备直至外层取消。proc_start 的权限分发和真实 EL0 握手验收见
+[用户调用](syscalls.md#启动进程并交接握手-handle)。
