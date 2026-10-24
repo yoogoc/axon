@@ -116,6 +116,11 @@ where
             .lookup_object::<Thread<A, S, P, R>>(handle, self.now, Rights::MANAGE)?
             .kick()
     }
+    pub fn resume_exception(&self, handle: Handle, sequence: u64) -> Result<(), Status> {
+        self.table
+            .lookup_object::<Thread<A, S, P, R>>(handle, self.now, Rights::MANAGE)?
+            .resume_exception(sequence)
+    }
 }
 impl<A, S, P, R, M> ThreadCalls<'_, A, S, P, R, M>
 where

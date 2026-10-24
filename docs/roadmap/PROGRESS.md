@@ -1205,6 +1205,21 @@
   clippy、x86_64 裸机核心、48 文件架构边界与格式检查通过。异常监督用户调用及
   M1 其余任务继续实现，M1 尚未整体验收或合并。
 
+- T1.7 异常监督用户调用：追加编号 12/13 的 proc_bind_exception_port 与
+  thread_resume_exception。绑定先检查实际 Process MANAGE，再检查非 INVALID
+  Port SIGNAL；INVALID 明确解除，线格式拒绝高位截断。新绑定按目标 Scope
+  分配后替换，失败保留原监督者；不消费或复制逻辑 handle，解除无需分配。
+  恢复要求 Thread MANAGE 与完整 u64 的当前已投递、未回复序号，禁止零/旧/
+  重复回复；成功只确认并唤醒，不改寄存器，执行端仍检查停止与监督者存活。
+  新增 2 项宿主用例覆盖逐次分配回滚、权限优先、无分配解除/恢复及投递限制；
+  线格式覆盖两类 handle、全宽序号和返回清零。新增真实 EL0 ktest 分别验收解除
+  和最后关闭 Port，覆盖失败保留原绑定、更换监督者/旧回复拒绝、状态读写修复
+  PC 后真实执行、kick 不恢复、重复回复拒绝及 PEER_CLOSED 终止，最终全部资源
+  回收。TCG debug/release、HVF debug 各 53 passed / 0 failed；故障注入 54 passed /
+  1 intentional failure、退出码 1，after_failure 通过。workspace、host/native
+  clippy、x86_64 裸机核心、48 文件架构边界与格式检查通过。Port 用户队列接口
+  继续随 T1.11，Scope 用户调用和 M1 其余任务继续实现；M1 未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

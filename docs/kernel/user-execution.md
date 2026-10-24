@@ -72,7 +72,7 @@ kick 取消登记并恢复快照、重新执行故障指令；缺页不是能返
 挂起、投递报告并等待明确恢复；无监督者或监督失败时终止进程 Scope。FIQ/SError
 保留平台致命诊断。整数/FP 状态和 kick 已接入[用户 syscall](thread-state.md)；
 进程创建及携带握手 handle 的初始启动也已接入[用户调用](syscalls.md)。
-监督绑定/恢复 syscall 仍待 T1.7 后续实现，ELF 装载器随 T1.14 接入。
+监督绑定/恢复 syscall 已接入；Port 用户队列接口随 T1.11、ELF 装载器随 T1.14 接入。
 
 端到端 ktest 使用真实 Thread/VMAR 执行固定 EL0 指令，覆盖连续时钟/句柄调用、
 64 位调用号拒绝、FP/TLS 保留、匿名读写缺页、分页器等待/供页、kick 后重试、映射

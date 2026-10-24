@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 type UserThread = Thread<TestAllocator, Source, Tables, Runtime>;
 type Runner = ThreadRunner<TestAllocator, Source, Tables, Runtime>;
 type Sink = Arc<Mutex<Option<Runner>>>;
-struct Runtime {
+pub(super) struct Runtime {
     runner: Option<Runner>,
     sink: Sink,
     fail: bool,
@@ -45,7 +45,9 @@ impl ThreadStartRuntime for Runtime {
         Ok(())
     }
 }
-fn create(owner: &Scope<TestAllocator>) -> CreatedProcess<TestAllocator, Source, Tables> {
+pub(super) fn create(
+    owner: &Scope<TestAllocator>,
+) -> CreatedProcess<TestAllocator, Source, Tables> {
     Proc::create(
         owner,
         quota(),
@@ -55,7 +57,7 @@ fn create(owner: &Scope<TestAllocator>) -> CreatedProcess<TestAllocator, Source,
     )
     .unwrap()
 }
-fn thread(
+pub(super) fn thread(
     created: &CreatedProcess<TestAllocator, Source, Tables>,
     fail: bool,
 ) -> (ScopedArc<UserThread, TestAllocator>, Sink) {
@@ -70,7 +72,7 @@ fn thread(
     .unwrap();
     (thread, sink)
 }
-fn export(
+pub(super) fn export(
     owner: &Scope<TestAllocator>,
     holder: &Scope<TestAllocator>,
     table: &Table,

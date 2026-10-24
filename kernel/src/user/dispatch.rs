@@ -32,6 +32,12 @@ struct Running<'a, H> {
     exit: bool,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn proc_bind_exception_port(&mut self, process: Handle, port: Handle) -> Result<(), Status> {
+        self.processes.bind_exception_port(process, port)
+    }
+    fn thread_resume_exception(&mut self, thread: Handle, sequence: u64) -> Result<(), Status> {
+        self.threads.resume_exception(thread, sequence)
+    }
     fn proc_start(
         &mut self,
         process: Handle,

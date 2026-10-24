@@ -27,6 +27,8 @@ crate。`axon-syscall` 同样禁止 unsafe，纳入 `xtask check-arch`。
 | 9 | `thread_create(process, name, name_len) -> Handle` | MANAGE | BAD_HANDLE、ACCESS_DENIED、INVALID_ADDRESS、NO_MEMORY、NO_RESOURCES、SHOULD_WAIT、CANCELED、PEER_CLOSED |
 | 10 | `proc_create(parent_scope, kernel_bytes, objects, handles, phys_pages, name, name_len) -> (process, root_vmar, scope)` | MANAGE | 同上 |
 | 11 | `proc_start(process, thread, entry, sp, arg0, bootstrap_handle) -> ()` | process/thread MANAGE，bootstrap_handle TRANSFER | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、NO_RESOURCES、CANCELED |
+| 12 | `proc_bind_exception_port(process, port) -> ()` | process MANAGE，非 INVALID port SIGNAL | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、PEER_CLOSED |
+| 13 | `thread_resume_exception(thread, sequence) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED |
 
 `clock_get` 表示从启动单调时钟纪元起的纳秒数。所有调用还包含共同错误
 `INVALID_ARGS`、`BAD_STATE`、`NOT_SUPPORTED`。数字显式指定，不依赖文件中的排序；
@@ -130,7 +132,7 @@ clock_get 的 EL0 往返：运行返回后才构造寄存器视图并调用 Basi
 [持续执行循环](user-execution.md)把 SVC、缺页、IRQ 和 Runner 生命周期连在一起。
 它借用调用进程的 Scope/handle 表，分发后检查退出请求，仅结束当前线程；最后一个
 线程退出才销毁进程 Scope。[线程状态和 kick](thread-state.md)也由同一原生适配器
-分发；线程与进程创建/启动见后文，异常监督相关用户调用仍待实现。
+分发；线程与进程创建/启动、异常监督的绑定和恢复见后文。
 
 ## 启动已创建的线程
 
@@ -231,3 +233,31 @@ BAD_HANDLE。成功表示已发布 Ready，不保证调用返回前目标已经�
 寄存器、源消费、原 grant 保留、目标实际使用无 DUP 的握手 handle，以及重复
 启动不消费备用 handle；最终核对 Scope、页帧、slab 和页表回收。Basic 无原生
 后端时返回 BAD_STATE。
+
+## 异常监督绑定与恢复
+
+编号 12 的 `proc_bind_exception_port(process, port)` 先查找实际 Process 并核对
+MANAGE。port 为 `Handle::INVALID` 时解除绑定；其他值必须通过实际 Port 的 SIGNAL
+检查。线格式仍拒绝任一 handle 的非零高 32 位，非法值不会被截断成解除请求。
+绑定不消费 Port handle，不要求 DUP 或 TRANSFER，也不增加逻辑 handle 数。
+它保留对象存储；最后一个逻辑 handle 关闭或 Port 所属 Scope 销毁仍会关闭 Port。
+权限按调用准入检查，已建立的绑定不随单个能力节点撤销自动解除。
+
+绑定元数据及等待队列由目标进程 Scope 记账。新绑定先完整分配，成功后替换并
+撤销旧绑定；任何查找、权限或分配失败都保留旧监督者。解除无需分配、可重复调用，
+但仍要求活动进程的 MANAGE。Port 已关闭返回 PEER_CLOSED；目标停止后遵循对象
+及 handle 的存活检查。更换绑定会唤醒挂起线程，保留已编辑寄存器并刷新报告序号；
+旧报告不能批准新一轮异常。没有待处理异常时，解除不会主动终止健康进程。
+
+编号 13 的 `thread_resume_exception(thread, sequence)` 要求实际 Thread 的 MANAGE，
+sequence 保留完整 u64。仅 Blocked、已投递、未回复且序号匹配的异常可以恢复；
+零、旧、重复或未投递序号返回 BAD_STATE，权限与类型检查先于这些状态检查。
+恢复无需分配，不修改寄存器或自动跳过故障指令；监督者应先通过 thread_write_state
+编辑快照或修复映射。成功只是记录确认并唤醒执行端，目标运行时仍检查停止、绑定
+撤销和 Port 关闭。kick 不能代替恢复确认。两项成功回复的全部寄存器清零。
+
+宿主测试覆盖逐次绑定分配失败、原绑定保留、无分配解除/恢复、权限及投递/序号
+限制。真实 EL0 通过新调用更换监督者、读写故障快照、恢复并执行修复后的指令；
+同时验证错误回复、重复报告拒绝、字节配额耗尽下解除及 Port 最后关闭，后两者均
+使未完成监督的目标以 PEER_CLOSED 终止并回收资源。Port 队列的用户读取/等待
+接口继续随 T1.11 接入；本项原生验收仍由内核测试读取报告队列。

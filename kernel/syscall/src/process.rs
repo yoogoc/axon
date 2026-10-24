@@ -6,6 +6,7 @@ use axon_object::{
     KernelObject,
     capability::{CapTree, Grant},
     handle_table::HandleTable,
+    port::Port,
     quota::Quota,
     scope::Scope,
     scope_object::ScopeObject,
@@ -42,6 +43,23 @@ where
     }
     pub fn memory(&self) -> &M {
         &self.memory
+    }
+
+    /// INVALID is the explicit unbind sentinel. Any real Port must grant
+    /// SIGNAL; the binding holds storage but does not consume a logical handle.
+    pub fn bind_exception_port(&self, process: Handle, port: Handle) -> Result<(), Status> {
+        let process =
+            self.table
+                .lookup_object::<Process<A, S, P>>(process, self.now, Rights::MANAGE)?;
+        let port = if port == Handle::INVALID {
+            None
+        } else {
+            Some(
+                self.table
+                    .lookup_object::<Port<A>>(port, self.now, Rights::SIGNAL)?,
+            )
+        };
+        process.bind_exception_port(port)
     }
 
     /// Launch a Created process with a transferable bootstrap capability. The

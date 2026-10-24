@@ -12,6 +12,7 @@ struct Backend {
     starts: Vec<(Handle, [u64; 4])>,
     processes: Vec<(Handle, [u64; 6])>,
     process_starts: Vec<[u64; 6]>,
+    exception_calls: Vec<(&'static str, Handle, u64)>,
 }
 impl Backend {
     fn operation(&mut self, name: &'static str, handle: Handle) -> Result<(), Status> {
@@ -20,6 +21,15 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn proc_bind_exception_port(&mut self, process: Handle, port: Handle) -> Result<(), Status> {
+        self.exception_calls
+            .push(("bind", process, u64::from(port.as_raw())));
+        self.operation("bind", process)
+    }
+    fn thread_resume_exception(&mut self, thread: Handle, sequence: u64) -> Result<(), Status> {
+        self.exception_calls.push(("resume", thread, sequence));
+        self.operation("resume", thread)
+    }
     fn proc_start(
         &mut self,
         process: Handle,
@@ -165,7 +175,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [12, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [14, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -257,10 +267,12 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::THREAD_CREATE,
             number::PROC_CREATE,
             number::PROC_START,
+            number::PROC_BIND_EXCEPTION_PORT,
+            number::THREAD_RESUME_EXCEPTION,
         ],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     );
-    assert_eq!(syscall::CALLS.len(), 12);
+    assert_eq!(syscall::CALLS.len(), 14);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -276,6 +288,9 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[8].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[9].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[10].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[12].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[12].rights[1].rights, Rights::SIGNAL);
+    assert_eq!(syscall::CALLS[13].rights[0].rights, Rights::MANAGE);
     for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([
         (0, Rights::MANAGE),
         (1, Rights::MANAGE),
@@ -283,6 +298,58 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     ]) {
         assert_eq!(requirement.argument, argument);
         assert_eq!(requirement.rights, rights);
+    }
+}
+
+#[test]
+fn exception_calls_validate_handles_and_preserve_full_recovery_sequence() {
+    let mut backend = Backend::default();
+    let handle = Handle::from_raw(u32::MAX);
+    let port = Handle::from_raw(0x1234);
+    let bind = request::proc_bind_exception_port(handle, port);
+    let unbind = request::proc_bind_exception_port(handle, Handle::INVALID);
+    let resume = request::thread_resume_exception(handle, u64::MAX);
+    assert_eq!(bind.number, number::PROC_BIND_EXCEPTION_PORT);
+    assert_eq!(resume.number, number::THREAD_RESUME_EXCEPTION);
+    assert_eq!(&bind.args[..2], &[u32::MAX as u64, 0x1234]);
+    assert_eq!(&resume.args[..2], &[u32::MAX as u64, u64::MAX]);
+    assert_eq!(
+        response::proc_bind_exception_port(dispatch(&mut backend, bind)),
+        Ok(())
+    );
+    assert_eq!(
+        response::proc_bind_exception_port(dispatch(&mut backend, unbind)),
+        Ok(())
+    );
+    assert_eq!(
+        response::thread_resume_exception(dispatch(&mut backend, resume)),
+        Ok(())
+    );
+    assert_eq!(
+        backend.exception_calls,
+        [
+            ("bind", handle, 0x1234),
+            ("bind", handle, u64::from(Handle::INVALID.as_raw())),
+            ("resume", handle, u64::MAX),
+        ]
+    );
+    for (call, index) in [(bind, 0), (bind, 1), (resume, 0)] {
+        let mut bad = call;
+        bad.args[index] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.exception_calls.len(), 3);
+    for call in [bind, unbind, resume] {
+        backend.error = Some(Status::BAD_STATE);
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::BAD_STATE)
+        );
+        backend.error = None;
+        assert_eq!(dispatch(&mut backend, call), Reply::success([0; 7]));
     }
 }
 

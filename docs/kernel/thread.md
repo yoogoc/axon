@@ -67,6 +67,8 @@ handle 的交接事务。SMP 的
 完整快照；只有对应的已投递异常经 `resume_exception(sequence)` 确认，Runner
 才可恢复。kick 不代替异常恢复授权，重复或旧序号返回 BAD_STATE。更换监督 Port
 时保持已编辑快照，但刷新报告序号并清除旧回复；停止或完成时清除异常状态。
+用户 `thread_resume_exception` 先检查实际 Thread 的 MANAGE，再进入此接口，
+不修改快照、不分配存储；成功仅记录恢复确认，执行端仍检查停止和监督者存活。
 
 ## 初始进程启动事务
 

@@ -104,3 +104,20 @@ args = [{ name = "process", type = "handle" }, { name = "thread", type = "handle
 returns = []
 rights = [{ arg = "process", flags = ["MANAGE"] }, { arg = "thread", flags = ["MANAGE"] }, { arg = "bootstrap_handle", flags = ["TRANSFER"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "CANCELED"]
+
+# INVALID port explicitly unbinds; otherwise Port SIGNAL authority is required.
+[[syscall]]
+number = 12
+name = "proc_bind_exception_port"
+args = [{ name = "process", type = "handle" }, { name = "port", type = "handle" }]
+returns = []
+rights = [{ arg = "process", flags = ["MANAGE"] }, { arg = "port", flags = ["SIGNAL"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "PEER_CLOSED"]
+
+[[syscall]]
+number = 13
+name = "thread_resume_exception"
+args = [{ name = "thread", type = "handle" }, { name = "sequence", type = "u64" }]
+returns = []
+rights = [{ arg = "thread", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]

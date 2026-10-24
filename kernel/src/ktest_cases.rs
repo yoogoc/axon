@@ -89,6 +89,11 @@ fn user_process_create_syscall_quota_paging_and_atomic_handles() {
 fn user_process_start_syscall_bootstrap_transfer_and_rollback() {
     crate::user_test::process_start_test();
 }
+
+#[ktest]
+fn user_exception_syscalls_binding_recovery_and_supervisor_loss() {
+    crate::user_test::supervision_test();
+}
 #[ktest]
 fn fault_wait_supply_mapping_revoke_and_scope_reaping() {
     crate::paged_vmo_test::fault_wait_test();

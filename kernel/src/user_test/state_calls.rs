@@ -650,6 +650,11 @@ mod process_start;
 pub fn process_start_test() {
     check(process_start::case);
 }
+mod supervision;
+pub fn supervision_test() {
+    check(|parent| supervision::case(parent, false));
+    check(|parent| supervision::case(parent, true));
+}
 fn check(case: fn(&Scope<SlabAllocator>) -> Result) {
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();

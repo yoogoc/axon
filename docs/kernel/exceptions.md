@@ -63,8 +63,9 @@ SError 保留有效 ESR。普通 EL1 异常继续原处理路径，用户复制�
 ## 异常 Port 与恢复
 
 Process 可通过可信内核接口 `bind_exception_port(Some(port))` 绑定一个 Port，
-`None` 解除绑定。未来 syscall 层须检查进程 MANAGE 与 Port SIGNAL 权限；内部
-Arc 不是用户权限凭证。绑定元数据与等待队列记账到被监督进程 Scope，Port 本身
+`None` 解除绑定。用户调用 `proc_bind_exception_port` 检查进程 MANAGE 与非空
+Port 的 SIGNAL 权限，INVALID 表示解除；内部 Arc 不是用户权限凭证。
+绑定元数据与等待队列记账到被监督进程 Scope，Port 本身
 可属于另一监督者 Scope。新绑定在进程锁外分配，失败保留原绑定；发布后在锁外
 撤销旧绑定并唤醒等待者。普通 ProcessResources 租约不额外持有异常绑定。
 
@@ -86,7 +87,8 @@ Arc 不是用户权限凭证。绑定元数据与等待队列记账到被监督�
 
 `ExceptionReport::from_packet` 拒绝错误包类型、零 koid/序号和未知类别。序号用于
 匹配一次恢复，不授予权限。监督者可以读取/修改 Blocked 快照、修复映射，然后
-调用可信 `Thread::resume_exception(sequence)`；未来该调用需 MANAGE 权限。
+调用 `thread_resume_exception(thread, sequence)`，经 MANAGE 检查后进入可信
+`Thread::resume_exception(sequence)`。
 仅已投递、尚未回复且序号匹配的异常接受恢复，普通 kick 不授权继续执行。投递时
 Thread 锁串行化入队与 delivered 标志，释放 Thread/binding/Port 锁后才通知读者，
 因此读者同步回复时已能读取完整快照并恢复，不会看见半发布的报告。
@@ -106,7 +108,9 @@ Writable；投递后等待 Port Closed；两者同时订阅绑定撤销，任一
 分配失败与配额回滚，以及绑定分配/复合登记中途的销毁竞争。原生测试覆盖两次
 连续异常的整数修复、非法指令、缺失映射、只读写入、断点、取指与 PC 对齐错误、满队列、kick、
 Port 更换/关闭、监督者 Scope 消失及外部停止，核对数据结果与全部资源回收。
-这些是内核监督接口；绑定、Port 读写与恢复的用户 syscall 尚待接线。
+绑定与恢复已接入[用户 syscall](syscalls.md#异常监督绑定与恢复)。新增真实 EL0
+用例覆盖权限、配额失败保留原绑定、更换后旧序号拒绝、状态读写和恢复执行，以及
+解除/最后关闭 Port 后终止；Port 队列的用户读写/等待接口继续随 T1.11 接入。
 
 原生未对齐独占读取诊断在 TCG 上触发数据对齐中止，当前 HVF 主机则直接完成读取。
 后者校验实际读取结果与无额外报告；另一个 PC 未对齐场景在两种后端均必须产生

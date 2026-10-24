@@ -33,7 +33,7 @@ VMAR，再关闭 handle 表和强制关闭 Scope。资源清理及全部线程�
 详见[Thread 生命周期](thread.md)。thread_create/start/exit/kick 与整数/FP 状态
 读写及 proc_create/proc_start 已接入用户调用。proc_start 将握手 handle 的消费
 与初始任务发布组成事务，见[启动进程](syscalls.md#启动进程并交接握手-handle)。
-异常监督的用户接口仍按 T1.7 继续。
+异常监督绑定与恢复也已接入用户调用，Port 队列用户接口继续随 T1.11 实现。
 
 宿主测试覆盖作用域归属、名称/配额拒绝、逐次分配失败回滚、创建途中关闭父 Scope、
 Scope 所有者丢弃、禁用分配后的终止、并发终止和 handle 关闭回调重入。原生测试
