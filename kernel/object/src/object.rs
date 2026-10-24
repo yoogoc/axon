@@ -1,4 +1,5 @@
 use crate::{
+    effect::{EffectEntry, EffectRegistration},
     quota::Quota,
     scope::{Charge, Scope, ScopedArc},
     signal::SignalState,
@@ -158,6 +159,39 @@ impl<A: BlockAllocator + Send + Sync + 'static> Scope<A> {
         kind: ObjKind,
         build: impl FnOnce(ObjectHeader<A>) -> Result<T, Status>,
     ) -> Result<ScopedArc<T, A>, Status> {
+        let object = self.prepare_object(kind, build)?;
+        self.own_object(object.clone())?;
+        Ok(object)
+    }
+
+    /// Register provisional Scope ownership, then publish external authority.
+    /// The publisher runs without object/journal locks and must publish only as
+    /// its final, infallible step (or undo its own partial publications on error).
+    /// An error/unwind disposes the object and removes this exact ownership
+    /// record, even if the publisher retained an internal Arc. A racing Scope
+    /// disposal may already have stopped it; cleanup remains idempotent.
+    pub fn create_object_with<T: KernelObject, U>(
+        &self,
+        kind: ObjKind,
+        build: impl FnOnce(ObjectHeader<A>) -> Result<T, Status>,
+        publish: impl FnOnce(&ScopedArc<T, A>) -> Result<U, Status>,
+    ) -> Result<U, Status> {
+        let object = self.prepare_object(kind, build)?;
+        let registration = self.register_effect(EffectEntry::Object(object.clone()))?;
+        let mut pending = PendingObject {
+            object,
+            registration: Some(registration),
+        };
+        let result = publish(&pending.object)?;
+        pending.registration.take().unwrap().persist();
+        Ok(result)
+    }
+
+    fn prepare_object<T: KernelObject>(
+        &self,
+        kind: ObjKind,
+        build: impl FnOnce(ObjectHeader<A>) -> Result<T, Status>,
+    ) -> Result<ScopedArc<T, A>, Status> {
         let charge = self.reserve(Quota {
             objects: 1,
             ..Quota::ZERO
@@ -171,9 +205,22 @@ impl<A: BlockAllocator + Send + Sync + 'static> Scope<A> {
         if base.koid != koid || base.scope != self.id() || base.kind != kind {
             return Err(Status::INVALID_ARGS);
         }
-        let object = self.allocate_arc(value)?;
-        self.own_object(object.clone())?;
-        Ok(object)
+        self.allocate_arc(value)
+    }
+}
+
+struct PendingObject<T: KernelObject, A: BlockAllocator> {
+    object: ScopedArc<T, A>,
+    registration: Option<EffectRegistration<A>>,
+}
+impl<T: KernelObject, A: BlockAllocator> Drop for PendingObject<T, A> {
+    fn drop(&mut self) {
+        if self.registration.is_some() {
+            dispose_in_scope(self.object.as_ref());
+            // Cancellation releases the journal's strong object reference only
+            // after stop, and invokes no callback under the journal lock.
+            drop(self.registration.take());
+        }
     }
 }
 

@@ -1096,6 +1096,18 @@
   格式检查通过。线程创建、proc_create/proc_start 与异常监督用户调用继续实现，
   M1 尚未整体验收或合并。详见[启动调用](../kernel/syscalls.md)。
 
+- T1.2/T1.7 对象发布事务：新增 `Scope::create_object_with`，先构造并临时登记
+  Scope 所有权，再于锁外执行能力/返回 handle 发布。失败或展开先幂等停止对象，
+  再移除精确登记；成功保留 Scope 记录并正常释放 token 弱引用，不泄漏账本。
+  保留的失败对象 Arc 不能重新获得 handle；并发 Scope 销毁与回滚只停止一次。
+  宿主 3 项新增用例覆盖逐次对象/能力/handle 分配失败、无分配提交/回滚、保留
+  引用失效及销毁竞争；竞争用例经 Miri 通过（93.48 秒，仍有既有整数转指针警告，
+  非 strict-provenance 验证）。原生扩展对象验收，64 次发布失败恢复完整 Scope
+  记账，随后成功提交并核对页帧/slab 回收。TCG debug/release、HVF debug 各
+  49 passed / 0 failed；workspace、host/native clippy、x86_64 裸机核心、45 文件
+  架构边界和格式检查通过。此事务是 thread_create 创建后发布失败不遗留隐藏
+  对象/任务的前提，实际 syscall 接线继续实现，M1 未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

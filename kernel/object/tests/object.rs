@@ -62,6 +62,182 @@ fn create(
 }
 
 #[test]
+fn failed_publication_disposes_retained_objects_and_releases_scope_ownership() {
+    let backend = TestAllocator::new();
+    let scope = Scope::root(quota(4, 4), backend.clone()).unwrap();
+    let before = scope.info();
+    let events = Arc::new(Events::default());
+    let mut retained = None;
+    let result: Result<(), Status> = scope.create_object_with(
+        ObjKind::Endpoint,
+        |header| {
+            Ok(Probe {
+                header,
+                events: events.clone(),
+                value: 42,
+            })
+        },
+        |object| {
+            assert_eq!(scope.info().effects, 1);
+            retained = Some(object.clone());
+            backend.fail(true); // rollback must not allocate
+            Err(Status::NO_RESOURCES)
+        },
+    );
+    backend.fail(false);
+    assert_eq!(result, Err(Status::NO_RESOURCES));
+    assert_eq!(scope.info().effects, before.effects);
+    assert_eq!(events.disposed.load(Ordering::Relaxed), 1);
+    let retained = retained.unwrap();
+    assert!(retained.base().scope_closed());
+    assert_eq!(
+        ObjectHandle::new(retained.clone(), &scope).err(),
+        Some(Status::BAD_HANDLE)
+    );
+    drop(retained);
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
+    assert_eq!(scope.info(), before);
+    let value = create(&scope, &events).unwrap();
+    drop(value);
+    scope.begin_dispose();
+    scope.try_finish_dispose().unwrap();
+    assert_eq!(events.disposed.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn publication_allocation_failures_refund_objects_caps_and_handles() {
+    use axon_abi::{Instant, Rights};
+    use axon_object::{
+        capability::{CapTree, Grant},
+        handle_table::HandleTable,
+    };
+    let mut failures = 0;
+    let mut success = false;
+    for allowance in 0..64 {
+        let backend = TestAllocator::new();
+        let owner = Scope::root(quota(4, 4), backend.clone()).unwrap();
+        let holder = Scope::root(quota(4, 4), backend.clone()).unwrap();
+        let table = HandleTable::new(&holder, 3).unwrap();
+        let before = owner.info();
+        let events = Arc::new(Events::default());
+        backend.fail_after(allowance);
+        let result = owner.create_object_with(
+            ObjKind::Endpoint,
+            |header| {
+                Ok(Probe {
+                    header,
+                    events: events.clone(),
+                    value: 42,
+                })
+            },
+            |object| {
+                let cap = CapTree::new(
+                    &owner,
+                    object.clone(),
+                    Grant {
+                        rights: Rights::ALL,
+                        badge: 0,
+                        expiry: None,
+                    },
+                    Instant(0),
+                )?;
+                let handle = table.insert_cap(&holder, cap.root(), Instant(0))?;
+                backend.fail(true); // committing ownership must not allocate
+                Ok(handle)
+            },
+        );
+        backend.fail(false);
+        backend.fail_after(usize::MAX);
+        match result {
+            Ok(handle) => {
+                assert_eq!(
+                    table
+                        .lookup_object::<Probe>(handle, Instant(0), Rights::INSPECT)
+                        .unwrap()
+                        .value,
+                    42
+                );
+                table.close(handle).unwrap();
+                assert_eq!(owner.info().effects, 1);
+                assert_eq!(events.destroyed.load(Ordering::Relaxed), 0);
+                success = true;
+            }
+            Err(error) => {
+                assert_eq!(error, Status::NO_MEMORY);
+                assert_eq!(owner.info(), before);
+                assert_eq!(holder.info().quota.used.handles, 0);
+                assert_eq!(holder.info().effects, 0);
+                assert_eq!(table.info().live, 0);
+                failures += 1;
+            }
+        }
+        drop(table);
+        owner.begin_dispose();
+        holder.begin_dispose();
+        owner.try_finish_dispose().unwrap();
+        holder.try_finish_dispose().unwrap();
+        drop((owner, holder));
+        assert_eq!(backend.owners(), 1);
+        assert_eq!(backend.stats().0.free_pages, backend.stats().0.total_pages);
+        assert_eq!(backend.stats().1, axon_kmem::slab::SlabStats::default());
+        if success {
+            break;
+        }
+    }
+    assert!(success && failures >= 8);
+}
+
+#[test]
+fn scope_disposal_during_publication_is_idempotent_and_does_not_leak_a_token() {
+    let backend = if cfg!(miri) {
+        TestAllocator::with_order(7)
+    } else {
+        TestAllocator::new()
+    };
+    let scope = Arc::new(Scope::root(quota(4, 4), backend.clone()).unwrap());
+    let events = Arc::new(Events::default());
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let worker = {
+        let scope = scope.clone();
+        let events = events.clone();
+        let entered = entered.clone();
+        let resume = resume.clone();
+        std::thread::spawn(move || {
+            scope.create_object_with(
+                ObjKind::Endpoint,
+                |header| {
+                    Ok(Probe {
+                        header,
+                        events,
+                        value: 42,
+                    })
+                },
+                |object| {
+                    entered.wait();
+                    resume.wait();
+                    assert!(object.base().scope_closed());
+                    ObjectHandle::new(object.clone(), &scope).map(|_| ())
+                },
+            )
+        })
+    };
+    entered.wait();
+    scope.begin_dispose();
+    assert_eq!(events.disposed.load(Ordering::Relaxed), 1);
+    assert_eq!(scope.info().effects, 0);
+    resume.wait();
+    // The holder Scope is closed too, so its quota gate rejects first.
+    assert_eq!(worker.join().unwrap(), Err(Status::BAD_STATE));
+    assert_eq!(events.disposed.load(Ordering::Relaxed), 1);
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
+    assert_eq!(scope.info().quota.used, Quota::ZERO);
+    scope.try_finish_dispose().unwrap();
+    drop(scope);
+    assert_eq!(backend.owners(), 1);
+}
+
+#[test]
 fn inspection_and_last_handle_closure_are_independent_of_arc_lifetime() {
     let backend = TestAllocator::new();
     let initial = backend.stats();

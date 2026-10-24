@@ -94,7 +94,7 @@ impl<A: BlockAllocator> Journal<A> {
         let key = journal.insert(entry)?;
         Ok(EffectRegistration {
             journal: Arc::downgrade(journal),
-            key,
+            key: Some(key),
         })
     }
     /// Scope-created objects remain owned until disposal. They do not need a
@@ -178,12 +178,21 @@ impl<A: BlockAllocator> Drop for Journal<A> {
 #[must_use = "retain the registration for the resource's live lifetime"]
 pub struct EffectRegistration<A: BlockAllocator> {
     journal: ScopedWeak<Journal<A>, A>,
-    key: Key,
+    key: Option<Key>,
+}
+impl<A: BlockAllocator> EffectRegistration<A> {
+    /// Commit provisional ownership to the Scope. Drop still releases the weak
+    /// journal reference, but the record remains for ordinary Scope disposal.
+    pub(crate) fn persist(mut self) {
+        self.key = None;
+    }
 }
 impl<A: BlockAllocator> Drop for EffectRegistration<A> {
     fn drop(&mut self) {
-        if let Some(journal) = self.journal.upgrade() {
-            let entry = journal.take(Some(self.key));
+        if let Some(key) = self.key
+            && let Some(journal) = self.journal.upgrade()
+        {
+            let entry = journal.take(Some(key));
             drop(entry);
         }
     }

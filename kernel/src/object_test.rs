@@ -35,6 +35,7 @@ fn quota(bytes: u64, objects: u64, handles: u64) -> Quota {
 }
 
 pub fn run() {
+    publication();
     let mut objects: Vec<ObjectRef<SlabAllocator>> = Vec::with_capacity(1000);
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();
@@ -106,4 +107,35 @@ pub fn run() {
     crate::kprintln!(
         "OBJECT PASS: 1000 scoped objects, inspection, exactly-once last-handle callback, no resurrection and complete reclamation"
     );
+}
+
+fn publication() {
+    let frames = axon_hal::mmu::frame_stats().free_pages;
+    let slabs = axon_hal::slab::stats(0).unwrap();
+    let owner = Scope::root(quota(1 << 20, 1, 0), SlabAllocator).unwrap();
+    let before = owner.info();
+    for _ in 0..64 {
+        let result = owner.create_object_with(
+            ObjKind::Endpoint,
+            |header| Ok(Probe { header }),
+            |object| ObjectHandle::new(object.clone(), &owner),
+        );
+        assert_eq!(result.err(), Some(Status::NO_MEMORY));
+        assert_eq!(owner.info(), before);
+    }
+    let object = owner
+        .create_object_with(
+            ObjKind::Endpoint,
+            |header| Ok(Probe { header }),
+            |object| Ok(object.clone()),
+        )
+        .unwrap();
+    drop(object);
+    assert_eq!(owner.info().effects, 1);
+    assert_eq!(owner.info().quota.used.objects, 1);
+    owner.begin_dispose();
+    owner.try_finish_dispose().unwrap();
+    drop(owner);
+    assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
+    assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);
 }
