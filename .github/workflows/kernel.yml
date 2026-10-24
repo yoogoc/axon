@@ -28,7 +28,7 @@ jobs:
       - name: Host lint
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Kernel lint
-        run: cargo clippy -p axon-kernel --target aarch64-unknown-none-softfloat -- -D warnings
+        run: cargo clippy -p axon-kernel -p axon-syscall -p axon-sys --target aarch64-unknown-none-softfloat -- -D warnings
       - name: Architecture boundary
         run: cargo xtask check-arch
       - name: Kernel tests (TCG)

@@ -1,0 +1,173 @@
+use axon_abi::{
+    Handle, Instant, Rights, Status,
+    syscall::{self, Call, Reply, number, request, response},
+};
+use axon_syscall::{Handler, dispatch};
+
+#[derive(Default)]
+struct Backend {
+    calls: Vec<(&'static str, Handle)>,
+    error: Option<Status>,
+}
+impl Backend {
+    fn operation(&mut self, name: &'static str, handle: Handle) -> Result<(), Status> {
+        self.calls.push((name, handle));
+        self.error.map_or(Ok(()), Err)
+    }
+}
+impl Handler for Backend {
+    fn clock_get(&mut self) -> Result<Instant, Status> {
+        self.operation("clock", Handle::INVALID)?;
+        Ok(Instant(u64::MAX))
+    }
+    fn handle_close(&mut self, handle: Handle) -> Result<(), Status> {
+        self.operation("close", handle)
+    }
+    fn handle_dup(&mut self, handle: Handle) -> Result<Handle, Status> {
+        self.operation("dup", handle)?;
+        Ok(Handle::from_raw(u32::MAX))
+    }
+    fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
+        self.operation("revoke", handle)
+    }
+}
+
+#[test]
+fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
+    let mut backend = Backend::default();
+    let handle = Handle::from_raw(0xfedc_ba98);
+    let clock = dispatch(&mut backend, request::clock_get());
+    assert_eq!(response::clock_get(clock), Ok(Instant(u64::MAX)));
+    assert_eq!(clock.registers, [0, u64::MAX, 0, 0, 0, 0, 0, 0]);
+    let duplicate = dispatch(&mut backend, request::handle_dup(handle));
+    assert_eq!(
+        response::handle_dup(duplicate),
+        Ok(Handle::from_raw(u32::MAX))
+    );
+    assert_eq!(duplicate.registers, [0, u32::MAX as u64, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        response::handle_close(dispatch(&mut backend, request::handle_close(handle))),
+        Ok(())
+    );
+    assert_eq!(
+        response::handle_revoke(dispatch(&mut backend, request::handle_revoke(handle))),
+        Ok(())
+    );
+    assert_eq!(
+        backend.calls,
+        [
+            ("clock", Handle::INVALID),
+            ("dup", handle),
+            ("close", handle),
+            ("revoke", handle)
+        ]
+    );
+    for call in [
+        request::handle_dup(handle),
+        request::handle_close(handle),
+        request::handle_revoke(handle),
+    ] {
+        assert_eq!(call.args, [handle.as_raw() as u64, 0, 0, 0, 0, 0, 0, 0]);
+    }
+}
+#[test]
+fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
+    let mut backend = Backend::default();
+    for number in [4, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+        let reply = dispatch(
+            &mut backend,
+            Call {
+                number,
+                args: [u64::MAX; 8],
+            },
+        );
+        assert_eq!(reply, Reply::error(Status::NOT_SUPPORTED));
+    }
+    let mut seed = 1u64;
+    for _ in 0..10_000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        for number in [
+            number::HANDLE_DUP,
+            number::HANDLE_CLOSE,
+            number::HANDLE_REVOKE,
+        ] {
+            let reply = dispatch(
+                &mut backend,
+                Call {
+                    number,
+                    args: [seed | (1 << 32); 8],
+                },
+            );
+            assert_eq!(reply, Reply::error(Status::INVALID_ARGS));
+        }
+    }
+    assert!(backend.calls.is_empty());
+}
+#[test]
+fn errors_never_return_data_and_malformed_successes_are_rejected() {
+    let mut backend = Backend::default();
+    for status in [
+        Status::BAD_HANDLE,
+        Status::ACCESS_DENIED,
+        Status::NO_MEMORY,
+        Status::OK,
+        Status::from_raw(-900).unwrap(),
+        Status::from_raw(i64::MIN).unwrap(),
+    ] {
+        backend.error = Some(status);
+        let reply = dispatch(&mut backend, request::handle_dup(Handle::INVALID));
+        let expected = if status == Status::OK {
+            Status::BAD_STATE
+        } else {
+            status
+        };
+        assert_eq!(response::handle_dup(reply), Err(expected));
+        assert_eq!(&reply.registers[1..], &[0; 7]);
+    }
+    for raw in [1, i64::MAX as u64] {
+        assert_eq!(
+            response::clock_get(Reply {
+                registers: [raw; 8]
+            }),
+            Err(Status::BAD_STATE)
+        );
+    }
+    assert_eq!(
+        response::handle_dup(Reply::success([1 << 32; 7])),
+        Err(Status::BAD_STATE)
+    );
+    // Unused argument registers do not affect the current signature.
+    backend.error = None;
+    assert_eq!(
+        response::clock_get(dispatch(
+            &mut backend,
+            Call {
+                number: number::CLOCK_GET,
+                args: [u64::MAX; 8]
+            }
+        )),
+        Ok(Instant(u64::MAX))
+    );
+}
+#[test]
+fn public_numbers_rights_and_error_catalog_are_stable() {
+    assert_eq!(
+        [
+            number::CLOCK_GET,
+            number::HANDLE_CLOSE,
+            number::HANDLE_DUP,
+            number::HANDLE_REVOKE
+        ],
+        [0, 1, 2, 3]
+    );
+    assert_eq!(syscall::CALLS.len(), 4);
+    for metadata in syscall::CALLS {
+        assert!(metadata.errors.contains(&Status::INVALID_ARGS));
+        assert!(metadata.errors.contains(&Status::BAD_STATE));
+        assert!(metadata.errors.contains(&Status::NOT_SUPPORTED));
+    }
+    assert_eq!(syscall::CALLS[1].rights[0].rights, Rights::NONE);
+    assert_eq!(syscall::CALLS[2].rights[0].rights, Rights::DUP);
+    assert_eq!(syscall::CALLS[3].rights[0].rights, Rights::REVOKE);
+    assert_eq!(syscall::CALLS[2].rights[0].argument, 0);
+}

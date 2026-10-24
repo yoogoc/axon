@@ -45,6 +45,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "kernel/src/timequeue.rs",
         "kernel/object/src",
         "kernel/vm/src",
+        "kernel/syscall/src",
     ] {
         collect(Path::new(path), &mut files)?;
     }

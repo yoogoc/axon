@@ -72,7 +72,7 @@ scripts/aarch64-gdb target/aarch64-unknown-none-softfloat/debug/axon-kernel \
 cargo +nightly-2026-10-01 fmt --all --check
 cargo +nightly-2026-10-01 test --workspace
 cargo +nightly-2026-10-01 clippy --workspace --all-targets -- -D warnings
-cargo +nightly-2026-10-01 clippy -p axon-kernel \
+cargo +nightly-2026-10-01 clippy -p axon-kernel -p axon-syscall -p axon-sys \
   --target aarch64-unknown-none-softfloat -- -D warnings
 ```
 

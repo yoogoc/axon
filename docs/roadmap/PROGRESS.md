@@ -793,6 +793,22 @@
   和格式检查通过。此项为真实 EL0 的 HAL 验收；VMAR/Process 安全封装、syscall
   生成/分发、异常 Port 与惰性 FP/SIMD 保存仍待接线，M1 尚未整体验收或合并。
 
+- T1.6 syscall 生成基础：新增 `axon-abi/syscalls.toml`，显式定义首批 clock_get /
+  handle_close / handle_dup / handle_revoke 的编号、标量签名、handle 权限和错误
+  集合；宿主构建工具从同一文件生成共享 ABI 编解码/元数据、`axon-syscall` 的
+  Handler/match 分发与 `axon-sys` 原始封装。拒绝重复编号/名称、未知字段/类型/
+  权限/错误、遗漏权限声明及超过 8 入/7 出的签名；重排文件不改变生成结果。
+  分发不缩窄调用号，handle 高位非零返回 INVALID_ARGS；错误清零附加寄存器，
+  成功清零未使用返回值，Err(OK)/正数 Status/超宽成功结果均按 BAD_STATE 处理。
+  4 项分发测试含 30,000 组畸形 handle，3 项 schema 测试及 1 项宿主用户库测试
+  通过。workspace、host/native clippy、aarch64 用户库 release 汇编检查、x86_64
+  裸机编译和 33 文件架构检查通过；CI 已纳入新 crate 的 aarch64 lint。
+  四个用户封装的最终产物均确认 SVC #0、正确 x8 编号及未使用输入寄存器清零；
+  宿主封装返回 NOT_SUPPORTED，不向宿主内核发 Axon 调用。TCG 启动回归
+  36 passed / 0 failed。描述中的 rights 由具体处理器在操作时检查，不能视为已
+  授权；当前测试使用测试处理器，Process/handle 后端、真实 EL0 SVC 分发接线、
+  用户复制错误映射及其余 M1 调用仍待后续实现。M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

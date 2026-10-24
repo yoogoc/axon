@@ -1,9 +1,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+// Generated code uses the same absolute type names inside and outside this crate.
+extern crate self as axon_abi;
+
 mod handle;
 mod object;
 mod port;
+pub mod syscall;
 mod time;
 pub use handle::{Handle, Rights};
 pub use object::{
