@@ -30,6 +30,8 @@ type EntryRef<A> = ScopedArc<Entry<A>, A>;
 type Snapshot<A> = Arc<EntryRef<A>, ScopeAllocator<A>>;
 type Cell<A> = RcuCell<EntryRef<A>, ScopeAllocator<A>>;
 type MetaPage<A> = Vec<SlotMeta, ScopeAllocator<A>>;
+mod transfer;
+pub use transfer::HandleTransfer;
 
 struct Page<A: BlockAllocator> {
     cells: Vec<Cell<A>, ScopeAllocator<A>>,
@@ -70,6 +72,7 @@ pub struct TableInfo {
 }
 
 struct TableInner<A: BlockAllocator> {
+    id: Koid,
     scope: Koid,
     codec: HandleCodec,
     closed: AtomicBool,
@@ -94,6 +97,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
             pages.push(Once::new());
         }
         let inner = owner.allocate_arc(TableInner {
+            id: crate::identity::next()?,
             scope: owner.id(),
             codec: HandleCodec::new(salt),
             closed: AtomicBool::new(false),
@@ -340,6 +344,15 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
         now: Instant,
         required: Rights,
     ) -> Result<CapRef<A>, Status> {
+        Ok(self.lookup_entry(handle, now, required)?.cap.clone())
+    }
+
+    fn lookup_entry(
+        &self,
+        handle: Handle,
+        now: Instant,
+        required: Rights,
+    ) -> Result<Snapshot<A>, Status> {
         let parts = self.inner.codec.decode(handle)?;
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(Status::BAD_HANDLE);
@@ -356,7 +369,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
             return Err(Status::BAD_HANDLE);
         }
         entry.cap.check(now, required)?;
-        Ok(entry.cap.clone())
+        Ok(entry)
     }
 
     /// Validate authority, then retain the actual concrete object type. Numeric

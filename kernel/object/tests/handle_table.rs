@@ -2,6 +2,8 @@
 #[path = "handle_table/fresh_batch.rs"]
 mod fresh_batch;
 mod support;
+#[path = "handle_table/transfer.rs"]
+mod transfer;
 
 use axon_abi::{Handle, Instant, ObjInfoTopic, ObjKind, Rights, Status};
 use axon_hal::sync::SpinLock;

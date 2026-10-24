@@ -1164,6 +1164,20 @@
   clippy、x86_64 裸机核心、47 文件架构边界和格式检查通过。proc_start 的启动
   handle 交接、异常监督用户调用及 M1 其余任务继续实现，M1 尚未整体验收或合并。
 
+- T1.7/T1.10 跨表 handle 交接：新增 `prepare_transfer` / `HandleTransfer`，要求
+  TRANSFER 且保留 grant/badge/expiry，无需 DUP。先准备目标记账与隐藏表项，源
+  在提交前仍可使用；失败撤销精确目标，不恢复已被关闭/撤销的源。提交按唯一表
+  ID 顺序锁住两表，重查权限/到期/存活及目标 Scope，再不可失败地移除源并开放
+  目标；无锁读者可见短暂交接空隙，不产生双份新权限。源 lease/登记延后至外层
+  guard Drop 释放，提交不分配、不运行对象回调，供启动事务在资源锁内使用。
+  5 项宿主用例覆盖权限/归属/配额、逐次分配失败、260 次回滚不消费代数、关闭/
+  撤销/销毁、竞争消费同一源及反向锁序；三表竞争经 Miri 通过（352.74 秒，1 MiB
+  测试 arena，11 项既有整数转指针警告仍在，非 strict-provenance 验证）。原生
+  260 次取消后在双方字节额度耗尽时提交、归还源配额并完整回收。TCG debug/
+  release、HVF debug 各 51 passed / 0 failed；workspace、host/native clippy、
+  x86_64 裸机核心、48 文件架构边界与格式检查通过。同表移动及 IPC 多句柄事务
+  随 T1.10，proc_start 接线继续实施，M1 未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

@@ -126,6 +126,7 @@ pub fn syscall() {
 }
 pub fn run() {
     fresh_batch();
+    transfer();
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();
     let page_tables = axon_hal::mmu::table_count();
@@ -333,6 +334,104 @@ pub fn run() {
     crate::kprintln!(
         "HANDLE TABLE PASS: 2 levels, 255 generations, authority checks, cross-table revocation and complete reclamation"
     );
+}
+
+fn transfer() {
+    struct TransferObject(ObjectHeader<SlabAllocator>);
+    impl KernelObject for TransferObject {
+        fn base(&self) -> &ObjectBase {
+            self.0.base()
+        }
+        fn on_last_handle_closed(&self) {
+            assert_eq!(axon_hal::sync::preempt_count(), 0);
+        }
+    }
+    let frames = axon_hal::mmu::frame_stats().free_pages;
+    let slabs = axon_hal::slab::stats(0).unwrap();
+    let owner = Scope::root(
+        Quota {
+            kernel_bytes: 4 << 20,
+            objects: 4,
+            handles: 8,
+            phys_pages: 0,
+        },
+        SlabAllocator,
+    )
+    .unwrap();
+    let receiver = owner
+        .child(Quota {
+            kernel_bytes: 1 << 20,
+            handles: 4,
+            ..Quota::ZERO
+        })
+        .unwrap();
+    let object = owner
+        .create_object(ObjKind::Endpoint, |header| Ok(TransferObject(header)))
+        .unwrap();
+    let cap = CapTree::new(
+        &owner,
+        object,
+        grant(Rights::READ | Rights::TRANSFER, 0xface),
+        crate::time::now(),
+    )
+    .unwrap();
+    let from = Table::new(&owner, 1).unwrap();
+    let to = Table::new(&receiver, 2).unwrap();
+    let original = from
+        .insert_cap(&owner, cap.root(), crate::time::now())
+        .unwrap();
+    let mut passed = true;
+    for _ in 0..260 {
+        let pending = from
+            .prepare_transfer(original, &to, &receiver, crate::time::now())
+            .unwrap();
+        passed &= to
+            .lookup(pending.handle(), crate::time::now(), Rights::NONE)
+            .is_err();
+        passed &= to.close(pending.handle()) == Err(Status::BAD_HANDLE);
+        drop(pending);
+        passed &= to.info().live == 0 && to.info().retired == 0;
+        passed &= cap.root().object().info().handles == 1;
+        passed &= from
+            .lookup(original, crate::time::now(), Rights::READ)
+            .is_ok();
+    }
+    let mut pending = from
+        .prepare_transfer(original, &to, &receiver, crate::time::now())
+        .unwrap();
+    let target = pending.handle();
+    let from_limit = owner
+        .reserve(Quota::kernel_bytes(
+            owner.info().quota.available.kernel_bytes,
+        ))
+        .unwrap();
+    let to_limit = receiver
+        .reserve(Quota::kernel_bytes(
+            receiver.info().quota.available.kernel_bytes,
+        ))
+        .unwrap();
+    pending.commit(crate::time::now()).unwrap();
+    drop(pending);
+    passed &= owner.info().quota.used.handles == 0 && receiver.info().quota.used.handles == 1;
+    passed &= from
+        .lookup(original, crate::time::now(), Rights::NONE)
+        .is_err();
+    let incoming = to.lookup(target, crate::time::now(), Rights::READ).unwrap();
+    passed &= incoming.id() == cap.root().id() && incoming.grant().badge == 0xface;
+    let parts = HandleCodec::new(2).decode(target).unwrap();
+    passed &= (parts.index, parts.generation.get()) == (0, 1);
+    to.close(target).unwrap();
+    drop((from_limit, to_limit, incoming, from, to, cap));
+    receiver.begin_dispose();
+    receiver.try_finish_dispose().unwrap();
+    drop(receiver);
+    owner.begin_dispose();
+    passed &= owner.info().quota.used == Quota::ZERO;
+    owner.try_finish_dispose().unwrap();
+    drop(owner);
+    assert!(passed);
+    assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
+    assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);
 }
 
 fn fresh_batch() {
