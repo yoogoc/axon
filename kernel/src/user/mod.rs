@@ -10,7 +10,7 @@ use axon_hal::{
     user_tables::{RamTablePages, UserPageTable},
 };
 use axon_object::{
-    scope::{Scope, ScopeAllocator, ScopedArc},
+    scope::{DisposalWait, Scope, ScopeAllocator, ScopedArc},
     wait::WakeTarget,
 };
 use axon_process::{Process, Thread, ThreadRunner};
@@ -117,6 +117,16 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
                                 break axon_abi::syscall::Reply::error(error);
                             }
                         }
+                        dispatch::Outcome::Disposal(wait) => {
+                            let result = wait_disposal(runner, &mut state, wait);
+                            if runner.stopping() {
+                                return Err(Status::CANCELED);
+                            }
+                            break match result {
+                                Ok(()) => axon_abi::syscall::Reply::success([0; 7]),
+                                Err(error) => axon_abi::syscall::Reply::error(error),
+                            };
+                        }
                     }
                 };
                 state
@@ -166,6 +176,27 @@ impl WakeTarget for ThreadWake {
     fn wake(&self) {
         crate::sched::wake(self.0);
     }
+}
+fn wait_disposal(
+    runner: &mut Runner,
+    state: &mut State,
+    wait: DisposalWait<SlabAllocator>,
+) -> Result<(), Status> {
+    // The dispatch Scope borrow has ended. Even a failure to park drops the
+    // guard: a caller in its own disposal subtree cannot await its own receipt.
+    runner.park(*state)?;
+    let result = loop {
+        if runner.stopping() || runner.take_kick() {
+            break Err(Status::CANCELED);
+        }
+        if wait.notified() {
+            break Ok(());
+        }
+        crate::sched::block();
+    };
+    drop(wait);
+    *state = runner.resume()?;
+    result
 }
 fn wait_fault(
     runner: &mut Runner,

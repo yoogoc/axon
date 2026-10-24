@@ -107,6 +107,10 @@ fn user_scope_grace_executes_existing_resources_and_acknowledges_self() {
     crate::user_test::grace_test();
 }
 #[ktest]
+fn user_scope_dispose_waits_for_reclamation_and_cancels_without_owning_work() {
+    crate::user_test::dispose_test();
+}
+#[ktest]
 fn fault_wait_supply_mapping_revoke_and_scope_reaping() {
     crate::paged_vmo_test::fault_wait_test();
 }

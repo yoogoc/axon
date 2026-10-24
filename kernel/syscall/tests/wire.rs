@@ -22,6 +22,10 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn scope_dispose(&mut self, scope: Handle, deadline: Instant) -> Result<(), Status> {
+        self.exception_calls.push(("dispose", scope, deadline.0));
+        self.operation("dispose", scope)
+    }
     fn scope_set_disposer(&mut self, scope: Handle, notification: Handle) -> Result<(), Status> {
         self.exception_calls
             .push(("disposer", scope, notification.as_raw() as u64));
@@ -201,7 +205,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [18, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [19, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -299,10 +303,13 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::SCOPE_INFO,
             number::SCOPE_SET_DISPOSER,
             number::SCOPE_DISPOSE_ACK,
+            number::SCOPE_DISPOSE,
         ],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+        ]
     );
-    assert_eq!(syscall::CALLS.len(), 18);
+    assert_eq!(syscall::CALLS.len(), 19);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -326,6 +333,7 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[16].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[16].rights[1].rights, Rights::SIGNAL);
     assert_eq!(syscall::CALLS[17].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[18].rights[0].rights, Rights::MANAGE);
     for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([
         (0, Rights::MANAGE),
         (1, Rights::MANAGE),
@@ -382,6 +390,45 @@ fn disposer_calls_validate_each_handle_and_return_only_status() {
         );
         backend.error = None;
         assert_eq!(dispatch(&mut backend, call), Reply::success([0; 7]));
+    }
+}
+
+#[test]
+fn dispose_preserves_finite_deadline_words_and_returns_only_final_status() {
+    let mut backend = Backend::default();
+    let handle = Handle::from_raw(u32::MAX);
+    for raw in [0, 1 << 32, u64::MAX] {
+        let call = request::scope_dispose(handle, Instant(raw));
+        assert_eq!(call.number, 18);
+        assert_eq!(call.args, [u32::MAX as u64, raw, 0, 0, 0, 0, 0, 0]);
+        let reply = dispatch(&mut backend, call);
+        assert_eq!(reply, Reply::success([0; 7]));
+        assert_eq!(response::scope_dispose(reply), Ok(()));
+        assert_eq!(
+            backend.exception_calls.last(),
+            Some(&("dispose", handle, raw))
+        );
+        let count = backend.calls.len();
+        let mut invalid = call;
+        invalid.args[0] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, invalid),
+            Reply::error(Status::INVALID_ARGS)
+        );
+        assert_eq!(backend.calls.len(), count);
+    }
+    for error in [
+        Status::BAD_HANDLE,
+        Status::ACCESS_DENIED,
+        Status::NO_MEMORY,
+        Status::NO_RESOURCES,
+        Status::CANCELED,
+    ] {
+        assert!(syscall::CALLS[18].errors.contains(&error));
+        backend.error = Some(error);
+        let reply = dispatch(&mut backend, request::scope_dispose(handle, Instant(0)));
+        assert_eq!(reply, Reply::error(error));
+        assert_eq!(response::scope_dispose(reply), Err(error));
     }
 }
 

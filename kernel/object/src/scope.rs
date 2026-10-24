@@ -317,6 +317,30 @@ impl<A: BlockAllocator> ScopeControl<A> {
     ) -> Result<(), Status> {
         self.with_node(|scope| DisposalQueue::request(queue, scope, deadline, now))?
     }
+    /// Prepare an observer before committing disposal. Allocation failure leaves
+    /// this request unapplied; cancellation afterward only removes the observer.
+    /// The temporary node upgrade spans arm/request, never the returned wait.
+    /// A completed source needs neither a wake target nor observer allocation.
+    pub fn dispose_and_wait(
+        &self,
+        queue: &ScopedArc<DisposalQueue<A>, A>,
+        observer: &Scope<A>,
+        deadline: Instant,
+        now: Instant,
+        wake: impl FnOnce() -> Result<crate::wait::WakeRef<A>, Status>,
+    ) -> Result<DisposalArm<A>, Status> {
+        self.with_node(|scope| {
+            if scope.account.inner.lock().phase == ScopeState::Disposed {
+                return Ok(DisposalArm::Ready);
+            }
+            let arm = scope.arm_disposal(observer, wake()?)?;
+            match DisposalQueue::request(queue, scope, deadline, now) {
+                Ok(()) => Ok(DisposalArm::Ready),
+                Err(Status::SHOULD_WAIT) => Ok(arm),
+                Err(error) => Err(error),
+            }
+        })?
+    }
     pub fn ack_dispose(&self, now: Instant) -> Result<(), Status> {
         self.with_node(|scope| scope.ack_dispose(now))?
     }

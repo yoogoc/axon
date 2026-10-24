@@ -1,4 +1,6 @@
 #![feature(allocator_ext)]
+#[path = "scope/dispose.rs"]
+mod dispose;
 #[path = "scope/disposer.rs"]
 mod disposer;
 #[path = "scope/info.rs"]

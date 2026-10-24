@@ -8,7 +8,7 @@ use axon_object::{
     handle_table::HandleTable,
     notification::Notification,
     quota::Quota,
-    scope::{Scope, ScopeInfo, ScopeState},
+    scope::{DisposalArm, DisposalQueue, Scope, ScopeInfo, ScopeState, ScopedArc},
     scope_object::ScopeObject,
 };
 
@@ -19,6 +19,23 @@ pub struct ScopeCalls<'a, A: BlockAllocator> {
 impl<'a, A: BlockAllocator + Send + Sync + 'static> ScopeCalls<'a, A> {
     pub fn new(table: &'a HandleTable<A>, now: Instant) -> Self {
         Self { table, now }
+    }
+    /// Authority is checked once before committing the request. A pending wait
+    /// observes final accounting independently of later handle close/revocation.
+    pub fn dispose(
+        &self,
+        caller: &Scope<A>,
+        handle: Handle,
+        deadline: Instant,
+        queue: &ScopedArc<DisposalQueue<A>, A>,
+        wake: impl FnOnce() -> Result<axon_object::wait::WakeRef<A>, Status>,
+    ) -> Result<DisposalArm<A>, Status> {
+        if caller.id() != self.table.info().scope {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.table
+            .lookup_object::<ScopeObject<A>>(handle, self.now, Rights::MANAGE)?
+            .dispose_and_wait(queue, caller, deadline, self.now, wake)
     }
     pub fn set_disposer(&self, handle: Handle, notification: Handle) -> Result<(), Status> {
         let scope = self

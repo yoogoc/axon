@@ -73,7 +73,7 @@ handle 关闭时取出子 Scope 所有者和登记，在锁外驱动销毁/撤�
 控制对象通过弱 ScopeControl 提供临时活跃借用、查询、设置 disposer、请求/推进
 deadline、ack 与完成检查。查询和处置允许在 Disposing 后继续，活跃分配借用则
 拒绝。调用期间仅短暂升级节点，无控制对象锁跨资源回调或调度等待。生产期限驱动
-已接通，用户处置及完成等待入口继续由 Scope syscall 层接入；proc_create 已通过这个控制对象
+已接通，用户处置及完成等待入口已由 Scope syscall 层接入；proc_create 已通过这个控制对象
 管理新子 Scope，并原子返回 Process、根 VMAR 和控制 handle，见[进程创建调用](syscalls.md#创建进程)。
 
 验证包括逐次分配/发布失败、保留控制 handle 时子配额归还、最后关闭撤销导出
@@ -87,7 +87,8 @@ handle、disposer ack/deadline、根视图语义及父销毁竞争；1,000 层�
 销毁状态及截止时间；已完成的 Scope 在控制 handle 存活期间仍可查询。
 `scope_set_disposer` 与 `scope_dispose_ack` 已接入 MANAGE/SIGNAL 授权，前者只允许
 Active 期修改，后者确认已请求的销毁并推进清理；成功确认不等同于资源全部归还。
-生产截止时间驱动已接通，处置请求与完成等待的用户接口继续接入。
+`scope_dispose` 已接通独立截止时间驱动并阻塞至最终配额归还，kick 仅取消等待，
+不撤销处置请求；详见[请求 Scope 销毁](syscalls.md#请求-scope-销毁并等待完成)。
 
 宽限期关闭新资源准入，但保留已有执行能力。`ScopeBudget::check_active` 仍用于
 分配、发布、创建和启动线程；`check_live` 允许已发布的线程继续运行、停放/恢复、
@@ -112,6 +113,11 @@ ScopeControl/ScopeObject 也提供相同接口。它只观察最终 `Disposed`�
 源只保留 waiter 的弱引用。丢弃 guard 会取消精确节点并释放存储；已经脱离队列的
 唤醒允许与取消竞争，至多通知一次。等待方停止时必须取消：若等待存储属于被销毁的
 子树，它本身也是阻止物理完成的收据，不能等待自己的完成后才释放。
+
+`ScopeControl/ScopeObject::dispose_and_wait` 在同一次短暂节点借用中先准备观察者，
+再提交队列请求。已完成时跳过惰性唤醒器工厂；准备失败保持本次请求未应用，其他
+队列拒绝也释放观察者。原生 syscall 退出该借用后才停放线程，在停止/kick/完成时
+先释放 guard，再恢复寄存器或退出；等待中不持控制对象或 Scope 所有者。
 
 `ScopeControl/ScopeObject::request_dispose_on(queue, deadline, now)` 将请求交给
 `DisposalQueue`，再执行原状态机。每个 Scope 在创建时预备一个固定工作节点，

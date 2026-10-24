@@ -33,6 +33,7 @@ crate。`axon-syscall` 同样禁止 unsafe，纳入 `xtask check-arch`。
 | 15 | `scope_info(scope, buffer, size) -> ()` | INSPECT | BAD_HANDLE、ACCESS_DENIED、INVALID_ADDRESS、NO_MEMORY、NO_RESOURCES、SHOULD_WAIT、CANCELED、PEER_CLOSED |
 | 16 | `scope_set_disposer(scope, notification) -> ()` | scope MANAGE，非 INVALID notification SIGNAL | BAD_HANDLE、ACCESS_DENIED、PEER_CLOSED |
 | 17 | `scope_dispose_ack(scope) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED |
+| 18 | `scope_dispose(scope, deadline) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、NO_RESOURCES、CANCELED |
 
 `clock_get` 表示从启动单调时钟纪元起的纳秒数。所有调用还包含共同错误
 `INVALID_ARGS`、`BAD_STATE`、`NOT_SUPPORTED`。数字显式指定，不依赖文件中的排序；
@@ -348,5 +349,31 @@ disposer 通知的最后 handle 关闭或其 Scope 消失不会替用户确认�
 宿主覆盖权限/类型/到期拒绝、无分配设置/替换/清除、通知关闭不确认、确认权限、
 重复确认与资源收据延迟。真实 EL0 验收在目标字节额度耗尽时替换/清除绑定，
 验证 DISPOSING 通知与关闭语义、宽限期内禁止更换及授权确认后的状态/回收。
-scope_dispose 的生产截止时间驱动及完成等待继续接入；本项验收由内核请求销毁，
 绑定、确认与状态观察已由真实用户调用完成。Notification 用户等待接口随 T1.11。
+
+## 请求 Scope 销毁并等待完成
+
+编号 18 的 `scope_dispose(scope, deadline)` 需要实际 ScopeObject 的 MANAGE。
+deadline 是完整 64 位单调时钟纳秒值，`u64::MAX` 也是有限时刻。它约束 disposer
+的宽限期；过去期限立即结束宽限，重复请求只能缩短期限。期限不是资源回收等待的
+超时：确认或到期后若还有对象、子账户元数据或最后弱引用的收据，调用仍等待。
+只有账户达到 Disposed、配额全部归还父 Scope 后才成功，成功回复八个寄存器全零。
+
+先验证调用者表归属、handle 代数/类型/撤销/到期与 MANAGE，再在调用者 Scope 中
+准备唤醒器和完成订阅，最后提交给常驻处置队列。等待分配失败不应用本次请求，
+不关闭目标准入或修改期限；目标额度已经耗尽也不妨碍操作。目标已完成时直接成功，
+不创建等待存储。准备和提交之间只短暂保留控制节点，最后所有者在该窗口关闭也
+不会遗失完成；返回的等待 guard 不保留 Scope 生命周期所有者或控制对象。
+
+原生调度适配器在退出 Scope 借用后停放调用线程，在屏蔽 IRQ 的检查/阻塞交接中
+等待。内部的待完成状态不作为 SHOULD_WAIT 暴露给用户。kick 取消当前订阅并返回
+CANCELED，处置请求和独立截止时间驱动继续运行；再次调用可重新等待及缩短期限。
+授权在请求准入时检查一次，随后关闭或撤销原 handle 不撤销已提交的操作，也不
+要求等待者反复取得权限。调用线程或进程停止会先取消 guard，再释放执行资源。
+处置自身或祖先时，宽限期结束会停止调用者，因此不会向该线程返回成功；取消自身
+的等待存储避免以自己的资源收据阻止完成。无运行线程的 Basic 适配器返回 BAD_STATE。
+
+宿主验证等待的每次分配回滚、授权优先、完整期限线格式、最后弱收据、已完成无
+分配、取消/期限缩短、其他队列拒绝及准备期间最后所有者关闭。真实 EL0 覆盖空
+目标、观察者额度耗尽且目标保持 Active、确认与真实到期、kick 后重新等待、关闭
+准入 handle、调用者先完全回收及自身处置；所有等待存储和目标资源最终回收。

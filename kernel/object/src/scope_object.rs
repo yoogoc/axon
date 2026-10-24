@@ -127,6 +127,17 @@ impl<A: BlockAllocator> ScopeObject<A> {
     pub fn ack_dispose(&self, now: Instant) -> Result<(), Status> {
         self.control.ack_dispose(now)
     }
+    pub fn dispose_and_wait(
+        &self,
+        queue: &ScopedArc<DisposalQueue<A>, A>,
+        observer: &Scope<A>,
+        deadline: Instant,
+        now: Instant,
+        wake: impl FnOnce() -> Result<crate::wait::WakeRef<A>, Status>,
+    ) -> Result<DisposalArm<A>, Status> {
+        self.control
+            .dispose_and_wait(queue, observer, deadline, now, wake)
+    }
     pub fn advance_dispose(&self, now: Instant) -> Result<(), Status> {
         self.control.advance_dispose(now)
     }

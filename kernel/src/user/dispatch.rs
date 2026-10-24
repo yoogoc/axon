@@ -13,7 +13,11 @@ use axon_hal::{
     user_context::State,
     user_tables::{RamTablePages, UserContext},
 };
-use axon_object::{handle_table::HandleTable, quota::Quota, scope::Scope};
+use axon_object::{
+    handle_table::HandleTable,
+    quota::Quota,
+    scope::{DisposalArm, DisposalWait, Scope},
+};
 use axon_syscall::{Basic, Handler, ProcessCalls, ScopeCalls, ThreadCalls, dispatch};
 use axon_vm::table_pages::ScopedTablePages;
 
@@ -23,6 +27,7 @@ type Processes<'a> = ProcessCalls<'a, SlabAllocator, RamFrames, Table, Memory<'a
 pub(super) enum Outcome {
     Complete { reply: Reply, exit: bool },
     Pending(Missing),
+    Disposal(DisposalWait<SlabAllocator>),
 }
 struct Running<'a, H> {
     owner: &'a Scope<SlabAllocator>,
@@ -32,8 +37,29 @@ struct Running<'a, H> {
     scopes: ScopeCalls<'a, SlabAllocator>,
     scope_memory: Memory<'a>,
     exit: bool,
+    disposal: Option<DisposalWait<SlabAllocator>>,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn scope_dispose(&mut self, scope: Handle, deadline: Instant) -> Result<(), Status> {
+        match self.scopes.dispose(
+            self.owner,
+            scope,
+            deadline,
+            crate::scope_disposal::queue(),
+            || {
+                self.owner
+                    .allocate_arc(super::ThreadWake(crate::sched::current().0))
+                    .map(|wake| wake as _)
+            },
+        )? {
+            DisposalArm::Ready => Ok(()),
+            DisposalArm::Pending(wait) => {
+                self.disposal = Some(wait);
+                // call() transfers the guard before any reply reaches EL0.
+                Ok(())
+            }
+        }
+    }
     fn scope_set_disposer(&mut self, scope: Handle, notification: Handle) -> Result<(), Status> {
         self.basic.scope_set_disposer(scope, notification)
     }
@@ -187,8 +213,12 @@ pub(super) fn call(
         scopes: ScopeCalls::new(table, now),
         scope_memory: Memory::new(root),
         exit: false,
+        disposal: None,
     };
     let reply = dispatch(&mut handler, call);
+    if let Some(wait) = handler.disposal {
+        return Ok(Outcome::Disposal(wait));
+    }
     if let Some(missing) = handler
         .threads
         .memory()
