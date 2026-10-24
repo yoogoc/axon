@@ -33,6 +33,8 @@ mod notification_test;
 #[cfg(target_os = "none")]
 mod object_test;
 #[cfg(target_os = "none")]
+mod paged_vmo_test;
+#[cfg(target_os = "none")]
 mod panic;
 #[cfg(target_os = "none")]
 mod physical_vmo_test;

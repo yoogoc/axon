@@ -42,6 +42,10 @@ fn physical_vmo_resource_and_mmio_revocation() {
     crate::physical_vmo_test::run();
 }
 #[ktest]
+fn paged_vmo_requests_supply_cow_and_reclamation() {
+    crate::paged_vmo_test::run();
+}
+#[ktest]
 fn heap_stress() {
     crate::memory_test::heap_stress();
 }

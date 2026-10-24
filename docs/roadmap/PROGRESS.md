@@ -657,6 +657,16 @@
   EL0 trap、用户 vmo_supply/syscall、映射撤销/kick 的阻塞接线和 M2 文件 pager
   仍待后续实现；部分 unmap/protect、ASID/TLB 也尚未完成，M1 尚未整体验收或合并。
 
+- Paged VMO 原生验收：内核线程通过 Port 请求实际 RAM 页，IRQ 屏蔽下进入阻塞，
+  另一个内核 pager 线程供页后唤醒并核对字节。真实页表与 AT 探针验证供页前无 PTE、
+  供页后的共享 RO 底页、父/子独立写缺页复制和跨地址空间别名撤销；探针恢复全部
+  临时寄存器，仍不替代 EL0 指令执行或持久 ASID 激活验收。
+  在真实 16 KiB 内核栈构造 1000 代克隆和 1000 个复合等待者，耗尽服务/客户 Scope
+  字节预算后关闭 pager；全部等待只通知一次，原始映射撤销，后代已有页仍可读、
+  空洞报 PEER_CLOSED。随后关闭客户域并释放最终弱引用，quota/slab/物理帧/内核
+  页表数量完全恢复。TCG debug/release、HVF debug 各 31 passed / 0 failed；故障
+  注入 32 passed / 1 intentional failure、退出码 1，after_failure 继续通过。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
