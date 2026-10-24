@@ -23,6 +23,7 @@ crate。`axon-syscall` 同样禁止 unsafe，纳入 `xtask check-arch`。
 | 5 | `thread_read_state(thread, flavor, buffer, size) -> ()` | INSPECT | BAD_HANDLE、ACCESS_DENIED、INVALID_ADDRESS、NO_MEMORY、NO_RESOURCES、SHOULD_WAIT、CANCELED、PEER_CLOSED |
 | 6 | `thread_write_state(thread, flavor, buffer, size) -> ()` | MANAGE | 同上 |
 | 7 | `thread_kick(thread) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED |
+| 8 | `thread_start(thread, entry, sp, arg0, arg1) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED、CANCELED |
 
 `clock_get` 表示从启动单调时钟纪元起的纳秒数。所有调用还包含共同错误
 `INVALID_ARGS`、`BAD_STATE`、`NOT_SUPPORTED`。数字显式指定，不依赖文件中的排序；
@@ -61,7 +62,7 @@ handle、rights 和 instant。线程状态调用的地址/字节长度使用完�
 
 ## 验证与接线边界
 
-宿主测试覆盖八个调用的编码/分发、固定编号、权限元数据、错误清零、未知负错误、
+宿主测试覆盖九个调用的编码/分发、固定编号、权限元数据、错误清零、未知负错误、
 畸形结果和 30,000 组高位 handle 拒绝。生成器拒绝重复编号/名称、未知字段/类型/
 权限/错误、缺少权限声明、重复参数及超过 8 入/7 出的签名，并验证最大寄存器
 签名生成的 Rust 语法和文件重排的确定性。宿主用户库另有不执行 SVC 的测试。
@@ -126,4 +127,24 @@ clock_get 的 EL0 往返：运行返回后才构造寄存器视图并调用 Basi
 [持续执行循环](user-execution.md)把 SVC、缺页、IRQ 和 Runner 生命周期连在一起。
 它借用调用进程的 Scope/handle 表，分发后检查退出请求，仅结束当前线程；最后一个
 线程退出才销毁进程 Scope。[线程状态和 kick](thread-state.md)也由同一原生适配器
-分发；线程创建/启动、进程启动与异常监督相关用户调用仍待实现。
+分发；线程创建、进程启动与异常监督相关用户调用仍待实现。
+
+## 启动已创建的线程
+
+编号 8 的 `thread_start(thread, entry, sp, arg0, arg1)` 需要 MANAGE。原生适配器
+以 HAL 构造器建立干净的初始整数状态，然后 `ThreadCalls` 查找并授权实际 Thread，
+由既有 `Thread::start` 验证并发布预备任务。四个入口参数保留完整 u64；AArch64
+将 arg0/arg1 放入 x0/x1，其余整数寄存器、TLS 和条件标志清零。FP 初始化仍由
+创建时的独立 HAL 上下文负责。不继承调用者寄存器，不为启动额外分配存储。
+
+权限检查先于入口校验。entry 必须位于用户区并对齐 4 字节，sp 必须为合法用户
+栈边界并对齐 16 字节；sp 可以等于用户区上界。非法参数返回 INVALID_ARGS，
+保留 Created 任务可供以后正确启动。启动不预取代码或触碰用户栈，缺失/无权限
+映射在实际执行时进入既有缺页和监督路径。仅 Created 可发布，重复启动返回
+BAD_STATE，不覆盖原状态。成功表示已入就绪队列，不保证目标在调用返回前执行。
+Basic 没有原生后端时返回 BAD_STATE。
+
+真实 EL0 验收从另一进程线程启动目标，核对权限拒绝、完整 handle/入口/栈检查、
+失败后仍可启动、非零高位 arg1、初始寄存器清零及重复启动不改快照；退出后核对
+所有 Scope 配额与页帧/slab/页表回收。线程创建及 proc_start 启动 handle 事务仍
+按 T1.7 后续接入。

@@ -40,6 +40,14 @@ where
     pub fn memory(&self) -> &M {
         &self.memory
     }
+    /// The native adapter constructs a clean entry image; the runtime validates
+    /// it before publishing the prepared task. No register image is copied from
+    /// the caller, and lookup authorization precedes validation/publication.
+    pub fn start(&self, handle: Handle, registers: R::Registers) -> Result<(), Status> {
+        self.table
+            .lookup_object::<Thread<A, S, P, R>>(handle, self.now, Rights::MANAGE)?
+            .start(registers)
+    }
     pub fn kick(&self, handle: Handle) -> Result<(), Status> {
         self.table
             .lookup_object::<Thread<A, S, P, R>>(handle, self.now, Rights::MANAGE)?

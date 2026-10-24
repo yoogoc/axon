@@ -252,9 +252,44 @@ fn case(parent: &Scope<SlabAllocator>) -> Result {
     tasks.push(anchor);
     let irq = sync::disable_interrupts();
     let result = (|| {
-        thread
-            .start(State::new(CODE, DATA + 4096, DATA, 7))
-            .map_err(|_| "state target start")?;
+        let mut client = Client {
+            created: &caller,
+            tasks: &mut tasks,
+            report: &report,
+        };
+        // Launch the target from another EL0 thread. Permission and bad entry
+        // requests must leave the prepared task reusable for a later start.
+        client.invoke(
+            calls::thread_start(inspect, 0, 0, 0, 0),
+            Status::ACCESS_DENIED,
+        )?;
+        client.invoke(
+            calls::thread_start(axon_abi::Handle::INVALID, CODE, DATA, 0, 0),
+            Status::BAD_HANDLE,
+        )?;
+        for (entry, sp) in [
+            (0, DATA),
+            (CODE + 1, DATA),
+            (1 << 48, DATA),
+            (u64::MAX, DATA),
+            (CODE, 0),
+            (CODE, DATA + 1),
+            (CODE, (1 << 48) + 16),
+            (CODE, u64::MAX),
+        ] {
+            client.invoke(
+                calls::thread_start(manage, entry, sp, 0, 0),
+                Status::INVALID_ARGS,
+            )?;
+            if thread.thread_info().state != ThreadState::Created {
+                return Err("rejected start published the target");
+            }
+        }
+        let arg1 = 0xfedc_ba98_7654_3210;
+        client.invoke(
+            calls::thread_start(manage, CODE, DATA + 4096, DATA, arg1),
+            Status::OK,
+        )?;
         blocked(&thread)?;
         let first = ExceptionReport::from_packet(
             supervisor
@@ -262,11 +297,10 @@ fn case(parent: &Scope<SlabAllocator>) -> Result {
                 .map_err(|_| "state initial exception")?,
         )
         .ok_or("state initial report")?;
-        let mut client = Client {
-            created: &caller,
-            tasks: &mut tasks,
-            report: &report,
-        };
+        client.invoke(
+            calls::thread_start(manage, CODE, DATA, 1, 2),
+            Status::BAD_STATE,
+        )?;
         client.invoke(
             calls::thread_read_state(inspect, 1, POINTER, 288),
             Status::OK,
@@ -277,7 +311,11 @@ fn case(parent: &Scope<SlabAllocator>) -> Result {
         if original.pc != CODE
             || original.sp != DATA + 4096
             || original.x[0] != DATA
-            || original.x[1] != 7
+            || original.x[1] != arg1
+            || original.x[2..] != [0; 29]
+            || original.flags != 0
+            || original.tpidr != 0
+            || original.tpidrro != 0
         {
             return Err("state integer snapshot");
         }

@@ -22,6 +22,17 @@ struct Running<'a, H> {
     exit: bool,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn thread_start(
+        &mut self,
+        thread: Handle,
+        entry: u64,
+        sp: u64,
+        arg0: u64,
+        arg1: u64,
+    ) -> Result<(), Status> {
+        self.threads
+            .start(thread, State::new(entry, sp, arg0, arg1))
+    }
     fn thread_read_state(
         &mut self,
         thread: Handle,

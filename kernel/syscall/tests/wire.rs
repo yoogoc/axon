@@ -9,6 +9,7 @@ struct Backend {
     calls: Vec<(&'static str, Handle)>,
     error: Option<Status>,
     state_calls: Vec<(Handle, u32, u64, u64)>,
+    starts: Vec<(Handle, [u64; 4])>,
 }
 impl Backend {
     fn operation(&mut self, name: &'static str, handle: Handle) -> Result<(), Status> {
@@ -17,6 +18,17 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn thread_start(
+        &mut self,
+        thread: Handle,
+        entry: u64,
+        sp: u64,
+        arg0: u64,
+        arg1: u64,
+    ) -> Result<(), Status> {
+        self.starts.push((thread, [entry, sp, arg0, arg1]));
+        self.operation("start", thread)
+    }
     fn thread_read_state(
         &mut self,
         thread: Handle,
@@ -101,7 +113,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [8, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [9, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -189,10 +201,11 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::THREAD_READ_STATE,
             number::THREAD_WRITE_STATE,
             number::THREAD_KICK,
+            number::THREAD_START,
         ],
-        [0, 1, 2, 3, 4, 5, 6, 7]
+        [0, 1, 2, 3, 4, 5, 6, 7, 8]
     );
-    assert_eq!(syscall::CALLS.len(), 8);
+    assert_eq!(syscall::CALLS.len(), 9);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -205,6 +218,34 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[5].rights[0].rights, Rights::INSPECT);
     assert_eq!(syscall::CALLS[6].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[7].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[8].rights[0].rights, Rights::MANAGE);
+}
+
+#[test]
+fn start_preserves_all_entry_words_and_rejects_a_wide_handle() {
+    let mut backend = Backend::default();
+    let handle = Handle::from_raw(0x1234);
+    let call = request::thread_start(
+        handle,
+        u64::MAX,
+        1 << 63,
+        0x1234_5678_9abc_def0,
+        u64::MAX - 1,
+    );
+    assert_eq!(response::thread_start(dispatch(&mut backend, call)), Ok(()));
+    let mut invalid = call;
+    invalid.args[0] |= 1 << 32;
+    assert_eq!(
+        dispatch(&mut backend, invalid),
+        Reply::error(Status::INVALID_ARGS)
+    );
+    assert_eq!(
+        backend.starts,
+        [(
+            handle,
+            [u64::MAX, 1 << 63, 0x1234_5678_9abc_def0, u64::MAX - 1]
+        )]
+    );
 }
 
 #[test]

@@ -1084,6 +1084,18 @@
   边界与格式检查通过。线程/进程创建启动及异常监督用户调用仍待接入，M1 未整体
   验收或合并。详见[线程状态调用](../kernel/thread-state.md)。
 
+- T1.7 thread_start 用户调用：追加编号 8，要求 MANAGE；原生适配器构造干净
+  入口状态，由类型化 Thread 查找授权后复用既有验证/启动事务，不新增分配。
+  完整保留入口、栈和两个 u64 参数；AArch64 x0/x1 接收参数，其余整数寄存器、
+  TLS/条件标志清零。非法 PC/SP 保留 Created 可重试，重复启动返回 BAD_STATE；
+  映射权限在实际执行时经既有缺页/监督路径处理。扩展真实 EL0 验收，从另一个
+  进程线程启动目标，核对权限优先、无效 handle、地址/对齐边界、失败后正确启动、
+  高位参数、初始状态和重复启动不改快照，最终资源全回收。宿主新增线格式用例，
+  Basic 与宿主用户封装拒绝缺失后端。TCG debug/release、HVF debug 各 49 passed /
+  0 failed；workspace、host/native clippy、x86_64 裸机核心、45 文件架构边界和
+  格式检查通过。线程创建、proc_create/proc_start 与异常监督用户调用继续实现，
+  M1 尚未整体验收或合并。详见[启动调用](../kernel/syscalls.md)。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
