@@ -45,6 +45,11 @@ EL0，检查 SVC 后阻塞、整数状态修改、kick 恢复、FP/TLS 保留、
 
 早期原生验收的固定 SVC 诊断仍保留。现在 `kernel/src/user` 提供持续执行循环，
 通过生成的 syscall 分发处理 clock/handle 操作与 thread_exit，连接 VMAR 缺页、
-复合等待和 IRQ 调度。详见[用户执行循环](user-execution.md)。异常 Port、其余
-thread_* syscall、proc_start 启动 handle 事务及 FP 状态读写尚待接入。SMP 的
+复合等待和 IRQ 调度。详见[用户执行循环](user-execution.md)与[异常监督](exceptions.md)。
+其余 thread_* syscall、proc_start 启动 handle 事务及 FP 状态读写尚待接入。SMP 的
 远程唤醒/停止与活动地址空间协议随 T1.8 实现。
+
+异常挂起仍使用 Blocked，ThreadInfo.exception 给出待处理序号。报告入队前就保存
+完整快照；只有对应的已投递异常经 `resume_exception(sequence)` 确认，Runner
+才可恢复。kick 不代替异常恢复授权，重复或旧序号返回 BAD_STATE。更换监督 Port
+时保持已编辑快照，但刷新报告序号并清除旧回复；停止或完成时清除异常状态。

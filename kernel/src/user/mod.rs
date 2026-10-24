@@ -19,6 +19,7 @@ use axon_vm::{
     vmar::{FaultAccess, FaultArm, Vmar},
 };
 mod dispatch;
+mod supervision;
 
 pub type Table =
     UserPageTable<ScopedTablePages<SlabAllocator, RamTablePages>, ScopeAllocator<SlabAllocator>>;
@@ -49,7 +50,7 @@ fn run(mut runner: Runner) {
         Ok(()) => 0,
         Err(error) => {
             if !runner.stopping() {
-                // No exception Port is bound yet: terminate the process Scope.
+                // Unsupervised/failing recovery cannot leave an orphaned task.
                 runner.process().terminate(error.as_raw());
             }
             error.as_raw()
@@ -90,19 +91,32 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
                     MemoryAccess::Write => FaultAccess::Write,
                     MemoryAccess::Execute => FaultAccess::Execute,
                 };
-                match resources.root_vmar.fault(address, access) {
-                    Ok(_) => {}
+                let result = match resources.root_vmar.fault(address, access) {
+                    Ok(_) => Ok(()),
                     Err(Status::SHOULD_WAIT) => {
-                        wait_fault(runner, &resources.root_vmar, &mut state, address, access)?;
+                        wait_fault(runner, &resources.root_vmar, &mut state, address, access)
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    if runner.stopping() || runner.process().exception_binding()?.is_none() {
+                        return Err(error);
+                    }
+                    let info = state.exception_info(trap).ok_or(Status::BAD_STATE)?;
+                    supervision::handle(runner, &mut state, info)?;
                 }
             }
             UserEvent::Irq => {
                 crate::irq::dispatch();
                 crate::sched::preempt();
             }
-            UserEvent::Exception => return Err(Status::BAD_STATE),
+            UserEvent::Exception => {
+                if runner.process().exception_binding()?.is_none() {
+                    return Err(Status::BAD_STATE);
+                }
+                let info = state.exception_info(trap).ok_or(Status::BAD_STATE)?;
+                supervision::handle(runner, &mut state, info)?;
+            }
             UserEvent::Fatal => panic!("fatal user-context trap: {trap:?}"),
         }
     }
@@ -125,7 +139,16 @@ fn wait_fault(
     let arm = runner.process().with_scope(|owner| {
         let target = owner.allocate_arc(ThreadWake(crate::sched::current().0))?;
         root.arm_fault(owner, address, access, target)
-    })?;
+    });
+    let arm = match arm {
+        Ok(arm) => arm,
+        Err(error) => {
+            // Leave ordinary fault parking before handing an unresolvable wait
+            // to exception supervision. A stopped runner still rejects resume.
+            *state = runner.resume()?;
+            return Err(error);
+        }
+    };
     if let FaultArm::Pending(wait) = arm {
         while !runner.stopping() && !runner.take_kick() && !wait.notified() {
             crate::sched::block();

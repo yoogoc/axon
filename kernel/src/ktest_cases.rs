@@ -196,3 +196,8 @@ fn stack_guard_overflow() {
 fn native_user_loop_syscalls_faults_exit_and_scope_reaping() {
     crate::user_test::run();
 }
+
+#[axon_ktest_macros::ktest]
+fn user_exception_port_recovery_rebinding_and_scope_reaping() {
+    crate::user_test::exception_test();
+}

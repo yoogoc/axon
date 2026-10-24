@@ -995,6 +995,21 @@
   Miri 通过（108.82 秒），仍有既有分配器整数转指针警告，非 strict-provenance
   验证；真实 EL0 监督路径另行提交，用户权限检查与 syscall 仍待接线。
 
+- T1.7 原生异常监督接线：持续用户循环将未修复缺页和同步异常交给异常 Port，
+  在根已停用、资源锁已释放后挂起并可靠投递，明确回复后恢复监督者编辑的快照。
+  更换绑定重新投递且刷新序号；无绑定、Port 关闭、监督者 Scope 消失或监督存储
+  失败走终止回收，外部停止保留首个退出码。复合等待继续使用 BSP 的 IRQ 屏蔽
+  检查/阻塞交接，普通 kick 不批准异常恢复。新增原生 ktest 的 14 种场景覆盖
+  连续报告、缺失映射、只读写入、断点、取指、PC/数据对齐、满队列、更换/解除
+  绑定、旧序号、重复回复及全部关闭路径，并核对页帧/slab/页表/Scope 回收。
+  当前 HVF 对未对齐独占读取直接完成，诊断核对其实际数据；TCG 对该访问产生
+  数据对齐报告，另一个 PC 未对齐场景在两者都必须实际报告并修复恢复。TCG
+  debug/release、HVF debug 各 46 passed / 0 failed；故障注入 47 passed /
+  1 intentional failure、退出码 1，after_failure 通过。workspace、host/native
+  clippy、x86_64 裸机核心、43 文件架构边界及格式检查通过。内核监督链路已接通，
+  绑定/Port/恢复用户 syscall、其余 proc/thread syscall、FP 状态读写与 M1 其余
+  任务仍待继续，未作阶段整体合并。详见[异常监督](../kernel/exceptions.md)。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

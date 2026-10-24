@@ -404,3 +404,6 @@ pub fn run() {
     assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);
     assert_eq!(axon_hal::mmu::table_count(), tables);
 }
+
+mod exception;
+pub use exception::run as exception_test;

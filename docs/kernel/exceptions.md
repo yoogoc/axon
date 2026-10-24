@@ -51,11 +51,63 @@ SError 保留有效 ESR。普通 EL1 异常继续原处理路径，用户复制�
 先停用用户根，恢复该线程后再安装它。原生验收遵守此协议，经现有内核 IRQ 处理器
 完成确认和调度。[syscall 分发器](syscalls.md)已通过寄存器视图接通并完成固定程序的
 真实 EL0 往返验收；VMAR 已提供[安全所有权入口](user-execution.md)，其内部只允许
-单次异常返回前保留地址空间锁，先停用根再释放锁。Process 生产执行循环及异常 Port
-策略仍待后续实现。FP/SIMD 首次使用由 HAL [惰性恢复](fpsimd.md)并重试；
+单次异常返回前保留地址空间锁，先停用根再释放锁。生产循环与异常 Port
+监督协议现已接通，见下节。FP/SIMD 首次使用由 HAL [惰性恢复](fpsimd.md)并重试；
 内核入口仍禁用 FP，EL1 的意外浮点指令继续报告异常。
 
 原生 RX 程序验证全部初始 GPR、三个连续 SVC 的状态往返、TLS 指令和真实用户栈
 访问；分别触发读缺页、RO 写入并在映射修复后重试同一指令，还覆盖 NX、未定义/
 特权指令、FP 陷入、无效用户 SP 和用户循环的 IRQ 返回。此项证明实际 EL0 执行，
 不是 AT 诊断；缺页修复仍由 HAL 测试直接改表，不代替 VMAR fault 或用户 syscall 验收。
+
+## 异常 Port 与恢复
+
+Process 可通过可信内核接口 `bind_exception_port(Some(port))` 绑定一个 Port，
+`None` 解除绑定。未来 syscall 层须检查进程 MANAGE 与 Port SIGNAL 权限；内部
+Arc 不是用户权限凭证。绑定元数据与等待队列记账到被监督进程 Scope，Port 本身
+可属于另一监督者 Scope。新绑定在进程锁外分配，失败保留原绑定；发布后在锁外
+撤销旧绑定并唤醒等待者。普通 ProcessResources 租约不额外持有异常绑定。
+
+无法修复的缺页与未处理同步异常先保存 Thread 整数快照并进入 Blocked，再投递
+`ExceptionReport { thread, sequence, kind, syndrome, address, pc }`。序号在线程内
+递增且不回绕，报告保持在 Thread 状态中，Port 满时不会丢弃。HAL 单独提取报告
+元数据，分类未定义指令、读/写/取指错误、对齐、断点与其他异常；FnV 或非访存
+异常的地址置零，PC 保留实际故障位置。对齐类别参考 [Linux arm64 ESR 定义](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/3424d8c18a7da1010d03391a22e728b857d0d5c5/arch/arm64/include/asm/esr.h)。
+
+报告装入既有 56 字节 PortPacket，不增加队列元素尺寸：
+
+| 字段 | Exception 包含义 |
+|---|---|
+| key | Thread koid |
+| kind | PacketKind::Exception |
+| signals | 非零恢复序号，此包不使用 Signal 位掩码 |
+| data[0] | ExceptionKind 数值 |
+| data[1..=3] | syndrome、address、pc |
+
+`ExceptionReport::from_packet` 拒绝错误包类型、零 koid/序号和未知类别。序号用于
+匹配一次恢复，不授予权限。监督者可以读取/修改 Blocked 快照、修复映射，然后
+调用可信 `Thread::resume_exception(sequence)`；未来该调用需 MANAGE 权限。
+仅已投递、尚未回复且序号匹配的异常接受恢复，普通 kick 不授权继续执行。投递时
+Thread 锁串行化入队与 delivered 标志，释放 Thread/binding/Port 锁后才通知读者，
+因此读者同步回复时已能读取完整快照并恢复，不会看见半发布的报告。
+
+循环先停用用户根，再以 IRQ 屏蔽覆盖条件检查与 BSP block。投递前等待 Port
+Writable；投递后等待 Port Closed；两者同时订阅绑定撤销，任一来源改变都能唤醒。
+复合登记间更换绑定保留通知状态，不会滞留在旧 Port。更换后保留寄存器编辑，
+分配新恢复序号并向新 Port 重新报告；旧队列中的包可被读取，但旧回复不会批准
+新一轮异常。每轮最多入队一次，普通唤醒不产生重复报告。
+
+解除绑定、Port 最后 handle 关闭或其 Scope 销毁时，未完成监督的进程以 PEER_CLOSED
+终止。未绑定监督者的原始异常保留原回退退出原因；明确线程/进程/Scope 停止保留
+已有首个退出码。存储分配失败也走终止/回收路径，不留下无人唤醒的任务。报告与
+等待登记随恢复或停止释放，线程终止信号仍由 Runner 确认发布。
+
+宿主测试覆盖背压、立即回复的重入、重复/过期恢复拒绝、更换/解除绑定、逐次
+分配失败与配额回滚，以及绑定分配/复合登记中途的销毁竞争。原生测试覆盖两次
+连续异常的整数修复、非法指令、缺失映射、只读写入、断点、取指与 PC 对齐错误、满队列、kick、
+Port 更换/关闭、监督者 Scope 消失及外部停止，核对数据结果与全部资源回收。
+这些是内核监督接口；绑定、Port 读写与恢复的用户 syscall 尚待接线。
+
+原生未对齐独占读取诊断在 TCG 上触发数据对齐中止，当前 HVF 主机则直接完成读取。
+后者校验实际读取结果与无额外报告；另一个 PC 未对齐场景在两种后端均必须产生
+真实对齐报告，并通过监督者修复 PC 后恢复，不能把硬件未报告的事件当成内核故障。

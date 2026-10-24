@@ -36,6 +36,13 @@ Copy 数据，不在持锁复制时运行 Clone/Drop 回调。Thread 的完成�
 kick/通知检查和 block 都处于同一 IRQ 屏蔽段；任何 Scope/VMAR/VMO 锁均不跨 block。
 Runner 完成也在锁外释放，随后正常返回调度 trampoline，避免跳过确认与析构。
 
+异常报告发布的锁序为 Thread 状态 → 异常绑定 → Port 状态 → WaitQueue/Scope 叶锁。
+入队与 delivered 标志由 Thread 锁共同发布，Port 通知在全部这些锁外进行，可同步
+读取快照、修改或回复。Process 替换/移走绑定后先释放进程锁，再撤销绑定并唤醒。
+绑定撤销不获取 Port 锁；复合等待先登记绑定再登记 Port，同一个一次性 waiter 保留
+两次登记间的通知。失败/取消在源锁外释放 waiter 与目标。等待不持有生命周期 Scope。
+
+
 ## VMAR / VMO
 
 - VMAR 的 `space` 短锁仅取得或移走地址空间强引用，必须在获取地址空间锁前释放。
