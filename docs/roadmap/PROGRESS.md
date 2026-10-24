@@ -809,6 +809,19 @@
   授权；当前测试使用测试处理器，Process/handle 后端、真实 EL0 SVC 分发接线、
   用户复制错误映射及其余 M1 调用仍待后续实现。M1 尚未整体验收或合并。
 
+- T1.6 基础 syscall 处理器：`axon-syscall::Basic` 借用调用者的 handle 表、所属
+  Scope 与可信内核时钟，构造时拒绝错误的记账 Scope；clock_get 实时采样，dup /
+  revoke 通过现有表执行权限/到期/撤销检查，close 不依赖权限或时钟，允许清理
+  已过期的槽位。复用表的事务发布、跨表撤销和 Scope 关闭流程，不另持资源所有权。
+  3 项宿主用例覆盖权限拒绝、到期边界、旧 handle、跨表撤销、Scope 销毁、错误
+  Scope、配额不足及分配失败；核对失败前后账本/handle 数与最终页帧/slab 全部归还。
+  原生用例经生成分发器调用实际处理器，使用真实内核时钟/slab，完成 64 轮复制/
+  关闭、旧代数拒绝、权限拒绝与撤销后资源恢复。TCG debug/release、HVF debug
+  各 37 passed / 0 failed；框架注入 38 passed / 1 intentional failure，退出码 1，
+  after_failure 继续运行。workspace、host/native clippy、x86_64 裸机核心、34 文件
+  架构检查和格式检查通过。此项为内核分发器到能力表的接线，尚未接真实 EL0 SVC；
+  Basic 不替代 Process 可运行状态/地址空间所有权，M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

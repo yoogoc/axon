@@ -1,0 +1,235 @@
+#![feature(allocator_ext)]
+#[path = "../../object/tests/support/mod.rs"]
+mod support;
+
+use axon_abi::{
+    Handle, Instant, ObjKind, Rights, Status,
+    syscall::{request, response},
+};
+use axon_object::{
+    KernelObject, ObjectBase, ObjectHeader,
+    capability::{CapTree, Grant},
+    handle_table::HandleTable,
+    quota::Quota,
+    scope::Scope,
+};
+use axon_syscall::{Basic, dispatch};
+use std::cell::Cell;
+use support::TestAllocator;
+type Owner = Scope<TestAllocator>;
+type Table = HandleTable<TestAllocator>;
+struct Object(ObjectHeader<TestAllocator>);
+impl KernelObject for Object {
+    fn base(&self) -> &ObjectBase {
+        self.0.base()
+    }
+}
+fn root_scope(backend: &TestAllocator, handles: u64) -> Owner {
+    Scope::root(
+        Quota {
+            kernel_bytes: 4 << 20,
+            objects: 16,
+            handles,
+            phys_pages: 0,
+        },
+        backend.clone(),
+    )
+    .unwrap()
+}
+fn tree(owner: &Owner, rights: Rights, expiry: Option<Instant>) -> CapTree<TestAllocator> {
+    let object = owner
+        .create_object(ObjKind::Endpoint, |header| Ok(Object(header)))
+        .unwrap();
+    CapTree::new(
+        owner,
+        object,
+        Grant {
+            rights,
+            expiry,
+            badge: 0,
+        },
+        Instant(0),
+    )
+    .unwrap()
+}
+fn reclaim(owner: Owner) {
+    owner.begin_dispose();
+    assert_eq!(owner.info().quota.used, Quota::ZERO);
+    owner.try_finish_dispose().unwrap();
+}
+fn empty(backend: &TestAllocator) {
+    let (frames, slab) = backend.stats();
+    assert_eq!(frames.free_pages, frames.total_pages);
+    assert_eq!(slab, axon_kmem::slab::SlabStats::default());
+    assert_eq!(backend.owners(), 1);
+}
+#[test]
+fn rights_expiry_and_stale_handles_are_checked_by_real_operations() {
+    let backend = TestAllocator::new();
+    let owner = root_scope(&backend, 16);
+    let table = Table::new(&owner, 3).unwrap();
+    let tree = tree(&owner, Rights::ALL, Some(Instant(10)));
+    let root = table.insert_cap(&owner, tree.root(), Instant(0)).unwrap();
+    let read = table
+        .attenuate(
+            &owner,
+            root,
+            Grant {
+                rights: Rights::READ,
+                expiry: Some(Instant(10)),
+                badge: 0,
+            },
+            Instant(0),
+        )
+        .unwrap();
+    let now = Cell::new(9);
+    let samples = Cell::new(0);
+    let mut handler = Basic::new(&owner, &table, || {
+        // Reenter the table: the handler must sample time outside its lock.
+        let _ = table.info();
+        samples.set(samples.get() + 1);
+        Instant(now.get())
+    })
+    .unwrap();
+    assert_eq!(
+        response::clock_get(dispatch(&mut handler, request::clock_get())),
+        Ok(Instant(9))
+    );
+    assert_eq!(
+        response::handle_dup(dispatch(&mut handler, request::handle_dup(read))),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        response::handle_revoke(dispatch(&mut handler, request::handle_revoke(read))),
+        Err(Status::ACCESS_DENIED)
+    );
+    let duplicate =
+        response::handle_dup(dispatch(&mut handler, request::handle_dup(root))).unwrap();
+    assert_ne!(duplicate, root);
+    assert_eq!(
+        table.lookup(root, Instant(9), Rights::ALL).unwrap().id(),
+        table
+            .lookup(duplicate, Instant(9), Rights::ALL)
+            .unwrap()
+            .id()
+    );
+    now.set(10);
+    assert_eq!(
+        response::handle_dup(dispatch(&mut handler, request::handle_dup(root))),
+        Err(Status::BAD_HANDLE)
+    );
+    assert_eq!(
+        response::handle_revoke(dispatch(&mut handler, request::handle_revoke(root))),
+        Err(Status::BAD_HANDLE)
+    );
+    let before = samples.get();
+    for handle in [root, read, duplicate] {
+        assert_eq!(
+            response::handle_close(dispatch(&mut handler, request::handle_close(handle))),
+            Ok(())
+        );
+        assert_eq!(
+            response::handle_close(dispatch(&mut handler, request::handle_close(handle))),
+            Err(Status::BAD_HANDLE)
+        );
+    }
+    assert_eq!(samples.get(), before);
+    assert_eq!(owner.info().quota.used.handles, 0);
+    drop((table, tree));
+    reclaim(owner);
+    empty(&backend);
+}
+#[test]
+fn revocation_reaches_other_tables_and_scope_disposal_withdraws_live_handlers() {
+    let backend = TestAllocator::new();
+    let owner = root_scope(&backend, 16);
+    let other = root_scope(&backend, 16);
+    let table = Table::new(&owner, 1).unwrap();
+    let remote = Table::new(&other, 2).unwrap();
+    let tree = tree(&owner, Rights::ALL, None);
+    let root = table.insert_cap(&owner, tree.root(), Instant(0)).unwrap();
+    let derived = table
+        .attenuate(
+            &owner,
+            root,
+            Grant {
+                rights: Rights::DUP,
+                expiry: None,
+                badge: 1,
+            },
+            Instant(0),
+        )
+        .unwrap();
+    let cap = table.lookup(derived, Instant(0), Rights::DUP).unwrap();
+    let remote_handle = remote.insert_cap(&other, &cap, Instant(0)).unwrap();
+    let mut local = Basic::new(&owner, &table, || Instant(1)).unwrap();
+    let mut distant = Basic::new(&other, &remote, || Instant(1)).unwrap();
+    assert_eq!(
+        response::handle_revoke(dispatch(&mut local, request::handle_revoke(root))),
+        Ok(())
+    );
+    assert_eq!((table.info().live, remote.info().live), (0, 0));
+    assert_eq!(
+        response::handle_dup(dispatch(&mut distant, request::handle_dup(remote_handle))),
+        Err(Status::BAD_HANDLE)
+    );
+    assert_eq!(
+        response::handle_revoke(dispatch(&mut local, request::handle_revoke(root))),
+        Err(Status::BAD_HANDLE)
+    );
+    drop((cap, tree));
+    let fresh = self::tree(&owner, Rights::ALL, None);
+    let handle = table.insert_cap(&owner, fresh.root(), Instant(1)).unwrap();
+    owner.begin_dispose();
+    assert_eq!(
+        response::handle_dup(dispatch(&mut local, request::handle_dup(handle))),
+        Err(Status::BAD_HANDLE)
+    );
+    assert_eq!(
+        response::handle_close(dispatch(&mut local, request::handle_close(handle))),
+        Err(Status::BAD_HANDLE)
+    );
+    drop((table, remote, fresh));
+    reclaim(owner);
+    reclaim(other);
+    empty(&backend);
+}
+#[test]
+fn wrong_account_and_allocation_failure_cannot_publish_or_leak_a_duplicate() {
+    let backend = TestAllocator::new();
+    let owner = root_scope(&backend, 1);
+    let foreign = root_scope(&backend, 16);
+    let table = Table::new(&owner, 0).unwrap();
+    assert!(matches!(
+        Basic::new(&foreign, &table, || Instant(0)),
+        Err(Status::INVALID_ARGS)
+    ));
+    let tree = tree(&owner, Rights::ALL, None);
+    let handle = table.insert_cap(&owner, tree.root(), Instant(0)).unwrap();
+    let before = owner.info().quota.used;
+    let mut handler = Basic::new(&owner, &table, || Instant(1)).unwrap();
+    assert_eq!(
+        response::handle_dup(dispatch(&mut handler, request::handle_dup(handle))),
+        Err(Status::NO_MEMORY)
+    );
+    assert_eq!(owner.info().quota.used, before);
+    backend.fail(true);
+    assert_eq!(
+        response::handle_dup(dispatch(&mut handler, request::handle_dup(handle))),
+        Err(Status::NO_MEMORY)
+    );
+    backend.fail(false);
+    assert_eq!(owner.info().quota.used, before);
+    assert_eq!(table.info().live, 1);
+    assert_eq!(
+        response::handle_close(dispatch(
+            &mut handler,
+            request::handle_close(Handle::INVALID)
+        )),
+        Err(Status::BAD_HANDLE)
+    );
+    drop((table, tree));
+    reclaim(owner);
+    reclaim(foreign);
+    empty(&backend);
+}

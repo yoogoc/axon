@@ -54,6 +54,7 @@ dependencies = [
  "axon-hal",
  "axon-ktest-macros",
  "axon-object",
+ "axon-syscall",
  "axon-vm",
  "log",
 ]
@@ -98,6 +99,8 @@ name = "axon-syscall"
 version = "0.1.0"
 dependencies = [
  "axon-abi",
+ "axon-kmem",
+ "axon-object",
  "axon-syscall-gen",
 ]
 

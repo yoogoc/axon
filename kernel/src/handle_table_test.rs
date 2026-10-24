@@ -46,6 +46,84 @@ fn grant(rights: Rights, badge: u64) -> Grant {
         expiry: Some(Instant(u64::MAX)),
     }
 }
+pub fn syscall() {
+    use axon_abi::syscall::{request, response};
+    use axon_syscall::{Basic, dispatch};
+    struct SyscallObject(ObjectHeader<SlabAllocator>);
+    impl KernelObject for SyscallObject {
+        fn base(&self) -> &ObjectBase {
+            self.0.base()
+        }
+    }
+    let frames = axon_hal::mmu::frame_stats().free_pages;
+    let slabs = axon_hal::slab::stats(0).unwrap();
+    let tables = axon_hal::mmu::table_count();
+    let owner = Scope::root(
+        Quota {
+            kernel_bytes: 4 << 20,
+            objects: 4,
+            handles: 16,
+            phys_pages: 0,
+        },
+        SlabAllocator,
+    )
+    .unwrap();
+    let object = owner
+        .create_object(ObjKind::Endpoint, |header| Ok(SyscallObject(header)))
+        .unwrap();
+    let tree = CapTree::new(&owner, object, grant(Rights::ALL, 0), crate::time::now()).unwrap();
+    let table = Table::new(&owner, 4).unwrap();
+    let root = table
+        .insert_cap(&owner, tree.root(), crate::time::now())
+        .unwrap();
+    let read = table
+        .attenuate(&owner, root, grant(Rights::READ, 1), crate::time::now())
+        .unwrap();
+    let mut handler = Basic::new(&owner, &table, crate::time::now).unwrap();
+    let before = crate::time::now();
+    let now = response::clock_get(dispatch(&mut handler, request::clock_get())).unwrap();
+    assert!(now >= before && now <= crate::time::now());
+    assert_eq!(
+        response::handle_dup(dispatch(&mut handler, request::handle_dup(read))),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        response::handle_revoke(dispatch(&mut handler, request::handle_revoke(read))),
+        Err(Status::ACCESS_DENIED)
+    );
+    let mut stale = Handle::INVALID;
+    for _ in 0..64 {
+        let duplicate =
+            response::handle_dup(dispatch(&mut handler, request::handle_dup(root))).unwrap();
+        assert_ne!(duplicate, stale);
+        assert_eq!(
+            response::handle_close(dispatch(&mut handler, request::handle_close(stale))),
+            Err(Status::BAD_HANDLE)
+        );
+        assert_eq!(
+            response::handle_close(dispatch(&mut handler, request::handle_close(duplicate))),
+            Ok(())
+        );
+        stale = duplicate;
+    }
+    assert_eq!(
+        response::handle_revoke(dispatch(&mut handler, request::handle_revoke(root))),
+        Ok(())
+    );
+    assert_eq!(table.info().live, 0);
+    assert_eq!(
+        response::handle_dup(dispatch(&mut handler, request::handle_dup(read))),
+        Err(Status::BAD_HANDLE)
+    );
+    drop((table, tree));
+    owner.begin_dispose();
+    assert_eq!(owner.info().quota.used, Quota::ZERO);
+    owner.try_finish_dispose().unwrap();
+    drop(owner);
+    assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
+    assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);
+    assert_eq!(axon_hal::mmu::table_count(), tables);
+}
 pub fn run() {
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();

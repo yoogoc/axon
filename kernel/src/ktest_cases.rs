@@ -118,6 +118,10 @@ fn process_handle_tables_and_revocation() {
     crate::handle_table_test::run();
 }
 #[ktest]
+fn syscall_clock_and_handle_authority() {
+    crate::handle_table_test::syscall();
+}
+#[ktest]
 fn gic_dispatch() {
     crate::irq::self_test();
 }

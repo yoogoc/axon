@@ -1,0 +1,44 @@
+use crate::Handler;
+use axon_abi::{Handle, Instant, Status};
+use axon_kmem::accounted::BlockAllocator;
+use axon_object::{handle_table::HandleTable, scope::Scope};
+
+/// Borrow the caller's handle table and its accounting owner for dispatch.
+/// This is not a process runnable-state token: the process loop must separately
+/// stop execution on termination. Table/capability operations retain their own
+/// publication, expiry, revocation and Scope-disposal checks.
+pub struct Basic<'a, A: BlockAllocator, C> {
+    owner: &'a Scope<A>,
+    table: &'a HandleTable<A>,
+    clock: C,
+}
+impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
+    /// `clock` is the trusted kernel monotonic clock, not a user-supplied time.
+    /// It runs before entering any table/capability locks.
+    pub fn new(owner: &'a Scope<A>, table: &'a HandleTable<A>, clock: C) -> Result<Self, Status> {
+        if table.info().scope != owner.id() {
+            return Err(Status::INVALID_ARGS);
+        }
+        Ok(Self {
+            owner,
+            table,
+            clock,
+        })
+    }
+}
+impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler for Basic<'_, A, C> {
+    fn clock_get(&mut self) -> Result<Instant, Status> {
+        Ok((self.clock)())
+    }
+    fn handle_close(&mut self, handle: Handle) -> Result<(), Status> {
+        // Cleanup does not need rights or a fresh clock sample. Expired entries
+        // remain closable, but stale generation/check bits still fail.
+        self.table.close(handle)
+    }
+    fn handle_dup(&mut self, handle: Handle) -> Result<Handle, Status> {
+        self.table.duplicate(self.owner, handle, (self.clock)())
+    }
+    fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
+        self.table.revoke(handle, (self.clock)()).map(|_| ())
+    }
+}

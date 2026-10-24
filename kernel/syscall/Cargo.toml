@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 axon-abi = { path = "../../libs/axon-abi" }
+axon-kmem = { path = "../kmem" }
+axon-object = { path = "../object" }
 
 [build-dependencies]
 axon-syscall-gen = { path = "../../tools/syscall-gen" }
