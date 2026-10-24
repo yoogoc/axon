@@ -32,6 +32,10 @@ pub fn run(boot: ContextId) {
     TLS_INTACT.store(true, Ordering::Relaxed);
     *BOOT.lock() = Some(boot);
     let before = axon_hal::mmu::frame_stats().free_pages;
+    assert_eq!(
+        context::cancel(boot),
+        Err(axon_hal::ContextError::InvalidState)
+    );
     let thread = context::create("context-probe", worker).expect("stack allocation");
     *WORKER.lock() = Some(thread);
     let bounds = context::stack_bounds(thread);
@@ -46,11 +50,37 @@ pub fn run(boot: ContextId) {
             "callee-saved register corrupted"
         );
         assert_eq!(COUNT.load(Ordering::Relaxed), expected);
+        assert_eq!(
+            context::cancel(thread),
+            Err(axon_hal::ContextError::InvalidState)
+        );
         TLS_INTACT.fetch_and(context::user_tls() == tls, Ordering::Relaxed);
         TLS_INTACT.fetch_and(axon_hal::exception::register_probe(), Ordering::Relaxed);
     }
     context::switch_to(thread);
+    assert_eq!(
+        context::cancel(thread),
+        Err(axon_hal::ContextError::InvalidState)
+    );
     context::destroy(thread);
+    assert_eq!(
+        context::cancel(thread),
+        Err(axon_hal::ContextError::InvalidState)
+    );
+    assert!(axon_hal::mmu::hardware_translate(bounds.start as u64).is_none());
+    assert_eq!(axon_hal::mmu::frame_stats().free_pages, before);
+    let pending =
+        axon_hal::arch::PreparedContext::<ContextId>::new("cancel-probe", worker).unwrap();
+    assert_eq!(pending.stack_bounds(), bounds);
+    let replacement = pending.publish();
+    assert_ne!(replacement, thread);
+    assert_eq!(
+        context::cancel(thread),
+        Err(axon_hal::ContextError::InvalidState)
+    );
+    assert_eq!(context::cancel(replacement), Ok(()));
+    let pending = axon_hal::arch::PreparedContext::<ContextId>::new("drop-probe", worker).unwrap();
+    drop(pending);
     assert!(axon_hal::mmu::hardware_translate(bounds.start as u64).is_none());
     assert_eq!(axon_hal::mmu::frame_stats().free_pages, before);
     context::set_user_tls(original_tls.0, original_tls.1);

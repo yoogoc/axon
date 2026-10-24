@@ -66,6 +66,10 @@ fn process_scope_owned_resources_and_termination() {
     crate::process_test::run();
 }
 #[ktest]
+fn scoped_scheduler_prepare_cancel_start_and_reap() {
+    crate::sched::prepared_self_test();
+}
+#[ktest]
 fn physical_vmo_resource_and_mmio_revocation() {
     crate::physical_vmo_test::run();
 }

@@ -47,8 +47,14 @@ impl Arch for Cpu {
     }
 }
 impl ThreadContext for ContextId {
+    const CAPACITY: usize = super::context::CAPACITY;
+    const STACK_BYTES: usize = super::mmu::STACK_SIZE;
+    const STATE_BYTES: usize = super::context::STATE_BYTES;
     fn create(name: &'static str, entry: extern "C" fn() -> !) -> Result<Self, ContextError> {
         super::context::create(name, entry).ok_or(ContextError::Unavailable)
+    }
+    fn cancel(self) -> Result<(), ContextError> {
+        super::context::cancel(self)
     }
     fn current() -> Self {
         super::context::current_id()

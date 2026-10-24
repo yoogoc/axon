@@ -1,11 +1,18 @@
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, task::Wake, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, task::Wake, vec::Vec};
+use axon_abi::Status;
 use axon_hal::{
     Arch, Cpu, ThreadContext,
+    arch::PreparedContext,
+    slab::SlabAllocator,
     sync::{self, SpinLock},
 };
 use axon_kernel::{
     runqueue::{RunQueue, ThreadId},
     timequeue::Instant,
+};
+use axon_object::{
+    quota::Quota,
+    scope::{Charge, Scope, ScopeBudget, ScopedBox},
 };
 use core::{
     sync::atomic::{AtomicBool, Ordering},
@@ -13,55 +20,118 @@ use core::{
 };
 
 type ContextId = <Cpu as Arch>::Context;
+const CAPACITY: usize = ContextId::CAPACITY;
+const _: () = assert!(CAPACITY >= 2); // permanent boot/idle tasks; generation increment cannot wrap
 
 mod tests;
 pub use tests::self_test;
+mod prepared_tests;
+pub use prepared_tests::prepared_self_test;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadState {
+    Created,
     Ready,
     Running,
     Blocked,
     Sleeping,
     Dead,
 }
-type Entry = Box<dyn FnOnce() + Send>;
+enum Entry {
+    Kernel(Box<dyn FnOnce() + Send>),
+    Scoped(ScopedBox<dyn FnOnce() + Send, SlabAllocator>),
+}
+impl Entry {
+    fn run(self) {
+        match self {
+            Self::Kernel(entry) => entry(),
+            Self::Scoped(entry) => entry(),
+        }
+    }
+}
 struct Thread {
+    id: ThreadId,
     name: &'static str,
     state: ThreadState,
     priority: u8,
     context: ContextId,
     entry: Option<Entry>,
+    budget: Option<ScopeBudget<SlabAllocator>>,
+    // Kept until context.destroy/cancel has unmapped and returned the stack.
+    _charge: Option<Charge<SlabAllocator>>,
+}
+struct Slot {
+    generation: u64,
+    thread: Option<Thread>,
 }
 struct Scheduler {
-    threads: BTreeMap<ThreadId, Thread>,
-    ready: RunQueue,
+    slots: Vec<Slot>,
+    ready: RunQueue<CAPACITY>,
     current: ThreadId,
-    next_id: u64,
     dead: Vec<ThreadId>,
+}
+impl Scheduler {
+    fn get(&self, id: ThreadId) -> Option<&Thread> {
+        self.slots[(id.0 % CAPACITY as u64) as usize]
+            .thread
+            .as_ref()
+            .filter(|thread| thread.id == id)
+    }
+    fn get_mut(&mut self, id: ThreadId) -> Option<&mut Thread> {
+        self.slots[(id.0 % CAPACITY as u64) as usize]
+            .thread
+            .as_mut()
+            .filter(|thread| thread.id == id)
+    }
+    fn remove(&mut self, id: ThreadId) -> Thread {
+        assert!(self.get(id).is_some(), "stale scheduler identity");
+        self.slots[(id.0 % CAPACITY as u64) as usize]
+            .thread
+            .take()
+            .unwrap()
+    }
+    fn vacant(&self) -> Option<(usize, ThreadId)> {
+        self.slots.iter().enumerate().find_map(|(index, slot)| {
+            if slot.thread.is_some() {
+                return None;
+            }
+            let id = slot
+                .generation
+                .checked_mul(CAPACITY as u64)?
+                .checked_add(index as u64)?;
+            Some((index, ThreadId(id)))
+        })
+    }
 }
 static SCHEDULER: SpinLock<Option<Scheduler>> = SpinLock::new(None);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
 
 pub fn init(boot: ContextId) {
-    let mut threads = BTreeMap::new();
-    threads.insert(
-        ThreadId(0),
-        Thread {
+    let mut slots: Vec<_> = (0..CAPACITY)
+        .map(|_| Slot {
+            generation: 0,
+            thread: None,
+        })
+        .collect();
+    slots[0] = Slot {
+        generation: 1,
+        thread: Some(Thread {
+            id: ThreadId(0),
             name: "boot",
             state: ThreadState::Running,
             priority: 20,
             context: boot,
             entry: None,
-        },
-    );
+            budget: None,
+            _charge: None,
+        }),
+    };
     *SCHEDULER.lock() = Some(Scheduler {
-        threads,
-        ready: RunQueue::default(),
+        slots,
+        ready: RunQueue::new(),
         current: ThreadId(0),
-        next_id: 1,
-        dead: Vec::new(),
+        dead: Vec::with_capacity(CAPACITY),
     });
     spawn("idle", 0, || {
         loop {
@@ -71,46 +141,126 @@ pub fn init(boot: ContextId) {
     });
     INITIALIZED.store(true, Ordering::Release);
 }
-pub fn spawn(name: &'static str, priority: u8, f: impl FnOnce() + Send + 'static) -> ThreadId {
-    let entry: Entry = Box::new(f);
+/// Scoped task preparation never publishes runnable work. The caller can fill
+/// the owning Thread object and other fallible records before committing start.
+#[must_use = "start the prepared task or drop it to cancel and refund its storage"]
+pub struct PreparedTask {
+    id: ThreadId,
+    armed: bool,
+}
+impl PreparedTask {
+    pub fn id(&self) -> ThreadId {
+        self.id
+    }
+    pub fn start(mut self) -> Result<ThreadId, Status> {
+        let mut global = SCHEDULER.lock();
+        let scheduler = global.as_mut().ok_or(Status::BAD_STATE)?;
+        let thread = scheduler.get_mut(self.id).ok_or(Status::BAD_STATE)?;
+        assert_eq!(thread.state, ThreadState::Created);
+        if let Some(budget) = &thread.budget {
+            budget.check_active()?;
+        }
+        let priority = thread.priority;
+        thread.state = ThreadState::Ready;
+        scheduler
+            .ready
+            .push(priority, self.id)
+            .expect("admitted ready slot occupied");
+        self.armed = false;
+        NEED_RESCHED.store(true, Ordering::Relaxed);
+        Ok(self.id)
+    }
+}
+impl Drop for PreparedTask {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let thread = {
+            let mut global = SCHEDULER.lock();
+            let scheduler = global.as_mut().unwrap();
+            assert_eq!(scheduler.get(self.id).unwrap().state, ThreadState::Created);
+            scheduler.remove(self.id)
+        };
+        thread
+            .context
+            .cancel()
+            .expect("unstarted scheduler context changed state");
+        // Entry captures may reenter scheduler/Scope code; drop outside its lock
+        // and only after the context can no longer use the charged stack pages.
+        drop(thread);
+    }
+}
+pub fn prepare_in(
+    owner: &Scope<SlabAllocator>,
+    name: &'static str,
+    priority: u8,
+    f: impl FnOnce() + Send + 'static,
+) -> Result<PreparedTask, Status> {
+    let charge = owner.reserve(reservation())?;
+    let entry: ScopedBox<dyn FnOnce() + Send, SlabAllocator> = owner.allocate_box(f)?;
+    prepare(
+        name,
+        priority,
+        Entry::Scoped(entry),
+        Some(owner.budget()),
+        Some(charge),
+    )
+}
+fn reservation() -> Quota {
+    Quota {
+        kernel_bytes: (ContextId::STATE_BYTES
+            + core::mem::size_of::<Slot>()
+            + RunQueue::<CAPACITY>::slot_bytes()
+            + core::mem::size_of::<ThreadId>()) as u64,
+        phys_pages: ContextId::STACK_BYTES.div_ceil(axon_hal::frame::PAGE_SIZE) as u64,
+        ..Quota::ZERO
+    }
+}
+fn prepare(
+    name: &'static str,
+    priority: u8,
+    entry: Entry,
+    budget: Option<ScopeBudget<SlabAllocator>>,
+    charge: Option<Charge<SlabAllocator>>,
+) -> Result<PreparedTask, Status> {
     let context =
-        ContextId::create(name, trampoline).expect("kernel context capacity or memory exhausted");
+        PreparedContext::<ContextId>::new(name, trampoline).map_err(|_| Status::NO_RESOURCES)?;
     let mut global = SCHEDULER.lock();
-    let scheduler = global.as_mut().expect("scheduler not initialized");
-    let id = ThreadId(scheduler.next_id);
-    scheduler.next_id = scheduler
-        .next_id
-        .checked_add(1)
-        .expect("thread ID exhausted");
-    scheduler.threads.insert(
+    let scheduler = global.as_mut().ok_or(Status::BAD_STATE)?;
+    if let Some(budget) = &budget {
+        budget.check_active()?;
+    }
+    let (slot, id) = scheduler.vacant().ok_or(Status::NO_RESOURCES)?;
+    scheduler.slots[slot].generation += 1; // vacant rejected overflow before publication
+    scheduler.slots[slot].thread = Some(Thread {
         id,
-        Thread {
-            name,
-            priority,
-            state: ThreadState::Ready,
-            context,
-            entry: Some(entry),
-        },
-    );
-    scheduler.ready.push(priority, id);
-    NEED_RESCHED.store(true, Ordering::Relaxed);
-    id
+        name,
+        state: ThreadState::Created,
+        priority,
+        context: context.publish(),
+        entry: Some(entry),
+        budget,
+        _charge: charge,
+    });
+    Ok(PreparedTask { id, armed: true })
+}
+pub fn spawn(name: &'static str, priority: u8, f: impl FnOnce() + Send + 'static) -> ThreadId {
+    prepare(name, priority, Entry::Kernel(Box::new(f)), None, None)
+        .expect("kernel context capacity or memory exhausted")
+        .start()
+        .expect("kernel task start")
 }
 extern "C" fn trampoline() -> ! {
     reap();
     let entry = {
         let mut global = SCHEDULER.lock();
         let scheduler = global.as_mut().unwrap();
-        scheduler
-            .threads
-            .get_mut(&scheduler.current)
-            .unwrap()
-            .entry
-            .take()
-            .unwrap()
+        let current = scheduler.current;
+        scheduler.get_mut(current).unwrap().entry.take().unwrap()
     };
     sync::enable_interrupts();
-    entry();
+    entry.run();
     exit()
 }
 pub fn current() -> (ThreadId, &'static str) {
@@ -118,7 +268,7 @@ pub fn current() -> (ThreadId, &'static str) {
     let scheduler = global.as_ref().unwrap();
     (
         scheduler.current,
-        scheduler.threads[&scheduler.current].name,
+        scheduler.get(scheduler.current).unwrap().name,
     )
 }
 pub fn is_alive(id: ThreadId) -> bool {
@@ -126,8 +276,7 @@ pub fn is_alive(id: ThreadId) -> bool {
         .lock()
         .as_ref()
         .unwrap()
-        .threads
-        .get(&id)
+        .get(id)
         .is_some_and(|thread| thread.state != ThreadState::Dead)
 }
 pub fn request_reschedule() {
@@ -184,11 +333,15 @@ pub fn block() {
 pub fn wake(id: ThreadId) {
     let mut global = SCHEDULER.lock();
     let scheduler = global.as_mut().unwrap();
-    if let Some(thread) = scheduler.threads.get_mut(&id)
+    if let Some(thread) = scheduler.get_mut(id)
         && matches!(thread.state, ThreadState::Sleeping | ThreadState::Blocked)
     {
         thread.state = ThreadState::Ready;
-        scheduler.ready.push(thread.priority, id);
+        let priority = thread.priority;
+        scheduler
+            .ready
+            .push(priority, id)
+            .expect("ready slot occupied");
         NEED_RESCHED.store(true, Ordering::Relaxed);
     }
 }
@@ -210,23 +363,29 @@ fn schedule(state: ThreadState) {
         let mut global = SCHEDULER.lock();
         let scheduler = global.as_mut().expect("scheduler not initialized");
         let old = scheduler.current;
-        let thread = scheduler.threads.get_mut(&old).unwrap();
+        let thread = scheduler.get_mut(old).unwrap();
         assert_eq!(thread.state, ThreadState::Running);
         thread.state = state;
         if state == ThreadState::Ready {
-            scheduler.ready.push(thread.priority, old);
+            let priority = thread.priority;
+            scheduler
+                .ready
+                .push(priority, old)
+                .expect("ready slot occupied");
         }
         if state == ThreadState::Dead {
+            assert!(scheduler.dead.len() < scheduler.dead.capacity());
             scheduler.dead.push(old);
         }
         let next = scheduler.ready.pop().expect("no idle thread");
-        let old_context = scheduler.threads[&old].context;
-        let next_thread = scheduler.threads.get_mut(&next).unwrap();
+        let old_context = scheduler.get(old).unwrap().context;
+        let next_thread = scheduler.get_mut(next).unwrap();
         assert_eq!(next_thread.state, ThreadState::Ready);
         next_thread.state = ThreadState::Running;
+        let next_context = next_thread.context;
         scheduler.current = next;
         NEED_RESCHED.store(false, Ordering::Relaxed);
-        (old_context, next_thread.context)
+        (old_context, next_context)
     };
     if old != next {
         if state == ThreadState::Dead {
@@ -243,11 +402,14 @@ fn reap() {
             let scheduler = global.as_mut().unwrap();
             scheduler.dead.pop().map(|id| {
                 assert_ne!(id, scheduler.current);
-                scheduler.threads.remove(&id).unwrap()
+                scheduler.remove(id)
             })
         };
         match thread {
-            Some(thread) => thread.context.destroy(),
+            Some(thread) => {
+                thread.context.destroy();
+                drop(thread);
+            }
             None => break,
         }
     }

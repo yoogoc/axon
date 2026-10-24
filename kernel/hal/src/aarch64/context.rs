@@ -10,6 +10,10 @@ use core::{
 };
 
 pub(super) const CAPACITY: usize = 128;
+pub(super) const STATE_BYTES: usize = core::mem::size_of::<Registers>()
+    + core::mem::size_of::<Option<Slot>>()
+    + core::mem::size_of::<u64>()
+    + super::fpsimd::CONTEXT_BYTES;
 #[repr(C)]
 struct Registers {
     callee: [u64; 12],
@@ -99,7 +103,8 @@ pub fn initialize() -> ContextId {
 pub fn create(name: &'static str, entry: extern "C" fn() -> !) -> Option<ContextId> {
     let mut bank = META.lock();
     assert!(bank.initialized, "context backend not initialized");
-    let slot = (1..CAPACITY).find(|&slot| bank.slots[slot].is_none())?;
+    let slot = (1..CAPACITY)
+        .find(|&slot| bank.slots[slot].is_none() && bank.generations[slot] != u64::MAX)?;
     let stack = KernelStack::allocate(slot)?;
     let mut registers = Registers {
         callee: [0; 12],
@@ -173,22 +178,40 @@ fn switch(next: ContextId, finish: bool) {
     assert_eq!(CURRENT.load(Ordering::Relaxed), old);
 }
 pub fn destroy(id: ContextId) {
-    let stack = {
-        let mut bank = META.lock();
-        assert_ne!(
-            id.slot,
-            CURRENT.load(Ordering::Relaxed),
-            "cannot free the active stack"
-        );
-        assert!(bank.slot(id).state == State::Dead, "context has not exited");
-        let generation = bank.generations[id.slot]
-            .checked_add(1)
-            .expect("context generation exhausted");
-        super::fpsimd::destroy(id);
-        bank.generations[id.slot] = generation;
-        bank.slots[id.slot].take().unwrap().stack
-    };
-    drop(stack);
+    let mut bank = META.lock();
+    assert_ne!(
+        id.slot,
+        CURRENT.load(Ordering::Relaxed),
+        "cannot free the active stack"
+    );
+    assert!(bank.slot(id).state == State::Dead, "context has not exited");
+    retire(&mut bank, id);
+}
+pub fn cancel(id: ContextId) -> Result<(), crate::ContextError> {
+    let mut bank = META.lock();
+    if bank.generations.get(id.slot) != Some(&id.generation)
+        || bank
+            .slots
+            .get(id.slot)
+            .and_then(Option::as_ref)
+            .is_none_or(|slot| slot.state != State::Ready)
+    {
+        return Err(crate::ContextError::InvalidState);
+    }
+    retire(&mut bank, id);
+    Ok(())
+}
+fn retire(bank: &mut Bank, id: ContextId) {
+    let generation = bank.generations[id.slot]
+        .checked_add(1)
+        .expect("context generation exhausted");
+    super::fpsimd::destroy(id);
+    let slot = bank.slots[id.slot].take().unwrap();
+    // Keep META held through unmapping. Otherwise preemption could allocate
+    // this slot's stack VA before its old mappings had been removed. This is
+    // the same META -> MMU lock order as creation, with no resource callbacks.
+    drop(slot.stack);
+    bank.generations[id.slot] = generation;
 }
 pub fn stack_bounds(id: ContextId) -> Range<usize> {
     bounds_of(META.lock().slot(id))

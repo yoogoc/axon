@@ -9,6 +9,9 @@ use crate::{
 };
 use core::cell::UnsafeCell;
 
+pub(super) const CONTEXT_BYTES: usize =
+    core::mem::size_of::<State>() + core::mem::size_of::<Option<u64>>();
+
 struct Images([UnsafeCell<State>; CAPACITY]);
 // SAFETY: BSP only; every transfer/initialization requires IRQs masked and BANK
 // locked. No Rust reference into an image survives a hardware transfer/switch.

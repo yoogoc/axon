@@ -894,6 +894,23 @@
   基础，Thread/调度器接线、proc_start、用户 syscall、异常 Port 与寄存器管理
   尚待继续，M1 尚未整体验收或合并。详见[进程容器](../kernel/process.md)。
 
+- T1.7 调度任务准备与回滚：HAL 增加未发布 PreparedContext 和仅允许从未执行
+  上下文的 cancel，拒绝当前/挂起/已退出/旧代数身份。创建和退休均在 META 锁内
+  完成栈映射变化，避免先释放槽位再解除旧映射造成复用竞争；代数耗尽不回卷。
+  调度器预留固定线程槽与退休队列，256 优先级 FIFO 使用固定节点及四字位图，
+  入队/唤醒/轮转/退出不再分配。Scoped prepare 预留私有整数/TLS/FP 状态、
+  调度元数据与 4 页栈配额，入口闭包单独按实际分配计费。PreparedTask 保持
+  Created，start 复查 Scope 后才发布 Ready；取消、配额不足、容量耗尽和关闭
+  后启动失败均回滚。上下文先在锁外销毁，再释放捕获/收据，旧调度代数不能唤醒
+  复用槽位的新任务。新增宿主所有权回滚、位图边界/满队列测试及 20,000 次 FIFO
+  模型对照；原生覆盖全部失败路径、取消/启动/阻塞/退休和回调重入，核对 Scope
+  配额、页帧/slab/页表全回收。TCG debug/release、HVF debug 各 42 passed /
+  0 failed；框架注入 43 passed / 1 intentional failure、退出码 1，after_failure
+  通过。workspace、host/native clippy、x86_64 裸机核心、37 文件架构检查与格式
+  检查通过。这是 Thread 创建/启动事务的基础；运行任务的 Scope 停止、Thread
+  对象、用户执行循环与 kick 仍待接入，M1 尚未整体验收或合并。
+  详见[任务准备与回滚](../kernel/scheduler.md)。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
