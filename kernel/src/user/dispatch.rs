@@ -34,6 +34,12 @@ struct Running<'a, H> {
     exit: bool,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn scope_set_disposer(&mut self, scope: Handle, notification: Handle) -> Result<(), Status> {
+        self.basic.scope_set_disposer(scope, notification)
+    }
+    fn scope_dispose_ack(&mut self, scope: Handle) -> Result<(), Status> {
+        self.basic.scope_dispose_ack(scope)
+    }
     fn scope_info(&mut self, scope: Handle, buffer: u64, size: u64) -> Result<(), Status> {
         self.scopes
             .info(scope, buffer, size, &mut self.scope_memory)

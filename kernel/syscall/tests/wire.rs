@@ -22,6 +22,14 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn scope_set_disposer(&mut self, scope: Handle, notification: Handle) -> Result<(), Status> {
+        self.exception_calls
+            .push(("disposer", scope, notification.as_raw() as u64));
+        self.operation("disposer", scope)
+    }
+    fn scope_dispose_ack(&mut self, scope: Handle) -> Result<(), Status> {
+        self.operation("dispose_ack", scope)
+    }
     fn scope_info(&mut self, scope: Handle, buffer: u64, size: u64) -> Result<(), Status> {
         self.state_calls.push((scope, 0, buffer, size));
         self.operation("scope_info", scope)
@@ -193,7 +201,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [16, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [18, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -289,10 +297,12 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::THREAD_RESUME_EXCEPTION,
             number::SCOPE_CREATE,
             number::SCOPE_INFO,
+            number::SCOPE_SET_DISPOSER,
+            number::SCOPE_DISPOSE_ACK,
         ],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     );
-    assert_eq!(syscall::CALLS.len(), 16);
+    assert_eq!(syscall::CALLS.len(), 18);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -313,6 +323,9 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[13].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[14].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[15].rights[0].rights, Rights::INSPECT);
+    assert_eq!(syscall::CALLS[16].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[16].rights[1].rights, Rights::SIGNAL);
+    assert_eq!(syscall::CALLS[17].rights[0].rights, Rights::MANAGE);
     for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([
         (0, Rights::MANAGE),
         (1, Rights::MANAGE),
@@ -320,6 +333,55 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     ]) {
         assert_eq!(requirement.argument, argument);
         assert_eq!(requirement.rights, rights);
+    }
+}
+
+#[test]
+fn disposer_calls_validate_each_handle_and_return_only_status() {
+    let mut backend = Backend::default();
+    let scope = Handle::from_raw(0xfedc_ba98);
+    let note = Handle::from_raw(u32::MAX);
+    let bind = request::scope_set_disposer(scope, note);
+    let clear = request::scope_set_disposer(scope, Handle::INVALID);
+    let ack = request::scope_dispose_ack(scope);
+    assert_eq!(bind.number, number::SCOPE_SET_DISPOSER);
+    assert_eq!(ack.number, number::SCOPE_DISPOSE_ACK);
+    assert_eq!(&bind.args[..2], &[scope.as_raw() as u64, u32::MAX as u64]);
+    assert_eq!(ack.args, [scope.as_raw() as u64, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        response::scope_set_disposer(dispatch(&mut backend, bind)),
+        Ok(())
+    );
+    assert_eq!(
+        response::scope_set_disposer(dispatch(&mut backend, clear)),
+        Ok(())
+    );
+    assert_eq!(
+        response::scope_dispose_ack(dispatch(&mut backend, ack)),
+        Ok(())
+    );
+    assert_eq!(
+        backend.exception_calls,
+        [("disposer", scope, u32::MAX as u64), ("disposer", scope, 0)]
+    );
+    let count = backend.calls.len();
+    for (call, index) in [(bind, 0), (bind, 1), (ack, 0)] {
+        let mut bad = call;
+        bad.args[index] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.calls.len(), count);
+    for call in [bind, clear, ack] {
+        backend.error = Some(Status::BAD_STATE);
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::BAD_STATE)
+        );
+        backend.error = None;
+        assert_eq!(dispatch(&mut backend, call), Reply::success([0; 7]));
     }
 }
 

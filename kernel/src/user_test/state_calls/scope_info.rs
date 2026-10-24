@@ -5,6 +5,28 @@ use axon_abi::{
 };
 use axon_object::scope_object::ScopeObject;
 type Controller = ScopeObject<SlabAllocator>;
+fn export_note(
+    root: &Scope<SlabAllocator>,
+    caller: &Created,
+    table: &axon_object::handle_table::HandleTable<SlabAllocator>,
+    note: ScopedArc<Notification<SlabAllocator>, SlabAllocator>,
+    rights: Rights,
+) -> Result<Handle> {
+    let cap = CapTree::new(
+        root,
+        note,
+        Grant {
+            rights,
+            badge: 0,
+            expiry: None,
+        },
+        crate::time::now(),
+    )
+    .map_err(|_| "disposer capability")?;
+    table
+        .insert_cap(&caller.scope, cap.root(), crate::time::now())
+        .map_err(|_| "disposer handle")
+}
 fn decode(buffer: &Buffer, offset: u64) -> Result<ScopeInfo> {
     let mut bytes = [0; ScopeInfo::BYTE_LEN];
     read(buffer, offset, &mut bytes)?;
@@ -111,7 +133,7 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
         &caller.scope,
         caller.process.clone(),
         Grant {
-            rights: Rights::INSPECT,
+            rights: Rights::INSPECT | Rights::MANAGE,
             badge: 0,
             expiry: None,
         },
@@ -136,9 +158,41 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
         })
         .map_err(|_| "scope info nested account")?;
     let disposer = Notification::new(root).map_err(|_| "scope info disposer")?;
-    target
-        .set_disposer(Some(disposer.clone()))
-        .map_err(|_| "scope info disposer binding")?;
+    let alternative = Notification::new(root).map_err(|_| "alternate disposer")?;
+    let disposer_handle = export_note(
+        root,
+        &caller,
+        &resources.handles,
+        disposer.clone(),
+        Rights::SIGNAL,
+    )?;
+    let alternative_handle = export_note(
+        root,
+        &caller,
+        &resources.handles,
+        alternative.clone(),
+        Rights::SIGNAL,
+    )?;
+    let wait_only = export_note(
+        root,
+        &caller,
+        &resources.handles,
+        alternative.clone(),
+        Rights::WAIT,
+    )?;
+    let wrong_note = resources
+        .handles
+        .attenuate(
+            &caller.scope,
+            handle,
+            Grant {
+                rights: Rights::SIGNAL,
+                badge: 0,
+                expiry: None,
+            },
+            crate::time::now(),
+        )
+        .map_err(|_| "disposer wrong kind")?;
     let client_code =
         Vmo::anonymous(&caller.scope, 4096, RamFrames).map_err(|_| "scope info client code")?;
     let mut code = alloc::vec![0xd400_0001];
@@ -172,6 +226,31 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
             tasks: &mut tasks,
             report: &report,
         };
+        client.invoke(
+            calls::scope_set_disposer(manage, disposer_handle),
+            Status::OK,
+        )?;
+        for (scope, notification, status) in [
+            (inspect, disposer_handle, Status::ACCESS_DENIED),
+            (inspect, Handle::INVALID, Status::ACCESS_DENIED),
+            (Handle::INVALID, disposer_handle, Status::BAD_HANDLE),
+            (wrong, disposer_handle, Status::BAD_HANDLE),
+            (manage, wait_only, Status::ACCESS_DENIED),
+            (manage, wrong_note, Status::BAD_HANDLE),
+            (manage, Handle::from_raw(1), Status::BAD_HANDLE),
+        ] {
+            client.invoke(calls::scope_set_disposer(scope, notification), status)?;
+            if target
+                .scope_info()
+                .map_err(|_| "disposer rejected binding info")?
+                .disposal
+                .disposer
+                != disposer.koid()
+            {
+                return Err("invalid disposer binding changed target");
+            }
+        }
+        client.invoke(calls::scope_dispose_ack(manage), Status::BAD_STATE)?;
         for (h, address, size, status) in [
             (manage, POINTER, 200, Status::ACCESS_DENIED),
             (Handle::INVALID, POINTER, 200, Status::BAD_HANDLE),
@@ -211,6 +290,25 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
             .map_err(|_| "scope info target allocation limit")?;
         client.invoke(calls::scope_info(inspect, POINTER, 200), Status::OK)?;
         matches(decode(&buffer, 4032)?, &target)?;
+        for notification in [alternative_handle, Handle::INVALID, disposer_handle] {
+            client.invoke(calls::scope_set_disposer(manage, notification), Status::OK)?;
+            let expected = if notification == alternative_handle {
+                alternative.koid()
+            } else if notification == Handle::INVALID {
+                axon_abi::Koid::INVALID
+            } else {
+                disposer.koid()
+            };
+            if target
+                .scope_info()
+                .map_err(|_| "disposer replacement info")?
+                .disposal
+                .disposer
+                != expected
+            {
+                return Err("disposer replacement identity");
+            }
+        }
         drop(held);
         let waiting = client.start(calls::scope_info(inspect, WAIT + 4032, 200))?;
         blocked(&waiting.thread)?;
@@ -287,9 +385,45 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
             .unmap(WAIT + 16384, 4096)
             .map_err(|_| "scope info unmap output")?;
         client.finish(waiting, Status::INVALID_ADDRESS)?;
-        target
-            .ack_dispose(crate::time::now())
-            .map_err(|_| "scope info grace ack")?;
+        if disposer.try_take(signals::DISPOSING) != Ok(signals::DISPOSING) {
+            return Err("disposer notification not delivered");
+        }
+        client.invoke(calls::handle_close(disposer_handle), Status::OK)?;
+        if !disposer.is_closed()
+            || note.is_closed()
+            || target
+                .scope_info()
+                .map_err(|_| "closed disposer info")?
+                .disposal
+                .acknowledged
+        {
+            return Err("notification closure acknowledged disposal");
+        }
+        client.invoke(
+            calls::scope_set_disposer(manage, Handle::INVALID),
+            Status::BAD_STATE,
+        )?;
+        client.invoke(
+            calls::scope_set_disposer(manage, alternative_handle),
+            Status::BAD_STATE,
+        )?;
+        for (scope, status) in [
+            (inspect, Status::ACCESS_DENIED),
+            (wrong, Status::BAD_HANDLE),
+            (Handle::INVALID, Status::BAD_HANDLE),
+        ] {
+            client.invoke(calls::scope_dispose_ack(scope), status)?;
+        }
+        if target
+            .scope_info()
+            .map_err(|_| "unauthorized disposal ack info")?
+            .disposal
+            .acknowledged
+        {
+            return Err("unauthorized disposal ack changed state");
+        }
+        client.invoke(calls::scope_dispose_ack(manage), Status::OK)?;
+        client.invoke(calls::scope_dispose_ack(manage), Status::OK)?;
         if !note.is_closed() {
             return Err("scope info disposal did not close resource");
         }
@@ -317,6 +451,7 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
             tasks: &mut tasks,
             report: &report,
         };
+        client.invoke(calls::scope_dispose_ack(manage), Status::OK)?;
         client.invoke(calls::scope_info(inspect, POINTER, 200), Status::OK)?;
         let complete = decode(&buffer, 4032)?;
         matches(complete, &target)?;
@@ -351,6 +486,7 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
         target,
         wrong_cap,
         disposer,
+        alternative,
         client_code,
         buffer,
         report,

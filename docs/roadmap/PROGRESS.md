@@ -1249,6 +1249,21 @@
   通过。workspace、host/native clippy、x86_64 裸机核心、49 文件架构边界及格式
   检查通过。disposer 和处置/完成等待用户接口继续实现，M1 未整体验收或合并。
 
+- T1.4 disposer 控制用户调用：追加编号 16/17 的 scope_set_disposer 与
+  scope_dispose_ack。前者先授权实际 Scope MANAGE，再授权 Notification SIGNAL；
+  INVALID 清除，其他非法/过期/错误类型保留原绑定，仅 Active 可修改。全程不
+  分配，不消费 handle，也不要求 DUP/TRANSFER。后者用可信时钟确认已请求的
+  销毁并推进清理，Active 拒绝，Disposing/Disposed 重复确认幂等；确认不等同于
+  全部资源收据归还。2 项宿主用例覆盖权限/类型/到期、无分配替换与清除、通知
+  最后关闭不确认、确认授权与收据延迟；修正了到期 fixture 从无 DUP 句柄派生的
+  构造方式，改为独立到期能力。线格式核对每个 handle 高位与返回清零。扩展真实
+  EL0 Scope 用例，在目标字节额度耗尽时替换/清除绑定，验证通知关闭仍保持宽限、
+  宽限期禁止更换、错误确认不改状态、授权确认和最终资源回收。TCG debug/release、
+  HVF debug 各 55 passed / 0 failed；故障注入 56 passed / 1 intentional failure、
+  退出码 1，after_failure 通过。workspace、host/native clippy、x86_64 裸机核心、
+  49 文件架构边界及格式检查通过。生产 scope_dispose 截止时间驱动与完成等待
+  继续实现，Notification 用户等待随 T1.11，M1 未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

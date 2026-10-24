@@ -27,6 +27,12 @@ impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler for Basic<'_, A, C> {
+    fn scope_set_disposer(&mut self, scope: Handle, notification: Handle) -> Result<(), Status> {
+        ScopeCalls::new(self.table, (self.clock)()).set_disposer(scope, notification)
+    }
+    fn scope_dispose_ack(&mut self, scope: Handle) -> Result<(), Status> {
+        ScopeCalls::new(self.table, (self.clock)()).dispose_ack(scope)
+    }
     fn scope_info(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }

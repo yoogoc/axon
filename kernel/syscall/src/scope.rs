@@ -6,6 +6,7 @@ use axon_kmem::accounted::BlockAllocator;
 use axon_object::{
     capability::{CapTree, Grant},
     handle_table::HandleTable,
+    notification::Notification,
     quota::Quota,
     scope::{Scope, ScopeInfo, ScopeState},
     scope_object::ScopeObject,
@@ -18,6 +19,26 @@ pub struct ScopeCalls<'a, A: BlockAllocator> {
 impl<'a, A: BlockAllocator + Send + Sync + 'static> ScopeCalls<'a, A> {
     pub fn new(table: &'a HandleTable<A>, now: Instant) -> Self {
         Self { table, now }
+    }
+    pub fn set_disposer(&self, handle: Handle, notification: Handle) -> Result<(), Status> {
+        let scope = self
+            .table
+            .lookup_object::<ScopeObject<A>>(handle, self.now, Rights::MANAGE)?;
+        let notification = if notification == Handle::INVALID {
+            None
+        } else {
+            Some(self.table.lookup_object::<Notification<A>>(
+                notification,
+                self.now,
+                Rights::SIGNAL,
+            )?)
+        };
+        scope.set_disposer(notification)
+    }
+    pub fn dispose_ack(&self, handle: Handle) -> Result<(), Status> {
+        self.table
+            .lookup_object::<ScopeObject<A>>(handle, self.now, Rights::MANAGE)?
+            .ack_dispose(self.now)
     }
     pub fn info(
         &self,

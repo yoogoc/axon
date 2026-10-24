@@ -85,4 +85,6 @@ handle、disposer ack/deadline、根视图语义及父销毁竞争；1,000 层�
 调用者承担表项，失败回收整个临时子节点，见[Scope 创建调用](syscalls.md#创建-scope)。
 `scope_info` 已提供 INSPECT 授权的固定快照，包含完整四维配额、子节点与收据计数、
 销毁状态及截止时间；已完成的 Scope 在控制 handle 存活期间仍可查询。
-disposer 与处置等待的用户接口继续接入。
+`scope_set_disposer` 与 `scope_dispose_ack` 已接入 MANAGE/SIGNAL 授权，前者只允许
+Active 期修改，后者确认已请求的销毁并推进清理；成功确认不等同于资源全部归还。
+生产截止时间驱动与处置完成等待的用户接口继续接入。

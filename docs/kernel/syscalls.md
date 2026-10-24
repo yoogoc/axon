@@ -31,6 +31,8 @@ crate。`axon-syscall` 同样禁止 unsafe，纳入 `xtask check-arch`。
 | 13 | `thread_resume_exception(thread, sequence) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED |
 | 14 | `scope_create(parent, kernel_bytes, objects, handles, phys_pages) -> Handle` | MANAGE | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、NO_RESOURCES |
 | 15 | `scope_info(scope, buffer, size) -> ()` | INSPECT | BAD_HANDLE、ACCESS_DENIED、INVALID_ADDRESS、NO_MEMORY、NO_RESOURCES、SHOULD_WAIT、CANCELED、PEER_CLOSED |
+| 16 | `scope_set_disposer(scope, notification) -> ()` | scope MANAGE，非 INVALID notification SIGNAL | BAD_HANDLE、ACCESS_DENIED、PEER_CLOSED |
+| 17 | `scope_dispose_ack(scope) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED |
 
 `clock_get` 表示从启动单调时钟纪元起的纳秒数。所有调用还包含共同错误
 `INVALID_ARGS`、`BAD_STATE`、`NOT_SUPPORTED`。数字显式指定，不依赖文件中的排序；
@@ -323,3 +325,28 @@ ABI 测试检查全字段偏移、非对齐往返、长度/状态/标志拒绝�
 宿主测试覆盖三态、完整配额/收据、禁用分配后的查询、权限优先和复制错误。真实
 EL0 验证跨页输出及边界哨兵、字节配额耗尽、两页逐次供给后返回最新 Disposing
 快照、取消/关闭/解除映射，以及确认销毁前后保留收据与最终归还的观察结果。
+
+## disposer 绑定与确认
+
+编号 16 的 `scope_set_disposer(scope, notification)` 先检查实际 ScopeObject 的
+MANAGE，再检查实际 Notification 的 SIGNAL；INVALID 表示清除绑定。线格式
+拒绝 handle 的非零高 32 位，不能将非法值截断成清除请求。仅 Active Scope
+允许设置、替换或清除，宽限期开始后均返回 BAD_STATE。错误输入保留原绑定；
+通知已经关闭时返回 PEER_CLOSED。调用不分配、不消费句柄、不要求 DUP/TRANSFER，
+只保留现有通知存储，旧绑定在 Scope 锁外释放。新查询会显示当前 disposer koid。
+
+编号 17 的 `scope_dispose_ack(scope)` 需要实际 ScopeObject 的 MANAGE，使用
+内核单调时钟采样确认已经请求的销毁。Active 返回 BAD_STATE；Disposing 和
+Disposed 中重复确认均成功。成功只表示已记录确认并推进清理，不保证所有资源
+收据或子账本已归还；scope_info 可能仍报告 Disposing。调用不分配、不延长既有
+截止时间，也不等待物理完成。两项成功回复八个寄存器均为零。
+
+disposer 通知的最后 handle 关闭或其 Scope 消失不会替用户确认销毁：未收到确认
+时仍须由截止时间或强制停止结束宽限期。能力在调用准入时检查，已安装绑定保留
+对象引用，但不延长通知的运行权限。Basic 和原生适配器共享这两项分发实现。
+
+宿主覆盖权限/类型/到期拒绝、无分配设置/替换/清除、通知关闭不确认、确认权限、
+重复确认与资源收据延迟。真实 EL0 验收在目标字节额度耗尽时替换/清除绑定，
+验证 DISPOSING 通知与关闭语义、宽限期内禁止更换及授权确认后的状态/回收。
+scope_dispose 的生产截止时间驱动及完成等待继续接入；本项验收由内核请求销毁，
+绑定、确认与状态观察已由真实用户调用完成。Notification 用户等待接口随 T1.11。
