@@ -260,3 +260,59 @@ fn deep_account_chain_reclaims_from_a_final_weak_allocation_on_a_small_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn temporary_control_access_preserves_owner_and_rejects_closure() {
+    let backend = TestAllocator::new();
+    let initial = backend.stats();
+    let root = Scope::root(quota(65536), backend.clone()).unwrap();
+    let before = root.info();
+    let child = root.child(quota(8192)).unwrap();
+    let control = child.control();
+    let value = control
+        .with_scope(|borrow| {
+            assert_eq!(borrow.id(), child.id());
+            borrow.allocate_box(42u64)
+        })
+        .unwrap();
+    assert_eq!(*value, 42);
+    assert_eq!(child.info().state, ScopeState::Active);
+    assert!(child.info().quota.used.kernel_bytes >= 8);
+    // Drop the real lifecycle owner inside the borrow. The temporary strong
+    // reference keeps metadata alive, but cannot preserve allocation authority.
+    control
+        .with_scope(|borrow| {
+            drop(child);
+            assert_eq!(borrow.budget().check_active(), Err(Status::BAD_STATE));
+            assert_eq!(borrow.allocate_box(1u64).err(), Some(Status::BAD_STATE));
+            assert_eq!(borrow.child(quota(1)).err(), Some(Status::BAD_STATE));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(control.with_scope(|_| Ok(())), Err(Status::BAD_STATE));
+    drop((control, value));
+    assert_eq!(root.info(), before);
+    drop(root);
+    assert_eq!(backend.stats(), initial);
+}
+
+#[test]
+fn unwinding_a_temporary_scope_borrow_neither_disposes_nor_leaks() {
+    let backend = TestAllocator::new();
+    let initial = backend.stats();
+    let root = Scope::root(quota(65536), backend.clone()).unwrap();
+    let before = root.info();
+    let control = root.control();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: Result<(), Status> = control.with_scope(|borrow| {
+            let _value = borrow.allocate_box(42u64)?;
+            panic!("borrow callback");
+        });
+    }));
+    assert!(result.is_err());
+    assert_eq!(root.info(), before);
+    root.begin_dispose();
+    assert_eq!(control.with_scope(|_| Ok(())), Err(Status::BAD_STATE));
+    drop((root, control));
+    assert_eq!(backend.stats(), initial);
+}

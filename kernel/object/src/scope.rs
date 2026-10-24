@@ -252,6 +252,7 @@ impl<A: BlockAllocator> Budget for ScopeBudget<A> {
 pub struct Scope<A: BlockAllocator> {
     account: AccountRef<A>,
     node: tree::NodeRef<A>,
+    dispose_on_drop: bool,
 }
 
 /// Non-owning kernel lifecycle control. Objects in a Scope may retain this
@@ -268,6 +269,20 @@ impl<A: BlockAllocator> Clone for ScopeControl<A> {
     }
 }
 impl<A: BlockAllocator> ScopeControl<A> {
+    /// Temporarily borrow allocation/publication authority without creating a
+    /// lifecycle owner. No lock is held across the callback. The original owner
+    /// may still close the Scope; every operation retains its normal phase check.
+    /// The borrow cannot escape, and objects should store only this weak control.
+    pub fn with_scope<T>(
+        &self,
+        operation: impl FnOnce(&Scope<A>) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        let node = self.node.upgrade().ok_or(Status::BAD_STATE)?;
+        let scope = tree::Node::borrow_scope(&node);
+        scope.budget().check_active()?;
+        operation(&scope)
+    }
+
     /// Request forced disposal, without manufacturing another Scope owner.
     /// An expired control already has no live Scope to terminate. Callbacks
     /// follow the same iterative, reentrant disposal protocol as Scope itself.
@@ -321,7 +336,11 @@ impl<A: BlockAllocator> Scope<A> {
             BudgetAllocator::new(backend, ScopeBudget { account: None }),
         )
         .map_err(|_| Status::NO_MEMORY)?;
-        Ok(Self { account, node })
+        Ok(Self {
+            account,
+            node,
+            dispose_on_drop: true,
+        })
     }
     pub fn child(&self, limit: Quota) -> Result<Self, Status> {
         let koid = crate::identity::next()?;
@@ -365,7 +384,11 @@ impl<A: BlockAllocator> Scope<A> {
         )
         .map_err(|_| self.account.allocation_error())?;
         tree::Node::register_child(&self.node, &node)?;
-        Ok(Self { account, node })
+        Ok(Self {
+            account,
+            node,
+            dispose_on_drop: true,
+        })
     }
     pub fn allocator(&self) -> BudgetAllocator<A, ScopeBudget<A>> {
         account_allocator(&self.account)
@@ -513,6 +536,8 @@ fn account_allocator<A: BlockAllocator>(account: &AccountRef<A>) -> ScopeAllocat
 }
 impl<A: BlockAllocator> Drop for Scope<A> {
     fn drop(&mut self) {
-        self.begin_dispose();
+        if self.dispose_on_drop {
+            self.begin_dispose();
+        }
     }
 }

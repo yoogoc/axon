@@ -145,6 +145,14 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             threads: state.threads,
         }
     }
+    /// Borrow this process's Scope for one kernel operation. The callback must
+    /// finish before blocking; disposal can invalidate authority at any point.
+    pub fn with_scope<T>(
+        &self,
+        operation: impl FnOnce(&Scope<A>) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        self.control.with_scope(operation)
+    }
     /// A lease does not keep the process runnable. Termination explicitly
     /// destroys/shuts down these resources, including already returned leases.
     pub fn resources(&self) -> Result<ProcessResources<A, S, P>, Status> {

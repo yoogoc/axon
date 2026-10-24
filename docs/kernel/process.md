@@ -13,7 +13,7 @@ handle 表。代码不依赖架构寄存器或原生调度器，页表后端由�
 
 返回的 `scope` 是生命周期所有者，必须保留或转交监督者的 Scope 对象。只保留
 Process/root 的 Arc 不延长 Scope 权限的存活；丢弃 Scope 所有者会关闭整个进程。
-Process 仅保留 `ScopeControl` 的弱节点引用，能请求强制销毁，但不会形成
+Process 仅保留 `ScopeControl` 的弱节点引用，能请求强制销毁或通过 `with_scope` 回调临时借用分配/登记权限，但不会形成
 `Scope journal → Process → Scope journal` 的强引用环。失效后的控制引用可以
 安全地重复调用。控制引用与对象弱引用仍可能保留分配收据，最终配额清空需要
 这些元数据引用也被释放。
@@ -39,3 +39,8 @@ Scope 所有者丢弃、禁用分配后的终止、并发终止和 handle 关闭
 建立真实用户代码映射，进入 EL0 并返回 SVC，然后终止含 1,000 个 Notification
 对象及 handle 的进程，验证旧引用失效、退出码稳定以及 handle/物理页配额、委派
 配额、页帧/slab/页表全部回收。
+
+`ScopeControl::with_scope` 仅在调用期间升级弱节点，并传入不可带出的 `&Scope`。
+临时视图的 Drop 不发起销毁；原生命周期所有者仍可随时关闭 Scope，后续分配与
+登记继续检查 Active。回调持有零个 Scope/Process 锁，返回或展开时释放节点引用。
+执行循环必须在阻塞前结束回调，避免将临时强引用跨调度等待保留。

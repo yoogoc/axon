@@ -32,6 +32,14 @@ pub(super) struct Node<A: BlockAllocator> {
     drained: AtomicBool,
 }
 impl<A: BlockAllocator> Node<A> {
+    pub(super) fn borrow_scope(node: &NodeRef<A>) -> super::Scope<A> {
+        super::Scope {
+            account: node.account.clone(),
+            node: node.clone(),
+            dispose_on_drop: false,
+        }
+    }
+
     pub(super) fn new(
         account: AccountRef<A>,
         effects: ScopedArc<Journal<A>, A>,
