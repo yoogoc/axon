@@ -9,7 +9,7 @@
 //! table → capability gate → capability links → Scope account. Revocation drops
 //! its tree locks before entering a table; object callbacks run outside all locks.
 use crate::{
-    ObjectHandle,
+    KernelObject, ObjectHandle,
     capability::{CapNode, CapRef, Grant, Membership, RevocationTarget, RevokeStats},
     effect::{EffectEntry, EffectRegistration},
     handle_value::{
@@ -271,6 +271,21 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
         }
         entry.cap.check(now, required)?;
         Ok(entry.cap.clone())
+    }
+
+    /// Validate authority, then retain the actual concrete object type. Numeric
+    /// ObjKind metadata is not a pointer-cast guarantee. This clones only the
+    /// accounted Arc, never a logical handle or an allocation; an operation
+    /// already admitted may finish across close/revoke just like lookup().
+    pub fn lookup_object<T: KernelObject>(
+        &self,
+        handle: Handle,
+        now: Instant,
+        required: Rights,
+    ) -> Result<ScopedArc<T, A>, Status> {
+        let cap = self.lookup(handle, now, required)?;
+        let object: ScopedArc<dyn core::any::Any + Send + Sync, A> = cap.object().clone();
+        Arc::downcast(object).map_err(|_| Status::BAD_HANDLE)
     }
 
     pub fn duplicate(

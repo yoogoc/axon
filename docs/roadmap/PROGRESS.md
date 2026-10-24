@@ -1059,6 +1059,17 @@
   thread_write_state 调用号，类型/权限/复制接线继续实现，M1 未整体验收或合并。
   详见[线程状态格式](../kernel/thread-state.md)。
 
+- T1.3/T1.7 类型化对象查找：`KernelObject` 提供实际类型身份，新增
+  `HandleTable::lookup_object<T>`。先复用完整 handle/撤销/到期/Scope/rights
+  检查，再通过安全 Arc downcast 核对具体类型；不根据 ObjKind 做指针转换。
+  成功仅保留既有 Scope 记账 Arc，不新增逻辑 handle 或分配。宿主覆盖同 Kind
+  不同实现拒绝、权限优先、到期/撤销/关闭、配额不变及稳定对象存储；该用例经
+  Miri 通过（150.75 秒，既有整数转指针警告仍在，非 strict-provenance 验证）。
+  原生 handle 表验收在双方字节配额耗尽后查找、拒绝错误类型，撤销后新查找
+  失败而先前引用仍可安全释放；TCG debug/release、HVF debug 各 48 passed /
+  0 failed。workspace、host/native clippy、x86_64 裸机核心及 43 文件架构边界
+  通过。此接口供线程/进程等对象 syscall 的权限分发使用；M1 尚未整体验收。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

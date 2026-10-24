@@ -275,6 +275,19 @@ pub fn run() {
         a.duplicate(&owner, anchor, crate::time::now()),
         Err(Status::NO_MEMORY)
     );
+    let typed = a
+        .lookup_object::<Probe>(anchor, crate::time::now(), Rights::INSPECT)
+        .unwrap();
+    assert_eq!(typed.info().handles, 1026);
+    assert_eq!(
+        a.lookup_object::<axon_object::notification::Notification<SlabAllocator>>(
+            anchor,
+            crate::time::now(),
+            Rights::INSPECT,
+        )
+        .err(),
+        Some(Status::BAD_HANDLE)
+    );
     assert_eq!(
         a.revoke(anchor, crate::time::now()),
         Ok(RevokeStats {
@@ -291,7 +304,13 @@ pub fn run() {
         );
     }
     assert!(a.info().closed); // final-handle callback reentered shutdown
-    drop((handles, a, b, branch_cap, leaf_cap, tree));
+    assert_eq!(
+        a.lookup_object::<Probe>(anchor, crate::time::now(), Rights::INSPECT)
+            .err(),
+        Some(Status::BAD_HANDLE)
+    );
+    assert_eq!(typed.info().handles, 0); // A prior lookup still retains its object.
+    drop((handles, a, b, branch_cap, leaf_cap, tree, typed));
     assert_eq!(DESTROYED.load(Ordering::Relaxed), destroyed);
     drop(saved);
     assert_eq!(DESTROYED.load(Ordering::Relaxed), destroyed);

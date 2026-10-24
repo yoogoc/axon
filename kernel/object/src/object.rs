@@ -16,7 +16,7 @@ const HANDLE_MASK: u64 = SCOPE_CLOSED - 1;
 
 /// Object implementations embed ObjectHeader and return its base. Identity is
 /// immutable; implementations normally override only the last-handle hook.
-pub trait KernelObject: Send + Sync + 'static {
+pub trait KernelObject: core::any::Any + Send + Sync + 'static {
     /// Always return the same embedded header for this object's lifetime.
     fn base(&self) -> &ObjectBase;
     fn kind(&self) -> ObjKind {

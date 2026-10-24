@@ -111,6 +111,98 @@ fn reclaimed(backend: &TestAllocator, owner: Scope<TestAllocator>) {
 }
 
 #[test]
+fn typed_lookup_checks_authority_and_real_type_without_new_handles_or_allocations() {
+    struct Other {
+        header: ObjectHeader<TestAllocator>,
+    }
+    impl KernelObject for Other {
+        fn base(&self) -> &ObjectBase {
+            self.header.base()
+        }
+    }
+    let backend = if cfg!(miri) {
+        TestAllocator::with_order(7)
+    } else {
+        TestAllocator::new()
+    };
+    let owner = scope(&backend, 8);
+    let events = Arc::new(Events::default());
+    let tree = tree(
+        &owner,
+        grant(Rights::INSPECT | Rights::REVOKE, Some(20), 0),
+        &events,
+    );
+    let table = Table::new(&owner, 9).unwrap();
+    let handle = table.insert_cap(&owner, tree.root(), NOW).unwrap();
+    // A distinct Rust object can carry exactly the same public ObjKind.
+    let other = owner
+        .create_object(ObjKind::Endpoint, |header| Ok(Other { header }))
+        .unwrap();
+    let other_tree = CapTree::new(&owner, other, grant(Rights::ALL, None, 0), NOW).unwrap();
+    let other_handle = table.insert_cap(&owner, other_tree.root(), NOW).unwrap();
+    let quota_before = owner.info().quota.used;
+    let stats_before = backend.stats();
+    backend.fail(true);
+    let object = table
+        .lookup_object::<Probe>(handle, NOW, Rights::INSPECT)
+        .unwrap();
+    let second = table
+        .lookup_object::<Probe>(handle, NOW, Rights::INSPECT)
+        .unwrap();
+    assert!(Arc::ptr_eq(&object, &second));
+    assert_eq!(object.kind(), ObjKind::Endpoint);
+    assert_eq!(object.info().handles, 1);
+    assert_eq!(
+        table
+            .lookup_object::<Probe>(other_handle, NOW, Rights::INSPECT)
+            .err(),
+        Some(Status::BAD_HANDLE)
+    );
+    assert_eq!(
+        table
+            .lookup_object::<Other>(handle, NOW, Rights::MANAGE)
+            .err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        table
+            .lookup_object::<Probe>(handle, Instant(20), Rights::INSPECT)
+            .err(),
+        Some(Status::BAD_HANDLE)
+    );
+    assert_eq!(
+        table
+            .lookup_object::<Probe>(Handle::INVALID, NOW, Rights::INSPECT)
+            .err(),
+        Some(Status::BAD_HANDLE)
+    );
+    assert_eq!(owner.info().quota.used, quota_before);
+    assert_eq!(backend.stats(), stats_before);
+    table.revoke(handle, NOW).unwrap();
+    assert_eq!(
+        table
+            .lookup_object::<Probe>(handle, NOW, Rights::INSPECT)
+            .err(),
+        Some(Status::BAD_HANDLE)
+    );
+    assert_eq!(object.koid(), second.koid()); // Retained operation owns stable storage.
+    assert_eq!(object.info().handles, 0);
+    assert_eq!(events.closed.load(Ordering::Relaxed), 1);
+    backend.fail(false);
+    owner.begin_dispose();
+    assert_eq!(
+        table
+            .lookup_object::<Other>(other_handle, NOW, Rights::INSPECT)
+            .err(),
+        Some(Status::BAD_HANDLE)
+    );
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 0);
+    drop((table, tree, other_tree, object, second));
+    assert_eq!(events.destroyed.load(Ordering::Relaxed), 1);
+    reclaimed(&backend, owner);
+}
+
+#[test]
 fn crosses_two_level_boundary_and_closes_despite_retained_authority_snapshot() {
     let backend = TestAllocator::new();
     let owner = scope(&backend, 2048);
