@@ -37,6 +37,8 @@ mod panic;
 #[cfg(target_os = "none")]
 mod physical_vmo_test;
 #[cfg(target_os = "none")]
+mod port_test;
+#[cfg(target_os = "none")]
 mod region_map_test;
 #[cfg(target_os = "none")]
 mod sched;

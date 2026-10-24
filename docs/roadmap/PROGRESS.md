@@ -628,6 +628,16 @@
   通过无泄漏（51.16 秒，保留底层整数转指针来源告警）。Paged 请求/供页、Port 绑定
   与 deadline syscall、线程 kick 和 SMP 等待交接仍待接入，T1.5/T1.11 尚未整体验收。
 
+- Port 原生验收：真实内核线程分别阻塞等待空队列可读、满队列可写和最后 handle
+  关闭，通过 IRQ 屏蔽的条件检查/阻塞交接与锁外调度回调唤醒。16 KiB 内核栈上
+  登记 1000 个读等待者，耗尽源/等待方两个 Scope 的字节预算后投递、合并和关闭，
+  同时唤醒可写与关闭等待者；全部回调确认 preempt_count 为零。排空已关闭队列、
+  释放登记与最终弱引用后，quota、slab、物理帧和内核页表数量全部恢复。
+  TCG debug/release 与 HVF debug 各 30 passed / 0 failed；故障注入为
+  31 passed / 1 intentional failure、退出码 1，after_failure 用例继续通过。
+  本项验证内核 Port 核心与单 CPU 阻塞接线，未将其视为 port_bind/deadline syscall
+  或 SMP 等待验收；M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
