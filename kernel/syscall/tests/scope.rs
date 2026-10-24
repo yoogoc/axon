@@ -1,4 +1,6 @@
 #![feature(allocator_ext)]
+#[path = "scope/info.rs"]
+mod info;
 #[path = "../../object/tests/support/mod.rs"]
 mod support;
 use axon_abi::{

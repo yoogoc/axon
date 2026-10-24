@@ -8,6 +8,7 @@ mod exception;
 mod handle;
 mod object;
 mod port;
+pub mod scope_info;
 pub mod syscall;
 pub mod thread_state;
 mod time;

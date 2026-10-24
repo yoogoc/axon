@@ -14,7 +14,7 @@ use axon_hal::{
     user_tables::{RamTablePages, UserContext},
 };
 use axon_object::{handle_table::HandleTable, quota::Quota, scope::Scope};
-use axon_syscall::{Basic, Handler, ProcessCalls, ThreadCalls, dispatch};
+use axon_syscall::{Basic, Handler, ProcessCalls, ScopeCalls, ThreadCalls, dispatch};
 use axon_vm::table_pages::ScopedTablePages;
 
 type Threads<'a> =
@@ -29,9 +29,15 @@ struct Running<'a, H> {
     basic: H,
     threads: Threads<'a>,
     processes: Processes<'a>,
+    scopes: ScopeCalls<'a, SlabAllocator>,
+    scope_memory: Memory<'a>,
     exit: bool,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn scope_info(&mut self, scope: Handle, buffer: u64, size: u64) -> Result<(), Status> {
+        self.scopes
+            .info(scope, buffer, size, &mut self.scope_memory)
+    }
     fn scope_create(
         &mut self,
         parent: Handle,
@@ -172,6 +178,8 @@ pub(super) fn call(
         basic: Basic::new(owner, table, crate::time::now)?,
         threads: Threads::new(table, now, Memory::new(root)),
         processes: Processes::new(table, now, now.0 as u8, Memory::new(root)),
+        scopes: ScopeCalls::new(table, now),
+        scope_memory: Memory::new(root),
         exit: false,
     };
     let reply = dispatch(&mut handler, call);
@@ -180,6 +188,7 @@ pub(super) fn call(
         .memory()
         .pending
         .or(handler.processes.memory().pending)
+        .or(handler.scope_memory.pending)
     {
         return Ok(Outcome::Pending(missing));
     }

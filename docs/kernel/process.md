@@ -83,4 +83,6 @@ handle、disposer ack/deadline、根视图语义及父销毁竞争；1,000 层�
 `scope_create` 已提供独立子 Scope 的用户入口，按四维完整配额委派并返回一个
 控制 handle；无需先创建 Process。支持空配额和嵌套创建，父承担控制元数据，
 调用者承担表项，失败回收整个临时子节点，见[Scope 创建调用](syscalls.md#创建-scope)。
-Scope 查询、disposer 与处置等待的用户接口继续接入。
+`scope_info` 已提供 INSPECT 授权的固定快照，包含完整四维配额、子节点与收据计数、
+销毁状态及截止时间；已完成的 Scope 在控制 handle 存活期间仍可查询。
+disposer 与处置等待的用户接口继续接入。

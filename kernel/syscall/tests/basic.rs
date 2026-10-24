@@ -117,6 +117,7 @@ fn rights_expiry_and_stale_handles_are_checked_by_real_operations() {
         request::proc_start(root, root, 4096, 8192, 0, root),
         request::proc_bind_exception_port(root, Handle::INVALID),
         request::thread_resume_exception(root, 1),
+        request::scope_info(root, 4096, 200),
     ] {
         assert_eq!(
             dispatch(&mut handler, call),

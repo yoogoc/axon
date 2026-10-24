@@ -99,6 +99,10 @@ fn user_scope_create_syscall_quota_rollback_and_nested_ownership() {
     crate::user_test::scope_create_test();
 }
 #[ktest]
+fn user_scope_info_syscall_lifecycle_copyout_and_fresh_paging_retry() {
+    crate::user_test::scope_info_test();
+}
+#[ktest]
 fn fault_wait_supply_mapping_revoke_and_scope_reaping() {
     crate::paged_vmo_test::fault_wait_test();
 }

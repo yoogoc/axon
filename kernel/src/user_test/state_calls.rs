@@ -659,6 +659,10 @@ mod scope_create;
 pub fn scope_create_test() {
     check(scope_create::case);
 }
+mod scope_info;
+pub fn scope_info_test() {
+    check(scope_info::case);
+}
 fn check(case: fn(&Scope<SlabAllocator>) -> Result) {
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();

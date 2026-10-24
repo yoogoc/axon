@@ -22,6 +22,10 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn scope_info(&mut self, scope: Handle, buffer: u64, size: u64) -> Result<(), Status> {
+        self.state_calls.push((scope, 0, buffer, size));
+        self.operation("scope_info", scope)
+    }
     fn scope_create(
         &mut self,
         parent: Handle,
@@ -189,7 +193,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [15, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [16, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -284,10 +288,11 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::PROC_BIND_EXCEPTION_PORT,
             number::THREAD_RESUME_EXCEPTION,
             number::SCOPE_CREATE,
+            number::SCOPE_INFO,
         ],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     );
-    assert_eq!(syscall::CALLS.len(), 15);
+    assert_eq!(syscall::CALLS.len(), 16);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -307,6 +312,7 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[12].rights[1].rights, Rights::SIGNAL);
     assert_eq!(syscall::CALLS[13].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[14].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[15].rights[0].rights, Rights::INSPECT);
     for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([
         (0, Rights::MANAGE),
         (1, Rights::MANAGE),
@@ -315,6 +321,34 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
         assert_eq!(requirement.argument, argument);
         assert_eq!(requirement.rights, rights);
     }
+}
+
+#[test]
+fn scope_info_uses_full_buffer_words_and_rejects_wide_handles() {
+    let mut backend = Backend::default();
+    let handle = Handle::from_raw(0xfedc_ba98);
+    let call = request::scope_info(handle, u64::MAX, 1 << 63);
+    assert_eq!(call.number, number::SCOPE_INFO);
+    assert_eq!(
+        call.args,
+        [handle.as_raw() as u64, u64::MAX, 1 << 63, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(response::scope_info(dispatch(&mut backend, call)), Ok(()));
+    assert_eq!(backend.state_calls, [(handle, 0, u64::MAX, 1 << 63)]);
+    let mut bad = call;
+    bad.args[0] |= 1 << 32;
+    assert_eq!(
+        dispatch(&mut backend, bad),
+        Reply::error(Status::INVALID_ARGS)
+    );
+    assert_eq!(backend.state_calls.len(), 1);
+    backend.error = Some(Status::SHOULD_WAIT);
+    assert_eq!(
+        dispatch(&mut backend, call),
+        Reply::error(Status::SHOULD_WAIT)
+    );
+    backend.error = None;
+    assert_eq!(dispatch(&mut backend, call), Reply::success([0; 7]));
 }
 
 #[test]

@@ -1234,6 +1234,21 @@
   clippy、x86_64 裸机核心、49 文件架构边界和格式检查通过。Scope 查询与处置
   用户调用继续实现，M1 未整体验收或合并。
 
+- T1.4 scope_info 用户调用：追加编号 15 与 200 字节固定小端快照，INSPECT
+  授权后输出被管理 Scope 的身份/三态、四组四维配额、effect/子节点/收据计数及
+  disposer/deadline/通知/确认/强制/宽限完成标志。显式字节编解码，无 Rust 引用
+  转换或 padding 泄漏；截止时间存在位区分无期限与有限的零/MAX。Disposed
+  保留 limit、其余额度归零，控制 handle 存活时仍可查询。查询不分配目标资源，
+  各计数按现有锁独立采样；复制前释放对象租约，供页重试重新授权并重新采样。
+  新增 2 项 ABI 用例覆盖全字段布局/非对齐/非法状态与标志/长度边界；2 项宿主
+  用例覆盖三态与完整配额、禁用分配后的查询、权限优先和复制错误。新增真实
+  EL0 ktest 覆盖跨页输出与哨兵、地址/尺寸拒绝、目标额度耗尽、两页逐次供给后
+  返回最新 Disposing 快照、kick/关闭 handle/解除映射，以及收据延迟和最终
+  Disposed 状态；全部资源回收。TCG debug/release、HVF debug 各 55 passed /
+  0 failed；故障注入 56 passed / 1 intentional failure、退出码 1，after_failure
+  通过。workspace、host/native clippy、x86_64 裸机核心、49 文件架构边界及格式
+  检查通过。disposer 和处置/完成等待用户接口继续实现，M1 未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

@@ -30,6 +30,7 @@ crate。`axon-syscall` 同样禁止 unsafe，纳入 `xtask check-arch`。
 | 12 | `proc_bind_exception_port(process, port) -> ()` | process MANAGE，非 INVALID port SIGNAL | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、PEER_CLOSED |
 | 13 | `thread_resume_exception(thread, sequence) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED |
 | 14 | `scope_create(parent, kernel_bytes, objects, handles, phys_pages) -> Handle` | MANAGE | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、NO_RESOURCES |
+| 15 | `scope_info(scope, buffer, size) -> ()` | INSPECT | BAD_HANDLE、ACCESS_DENIED、INVALID_ADDRESS、NO_MEMORY、NO_RESOURCES、SHOULD_WAIT、CANCELED、PEER_CLOSED |
 
 `clock_get` 表示从启动单调时钟纪元起的纳秒数。所有调用还包含共同错误
 `INVALID_ARGS`、`BAD_STATE`、`NOT_SUPPORTED`。数字显式指定，不依赖文件中的排序；
@@ -284,3 +285,41 @@ handle 的表项与逻辑 handle 额度由调用者 Scope 承担。即使委派�
 宿主遍历 40 个失败注入位置，核对权限、空子 Scope、独立记账与失败回收。真实
 EL0 覆盖四维超额、父元数据/调用者表项配额不足及重复回滚、空配额、嵌套委派、
 重复控制句柄的最后关闭和后代能力撤销，最终检查所有配额、页帧、slab 与页表。
+
+## 查询 Scope
+
+编号 15 的 `scope_info(scope, buffer, size)` 先检查实际 ScopeObject 的 INSPECT，
+再要求 size 精确等于 200 字节。buffer/size 保留完整 u64；用户地址可以不对齐或
+跨页，输出必须可写。接口返回被控制的 Scope 状态，而非控制对象所属父 Scope。
+控制 handle 仍有效时，Disposing/Disposed 均可查询。成功回复八个寄存器全零。
+
+`axon_abi::scope_info::ScopeInfo` 使用固定小端格式，所有字段显式编码，不复制
+Rust 内存或 padding；`from_bytes` 检查精确长度、非零 Scope koid、状态与标志位。
+
+| 字节偏移 | 字段 | 格式 |
+|---|---|---|
+| 0 / 8 | koid / parent | u64，根 parent 为 0 |
+| 16 | state | u32，Active=1、Disposing=2、Disposed=3 |
+| 20 | disposal_flags | u32，见下文 |
+| 24 / 56 / 88 / 120 | limit / used / delegated / available | 每项四个 u64：kernel_bytes、objects、handles、phys_pages |
+| 152 / 160 | pending_charges / effects | u64，未释放记账收据 / 本层 effect 数 |
+| 168 / 176 | children / quota_children | u64，待完成逻辑清理的子节点 / 仍保留配额账本的子节点 |
+| 184 | disposer | u64，未配置为 0，绑定释放后仍保留原身份 |
+| 192 | deadline | u64，绝对单调时钟纳秒 |
+
+disposal_flags 的 bit 0–4 分别为 HAS_DEADLINE、NOTIFIED、ACKNOWLEDGED、FORCED、
+GRACE_COMPLETE，其余位必须为零。未设置 HAS_DEADLINE 时 deadline 必须为零；
+设置后零和 u64::MAX 都是有效的有限时间，不能作为“无限等待”。NOTIFIED 表示
+内核已尝试通知，通知对象关闭不能被解释为用户确认。Disposed 保留原 limit，
+used/delegated/available 均为零，已归还父的额度不再可由此 Scope 使用。
+
+查询不分配目标 Scope 资源、不推进销毁，也不保留配额。生命周期、journal、
+子节点与账本各自加锁采样，返回值是观察快照，不保证整个子树在同一时刻静止。
+复制前已释放控制对象租约和全部资源锁；输出供页等待结束后重新授权并重新采样。
+kick 返回 CANCELED，等待中关闭 handle 返回 BAD_HANDLE，解除输出映射返回
+INVALID_ADDRESS。Basic 没有用户内存后端时返回 BAD_STATE。
+
+ABI 测试检查全字段偏移、非对齐往返、长度/状态/标志拒绝及有限截止时间边界。
+宿主测试覆盖三态、完整配额/收据、禁用分配后的查询、权限优先和复制错误。真实
+EL0 验证跨页输出及边界哨兵、字节配额耗尽、两页逐次供给后返回最新 Disposing
+快照、取消/关闭/解除映射，以及确认销毁前后保留收据与最终归还的观察结果。
