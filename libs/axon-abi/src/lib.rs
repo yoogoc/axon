@@ -3,12 +3,14 @@
 
 mod handle;
 mod object;
+mod port;
 mod time;
 pub use handle::{Handle, Rights};
 pub use object::{
     Koid, OBJECT_LAST_HANDLE_CLOSED, OBJECT_SCOPE_CLOSED, ObjInfoTopic, ObjKind, ObjectInfo,
     signals,
 };
+pub use port::{PacketKind, PortPacket};
 pub use time::Instant;
 
 /// Signed syscall result: zero succeeds, negative values are errors. Unknown

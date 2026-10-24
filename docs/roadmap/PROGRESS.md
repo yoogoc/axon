@@ -613,6 +613,21 @@
   后续用例继续运行。Paged、部分 unmap/protect、ASID/TLB 与 EL0/用户 syscall
   接线仍待完成；M1 尚未整体验收或合并。
 
+- T1.5 Paged 的 T1.11 前置：实现固定容量、Scope 记账的 Port 队列及固定 56 字节
+  packet ABI；构造后投递、接收和关闭不分配。相同 key/kind/data 的 Signal 合并信号
+  位并保留 FIFO 位置，可靠协议包与 User 包不合并；队列满返回 SHOULD_WAIT，发送方
+  保留原包并等待可写后重试，不能静默丢包。最后 handle 或 Scope 关闭终止新投递、
+  唤醒等待者；已排队包仍可读，排空返回 PEER_CLOSED。
+  新增一次性、可取消的 WaitQueue，源只持弱登记，token 持有等待者；就绪检查与
+  登记受同一条件锁保护，分配后重新检查，唯一 ID 阻止旧 token 误删复用槽位。
+  唤醒批次在全部外层锁释放后执行；Port 的延迟通知入口供后续 VMO 缺页发布使用。
+  12 项宿主 debug/release 测试通过，覆盖 FIFO/溢出、来源区分、逐次分配失败回滚、
+  读写/关闭唤醒、取消和析构重入、分配中投递/关闭的确定性竞态、并发投递、1000 个
+  等待者在 64 KiB 栈与零预算下的回收。workspace、host/native clippy、x86_64 裸机
+  核心库、格式和 31 文件架构边界检查通过；跨 Scope 关闭与最终弱引用回收经 Miri
+  通过无泄漏（51.16 秒，保留底层整数转指针来源告警）。Paged 请求/供页、Port 绑定
+  与 deadline syscall、线程 kick 和 SMP 等待交接仍待接入，T1.5/T1.11 尚未整体验收。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
