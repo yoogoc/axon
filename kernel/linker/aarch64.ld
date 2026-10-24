@@ -19,6 +19,11 @@ SECTIONS {
         KEEP(*(.ktests))
         __ktests_end = .;
     } :rodata
+    .user_fixups : ALIGN(8) {
+        __user_fixups_start = .;
+        KEEP(*(.user_fixups))
+        __user_fixups_end = .;
+    } :rodata
     . = ALIGN(4096);
     __rodata_end = .;
     /* Limine writes responses here; the kernel later makes this read-only. */
@@ -51,3 +56,4 @@ SECTIONS {
 }
 ASSERT((__kernel_start & 4095) == 0, "kernel must be page aligned")
 ASSERT((__boot_stack_top & 15) == 0, "boot stack must be 16-byte aligned")
+ASSERT(((__user_fixups_end - __user_fixups_start) % 24) == 0, "invalid user fixup records")

@@ -749,6 +749,23 @@
   39/47/48 位用户区、最后一字节、跨界、null/内核地址、极值和类型属性，debug/
   release、HAL clippy 及 ARM/x86_64 裸机检查通过。实际 LDTR/STTR 与修复表待接线。
 
+- T1.6 用户复制与修复表：新增 LDTRB/STTRB 字节复制，在访问首字节前检查完整
+  用户范围；内核缓冲区使用普通指令。链接器只读修复表只登记两条用户访问指令，
+  异常入口核对 EL1h、PC、读写方向、FAR/操作数及普通地址/翻译/权限故障，只修改
+  ELR 返回 InvalidAddress；不吞掉内核缓冲区故障、外部中止或其他异常。复制中途
+  失败保留已复制前缀，读取的未复制尾部保持原值；不自动提交缺页或等待 pager。
+  启动明确开启支持的 PAN 并关闭 UAO，避免 LDTR/STTR 权限语义受旧状态影响；
+  HVF 确认 PAN/UAO 均支持，实际先置 UAO=1，再通过启动策略清零，完成复制后检查
+  两者保持原状态。默认 TCG Cortex-A72 不支持这两个特性，分别覆盖有/无扩展路径。
+  2 项宿主修复表用例覆盖两个方向、四类故障、19 类拒绝条件及其他寄存器不变；
+  原生验收覆盖跨页/未对齐往返、RO 与未映射故障、反复恢复、部分成功、根内撤销和
+  物理页替换、越界和空缓冲，最终寄存器、页帧、slab 和内核页表数量完整恢复。
+  TCG debug/release 与 HVF debug 各 35 passed / 0 failed；框架注入为 36 passed /
+  1 intentional failure、退出码 1，after_failure 通过。workspace、HAL release、
+  host/native clippy、x86_64 裸机核心、32 文件架构边界及格式检查通过；ELF 检查
+  确认真实 LDTRB/STTRB 指令与两个只读修复记录对应。当前为 unsafe HAL 边界，
+  进程/调度器所有权封装、EL0 异常与 syscall 的 ABI 状态转换仍待接线。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

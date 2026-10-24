@@ -23,6 +23,10 @@ fn managed_asids_switch_roll_over_and_retire_roots() {
     crate::user_table_test::asids();
 }
 #[ktest]
+fn user_copy_bounds_permissions_and_exception_fixups() {
+    crate::user_table_test::user_copy();
+}
+#[ktest]
 fn anonymous_vmo_lazy_pages_and_scope_reclamation() {
     crate::vmo_test::run();
 }

@@ -17,6 +17,7 @@ static MEMORY: SpinLock<Option<ArmPageTable<PhysicalTables>>> = SpinLock::new(No
 pub struct Features {
     pub physical_bits: u8,
     pub pan: bool,
+    pub uao: bool,
     pub bti: bool,
     pub pac: bool,
 }
@@ -134,27 +135,43 @@ impl TableMemory for PhysicalTables {
             core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
             sctlr |= 1 << 19; // WXN: writable mappings cannot execute at EL1.
             core::arch::asm!("msr sctlr_el1, {}", "isb", in(reg) sctlr, options(nostack));
-            if features().pan {
-                // MSR PAN,#1; encoding permits assembly for the baseline CPU.
-                core::arch::asm!(".inst 0xd500419f", options(nomem, nostack));
-            }
+            enable_user_access_checks();
         }
         self.active = true;
     }
 }
 
+/// Establish the per-CPU user-access policy rather than inheriting firmware's
+/// PSTATE. UAO must stay clear so LDTR/STTR retain EL0 permission checks.
+pub(super) fn enable_user_access_checks() {
+    let features = features();
+    // SAFETY: feature-gated PSTATE writes at EL1. Encodings allow the baseline
+    // softfloat build to run on CPUs both with and without these extensions.
+    unsafe {
+        if features.pan {
+            core::arch::asm!(".inst 0xd500419f", options(nomem, nostack)); // PAN=1
+        }
+        if features.uao {
+            core::arch::asm!(".inst 0xd500407f", options(nomem, nostack)); // UAO=0
+        }
+        core::arch::asm!("isb", options(nomem, nostack));
+    }
+}
+
 pub fn features() -> Features {
-    let (mmfr0, mmfr1, pfr1, isar1): (u64, u64, u64, u64);
+    let (mmfr0, mmfr1, mmfr2, pfr1, isar1): (u64, u64, u64, u64, u64);
     // SAFETY: read-only architectural feature discovery at EL1.
     unsafe {
         core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack));
         core::arch::asm!("mrs {}, id_aa64mmfr1_el1", out(reg) mmfr1, options(nomem, nostack));
+        core::arch::asm!("mrs {}, id_aa64mmfr2_el1", out(reg) mmfr2, options(nomem, nostack));
         core::arch::asm!("mrs {}, id_aa64pfr1_el1", out(reg) pfr1, options(nomem, nostack));
         core::arch::asm!("mrs {}, id_aa64isar1_el1", out(reg) isar1, options(nomem, nostack));
     }
     Features {
         physical_bits: [32, 36, 40, 42, 44, 48][(mmfr0 & 15).min(5) as usize],
         pan: (mmfr1 >> 20) & 15 != 0,
+        uao: (mmfr2 >> 4) & 15 == 1,
         bti: pfr1 & 15 != 0,
         pac: (isar1 >> 4) & 255 != 0,
     }

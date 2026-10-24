@@ -31,6 +31,9 @@ pub fn install(handler: Handler) {
 }
 
 extern "C" fn dispatch(frame: &mut TrapFrame, vector: u64) {
+    if super::user_copy::recover(frame, vector) {
+        return;
+    }
     if vector == 4 && super::fault_probe::recover(frame) {
         return;
     }
