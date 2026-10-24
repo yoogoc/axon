@@ -62,6 +62,10 @@ fn vmar_owned_el0_faults_syscall_and_retirement() {
     crate::vmar_test::execution::run();
 }
 #[ktest]
+fn vmar_owned_user_copy_permissions_faults_and_retirement() {
+    crate::vmar_test::copy::run();
+}
+#[ktest]
 fn process_scope_owned_resources_and_termination() {
     crate::process_test::run();
 }

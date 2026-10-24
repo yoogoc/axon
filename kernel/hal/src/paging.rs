@@ -215,3 +215,36 @@ pub trait PageTableRun<F: crate::frame::Frame>: PageTable {
     where
         F: 'a;
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserCopyError {
+    InvalidAddress,
+    Context(UserRunError),
+}
+
+/// Bounded byte copies through an owned user root. Implementations validate all
+/// installed leaves against retained physical ownership, use user permissions,
+/// and stop the root before returning. They never fault in pages, allocate,
+/// schedule, or retain references to a caller's kernel buffer. A hardware fault
+/// can leave a copied prefix; callers must not publish partially decoded input.
+pub trait PageTableCopy<F: crate::frame::Frame>: PageTable {
+    /// Check before acquiring the address-space lock (native: masked IRQs and
+    /// no preexisting lock). The copy may hold that one lock until completion.
+    fn check_copy_entry() -> Result<(), UserCopyError>;
+    fn copy_from_owned<'a>(
+        &mut self,
+        destination: &mut [u8],
+        source: crate::user_access::UserPtr<u8>,
+        resolve: impl FnMut(VAddr) -> Option<&'a F>,
+    ) -> Result<(), UserCopyError>
+    where
+        F: 'a;
+    fn copy_to_owned<'a>(
+        &mut self,
+        destination: crate::user_access::UserPtr<u8>,
+        source: &[u8],
+        resolve: impl FnMut(VAddr) -> Option<&'a F>,
+    ) -> Result<(), UserCopyError>
+    where
+        F: 'a;
+}

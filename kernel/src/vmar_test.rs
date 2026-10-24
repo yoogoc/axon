@@ -17,6 +17,7 @@ use axon_vm::{
     vmo::Vmo,
 };
 
+pub mod copy;
 pub mod execution;
 pub mod ranges;
 

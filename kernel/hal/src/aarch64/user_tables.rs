@@ -193,6 +193,93 @@ where
     }
 }
 
+impl<P, A, F> PageTableCopy<F> for UserPageTable<P, A>
+where
+    P: TablePageSource,
+    P::Page: ResidentTablePage,
+    A: Allocator + Clone,
+    F: crate::frame::UserFrame,
+{
+    fn check_copy_entry() -> Result<(), UserCopyError> {
+        <Self as PageTableRun<F>>::check_run_entry().map_err(UserCopyError::Context)
+    }
+    fn copy_from_owned<'a>(
+        &mut self,
+        destination: &mut [u8],
+        source: crate::user_access::UserPtr<u8>,
+        resolve: impl FnMut(VAddr) -> Option<&'a F>,
+    ) -> Result<(), UserCopyError>
+    where
+        F: 'a,
+    {
+        source
+            .slice(destination.len())
+            .byte_range(Self::user_range())
+            .map_err(|_| UserCopyError::InvalidAddress)?;
+        self.copy_owned(resolve, || {
+            // SAFETY: copy_owned retains a validated owned root, pins the CPU,
+            // and excludes kernel aliases for the entire synchronous transfer.
+            unsafe { super::user_copy::copy_from_user(destination, source) }
+        })
+    }
+    fn copy_to_owned<'a>(
+        &mut self,
+        destination: crate::user_access::UserPtr<u8>,
+        source: &[u8],
+        resolve: impl FnMut(VAddr) -> Option<&'a F>,
+    ) -> Result<(), UserCopyError>
+    where
+        F: 'a,
+    {
+        destination
+            .slice(source.len())
+            .byte_range(Self::user_range())
+            .map_err(|_| UserCopyError::InvalidAddress)?;
+        self.copy_owned(resolve, || {
+            // SAFETY: same ownership/CPU pin as copy_from_owned. User RAM cannot
+            // alias the kernel source; STTR applies the leaf's user permissions.
+            unsafe { super::user_copy::copy_to_user(destination, source) }
+        })
+    }
+}
+impl<P, A> UserPageTable<P, A>
+where
+    P: TablePageSource,
+    P::Page: ResidentTablePage,
+    A: Allocator + Clone,
+{
+    fn copy_owned<'a, F: crate::frame::UserFrame + 'a>(
+        &mut self,
+        mut resolve: impl FnMut(VAddr) -> Option<&'a F>,
+        transfer: impl FnOnce() -> Result<(), crate::user_access::Error>,
+    ) -> Result<(), UserCopyError> {
+        let context = UserCopyError::Context;
+        if sync::interrupts_enabled()
+            || sync::preempt_count() > 1
+            || super::cpu_entry::user_return() != 0
+        {
+            return Err(context(UserRunError::Busy));
+        }
+        let info = super::managed_asid::info().ok_or(context(UserRunError::Unavailable))?;
+        if info.active_root.is_some() {
+            return Err(context(UserRunError::Busy));
+        }
+        self.validate_user_pages(|va, pa| resolve(va).is_some_and(|frame| frame.address() == pa))
+            .map_err(context)?;
+        // SAFETY: sealed table/RAM sources, all leaves matched to retained user
+        // frames, IRQs masked. Only bounded internal byte transfers run below.
+        unsafe { self.activate_managed() }.map_err(|_| context(UserRunError::Unavailable))?;
+        struct Stop;
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                super::managed_asid::deactivate_current();
+            }
+        }
+        let _stop = Stop;
+        transfer().map_err(|_| UserCopyError::InvalidAddress)
+    }
+}
+
 impl<P: TablePageSource, A: Allocator + Clone> UserPageTable<P, A> {
     /// Install using the system ASID pool, without a flush on each switch.
     /// # Safety

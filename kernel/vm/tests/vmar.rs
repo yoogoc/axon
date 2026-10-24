@@ -1,4 +1,6 @@
 #![feature(allocator_ext)]
+#[path = "vmar/copy.rs"]
+mod copy;
 #[path = "vmar/execution.rs"]
 mod execution;
 #[path = "vmar/ranges.rs"]
@@ -42,6 +44,7 @@ struct Stats {
     map_pause: Mutex<Option<Arc<Pause>>>,
     unmap_pause: Mutex<Option<Arc<Pause>>>,
     run_pause: Mutex<Option<Arc<Pause>>>,
+    copy_pause: Mutex<Option<Arc<Pause>>>,
 }
 struct Pause {
     entered: Barrier,

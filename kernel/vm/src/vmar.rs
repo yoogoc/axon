@@ -12,9 +12,11 @@ use axon_abi::{Koid, ObjKind, Status, signals};
 use axon_hal::{
     frame::{FrameSource, PAGE_SIZE},
     paging::{
-        MapError, MapFlags, PageTable, PageTableProbe, PageTableRun, TranslationProbe, UserRunError,
+        MapError, MapFlags, PageTable, PageTableCopy, PageTableProbe, PageTableRun,
+        TranslationProbe, UserCopyError, UserRunError,
     },
     sync::SpinLock,
+    user_access::UserPtr,
 };
 use axon_kmem::accounted::BlockAllocator;
 use axon_object::{
@@ -1210,15 +1212,7 @@ where
     /// and Scope disposal happen afterward. Child VMARs cannot execute a root.
     /// Each user thread must have a distinct HAL thread context (including FP).
     pub fn run(&self, user: &mut P::UserState) -> Result<P::Trap, Status> {
-        fn error(error: UserRunError) -> Status {
-            match error {
-                UserRunError::InvalidState => Status::INVALID_ARGS,
-                UserRunError::Busy | UserRunError::InvalidBacking => Status::BAD_STATE,
-                UserRunError::Unavailable => Status::NOT_SUPPORTED,
-                UserRunError::Table(error) => map_error(error),
-            }
-        }
-        P::check_run_entry().map_err(error)?;
+        P::check_run_entry().map_err(run_error)?;
         if self.id != 1 {
             return Err(Status::BAD_STATE);
         }
@@ -1229,23 +1223,84 @@ where
         table
             .as_mut()
             .ok_or(Status::BAD_STATE)?
-            .run_owned(user, |address| {
-                let mut id = 1;
-                loop {
-                    match nodes.get(id)? {
-                        Node::Region(region) => {
-                            id = *region.entries.find(address)?.1;
-                        }
-                        Node::Mapping(mapping) => {
-                            let offset = address.checked_sub(mapping.info.range.start)?;
-                            return match mapping.pins.get(offset / PAGE_SIZE as u64)? {
-                                FaultPage::Ram(page) => Some(page.frame()),
-                                FaultPage::Mmio(_) => None,
-                            };
-                        }
-                    }
-                }
-            })
-            .map_err(error)
+            .run_owned(user, |address| resolve_frame(nodes, address))
+            .map_err(run_error)
+    }
+}
+
+fn run_error(error: UserRunError) -> Status {
+    match error {
+        UserRunError::InvalidState => Status::INVALID_ARGS,
+        UserRunError::Busy | UserRunError::InvalidBacking => Status::BAD_STATE,
+        UserRunError::Unavailable => Status::NOT_SUPPORTED,
+        UserRunError::Table(error) => map_error(error),
+    }
+}
+fn resolve_frame<A, S, P>(nodes: &Radix<Node<A, S, P>, A>, address: u64) -> Option<&S::Frame>
+where
+    A: BlockAllocator + Send + Sync + 'static,
+    S: FrameSource,
+    P: PageTable + Send + 'static,
+{
+    let mut id = 1;
+    loop {
+        match nodes.get(id)? {
+            Node::Region(region) => {
+                id = *region.entries.find(address)?.1;
+            }
+            Node::Mapping(mapping) => {
+                let offset = address.checked_sub(mapping.info.range.start)?;
+                return match mapping.pins.get(offset / PAGE_SIZE as u64)? {
+                    FaultPage::Ram(page) => Some(page.frame()),
+                    FaultPage::Mmio(_) => None,
+                };
+            }
+        }
+    }
+}
+
+impl<A, S, P> Vmar<A, S, P>
+where
+    A: BlockAllocator + Send + Sync + 'static,
+    S: FrameSource,
+    P: PageTableCopy<S::Frame> + Send + 'static,
+{
+    /// Copy from already-resident user RAM with EL0 permissions. Root only;
+    /// IRQs must be masked, with no preexisting locks. Does not resolve faults.
+    /// On INVALID_ADDRESS a copied prefix may remain in the destination.
+    pub fn copy_from_user(
+        &self,
+        destination: &mut [u8],
+        source: UserPtr<u8>,
+    ) -> Result<(), Status> {
+        self.copy_user(|table, nodes| {
+            table.copy_from_owned(destination, source, |address| resolve_frame(nodes, address))
+        })
+    }
+    /// Same ownership/entry rules; a hardware fault may leave a written prefix.
+    pub fn copy_to_user(&self, destination: UserPtr<u8>, source: &[u8]) -> Result<(), Status> {
+        self.copy_user(|table, nodes| {
+            table.copy_to_owned(destination, source, |address| resolve_frame(nodes, address))
+        })
+    }
+    fn copy_user(
+        &self,
+        transfer: impl FnOnce(&mut P, &Radix<Node<A, S, P>, A>) -> Result<(), UserCopyError>,
+    ) -> Result<(), Status> {
+        fn error(error: UserCopyError) -> Status {
+            match error {
+                UserCopyError::InvalidAddress => Status::INVALID_ADDRESS,
+                UserCopyError::Context(error) => run_error(error),
+            }
+        }
+        P::check_copy_entry().map_err(error)?;
+        if self.id != 1 {
+            return Err(Status::BAD_STATE);
+        }
+        let space = self.space()?;
+        let mut state = space.state.lock();
+        state.check(1, true)?;
+        let State { table, nodes, .. } = &mut *state;
+        transfer(table.as_mut().ok_or(Status::BAD_STATE)?, nodes).map_err(error)
     }
 }

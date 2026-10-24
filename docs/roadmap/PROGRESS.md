@@ -1033,6 +1033,22 @@
   已接通，用户状态 ABI/复制/权限检查及其余 proc/thread syscall 仍待继续，
   M1 尚未整体验收或合并。详见[FP 状态](../kernel/fpsimd.md)。
 
+- T1.6/T1.7 VMAR 安全用户复制：新增可选 `PageTableCopy` 与根 VMAR 的
+  `copy_from_user`/`copy_to_user`。地址空间锁固定层级与 mapping pins，HAL 核对
+  所有叶项的 RAM/常驻表页所有权后短暂安装根，以 LDTRB/STTRB 和既有 fixup
+  执行；成功或错误返回前停用根，再释放锁。复制无分配/缺页处理/调度回调，
+  不绕过 CoW 或 RO，完整越界预检不写前缀，硬件中途失败保留已复制前缀。
+  显式 fault/分页器等待须在复制外完成，根/子 VMAR/外层锁/关闭状态严格检查。
+  宿主新增 2 项覆盖嵌套跨页、无分配、部分失败和销毁竞争；竞争经 Miri 通过
+  （53.56 秒，仍有既有分配器整数转指针警告，非 strict-provenance 验证）。
+  原生检查未保留物理叶项拒绝、未驻留页、CoW 隔离、保护后只读写失败、跨页
+  前缀、越界/溢出/空缓冲及根停用/页帧/slab/页表回收。TCG debug/release、
+  HVF debug 各 48 passed / 0 failed；注入 49 passed / 1 intentional failure、
+  退出码 1，after_failure 通过。workspace、host/native clippy、x86_64 裸机核心、
+  43 文件架构边界和格式检查通过。此项补齐指针类 syscall 的安全复制基础，
+  线程状态 ABI、权限分发和其余 proc/thread 调用仍待继续，未合并 M1。
+  详见[用户复制](../kernel/user-access.md)。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
