@@ -22,6 +22,7 @@ pub mod sync;
 pub mod table_pages;
 pub mod timer;
 pub mod trap;
+pub mod user_access;
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod aarch64;
