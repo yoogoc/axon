@@ -148,6 +148,14 @@ fn sorted_reverse_and_permuted_updates_match_an_independent_ordered_model() {
                     .filter(|(begin, _)| next < **begin + PAGE)
                     .map(|(_, value)| *value);
                 assert_eq!(map.find(next).map(|(_, value)| *value), expected);
+                let successor = model
+                    .iter()
+                    .find(|(begin, _)| next < **begin + PAGE)
+                    .map(|(begin, value)| (*begin..*begin + PAGE, *value));
+                assert_eq!(
+                    map.at_or_after(next).map(|(range, value)| (range, *value)),
+                    successor
+                );
             }
         }
         assert!(map.is_empty());

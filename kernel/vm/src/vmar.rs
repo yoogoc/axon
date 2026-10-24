@@ -3,11 +3,11 @@
 //! for deeply nested VMARs; RegionMap stores only scalar child identities.
 use crate::{
     radix::Radix,
-    region_map::RegionMap,
+    region_map::{PreparedRegion, RegionMap},
     vmo::{FaultPage, Vmo},
     vmo_mapping::{MappingRegistration, MappingRevoke},
 };
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use axon_abi::{Koid, ObjKind, Status, signals};
 use axon_hal::{
     frame::{FrameSource, PAGE_SIZE},
@@ -18,7 +18,7 @@ use axon_kmem::accounted::BlockAllocator;
 use axon_object::{
     KernelObject, ObjectBase, ObjectHeader,
     effect::{EffectEntry, EffectRegistration, EffectTarget},
-    scope::{Scope, ScopeBudget, ScopedArc, ScopedBox, ScopedWeak},
+    scope::{Scope, ScopeAllocator, ScopeBudget, ScopedArc, ScopedBox, ScopedWeak},
 };
 use core::{
     ops::Range,
@@ -103,7 +103,10 @@ struct Mapping<
     P: PageTable + Send + 'static,
 > {
     parent: u64,
+    // Original coordinates and stable revocation identity. Live fragments
+    // have their own fault identities and permissions in segments.
     info: MappingInfo,
+    segments: RegionMap<MappingInfo, A>,
     vmo: ScopedArc<Vmo<A, S>, A>,
     undo: ScopedArc<Undo<A, S, P>, A>,
     pins: Radix<FaultPage<A, S::Frame>, A>,
@@ -116,21 +119,15 @@ enum Node<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTabl
     Region(ScopedBox<Region<A, S, P>, A>),
     Mapping(ScopedBox<Mapping<A, S, P>, A>),
 }
-impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + Send + 'static>
-    Node<A, S, P>
-{
-    fn parent(&self) -> Option<u64> {
-        match self {
-            Self::Region(region) => region.parent,
-            Self::Mapping(mapping) => Some(mapping.parent),
-        }
-    }
-    fn range(&self) -> Range<u64> {
-        match self {
-            Self::Region(region) => region.range.clone(),
-            Self::Mapping(mapping) => mapping.info.range.clone(),
-        }
-    }
+struct Replacement<A: BlockAllocator> {
+    segment: PreparedRegion<MappingInfo, A>,
+    entry: PreparedRegion<u64, A>,
+}
+struct Rewrite<A: BlockAllocator> {
+    group: u64,
+    old: MappingInfo,
+    changed: Range<u64>,
+    replacements: [Option<Replacement<A>>; 3],
 }
 struct State<
     A: BlockAllocator + Send + Sync + 'static,
@@ -143,6 +140,7 @@ struct State<
     nodes: Radix<Node<A, S, P>, A>,
     next_id: u64,
     budget: ScopeBudget<A>,
+    allocator: ScopeAllocator<A>,
 }
 struct AddressSpace<
     A: BlockAllocator + Send + Sync + 'static,
@@ -264,6 +262,12 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             _ => Err(Status::BAD_STATE),
         }
     }
+    fn mapping(&self, id: u64) -> Result<&Mapping<A, S, P>, Status> {
+        match self.nodes.get(id) {
+            Some(Node::Mapping(mapping)) => Ok(mapping),
+            _ => Err(Status::BAD_STATE),
+        }
+    }
     fn check(&self, mut id: u64, creating: bool) -> Result<(), Status> {
         loop {
             let region = self.region(id)?;
@@ -310,18 +314,134 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             }
         }
     }
+    /// Ordered traversal with parent links instead of a recursive VMAR walk.
+    /// Empty children and sparse holes advance directly to their next boundary.
+    fn next_segment(
+        &self,
+        root: u64,
+        mut from: u64,
+        end: u64,
+    ) -> Result<Option<(u64, MappingInfo)>, Status> {
+        let mut id = root;
+        loop {
+            if from >= end {
+                return Ok(None);
+            }
+            let region = self.region(id)?;
+            if region.life.closed.load(Ordering::SeqCst) {
+                return Err(Status::BAD_STATE);
+            }
+            region.budget.check_active()?;
+            let next = region
+                .entries
+                .at_or_after(from)
+                .filter(|(range, _)| range.start < end);
+            if let Some((range, next)) = next {
+                match self.nodes.get(*next).unwrap() {
+                    Node::Region(_) => id = *next,
+                    Node::Mapping(mapping) => {
+                        if mapping.undo.cancelled.load(Ordering::SeqCst) {
+                            return Err(Status::BAD_STATE);
+                        }
+                        mapping.budget.check_active()?;
+                        let (_, info) = mapping.segments.find(range.start).unwrap();
+                        assert_eq!(info.range, range);
+                        return Ok(Some((*next, info.clone())));
+                    }
+                }
+            } else {
+                if id == root {
+                    return Ok(None);
+                }
+                from = region.range.end;
+                id = region.parent.unwrap();
+            }
+        }
+    }
+    fn replacement(
+        &mut self,
+        group: u64,
+        range: Range<u64>,
+        flags: MapFlags,
+    ) -> Result<Replacement<A>, Status> {
+        let id = self.id()?;
+        let mapping = self.mapping(group)?;
+        let info = MappingInfo {
+            id,
+            vmo: mapping.info.vmo,
+            vmo_offset: mapping.info.vmo_offset + range.start - mapping.info.range.start,
+            range: range.clone(),
+            flags,
+        };
+        let segment = mapping
+            .segments
+            .prepare(range.clone(), info)
+            .map_err(|(error, _)| error)?;
+        let entry = self
+            .region(mapping.parent)?
+            .entries
+            .prepare(range, group)
+            .map_err(|(error, _)| error)?;
+        Ok(Replacement { segment, entry })
+    }
+    fn pin_count(&self, group: u64, range: &Range<u64>) -> usize {
+        let mapping = self.mapping(group).unwrap();
+        let mut first = (range.start - mapping.info.range.start) / PAGE_SIZE as u64;
+        let end = (range.end - mapping.info.range.start) / PAGE_SIZE as u64;
+        let mut count = 0;
+        while let Some((index, _)) = mapping.pins.first_from(first) {
+            if index >= end {
+                break;
+            }
+            count += 1;
+            first = index + 1;
+        }
+        count
+    }
+    /// All storage is reserved before commit. Unmap completes TLB invalidation;
+    /// the caller retains the removed pins until after releasing the space lock.
+    fn retire_pins(
+        &mut self,
+        group: u64,
+        range: &Range<u64>,
+        retired: &mut Vec<FaultPage<A, S::Frame>, ScopeAllocator<A>>,
+    ) {
+        let Self { table, nodes, .. } = self;
+        let Some(Node::Mapping(mapping)) = nodes.get_mut(group) else {
+            unreachable!()
+        };
+        let first = (range.start - mapping.info.range.start) / PAGE_SIZE as u64;
+        let end = (range.end - mapping.info.range.start) / PAGE_SIZE as u64;
+        while let Some((index, _)) = mapping.pins.first_from(first) {
+            if index >= end {
+                break;
+            }
+            table
+                .as_mut()
+                .unwrap()
+                .unmap(
+                    mapping.info.range.start + index * PAGE_SIZE as u64,
+                    PAGE_SIZE,
+                )
+                .expect("owned 4 KiB leaf must unmap without allocation");
+            assert!(retired.len() < retired.capacity());
+            retired.push(mapping.pins.remove(index).unwrap());
+        }
+    }
     /// Detach one empty region or one complete mapping. Every installed leaf
     /// is invalidated before its pin can be released. Returned owners
     /// (including registration cancellation and VMO release) drop outside lock.
     fn detach(&mut self, id: u64) -> Option<Node<A, S, P>> {
-        let node = self.nodes.get(id)?;
-        let parent = node.parent();
-        let range = node.range();
-        match node {
+        let node = self.nodes.remove(id)?;
+        match &node {
             Node::Region(region) => {
                 assert!(region.entries.is_empty());
                 region.life.closed.store(true, Ordering::SeqCst);
                 region.life.linked.store(false, Ordering::SeqCst);
+                if let Some(parent) = region.parent {
+                    let entries = &mut self.region_mut(parent).unwrap().entries;
+                    assert_eq!(entries.remove(region.range.start).unwrap().1, id);
+                }
             }
             Node::Mapping(mapping) => {
                 mapping.undo.cancelled.store(true, Ordering::SeqCst);
@@ -336,14 +456,15 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                         .expect("owned 4 KiB leaf must unmap without allocation");
                     Ok(())
                 });
+                let entries = &mut self.region_mut(mapping.parent).unwrap().entries;
+                let _: Result<(), core::convert::Infallible> =
+                    mapping.segments.for_each(|range, _| {
+                        assert_eq!(entries.remove(range.start).unwrap().1, id);
+                        Ok(())
+                    });
             }
         }
-        if let Some(parent) = parent {
-            let entries = &mut self.region_mut(parent).unwrap().entries;
-            assert_eq!(entries.find(range.start).map(|(_, entry)| *entry), Some(id));
-            entries.remove(range.start).unwrap();
-        }
-        self.nodes.remove(id)
+        Some(node)
     }
     fn leaf(&mut self, root: u64) -> Option<u64> {
         let mut id = root;
@@ -464,6 +585,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                 nodes,
                 next_id: 2,
                 budget: owner.budget(),
+                allocator: owner.allocator(),
             }),
         })?;
         let object = owner.create_object(ObjKind::Vmar, |header| {
@@ -597,6 +719,10 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             vmo_offset: request.vmo_offset,
             flags: request.flags,
         };
+        let mut segments = RegionMap::new(owner, range.clone())?;
+        segments
+            .insert(range.clone(), info.clone())
+            .map_err(|(error, _)| error)?;
         let undo = owner.allocate_arc(Undo {
             space: Arc::downgrade(&space),
             id,
@@ -609,6 +735,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         let mapping = owner.allocate_box(Mapping {
             parent: self.id,
             info: info.clone(),
+            segments,
             vmo: vmo.clone(),
             undo: undo.clone(),
             pins: Radix::new(owner.allocator()),
@@ -662,7 +789,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             unreachable!()
         };
         Ok(MappingView {
-            info: mapping.info.clone(),
+            info: mapping.segments.find(address).unwrap().1.clone(),
             vmo: mapping.vmo.clone(),
         })
     }
@@ -689,21 +816,22 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         let space = self.space()?;
         let mut state = space.state.lock();
         let id = state.mapping_id(self.id, address, true)?;
-        if id != view.info.id {
-            return Err(Status::SHOULD_WAIT);
-        }
         let State { table, nodes, .. } = &mut *state;
         let Some(Node::Mapping(mapping)) = nodes.get_mut(id) else {
             unreachable!()
         };
+        let info = mapping.segments.find(address).unwrap().1;
+        if info.id != view.info.id {
+            return Err(Status::SHOULD_WAIT);
+        }
         mapping.budget.check_active()?;
         let table = table.as_mut().ok_or(Status::BAD_STATE)?;
         let index = (va - mapping.info.range.start) / PAGE_SIZE as u64;
         view.vmo
             .with_fault_page(offset, &prepared, write, |page, private| {
                 let flags = MapFlags {
-                    writable: mapping.info.flags.writable && private,
-                    ..mapping.info.flags
+                    writable: info.flags.writable && private,
+                    ..info.flags
                 };
                 let result = FaultInfo {
                     page: va,
@@ -757,8 +885,166 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             .ok_or(Status::BAD_STATE)?
             .translate(address))
     }
-    /// Remove one complete direct mapping. Subrange splitting/protection are
-    /// separate address-space transactions, not implicit child destruction.
+    /// Unmap an absolute, page-aligned range, including descendant mappings.
+    /// Holes are accepted and child VMAR reservations remain intact. All split
+    /// storage is prepared first; failure preserves both metadata and PTEs.
+    pub fn unmap(&self, address: u64, len: u64) -> Result<(), Status> {
+        self.rewrite(address, len, None)
+    }
+    /// Change permissions over a fully mapped absolute range. Holes reject the
+    /// whole operation. Cache attributes and user ownership cannot change.
+    /// Affected PTEs are revoked before returning; subsequent faults install
+    /// the new permissions, including CoW and executable-cache checks.
+    pub fn protect(&self, address: u64, len: u64, flags: MapFlags) -> Result<(), Status> {
+        flags.validate().map_err(map_error)?;
+        if !flags.user {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.rewrite(address, len, Some(flags))
+    }
+    fn rewrite(&self, address: u64, len: u64, flags: Option<MapFlags>) -> Result<(), Status> {
+        if address & (PAGE_SIZE as u64 - 1) != 0 || len == 0 || len & (PAGE_SIZE as u64 - 1) != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let end = address.checked_add(len).ok_or(Status::INVALID_ADDRESS)?;
+        if address < self.range.start || end > self.range.end {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        let space = self.space()?;
+        let mut state = space.state.lock();
+        state.check(self.id, true)?;
+        // Validate coverage and immutable memory attributes before allocating
+        // anything, including when the range crosses several nested VMARs.
+        let mut cursor = address;
+        while let Some((_, info)) = state.next_segment(self.id, cursor, end)? {
+            if let Some(flags) = flags {
+                if info.range.start > cursor {
+                    return Err(Status::NOT_FOUND);
+                }
+                if flags.memory != info.flags.memory {
+                    return Err(Status::INVALID_ARGS);
+                }
+            }
+            cursor = info.range.end.min(end);
+        }
+        if flags.is_some() && cursor < end {
+            return Err(Status::NOT_FOUND);
+        }
+
+        let mut plans = Vec::new_in(state.allocator.clone());
+        let mut pins = 0usize;
+        cursor = address;
+        while let Some((group, old)) = state.next_segment(self.id, cursor, end)? {
+            cursor = old.range.end.min(end);
+            if flags == Some(old.flags) {
+                continue;
+            }
+            plans.try_reserve(1).map_err(|_| {
+                state
+                    .budget
+                    .check_active()
+                    .err()
+                    .unwrap_or(Status::NO_MEMORY)
+            })?;
+            let changed = address.max(old.range.start)..end.min(old.range.end);
+            let mut replacements = core::array::from_fn(|_| None);
+            if old.range.start < changed.start {
+                replacements[0] =
+                    Some(state.replacement(group, old.range.start..changed.start, old.flags)?);
+            }
+            if let Some(flags) = flags {
+                replacements[1] = Some(state.replacement(group, changed.clone(), flags)?);
+            }
+            if changed.end < old.range.end {
+                replacements[2] =
+                    Some(state.replacement(group, changed.end..old.range.end, old.flags)?);
+            }
+            pins = pins
+                .checked_add(state.pin_count(group, &changed))
+                .ok_or(Status::NO_RESOURCES)?;
+            plans.push(Rewrite {
+                group,
+                old,
+                changed,
+                replacements,
+            });
+        }
+        let mut retired_pins = Vec::new_in(state.allocator.clone());
+        retired_pins.try_reserve_exact(pins).map_err(|_| {
+            state
+                .budget
+                .check_active()
+                .err()
+                .unwrap_or(Status::NO_MEMORY)
+        })?;
+        let mut retired_groups = Vec::new_in(state.allocator.clone());
+        retired_groups.try_reserve_exact(plans.len()).map_err(|_| {
+            state
+                .budget
+                .check_active()
+                .err()
+                .unwrap_or(Status::NO_MEMORY)
+        })?;
+        // Commit point. Source ownership is stable across every fragment, so
+        // racing Scope/VMO revocation still finds all replacements after unlock.
+        state.check(self.id, true)?;
+        for plan in &plans {
+            let mapping = state.mapping(plan.group)?;
+            state.check(mapping.parent, true)?;
+            mapping.budget.check_active()?;
+            if mapping.undo.cancelled.load(Ordering::SeqCst) {
+                return Err(Status::BAD_STATE);
+            }
+            assert_eq!(
+                mapping.segments.find(plan.old.range.start).unwrap().1,
+                &plan.old
+            );
+        }
+        for plan in &mut plans {
+            state.retire_pins(plan.group, &plan.changed, &mut retired_pins);
+            let Some(Node::Mapping(mapping)) = state.nodes.get_mut(plan.group) else {
+                unreachable!()
+            };
+            let parent = mapping.parent;
+            assert_eq!(
+                mapping.segments.remove(plan.old.range.start).unwrap().1,
+                plan.old
+            );
+            assert_eq!(
+                state
+                    .region_mut(parent)
+                    .unwrap()
+                    .entries
+                    .remove(plan.old.range.start)
+                    .unwrap()
+                    .1,
+                plan.group
+            );
+            for replacement in plan.replacements.iter_mut().filter_map(Option::take) {
+                let Some(Node::Mapping(mapping)) = state.nodes.get_mut(plan.group) else {
+                    unreachable!()
+                };
+                mapping.segments.install_prepared(replacement.segment);
+                state
+                    .region_mut(parent)
+                    .unwrap()
+                    .entries
+                    .install_prepared(replacement.entry);
+            }
+            if state.mapping(plan.group).unwrap().segments.is_empty() {
+                assert_eq!(state.mapping(plan.group).unwrap().pins.len(), 0);
+                retired_groups.push(state.detach(plan.group).unwrap());
+            }
+        }
+        drop(state);
+        // Registration cancellation, final VMO ownership and page release are
+        // outside the space lock and after all hardware invalidations complete.
+        drop((retired_pins, retired_groups, plans));
+        Ok(())
+    }
+    /// Remove all surviving fragments of one direct mapping reservation,
+    /// identified by the beginning of any current fragment. This allocation-free
+    /// cleanup path retains the original Scope/VMO revocation semantics.
     pub fn unmap_mapping(&self, start: u64) -> Result<(), Status> {
         let space = self.space()?;
         let removed = {

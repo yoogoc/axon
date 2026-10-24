@@ -1,4 +1,6 @@
 #![feature(allocator_ext)]
+#[path = "vmar/ranges.rs"]
+mod ranges;
 #[path = "../../object/tests/support/mod.rs"]
 mod support;
 use axon_abi::{Instant, ObjKind, Rights, Status};

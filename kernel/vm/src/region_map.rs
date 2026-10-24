@@ -247,9 +247,18 @@ impl<T, A: BlockAllocator> RegionMap<T, A> {
         if let Err(error) = valid {
             return Err((error, entry));
         }
+        self.install_prepared(entry);
+        Ok(())
+    }
+    /// Address-space transactions validate all participating lifetimes before
+    /// their commit point, then remove old entries and install replacements
+    /// without fallible checks. A concurrent Scope close is serialized by the
+    /// space lock and removes the committed replacement through its owner.
+    pub(crate) fn install_prepared(&mut self, entry: PreparedRegion<T, A>) {
+        assert!(self.validate(&entry.node.range).is_ok());
+        assert!(!self.overlaps(&entry.node.range));
         self.root = Some(insert(self.root.take(), entry.node));
         self.len += 1;
-        Ok(())
     }
     pub fn insert(&mut self, range: Range<u64>, value: T) -> Result<(), (Status, T)> {
         if let Err(error) = self.validate(&range) {
@@ -274,6 +283,21 @@ impl<T, A: BlockAllocator> RegionMap<T, A> {
             }
         }
         None
+    }
+    /// The entry containing address, or the first entry after it. This also
+    /// skips holes without walking every unmapped page in a sparse VMAR.
+    pub fn at_or_after(&self, address: u64) -> Option<(Range<u64>, &T)> {
+        let mut node = self.root.as_deref();
+        let mut candidate = None;
+        while let Some(current) = node {
+            if address >= current.range.end {
+                node = current.right.as_deref();
+            } else {
+                candidate = Some(current);
+                node = current.left.as_deref();
+            }
+        }
+        candidate.map(|entry| (entry.range.clone(), entry.value.as_ref().unwrap()))
     }
     pub fn remove(&mut self, start: u64) -> Option<(Range<u64>, T)> {
         let (root, removed) = remove(self.root.take(), start);
