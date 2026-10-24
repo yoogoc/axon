@@ -120,7 +120,7 @@ impl Client<'_> {
         thread.start(state).map_err(|_| "state client start")?;
         Ok(Pending { thread, offset })
     }
-    fn finish(&self, pending: Pending, expected: Status) -> Result {
+    fn reply(&self, pending: Pending, expected: Status) -> Result<Reply> {
         for _ in 0..128 {
             crate::sched::yield_now();
             if pending.thread.thread_info().state == ThreadState::Terminated {
@@ -139,9 +139,16 @@ impl Client<'_> {
                 u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
             }),
         };
-        if reply.registers[0] as i64 != expected.as_raw() || reply.registers[1..] != [0; 7] {
+        if reply.registers[0] as i64 != expected.as_raw() {
             crate::kprintln!("state call reply expected={expected:?} actual={reply:?}");
             return Err("state call status or unused result words");
+        }
+        Ok(reply)
+    }
+    fn finish(&self, pending: Pending, expected: Status) -> Result {
+        let reply = self.reply(pending, expected)?;
+        if reply.registers[1..] != [0; 7] {
+            return Err("unused syscall result words");
         }
         Ok(())
     }
@@ -629,6 +636,13 @@ fn case(parent: &Scope<SlabAllocator>) -> Result {
     Ok(())
 }
 pub fn run() {
+    check(case);
+}
+mod create;
+pub fn create_test() {
+    check(create::case);
+}
+fn check(case: fn(&Scope<SlabAllocator>) -> Result) {
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();
     let tables = axon_hal::mmu::table_count();
@@ -648,7 +662,7 @@ pub fn run() {
     let accounting = parent.info().quota;
     drop(parent);
     if let Err(error) = result {
-        crate::kprintln!("thread state syscalls failed: {error}");
+        crate::kprintln!("thread syscalls failed: {error}");
     }
     assert_eq!(result, Ok(()));
     assert_eq!(disposed, Ok(()));

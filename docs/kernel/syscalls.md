@@ -24,6 +24,7 @@ crate。`axon-syscall` 同样禁止 unsafe，纳入 `xtask check-arch`。
 | 6 | `thread_write_state(thread, flavor, buffer, size) -> ()` | MANAGE | 同上 |
 | 7 | `thread_kick(thread) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED |
 | 8 | `thread_start(thread, entry, sp, arg0, arg1) -> ()` | MANAGE | BAD_HANDLE、ACCESS_DENIED、CANCELED |
+| 9 | `thread_create(process, name, name_len) -> Handle` | MANAGE | BAD_HANDLE、ACCESS_DENIED、INVALID_ADDRESS、NO_MEMORY、NO_RESOURCES、SHOULD_WAIT、CANCELED、PEER_CLOSED |
 
 `clock_get` 表示从启动单调时钟纪元起的纳秒数。所有调用还包含共同错误
 `INVALID_ARGS`、`BAD_STATE`、`NOT_SUPPORTED`。数字显式指定，不依赖文件中的排序；
@@ -62,7 +63,7 @@ handle、rights 和 instant。线程状态调用的地址/字节长度使用完�
 
 ## 验证与接线边界
 
-宿主测试覆盖九个调用的编码/分发、固定编号、权限元数据、错误清零、未知负错误、
+宿主测试覆盖十个调用的编码/分发、固定编号、权限元数据、错误清零、未知负错误、
 畸形结果和 30,000 组高位 handle 拒绝。生成器拒绝重复编号/名称、未知字段/类型/
 权限/错误、缺少权限声明、重复参数及超过 8 入/7 出的签名，并验证最大寄存器
 签名生成的 Rust 语法和文件重排的确定性。宿主用户库另有不执行 SVC 的测试。
@@ -127,7 +128,7 @@ clock_get 的 EL0 往返：运行返回后才构造寄存器视图并调用 Basi
 [持续执行循环](user-execution.md)把 SVC、缺页、IRQ 和 Runner 生命周期连在一起。
 它借用调用进程的 Scope/handle 表，分发后检查退出请求，仅结束当前线程；最后一个
 线程退出才销毁进程 Scope。[线程状态和 kick](thread-state.md)也由同一原生适配器
-分发；线程创建、进程启动与异常监督相关用户调用仍待实现。
+分发；线程创建见后文，进程创建/启动与异常监督相关用户调用仍待实现。
 
 ## 启动已创建的线程
 
@@ -146,5 +147,29 @@ Basic 没有原生后端时返回 BAD_STATE。
 
 真实 EL0 验收从另一进程线程启动目标，核对权限拒绝、完整 handle/入口/栈检查、
 失败后仍可启动、非零高位 arg1、初始寄存器清零及重复启动不改快照；退出后核对
-所有 Scope 配额与页帧/slab/页表回收。线程创建及 proc_start 启动 handle 事务仍
-按 T1.7 后续接入。
+所有 Scope 配额与页帧/slab/页表回收。proc_start 启动 handle 事务仍按 T1.7 后续接入。
+
+## 创建线程
+
+编号 9 的 `thread_create(process, name, name_len)` 要求目标进程 MANAGE。name 是
+调用者地址空间中的完整 u64 字节地址，name_len 是 u64 字节长度；允许 0–64 字节
+UTF-8，不含 NUL。零长度表示空名并忽略地址，其余情况先完整读取、验证 UTF-8/
+NUL，再触碰目标 Scope。未知/错误类型 handle、权限、名称和地址分别按既有状态码
+拒绝；返回 x1 中的调用者本地 Thread handle，其余附加返回寄存器清零。
+
+Thread、预备任务、内核栈和能力树归目标进程 Scope；调用者表项与 handle 配额
+归调用者。`Thread::create_with` 先登记预备对象，再创建目标 Scope 所有的根能力，
+最后插入调用者表。新 handle 为 Rights::ALL、badge=0、无额外期限，目标 Scope
+销毁仍会撤销它。发布失败通过对象事务移除登记、取消未启动上下文，并同步归还
+进程线程登记；重复失败不能累积隐藏任务。允许复用的 journal/table 元数据容量
+沿用容器既有规则，失败不保留对象、能力或逻辑 handle。
+
+成功仅创建 Created 线程，必须另行 thread_start。当前原生调度适配器使用默认
+优先级 20，MCS 配额/配置随 T1.9 接入。关闭成功返回的 handle 不销毁 Scope 所有
+的线程；正常生命周期仍由启动/退出及 Scope 终止管理。Basic 没有原生后端时拒绝。
+
+名称分页沿用状态调用的可取消等待：等待前不创建目标线程，临时 Scope 借用不跨
+阻塞；供页后重新核对进程 handle 并复制完整名称。kick 返回 CANCELED，等待中
+关闭/撤销的进程 handle 不能在重试时发布新线程。原生测试覆盖跨页中文、空名、
+64 字节边界、坏 UTF-8/NUL、权限和错误类型、调用者 handle/目标对象/物理页/字节
+配额耗尽、重复失败回滚、供页/取消/关闭，以及创建后实际启动。最终核对全部资源。

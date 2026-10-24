@@ -78,6 +78,10 @@ fn thread_objects_el0_kick_stop_and_scope_reaping() {
     crate::thread_test::run();
 }
 #[ktest]
+fn user_thread_create_syscall_names_paging_and_publication_rollback() {
+    crate::user_test::create_test();
+}
+#[ktest]
 fn fault_wait_supply_mapping_revoke_and_scope_reaping() {
     crate::paged_vmo_test::fault_wait_test();
 }

@@ -17,11 +17,23 @@ pub(super) enum Outcome {
     Pending(Missing),
 }
 struct Running<'a, H> {
+    owner: &'a Scope<SlabAllocator>,
     basic: H,
     threads: Threads<'a>,
     exit: bool,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn thread_create(
+        &mut self,
+        process: Handle,
+        name: u64,
+        name_len: u64,
+    ) -> Result<Handle, Status> {
+        self.threads
+            .create(self.owner, process, name, name_len, |owner, runner| {
+                crate::sched::Task::prepare(owner, 20, move || super::run(runner))
+            })
+    }
     fn thread_start(
         &mut self,
         thread: Handle,
@@ -78,6 +90,7 @@ pub(super) fn call(
     call: Call,
 ) -> Result<Outcome, Status> {
     let mut handler = Running {
+        owner,
         basic: Basic::new(owner, table, crate::time::now)?,
         threads: Threads::new(table, crate::time::now(), Memory::new(root)),
         exit: false,

@@ -1,8 +1,12 @@
 use axon_abi::{Handle, Instant, Rights, Status, thread_state::ThreadStateFlavor};
 use axon_hal::{frame::FrameSource, paging::PageTable, user::RegisterImage};
 use axon_kmem::accounted::BlockAllocator;
-use axon_object::handle_table::HandleTable;
-use axon_process::{Thread, ThreadFpRuntime, ThreadRuntime};
+use axon_object::{
+    capability::{CapTree, Grant},
+    handle_table::HandleTable,
+    scope::Scope,
+};
+use axon_process::{Process, Thread, ThreadFpRuntime, ThreadRunner, ThreadRuntime};
 use core::marker::PhantomData;
 
 /// Trusted access to the caller's address space. Only complete reads may be
@@ -11,6 +15,65 @@ use core::marker::PhantomData;
 pub trait UserMemory {
     fn read(&mut self, address: u64, output: &mut [u8]) -> Result<(), Status>;
     fn write(&mut self, address: u64, input: &[u8]) -> Result<(), Status>;
+}
+impl<A, S, P, R, M> ThreadCalls<'_, A, S, P, R, M>
+where
+    A: BlockAllocator + Send + Sync + 'static,
+    S: FrameSource,
+    P: PageTable + Send + 'static,
+    R: ThreadRuntime,
+    M: UserMemory,
+{
+    pub fn create(
+        &mut self,
+        caller: &Scope<A>,
+        handle: Handle,
+        name_address: u64,
+        name_len: u64,
+        prepare: impl FnOnce(&Scope<A>, ThreadRunner<A, S, P, R>) -> Result<R, Status>,
+    ) -> Result<Handle, Status> {
+        if caller.id() != self.table.info().scope {
+            return Err(Status::INVALID_ARGS);
+        }
+        let process =
+            self.table
+                .lookup_object::<Process<A, S, P>>(handle, self.now, Rights::MANAGE)?;
+        if name_len > 64 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut bytes = [0; 64];
+        let bytes = &mut bytes[..name_len as usize];
+        if !bytes.is_empty() {
+            self.memory.read(name_address, bytes)?;
+        }
+        let name = core::str::from_utf8(bytes).map_err(|_| Status::INVALID_ARGS)?;
+        if name.as_bytes().contains(&0) {
+            return Err(Status::INVALID_ARGS);
+        }
+        // No target allocation/attachment until the complete name has arrived.
+        // This callback ends before a caller-side paging wait can block.
+        process.with_scope(|owner| {
+            Thread::create_with(
+                owner,
+                &process,
+                name,
+                |runner| prepare(owner, runner),
+                |thread| {
+                    let cap = CapTree::new(
+                        owner,
+                        thread.clone(),
+                        Grant {
+                            rights: Rights::ALL,
+                            badge: 0,
+                            expiry: None,
+                        },
+                        self.now,
+                    )?;
+                    self.table.insert_cap(caller, cap.root(), self.now)
+                },
+            )
+        })
+    }
 }
 
 type ThreadTypes<S, P, R> = PhantomData<fn() -> (S, P, R)>;

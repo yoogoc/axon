@@ -57,8 +57,9 @@ EL0，检查 SVC 后阻塞、整数状态修改、kick 恢复、FP/TLS 保留、
 早期原生验收的固定 SVC 诊断仍保留。现在 `kernel/src/user` 提供持续执行循环，
 通过生成的 syscall 分发处理 clock/handle 操作与 thread_exit，连接 VMAR 缺页、
 复合等待和 IRQ 调度。详见[用户执行循环](user-execution.md)与[异常监督](exceptions.md)。
-整数/FP 状态读写、kick 和启动已接入用户调用。线程创建 syscall 及 proc_start
-启动 handle 事务尚待接入。SMP 的
+整数/FP 状态读写、kick、启动和创建已接入[用户调用](syscalls.md)。线程创建使用
+`Thread::create_with` 将对象登记、预备任务与返回 handle 纳入可回滚的发布事务；
+发布失败移除 Scope 所有权并确认线程登记退出。proc_start 启动 handle 事务尚待接入。SMP 的
 远程唤醒/停止与活动地址空间协议随 T1.8 实现。
 
 异常挂起仍使用 Blocked，ThreadInfo.exception 给出待处理序号。报告入队前就保存

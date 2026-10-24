@@ -151,6 +151,18 @@ impl<
         name: &str,
         prepare: impl FnOnce(ThreadRunner<A, S, P, R>) -> Result<R, Status>,
     ) -> Result<ScopedArc<Self, A>, Status> {
+        Self::create_with(owner, process, name, prepare, |thread| Ok(thread.clone()))
+    }
+    /// Prepare and register the thread, then publish its externally visible
+    /// authority. A failed publisher removes Scope ownership and cancels the
+    /// unpublished runtime, acknowledging its process attachment before return.
+    pub fn create_with<U>(
+        owner: &Scope<A>,
+        process: &ScopedArc<Process<A, S, P>, A>,
+        name: &str,
+        prepare: impl FnOnce(ThreadRunner<A, S, P, R>) -> Result<R, Status>,
+        publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<U, Status>,
+    ) -> Result<U, Status> {
         if name.len() > 64 || name.as_bytes().contains(&0) {
             return Err(Status::INVALID_ARGS);
         }
@@ -161,36 +173,40 @@ impl<
         };
         let mut stored_name = [0; 64];
         stored_name[..name.len()].copy_from_slice(name.as_bytes());
-        owner.create_object(ObjKind::Thread, |header| {
-            let shared = owner.allocate_arc(Shared {
-                state: SpinLock::new(State {
-                    phase: ThreadState::Created,
-                    registers: None,
-                    id: None,
-                    exit_code: None,
-                    kicked: false,
-                    exception: None,
-                    exception_sequence: 0,
-                }),
-                process: process.clone(),
-                budget: owner.budget(),
-                name: stored_name,
-                name_len: name.len() as u8,
-                header,
-            })?;
-            let runner = ThreadRunner {
-                shared: shared.clone(),
-                activity,
-                code: Status::CANCELED.as_raw(),
-            };
-            let runtime = prepare(runner)?;
-            let id = runtime.id();
-            shared.state.lock().id = Some(id);
-            Ok(Self {
-                shared,
-                runtime: SpinLock::new(Some(runtime)),
-            })
-        })
+        owner.create_object_with(
+            ObjKind::Thread,
+            |header| {
+                let shared = owner.allocate_arc(Shared {
+                    state: SpinLock::new(State {
+                        phase: ThreadState::Created,
+                        registers: None,
+                        id: None,
+                        exit_code: None,
+                        kicked: false,
+                        exception: None,
+                        exception_sequence: 0,
+                    }),
+                    process: process.clone(),
+                    budget: owner.budget(),
+                    name: stored_name,
+                    name_len: name.len() as u8,
+                    header,
+                })?;
+                let runner = ThreadRunner {
+                    shared: shared.clone(),
+                    activity,
+                    code: Status::CANCELED.as_raw(),
+                };
+                let runtime = prepare(runner)?;
+                let id = runtime.id();
+                shared.state.lock().id = Some(id);
+                Ok(Self {
+                    shared,
+                    runtime: SpinLock::new(Some(runtime)),
+                })
+            },
+            publish,
+        )
     }
     pub fn name(&self) -> &str {
         core::str::from_utf8(&self.shared.name[..usize::from(self.shared.name_len)]).unwrap()

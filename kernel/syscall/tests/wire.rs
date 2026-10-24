@@ -18,6 +18,16 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn thread_create(
+        &mut self,
+        process: Handle,
+        name: u64,
+        name_len: u64,
+    ) -> Result<Handle, Status> {
+        self.state_calls.push((process, 0, name, name_len));
+        self.operation("create", process)?;
+        Ok(Handle::from_raw(0xabcdef))
+    }
     fn thread_start(
         &mut self,
         thread: Handle,
@@ -113,7 +123,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [9, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [10, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -202,10 +212,11 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::THREAD_WRITE_STATE,
             number::THREAD_KICK,
             number::THREAD_START,
+            number::THREAD_CREATE,
         ],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     );
-    assert_eq!(syscall::CALLS.len(), 9);
+    assert_eq!(syscall::CALLS.len(), 10);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -219,6 +230,32 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[6].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[7].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[8].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[9].rights[0].rights, Rights::MANAGE);
+}
+
+#[test]
+fn create_preserves_name_range_and_returns_one_handle() {
+    let mut backend = Backend::default();
+    let process = Handle::from_raw(0x1234);
+    let call = request::thread_create(process, u64::MAX - 1, u64::MAX);
+    let reply = dispatch(&mut backend, call);
+    assert_eq!(
+        response::thread_create(reply),
+        Ok(Handle::from_raw(0xabcdef))
+    );
+    assert_eq!(reply.registers, [0, 0xabcdef, 0, 0, 0, 0, 0, 0]);
+    let mut invalid = call;
+    invalid.args[0] |= 1 << 32;
+    assert_eq!(
+        dispatch(&mut backend, invalid),
+        Reply::error(Status::INVALID_ARGS)
+    );
+    assert_eq!(backend.state_calls, [(process, 0, u64::MAX - 1, u64::MAX)]);
+    backend.error = Some(Status::NO_MEMORY);
+    assert_eq!(
+        dispatch(&mut backend, call),
+        Reply::error(Status::NO_MEMORY)
+    );
 }
 
 #[test]

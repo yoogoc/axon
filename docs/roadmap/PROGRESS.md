@@ -1108,6 +1108,21 @@
   架构边界和格式检查通过。此事务是 thread_create 创建后发布失败不遗留隐藏
   对象/任务的前提，实际 syscall 接线继续实现，M1 未整体验收或合并。
 
+- T1.7 thread_create 用户调用：追加编号 9，验证实际 Process 的 MANAGE 权限，
+  完整复制 0–64 字节 UTF-8 名称并拒绝 NUL；空名忽略地址。新增 Thread 的发布
+  构造器，预备任务、栈、对象及能力树计入目标 Scope，返回 handle 表项/配额归
+  调用者；最后插入表成功才提交 Scope 所有权。任何构造/能力/handle 发布失败
+  取消预备上下文并归还进程登记，不留下隐藏线程。新句柄具有 ALL 权限、badge=0、
+  无额外期限，目标 Scope 关闭仍撤销它。名称分页前不创建线程，供页后重查权限，
+  kick 或关闭句柄不能在重试中发布线程。新增宿主 Thread 回滚用例经 Miri 通过
+  （108.41 秒，既有整数转指针警告仍在，非 strict-provenance 验证）；新增真实
+  EL0 ktest 覆盖跨页中文/空名/64 字节、坏名称/地址/类型/权限、调用者 handle
+  与目标对象/物理页/字节配额耗尽、重复回滚、名称供页/取消/句柄关闭及创建后实际
+  启动，最终所有资源回收。TCG debug/release、HVF debug 各 50 passed / 0 failed；
+  注入 51 passed / 1 intentional failure、退出码 1，after_failure 通过。
+  workspace、host/native clippy、x86_64 裸机核心、45 文件架构边界及格式检查通过。
+  proc_create/proc_start、异常监督用户调用与 M1 其余任务继续实现，未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

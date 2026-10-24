@@ -58,6 +58,46 @@ fn make(created: &Created, fail: bool) -> (ScopedArc<UserThread, TestAllocator>,
 }
 
 #[test]
+fn failed_thread_publication_cancels_runtime_and_refunds_attachment() {
+    let backend = backend();
+    let parent = parent(&backend);
+    let created = create(&parent).unwrap();
+    let before = created.scope.info();
+    let sink = Arc::new(Mutex::new(None));
+    let mut retained = None;
+    let result: Result<(), Status> = UserThread::create_with(
+        &created.scope,
+        &created.process,
+        "unpublished",
+        |runner| {
+            Ok(Runtime {
+                runner: Some(runner),
+                sink: sink.clone(),
+                fail: false,
+                gate: None,
+            })
+        },
+        |thread| {
+            retained = Some(thread.clone());
+            backend.fail(true);
+            Err(Status::NO_MEMORY)
+        },
+    );
+    backend.fail(false);
+    assert_eq!(result, Err(Status::NO_MEMORY));
+    let thread = retained.unwrap();
+    assert_eq!(thread.thread_info().state, ThreadState::Terminated);
+    assert_eq!(thread.start(123), Err(Status::BAD_STATE));
+    assert_eq!(created.process.process_info().threads, 0);
+    assert_eq!(created.process.process_info().state, ProcessState::Created);
+    assert!(sink.lock().unwrap().is_none());
+    drop(thread);
+    assert_eq!(created.scope.info(), before);
+    drop((sink, created));
+    recovered(parent, backend);
+}
+
+#[test]
 fn thread_start_park_edit_kick_and_last_exit_close_the_process() {
     let backend = backend();
     let parent = parent(&backend);
