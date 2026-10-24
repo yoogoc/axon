@@ -1,7 +1,7 @@
 //! Thread objects retain policy/state; an exclusive runner owns execution and
 //! acknowledges termination. The prepared backend never owns the Thread object.
-use crate::Process;
-use axon_abi::{Koid, ObjKind, Status, signals};
+use crate::{ExceptionBinding, Process};
+use axon_abi::{ExceptionKind, ExceptionReport, Koid, ObjKind, Status, signals};
 use axon_hal::{frame::FrameSource, paging::PageTable, sync::SpinLock};
 use axon_kmem::accounted::BlockAllocator;
 use axon_object::{
@@ -41,6 +41,12 @@ pub struct ThreadInfo {
     pub scope: Koid,
     pub state: ThreadState,
     pub exit_code: Option<i64>,
+    pub exception: Option<u64>,
+}
+struct PendingException {
+    report: ExceptionReport,
+    delivered: bool,
+    resume: bool,
 }
 struct State<R: ThreadRuntime> {
     phase: ThreadState,
@@ -48,6 +54,8 @@ struct State<R: ThreadRuntime> {
     id: Option<R::Id>,
     exit_code: Option<i64>,
     kicked: bool,
+    exception: Option<PendingException>,
+    exception_sequence: u64,
 }
 struct Shared<
     A: BlockAllocator + Send + Sync + 'static,
@@ -73,6 +81,7 @@ impl<
         let mut state = self.state.lock();
         let code = *state.exit_code.get_or_insert(code);
         state.registers = None;
+        state.exception = None;
         state.phase = ThreadState::Terminated;
         // SignalState is atomic-only; publication is serialized with state.
         self.header.signals().update(0, signals::TERMINATED);
@@ -149,6 +158,8 @@ impl<
                     id: None,
                     exit_code: None,
                     kicked: false,
+                    exception: None,
+                    exception_sequence: 0,
                 }),
                 process: process.clone(),
                 budget: owner.budget(),
@@ -181,7 +192,31 @@ impl<
             scope: self.info().scope,
             state: state.phase,
             exit_code: state.exit_code,
+            exception: state
+                .exception
+                .as_ref()
+                .map(|pending| pending.report.sequence),
         }
+    }
+    /// Authorize one delivered exception to resume. A kick only interrupts
+    /// ordinary waits; it cannot acknowledge an unhandled exception. The caller
+    /// must separately validate MANAGE authority for this thread.
+    pub fn resume_exception(&self, sequence: u64) -> Result<(), Status> {
+        let id = {
+            let mut state = self.shared.state.lock();
+            self.shared.budget.check_active()?;
+            if state.phase != ThreadState::Blocked {
+                return Err(Status::BAD_STATE);
+            }
+            let pending = state.exception.as_mut().ok_or(Status::BAD_STATE)?;
+            if pending.report.sequence != sequence || !pending.delivered || pending.resume {
+                return Err(Status::BAD_STATE);
+            }
+            pending.resume = true;
+            state.id.unwrap()
+        };
+        R::wake(id);
+        Ok(())
     }
     pub fn start(&self, registers: R::Registers) -> Result<(), Status> {
         R::validate(&registers)?;
@@ -303,6 +338,14 @@ impl<
         if !matches!(state.phase, ThreadState::Ready | ThreadState::Blocked) {
             return Err(Status::CANCELED);
         }
+        if state
+            .exception
+            .as_ref()
+            .is_some_and(|pending| !pending.resume)
+        {
+            return Err(Status::SHOULD_WAIT);
+        }
+        state.exception = None;
         let registers = state.registers.take().ok_or(Status::BAD_STATE)?;
         state.phase = ThreadState::Running;
         Ok(registers)
@@ -321,6 +364,86 @@ impl<
         state.registers = Some(registers);
         state.phase = ThreadState::Blocked;
         Ok(())
+    }
+    /// Publish a suspended snapshot before any Port packet becomes visible.
+    pub fn raise_exception(
+        &mut self,
+        registers: R::Registers,
+        kind: ExceptionKind,
+        syndrome: u64,
+        address: u64,
+        pc: u64,
+    ) -> Result<(), Status> {
+        let mut state = self.shared.state.lock();
+        self.shared.budget.check_active()?;
+        if state.phase != ThreadState::Running {
+            return Err(Status::BAD_STATE);
+        }
+        let sequence = state
+            .exception_sequence
+            .checked_add(1)
+            .ok_or(Status::NO_RESOURCES)?;
+        state.exception_sequence = sequence;
+        state.exception = Some(PendingException {
+            report: ExceptionReport {
+                thread: self.shared.header.base().info().koid,
+                sequence,
+                kind,
+                syndrome,
+                address,
+                pc,
+            },
+            delivered: false,
+            resume: false,
+        });
+        state.registers = Some(registers);
+        state.phase = ThreadState::Blocked;
+        Ok(())
+    }
+    /// Binding replacement invalidates old reports and recovery requests. Keep
+    /// the current editable snapshot, but assign a fresh non-wrapping sequence.
+    pub fn retarget_exception(&mut self) -> Result<(), Status> {
+        let mut state = self.shared.state.lock();
+        self.shared.budget.check_active()?;
+        if state.phase != ThreadState::Blocked || state.exception.is_none() {
+            return Err(Status::CANCELED);
+        }
+        let sequence = state
+            .exception_sequence
+            .checked_add(1)
+            .ok_or(Status::NO_RESOURCES)?;
+        state.exception_sequence = sequence;
+        let pending = state.exception.as_mut().unwrap();
+        pending.report.sequence = sequence;
+        pending.delivered = false;
+        pending.resume = false;
+        Ok(())
+    }
+    pub fn publish_exception(&self, binding: &ExceptionBinding<A>) -> Result<(), Status> {
+        let enqueued = {
+            let mut state = self.shared.state.lock();
+            self.shared.budget.check_active()?;
+            if state.phase != ThreadState::Blocked {
+                return Err(Status::CANCELED);
+            }
+            let pending = state.exception.as_mut().ok_or(Status::BAD_STATE)?;
+            if pending.delivered {
+                return Ok(());
+            }
+            let enqueued = binding.enqueue(pending.report.packet())?;
+            pending.delivered = true;
+            enqueued
+        };
+        enqueued.notify();
+        Ok(())
+    }
+    pub fn exception_resumed(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .exception
+            .as_ref()
+            .is_some_and(|pending| pending.resume)
     }
     pub fn stopping(&self) -> bool {
         self.shared.budget.check_active().is_err()

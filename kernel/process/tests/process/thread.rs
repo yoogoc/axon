@@ -369,3 +369,6 @@ fn last_exit_and_new_thread_admission_are_serialized() {
         recovered(parent, backend);
     }
 }
+
+#[path = "thread_exception.rs"]
+mod exception;

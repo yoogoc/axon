@@ -1,11 +1,13 @@
 //! Process containers own a handle table and root VMAR in a delegated Scope.
 //! The returned Scope owner lives outside the objects that its journal owns.
+use crate::ExceptionBinding;
 use axon_abi::{Koid, ObjKind, Status, signals};
 use axon_hal::{frame::FrameSource, paging::PageTable, sync::SpinLock};
 use axon_kmem::accounted::BlockAllocator;
 use axon_object::{
     KernelObject, ObjectBase, ObjectHeader,
     handle_table::HandleTable,
+    port::Port,
     quota::Quota,
     scope::{Scope, ScopeBudget, ScopeControl, ScopedArc},
 };
@@ -58,6 +60,7 @@ struct State<
     resources: Option<ProcessResources<A, S, P>>,
     threads: usize,
     cleanup_done: bool,
+    exception: Option<ScopedArc<ExceptionBinding<A>, A>>,
 }
 
 pub struct Process<
@@ -118,6 +121,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                     }),
                     threads: 0,
                     cleanup_done: false,
+                    exception: None,
                 }),
                 control: scope.control(),
                 budget: scope.budget(),
@@ -160,11 +164,39 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         self.budget.check_active()?;
         state.resources.clone().ok_or(Status::BAD_STATE)
     }
+    /// Trusted binding operation after process MANAGE / Port SIGNAL authority
+    /// checks. Allocate before publication; replacement revokes the old binding
+    /// outside the process lock and makes suspended reports retry the new Port.
+    pub fn bind_exception_port(&self, port: Option<ScopedArc<Port<A>, A>>) -> Result<(), Status> {
+        let binding = port
+            .map(|port| self.with_scope(|owner| ExceptionBinding::new(owner, port)))
+            .transpose()?;
+        let old = {
+            let mut state = self.state.lock();
+            self.budget.check_active()?;
+            if state.resources.is_none() {
+                return Err(Status::BAD_STATE);
+            }
+            core::mem::replace(&mut state.exception, binding)
+        };
+        if let Some(old) = old {
+            old.revoke();
+        }
+        Ok(())
+    }
+    pub fn exception_binding(&self) -> Result<Option<ScopedArc<ExceptionBinding<A>, A>>, Status> {
+        let state = self.state.lock();
+        self.budget.check_active()?;
+        if state.resources.is_none() {
+            return Err(Status::BAD_STATE);
+        }
+        Ok(state.exception.clone())
+    }
     /// Idempotent forced termination. No process lock is held during handle
     /// callbacks, address-space retirement or recursive Scope disposal. A racing
     /// caller observes Terminating and does not publish premature completion.
     pub fn terminate(&self, exit_code: i64) {
-        let resources = {
+        let (resources, binding) = {
             let mut state = self.state.lock();
             if matches!(
                 state.phase,
@@ -174,11 +206,18 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             }
             state.phase = ProcessState::Terminating;
             state.exit_code = Some(exit_code);
-            state.resources.take().unwrap()
+            (state.resources.take().unwrap(), state.exception.take())
         };
-        self.cleanup(resources);
+        self.cleanup(resources, binding);
     }
-    fn cleanup(&self, resources: ProcessResources<A, S, P>) {
+    fn cleanup(
+        &self,
+        resources: ProcessResources<A, S, P>,
+        binding: Option<ScopedArc<ExceptionBinding<A>, A>>,
+    ) {
+        if let Some(binding) = binding {
+            binding.revoke();
+        }
         resources.root_vmar.destroy();
         resources.handles.shutdown();
         self.control.begin_dispose();
@@ -227,13 +266,13 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                 // thread; a new creator cannot slip in before termination.
                 state.phase = ProcessState::Terminating;
                 state.exit_code = Some(code);
-                state.resources.take()
+                Some((state.resources.take().unwrap(), state.exception.take()))
             } else {
                 None
             }
         };
-        if let Some(resources) = resources {
-            self.cleanup(resources);
+        if let Some((resources, binding)) = resources {
+            self.cleanup(resources, binding);
         }
     }
 }
