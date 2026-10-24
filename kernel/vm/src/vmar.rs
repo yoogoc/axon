@@ -32,6 +32,22 @@ use core::{
 
 type SpaceRef<A, S, P> = ScopedArc<AddressSpace<A, S, P>, A>;
 
+#[derive(Clone, Copy)]
+enum ScopeCheck {
+    Inspect,
+    Live,
+    Active,
+}
+impl ScopeCheck {
+    fn budget<A: BlockAllocator>(self, budget: &ScopeBudget<A>) -> Result<(), Status> {
+        match self {
+            Self::Inspect => Ok(()),
+            Self::Live => budget.check_live(),
+            Self::Active => budget.check_active(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
     /// Byte offset relative to this VMAR's beginning.
@@ -299,15 +315,13 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             _ => Err(Status::BAD_STATE),
         }
     }
-    fn check(&self, mut id: u64, creating: bool) -> Result<(), Status> {
+    fn check(&self, mut id: u64, check: ScopeCheck) -> Result<(), Status> {
         loop {
             let region = self.region(id)?;
             if region.life.closed.load(Ordering::SeqCst) {
                 return Err(Status::BAD_STATE);
             }
-            if creating {
-                region.budget.check_active()?;
-            }
+            check.budget(&region.budget)?;
             match region.parent {
                 Some(parent) => id = parent,
                 None => return Ok(()),
@@ -319,17 +333,15 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         self.next_id = id.checked_add(1).ok_or(Status::NO_RESOURCES)?;
         Ok(id)
     }
-    fn mapping_id(&self, root: u64, address: u64, creating: bool) -> Result<u64, Status> {
-        self.check(root, creating)?;
+    fn mapping_id(&self, root: u64, address: u64, check: ScopeCheck) -> Result<u64, Status> {
+        self.check(root, check)?;
         let mut id = root;
         loop {
             let region = self.region(id)?;
             if region.life.closed.load(Ordering::SeqCst) {
                 return Err(Status::BAD_STATE);
             }
-            if creating {
-                region.budget.check_active()?;
-            }
+            check.budget(&region.budget)?;
             let next = *region.entries.find(address).ok_or(Status::NOT_FOUND)?.1;
             match self.nodes.get(next).unwrap() {
                 Node::Region(_) => id = next,
@@ -337,9 +349,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                     if mapping.undo.cancelled.load(Ordering::SeqCst) {
                         return Err(Status::BAD_STATE);
                     }
-                    if creating {
-                        mapping.budget.check_active()?;
-                    }
+                    check.budget(&mapping.budget)?;
                     return Ok(next);
                 }
             }
@@ -641,7 +651,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     pub fn vmar_info(&self) -> VmarInfo {
         let (entries, closed) = if let Ok(space) = self.space() {
             let state = space.state.lock();
-            if state.check(self.id, false).is_ok() {
+            if state.check(self.id, ScopeCheck::Inspect).is_ok() {
                 (state.region(self.id).unwrap().entries.len(), false)
             } else {
                 (0, true)
@@ -664,7 +674,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     ) -> Result<ScopedArc<Self, A>, Status> {
         let space = self.space()?;
         let mut state = space.state.lock();
-        state.check(self.id, true)?;
+        state.check(self.id, ScopeCheck::Active)?;
         let range = placement(&state.region(self.id)?.entries, where_, len, entropy)?;
         let id = state.id()?;
         let life = owner.allocate_arc(Life::new())?;
@@ -735,7 +745,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         }
         let space = self.space()?;
         let mut state = space.state.lock();
-        state.check(self.id, true)?;
+        state.check(self.id, ScopeCheck::Active)?;
         let range = placement(
             &state.region(self.id)?.entries,
             request.placement,
@@ -808,15 +818,15 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         Ok(info)
     }
     pub fn lookup(&self, address: u64) -> Result<MappingView<A, S>, Status> {
-        self.lookup_inner(address, false)
+        self.lookup_inner(address, ScopeCheck::Inspect)
     }
-    fn lookup_inner(&self, address: u64, creating: bool) -> Result<MappingView<A, S>, Status> {
+    fn lookup_inner(&self, address: u64, check: ScopeCheck) -> Result<MappingView<A, S>, Status> {
         if !self.range.contains(&address) {
             return Err(Status::INVALID_ADDRESS);
         }
         let space = self.space()?;
         let state = space.state.lock();
-        let id = state.mapping_id(self.id, address, creating)?;
+        let id = state.mapping_id(self.id, address, check)?;
         let Some(Node::Mapping(mapping)) = state.nodes.get(id) else {
             unreachable!()
         };
@@ -829,13 +839,23 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     /// pager request. SHOULD_WAIT requires retry after topology/coherence changes
     /// or pager completion; a stale prepared page is never installed in a new map.
     pub fn fault(&self, address: u64, access: FaultAccess) -> Result<FaultInfo, Status> {
-        let view = self.lookup_inner(address, true).map_err(|error| {
-            if error == Status::NOT_FOUND {
-                Status::INVALID_ADDRESS
-            } else {
-                error
-            }
-        })?;
+        // Reuse installed leaves without a new allocation or registration. This
+        // is also the syscall copy preflight: resident buffers must remain
+        // usable during grace. Revalidate the pin under the VMO lock as well:
+        // an in-progress coherence change may not yet have removed this leaf.
+        // CoW and absent PTEs still take the Active-only path below.
+        if let Some(resident) = self.resident_fault(address, access)? {
+            return Ok(resident);
+        }
+        let view = self
+            .lookup_inner(address, ScopeCheck::Active)
+            .map_err(|error| {
+                if error == Status::NOT_FOUND {
+                    Status::INVALID_ADDRESS
+                } else {
+                    error
+                }
+            })?;
         let write = access == FaultAccess::Write;
         check_access(view.info.flags, access)?;
         let va = address & !(PAGE_SIZE as u64 - 1);
@@ -843,7 +863,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         let prepared = view.vmo.prepare_fault_page(offset, write)?;
         let space = self.space()?;
         let mut state = space.state.lock();
-        let id = state.mapping_id(self.id, address, true)?;
+        let id = state.mapping_id(self.id, address, ScopeCheck::Active)?;
         let State { table, nodes, .. } = &mut *state;
         let Some(Node::Mapping(mapping)) = nodes.get_mut(id) else {
             unreachable!()
@@ -899,6 +919,52 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                 Ok(result)
             })
     }
+    fn resident_fault(
+        &self,
+        address: u64,
+        access: FaultAccess,
+    ) -> Result<Option<FaultInfo>, Status> {
+        if !self.range.contains(&address) {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        let space = self.space()?;
+        let state = space.state.lock();
+        let id = state
+            .mapping_id(self.id, address, ScopeCheck::Live)
+            .map_err(|error| {
+                if error == Status::NOT_FOUND {
+                    Status::INVALID_ADDRESS
+                } else {
+                    error
+                }
+            })?;
+        let mapping = state.mapping(id)?;
+        check_access(mapping.segments.find(address).unwrap().1.flags, access)?;
+        let page = address & !(PAGE_SIZE as u64 - 1);
+        let Some((frame, flags)) = state
+            .table
+            .as_ref()
+            .ok_or(Status::BAD_STATE)?
+            .translate(page)
+        else {
+            return Ok(None);
+        };
+        if check_access(flags, access).is_err() {
+            return Ok(None);
+        }
+        let index = (page - mapping.info.range.start) / PAGE_SIZE as u64;
+        let pin = mapping
+            .pins
+            .get(index)
+            .expect("installed leaf requires a pin");
+        let info = mapping.segments.find(address).unwrap().1;
+        let offset = info.vmo_offset + page - info.range.start;
+        mapping
+            .vmo
+            .with_fault_page(offset, pin, access == FaultAccess::Write, |_, _| {
+                Ok(Some(FaultInfo { page, frame, flags }))
+            })
+    }
     /// Arm after fault() returned SHOULD_WAIT. The mapping condition lock
     /// covers identity/permissions and subscription; VMO readiness is checked
     /// afterward under its own lock. A removal/rewrite in between notifies the
@@ -913,13 +979,15 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         // A completed supply/coherence transition needs no waiter allocation.
         // Ready is only a retry hint; a concurrent topology change is rechecked
         // by fault(), so this preflight need not retain a mapping lease.
-        let view = self.lookup_inner(address, true).map_err(|error| {
-            if error == Status::NOT_FOUND {
-                Status::INVALID_ADDRESS
-            } else {
-                error
-            }
-        })?;
+        let view = self
+            .lookup_inner(address, ScopeCheck::Active)
+            .map_err(|error| {
+                if error == Status::NOT_FOUND {
+                    Status::INVALID_ADDRESS
+                } else {
+                    error
+                }
+            })?;
         check_access(view.info.flags, access)?;
         let offset =
             view.info.vmo_offset + (address & !(PAGE_SIZE as u64 - 1)) - view.info.range.start;
@@ -931,13 +999,15 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         let space = self.space()?;
         let (vmo, offset, mapping_wait) = {
             let state = space.state.lock();
-            let id = state.mapping_id(self.id, address, true).map_err(|error| {
-                if error == Status::NOT_FOUND {
-                    Status::INVALID_ADDRESS
-                } else {
-                    error
-                }
-            })?;
+            let id = state
+                .mapping_id(self.id, address, ScopeCheck::Active)
+                .map_err(|error| {
+                    if error == Status::NOT_FOUND {
+                        Status::INVALID_ADDRESS
+                    } else {
+                        error
+                    }
+                })?;
             let mapping = state.mapping(id)?;
             let info = mapping.segments.find(address).unwrap().1;
             check_access(info.flags, access)?;
@@ -960,7 +1030,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         }
         let space = self.space()?;
         let state = space.state.lock();
-        state.check(self.id, false)?;
+        state.check(self.id, ScopeCheck::Inspect)?;
         Ok(state
             .table
             .as_ref()
@@ -994,7 +1064,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         }
         let space = self.space()?;
         let mut state = space.state.lock();
-        state.check(self.id, true)?;
+        state.check(self.id, ScopeCheck::Active)?;
         // Validate coverage and immutable memory attributes before allocating
         // anything, including when the range crosses several nested VMARs.
         let mut cursor = address;
@@ -1077,10 +1147,10 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         })?;
         // Commit point. Source ownership is stable across every fragment, so
         // racing Scope/VMO revocation still finds all replacements after unlock.
-        state.check(self.id, true)?;
+        state.check(self.id, ScopeCheck::Active)?;
         for plan in &plans {
             let mapping = state.mapping(plan.group)?;
-            state.check(mapping.parent, true)?;
+            state.check(mapping.parent, ScopeCheck::Active)?;
             mapping.budget.check_active()?;
             if mapping.undo.cancelled.load(Ordering::SeqCst) {
                 return Err(Status::BAD_STATE);
@@ -1143,7 +1213,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         let space = self.space()?;
         let removed = {
             let mut state = space.state.lock();
-            state.check(self.id, false)?;
+            state.check(self.id, ScopeCheck::Inspect)?;
             let (range, id) = state
                 .region(self.id)?
                 .entries
@@ -1191,7 +1261,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTableProb
         }
         let space = self.space()?;
         let mut state = space.state.lock();
-        state.check(self.id, false)?;
+        state.check(self.id, ScopeCheck::Inspect)?;
         Ok(state
             .table
             .as_mut()
@@ -1218,7 +1288,7 @@ where
         }
         let space = self.space()?;
         let mut state = space.state.lock();
-        state.check(1, true)?;
+        state.check(1, ScopeCheck::Live)?;
         let State { table, nodes, .. } = &mut *state;
         table
             .as_mut()
@@ -1299,7 +1369,7 @@ where
         }
         let space = self.space()?;
         let mut state = space.state.lock();
-        state.check(1, true)?;
+        state.check(1, ScopeCheck::Live)?;
         let State { table, nodes, .. } = &mut *state;
         transfer(table.as_mut().ok_or(Status::BAD_STATE)?, nodes).map_err(error)
     }

@@ -1300,6 +1300,23 @@
   51 文件架构边界与格式检查通过。scope_dispose 用户入口和完成等待接线继续
   实现，M1 未整体验收或合并。
 
+- T1.4 宽限期现有资源执行：修正 Disposing 被执行层直接视为停止，导致 disposer
+  无法运行清理代码的问题。账户独立保存单向关闭的使用标志，确认、截止或强制
+  处置先关闭使用能力再推进回调；新分配/登记/线程启动仍要求 Active。ScopeControl
+  与 Process 提供非拥有的短暂 with_live_scope，原生 syscall dispatch、已有线程
+  停放/恢复/kick/寄存器操作和进程资源读取允许在宽限期继续。VMAR 明确区分诊断、
+  现有使用与新发布，已驻留页复用仍复查 pin、权限与 VMO 一致性窗口，缺页/CoW/
+  新 pin 拒绝。4 项宿主回归覆盖各结束路径、配额不增长及子完成不停止 Active 父
+  Scope；VM 驻留页与父节点时间推进两项经 Miri 通过，保留既有整数转指针警告，
+  非严格指针来源验证。验收纠正了初版驻留路径漏查一致性窗口、诊断被提前拒绝，
+  以及子完成推进时间时误关活跃父节点的边界。新增真实 EL0 用例在自身宽限期执行
+  时钟、Scope 快照复制与 handle 关闭，复制新 handle 被拒绝，确认后不再返回
+  用户执行；最终账户、页帧、slab 和页表回收。TCG debug/release、HVF debug 各
+  57 passed / 0 failed；故障注入 58 passed / 1 intentional failure、退出码 1，
+  after_failure 通过。workspace、host/native clippy、x86_64 裸机核心、51 文件
+  架构边界与格式检查通过。scope_dispose 用户完成等待继续实现，M1 未整体验收
+  或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

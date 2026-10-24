@@ -157,11 +157,19 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     ) -> Result<T, Status> {
         self.control.with_scope(operation)
     }
+    /// Execute an existing-resource operation while graceful cleanup is live.
+    /// The borrowed Scope still rejects new allocations after admission closes.
+    pub fn with_live_scope<T>(
+        &self,
+        operation: impl FnOnce(&Scope<A>) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        self.control.with_live_scope(operation)
+    }
     /// A lease does not keep the process runnable. Termination explicitly
     /// destroys/shuts down these resources, including already returned leases.
     pub fn resources(&self) -> Result<ProcessResources<A, S, P>, Status> {
         let state = self.state.lock();
-        self.budget.check_active()?;
+        self.budget.check_live()?;
         state.resources.clone().ok_or(Status::BAD_STATE)
     }
     /// Trusted binding operation after process MANAGE / Port SIGNAL authority
@@ -186,7 +194,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
     }
     pub fn exception_binding(&self) -> Result<Option<ScopedArc<ExceptionBinding<A>, A>>, Status> {
         let state = self.state.lock();
-        self.budget.check_active()?;
+        self.budget.check_live()?;
         if state.resources.is_none() {
             return Err(Status::BAD_STATE);
         }

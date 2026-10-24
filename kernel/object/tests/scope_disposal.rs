@@ -66,6 +66,82 @@ fn recovered(backend: &TestAllocator) {
     assert_eq!(backend.stats().1, axon_kmem::slab::SlabStats::default());
 }
 
+struct CheckStopped(axon_object::scope::ScopeBudget<TestAllocator>);
+impl EffectTarget for CheckStopped {
+    fn undo(&self) {
+        assert_eq!(self.0.check_live(), Err(Status::BAD_STATE));
+    }
+}
+#[test]
+fn grace_gate_closes_before_callbacks_and_never_reopens() {
+    for ending in 0..5 {
+        let backend = TestAllocator::with_order(7);
+        let root = owner(&backend);
+        let disposer = note(&root, &root);
+        let budget = root.budget();
+        let target = root.allocate_arc(CheckStopped(budget.clone())).unwrap();
+        let effect = root.register_effect(EffectEntry::Mapping(target)).unwrap();
+        assert_eq!(budget.check_live(), Ok(()));
+        assert_eq!(
+            root.request_dispose(Instant(10), Instant(1)),
+            Err(Status::SHOULD_WAIT)
+        );
+        assert_eq!(budget.check_active(), Err(Status::BAD_STATE));
+        assert_eq!(budget.check_live(), Ok(()));
+        assert_eq!(root.advance_dispose(Instant(9)), Err(Status::SHOULD_WAIT));
+        assert_eq!(budget.check_live(), Ok(()));
+        match ending {
+            0 => root.ack_dispose(Instant(2)).unwrap(),
+            1 => assert_eq!(root.advance_dispose(Instant(10)), Err(Status::SHOULD_WAIT)),
+            2 => root.begin_dispose(),
+            3 => assert_eq!(
+                root.request_dispose(Instant(2), Instant(2)),
+                Err(Status::SHOULD_WAIT)
+            ),
+            _ => {
+                drop(root);
+                assert_eq!(budget.check_live(), Err(Status::BAD_STATE));
+                drop((effect, disposer, budget));
+                recovered(&backend);
+                continue;
+            }
+        }
+        assert_eq!(budget.check_live(), Err(Status::BAD_STATE));
+        assert_eq!(
+            root.request_dispose(Instant(100), Instant(0)),
+            Err(Status::SHOULD_WAIT)
+        );
+        assert_eq!(budget.check_live(), Err(Status::BAD_STATE));
+        drop((effect, disposer));
+        assert_eq!(root.info().state, ScopeState::Disposed);
+        assert_eq!(budget.check_live(), Err(Status::BAD_STATE));
+        drop(budget);
+        finish(root);
+        recovered(&backend);
+    }
+}
+
+#[test]
+fn child_completion_advances_time_without_stopping_an_active_parent() {
+    let backend = TestAllocator::with_order(7);
+    let parent = owner(&backend);
+    let child = child(&parent, 8192);
+    assert_eq!(child.request_dispose(Instant(100), Instant(50)), Ok(()));
+    assert_eq!(child.info().state, ScopeState::Disposed);
+    assert_eq!(parent.info().state, ScopeState::Active);
+    assert_eq!(parent.budget().check_live(), Ok(()));
+    assert_eq!(
+        parent
+            .control()
+            .with_live_scope(|scope| scope.allocate_box(42))
+            .map(|value| *value),
+        Ok(42)
+    );
+    drop(child);
+    finish(parent);
+    recovered(&backend);
+}
+
 #[test]
 fn request_notifies_once_rejects_new_resources_and_ack_preserves_receipt_lifetime() {
     let backend = TestAllocator::new();

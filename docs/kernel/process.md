@@ -89,6 +89,17 @@ handle、disposer ack/deadline、根视图语义及父销毁竞争；1,000 层�
 Active 期修改，后者确认已请求的销毁并推进清理；成功确认不等同于资源全部归还。
 生产截止时间驱动已接通，处置请求与完成等待的用户接口继续接入。
 
+宽限期关闭新资源准入，但保留已有执行能力。`ScopeBudget::check_active` 仍用于
+分配、发布、创建和启动线程；`check_live` 允许已发布的线程继续运行、停放/恢复、
+接收 kick、访问寄存器及使用现有进程资源。账户的使用标志在确认、到期或强制
+处置时单向关闭，先于 journal 回调，不能因另一个树遍历者忙碌而延迟停止检查。
+`with_live_scope` 只提供短暂非拥有借用，原生 syscall dispatch 在宽限期使用它；
+其中的新分配仍独立拒绝。VMAR 执行和已驻留缓冲区复制允许继续，缺页预检复用
+现有 PTE 时仍核对映射权限、pin 和 VMO 一致性窗口。新页、新 pin、CoW 和需
+分配的等待登记仍要求 Active；disposer 的代码、栈和清理缓冲区须事先驻留。
+诊断读取不取得执行或创建权限。真实 EL0 用例覆盖自身处置期间的时钟、Scope
+快照复制、关闭已有 handle、拒绝复制 handle，以及确认后不再执行下一条指令。
+
 内核 `Scope::arm_disposal(observer, wake)` 返回 `Ready` 或可取消的 `DisposalWait`，
 ScopeControl/ScopeObject 也提供相同接口。它只观察最终 `Disposed`，不请求销毁、
 不推进期限；disposer 确认和 effect 清理结束都不足以唤醒，必须等待最后资源收据、

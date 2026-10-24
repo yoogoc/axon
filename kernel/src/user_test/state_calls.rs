@@ -663,6 +663,10 @@ mod scope_info;
 pub fn scope_info_test() {
     check(scope_info::case);
 }
+mod grace;
+pub fn grace_test() {
+    check(grace::case);
+}
 fn check(case: fn(&Scope<SlabAllocator>) -> Result) {
     let frames = axon_hal::mmu::frame_stats().free_pages;
     let slabs = axon_hal::slab::stats(0).unwrap();

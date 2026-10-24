@@ -244,7 +244,7 @@ impl<
     pub fn resume_exception(&self, sequence: u64) -> Result<(), Status> {
         let id = {
             let mut state = self.shared.state.lock();
-            self.shared.budget.check_active()?;
+            self.shared.budget.check_live()?;
             if state.phase != ThreadState::Blocked {
                 return Err(Status::BAD_STATE);
             }
@@ -340,7 +340,7 @@ impl<
     pub fn kick(&self) -> Result<(), Status> {
         let id = {
             let mut state = self.shared.state.lock();
-            self.shared.budget.check_active()?;
+            self.shared.budget.check_live()?;
             if matches!(
                 state.phase,
                 ThreadState::Created | ThreadState::Stopping | ThreadState::Terminated
@@ -357,7 +357,7 @@ impl<
     /// the syscall layer. Running/Ready state is exclusively owned by execution.
     pub fn read_state(&self) -> Result<R::Registers, Status> {
         let state = self.shared.state.lock();
-        self.shared.budget.check_active()?;
+        self.shared.budget.check_live()?;
         if state.phase != ThreadState::Blocked {
             return Err(Status::BAD_STATE);
         }
@@ -367,7 +367,7 @@ impl<
         R::validate(&registers)?;
         {
             let mut state = self.shared.state.lock();
-            self.shared.budget.check_active()?;
+            self.shared.budget.check_live()?;
             if state.phase != ThreadState::Blocked {
                 return Err(Status::BAD_STATE);
             }
@@ -386,7 +386,7 @@ impl<
     /// Trusted inspector: the syscall layer must check INSPECT authority.
     pub fn read_fp_state(&self) -> Result<R::FpState, Status> {
         let state = self.shared.state.lock();
-        self.shared.budget.check_active()?;
+        self.shared.budget.check_live()?;
         if state.phase != ThreadState::Blocked {
             return Err(Status::BAD_STATE);
         }
@@ -396,7 +396,7 @@ impl<
     /// lock prevents a runner from resuming between the check and hardware edit.
     pub fn write_fp_state(&self, registers: &R::FpState) -> Result<(), Status> {
         let state = self.shared.state.lock();
-        self.shared.budget.check_active()?;
+        self.shared.budget.check_live()?;
         if state.phase != ThreadState::Blocked {
             return Err(Status::BAD_STATE);
         }
@@ -442,7 +442,7 @@ impl<
         let mut state = self.shared.state.lock();
         self.shared
             .budget
-            .check_active()
+            .check_live()
             .map_err(|_| Status::CANCELED)?;
         if !matches!(state.phase, ThreadState::Ready | ThreadState::Blocked) {
             return Err(Status::CANCELED);
@@ -465,7 +465,7 @@ impl<
         let mut state = self.shared.state.lock();
         self.shared
             .budget
-            .check_active()
+            .check_live()
             .map_err(|_| Status::CANCELED)?;
         if state.phase != ThreadState::Running {
             return Err(Status::CANCELED);
@@ -484,7 +484,7 @@ impl<
         pc: u64,
     ) -> Result<(), Status> {
         let mut state = self.shared.state.lock();
-        self.shared.budget.check_active()?;
+        self.shared.budget.check_live()?;
         if state.phase != ThreadState::Running {
             return Err(Status::BAD_STATE);
         }
@@ -513,7 +513,7 @@ impl<
     /// the current editable snapshot, but assign a fresh non-wrapping sequence.
     pub fn retarget_exception(&mut self) -> Result<(), Status> {
         let mut state = self.shared.state.lock();
-        self.shared.budget.check_active()?;
+        self.shared.budget.check_live()?;
         if state.phase != ThreadState::Blocked || state.exception.is_none() {
             return Err(Status::CANCELED);
         }
@@ -531,7 +531,7 @@ impl<
     pub fn publish_exception(&self, binding: &ExceptionBinding<A>) -> Result<(), Status> {
         let enqueued = {
             let mut state = self.shared.state.lock();
-            self.shared.budget.check_active()?;
+            self.shared.budget.check_live()?;
             if state.phase != ThreadState::Blocked {
                 return Err(Status::CANCELED);
             }
@@ -555,7 +555,7 @@ impl<
             .is_some_and(|pending| pending.resume)
     }
     pub fn stopping(&self) -> bool {
-        self.shared.budget.check_active().is_err()
+        self.shared.budget.check_live().is_err()
             || self.shared.state.lock().phase == ThreadState::Stopping
     }
     pub fn take_kick(&self) -> bool {

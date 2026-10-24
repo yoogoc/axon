@@ -92,7 +92,7 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
                     if runner.stopping() {
                         return Err(Status::CANCELED);
                     }
-                    let outcome = runner.process().with_scope(|owner| {
+                    let outcome = runner.process().with_live_scope(|owner| {
                         dispatch::call(owner, &resources.handles, &resources.root_vmar, call)
                     })?;
                     match outcome {

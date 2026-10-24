@@ -202,6 +202,77 @@ fn scope_stop_waits_for_runner_ack_and_preserves_first_exit_codes() {
 }
 
 #[test]
+fn graceful_disposal_keeps_existing_threads_live_but_rejects_new_starts() {
+    for ending in 0..3 {
+        let backend = backend();
+        let parent = parent(&backend);
+        let created = create(&parent).unwrap();
+        let disposer = Notification::new(&parent).unwrap();
+        created.scope.set_disposer(Some(disposer.clone())).unwrap();
+        let (thread, sink) = make(&created, false);
+        let (unstarted, unused) = make(&created, false);
+        thread.start(1).unwrap();
+        let mut runner = sink.lock().unwrap().take().unwrap();
+        let before = created.scope.info().quota.used;
+        assert_eq!(
+            created.scope.request_dispose(Instant(10), Instant(1)),
+            Err(Status::SHOULD_WAIT)
+        );
+        backend.fail(true);
+        assert!(!runner.stopping());
+        assert_eq!(runner.resume(), Ok(1));
+        runner.park(2).unwrap();
+        assert_eq!(thread.read_state(), Ok(2));
+        thread.write_state(3).unwrap();
+        thread.kick().unwrap();
+        assert!(runner.take_kick());
+        assert_eq!(runner.resume(), Ok(3));
+        assert!(created.process.resources().is_ok());
+        assert!(created.process.exception_binding().unwrap().is_none());
+        assert_eq!(
+            created.process.with_scope(|_| Ok(())),
+            Err(Status::BAD_STATE)
+        );
+        assert_eq!(
+            created
+                .process
+                .with_live_scope(|scope| scope.budget().check_live()),
+            Ok(())
+        );
+        assert_eq!(
+            created
+                .process
+                .with_live_scope(|scope| scope.allocate_arc(1u8))
+                .err(),
+            Some(Status::BAD_STATE)
+        );
+        assert_eq!(unstarted.start(9), Err(Status::BAD_STATE));
+        assert_eq!(created.scope.info().quota.used, before);
+        match ending {
+            0 => created.scope.ack_dispose(Instant(2)).unwrap(),
+            1 => assert_eq!(
+                created.scope.advance_dispose(Instant(10)),
+                Err(Status::SHOULD_WAIT)
+            ),
+            _ => created.scope.begin_dispose(),
+        }
+        assert!(runner.stopping());
+        assert_eq!(runner.park(4), Err(Status::CANCELED));
+        assert_eq!(runner.resume(), Err(Status::CANCELED));
+        assert_eq!(thread.kick(), Err(Status::BAD_STATE));
+        assert_eq!(created.process.resources().err(), Some(Status::BAD_STATE));
+        assert_eq!(
+            created.process.with_live_scope(|_| Ok(())),
+            Err(Status::BAD_STATE)
+        );
+        runner.finish(Status::CANCELED.as_raw());
+        backend.fail(false);
+        drop((thread, sink, unstarted, unused, disposer, created));
+        recovered(parent, backend);
+    }
+}
+
+#[test]
 fn unstarted_cancel_and_backend_start_failure_ack_without_execution() {
     for fail_start in [false, true] {
         let backend = backend();

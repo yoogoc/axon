@@ -81,6 +81,7 @@ pub struct ScopeInfo {
 struct AccountState {
     ledger: Option<QuotaLedger>,
     phase: ScopeState,
+    usable: bool,
     charges: usize,
     logical_done: bool,
 }
@@ -219,6 +220,20 @@ pub struct ScopeBudget<A: BlockAllocator> {
     account: Option<AccountRef<A>>,
 }
 impl<A: BlockAllocator> ScopeBudget<A> {
+    /// Existing resources may run through graceful disposal. This gate closes
+    /// monotonically at acknowledgement, deadline, or forced disposal, before
+    /// callbacks drain the journal. It never authorizes allocation/publication.
+    pub fn check_live(&self) -> Result<(), Status> {
+        if self
+            .account
+            .as_ref()
+            .is_some_and(|account| account.inner.lock().usable)
+        {
+            Ok(())
+        } else {
+            Err(Status::BAD_STATE)
+        }
+    }
     pub fn check_active(&self) -> Result<(), Status> {
         if self
             .account
@@ -331,6 +346,19 @@ impl<A: BlockAllocator> ScopeControl<A> {
         operation(&scope)
     }
 
+    /// Borrow a Scope to use existing resources during its grace period. The
+    /// view is not a lifecycle owner; new allocations/publications still check
+    /// Active individually, and the callback must finish before blocking.
+    pub fn with_live_scope<T>(
+        &self,
+        operation: impl FnOnce(&Scope<A>) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        self.with_node(|scope| {
+            scope.budget().check_live()?;
+            operation(scope)
+        })?
+    }
+
     /// Request forced disposal, without manufacturing another Scope owner.
     /// An expired control already has no live Scope to terminate. Callbacks
     /// follow the same iterative, reentrant disposal protocol as Scope itself.
@@ -359,6 +387,7 @@ impl<A: BlockAllocator> Scope<A> {
             inner: SpinLock::new(AccountState {
                 ledger: Some(QuotaLedger::root(limit)),
                 phase: ScopeState::Active,
+                usable: true,
                 charges: 0,
                 logical_done: false,
             }),
@@ -416,6 +445,7 @@ impl<A: BlockAllocator> Scope<A> {
             inner: SpinLock::new(AccountState {
                 ledger: Some(ledger),
                 phase: ScopeState::Active,
+                usable: true,
                 charges: 0,
                 logical_done: false,
             }),

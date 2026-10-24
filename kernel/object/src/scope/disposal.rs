@@ -88,16 +88,17 @@ impl<A: BlockAllocator> Grace<A> {
         self.info.notified = true;
         Some(note)
     }
-    pub fn finish_grace(&mut self) -> (bool, Option<ScopedArc<Notification<A>, A>>) {
-        if !self.info.grace_complete
-            && (self.info.disposer == Koid::INVALID
+    pub fn ready(&self) -> bool {
+        self.info.deadline.is_some_and(|deadline| {
+            self.info.grace_complete
+                || self.info.disposer == Koid::INVALID
                 || self.info.acknowledged
                 || self.info.forced
-                || self
-                    .info
-                    .deadline
-                    .is_some_and(|deadline| self.now >= deadline))
-        {
+                || self.now >= deadline
+        })
+    }
+    pub fn finish_grace(&mut self) -> (bool, Option<ScopedArc<Notification<A>, A>>) {
+        if self.ready() {
             self.info.grace_complete = true;
         }
         let released = if self.info.grace_complete {

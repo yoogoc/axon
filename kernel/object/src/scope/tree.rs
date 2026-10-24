@@ -123,11 +123,16 @@ impl<A: BlockAllocator> Node<A> {
         let children = self.children.lock();
         let mut changed = false;
         self.effects.stop(|| {
-            changed = self.grace.lock().request(request);
+            let ready = {
+                let mut grace = self.grace.lock();
+                changed = grace.request(request);
+                grace.ready()
+            };
             let mut state = self.account.inner.lock();
             if state.phase == ScopeState::Active {
                 state.phase = ScopeState::Disposing;
             }
+            state.usable &= !ready;
         });
         if changed {
             self.rerun.store(true, Ordering::SeqCst);
@@ -138,7 +143,13 @@ impl<A: BlockAllocator> Node<A> {
         }
     }
     pub(super) fn advance(&self, now: Instant) {
-        let changed = self.grace.lock().advance(now);
+        let (changed, ready) = {
+            let mut grace = self.grace.lock();
+            (grace.advance(now), grace.ready())
+        };
+        if ready {
+            self.account.inner.lock().usable = false;
+        }
         if changed {
             self.rerun.store(true, Ordering::SeqCst);
             self.job.changed();
@@ -150,6 +161,7 @@ impl<A: BlockAllocator> Node<A> {
             return Err(Status::BAD_STATE);
         }
         let changed = self.grace.lock().acknowledge(now);
+        self.account.inner.lock().usable = false;
         if changed {
             self.rerun.store(true, Ordering::SeqCst);
         }

@@ -296,6 +296,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         }
     }
     fn ready(&self, state: &State<A, S::Frame>) -> Result<(), Status> {
+        self.budget.check_live()?;
         if self.header.base().scope_closed() || state.closed {
             return Err(Status::BAD_STATE);
         }
