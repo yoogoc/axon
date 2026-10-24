@@ -197,8 +197,18 @@ impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
             return Ok(ArmResult::Ready);
         }
         let waiter = Waiter::new(owner, target)?;
+        Self::arm_waiter(this, interest, &waiter)
+    }
+    /// Join a compound wait using a waiter prepared outside all source locks.
+    /// Any of its sources may notify concurrently; Ready also means that the
+    /// shared waiter was already notified and the caller must recheck.
+    pub fn arm_waiter(
+        this: &ScopedArc<Self, A>,
+        interest: Interest,
+        waiter: &ScopedArc<Waiter<A>, A>,
+    ) -> Result<ArmResult<A>, Status> {
         let state = this.state.lock();
-        if state.ready(interest, this.capacity) {
+        if state.ready(interest, this.capacity) || waiter.notified() {
             return Ok(ArmResult::Ready);
         }
         let queue = match interest {
@@ -206,8 +216,11 @@ impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
             Interest::Writable => &this.writers,
             Interest::Closed => &this.closers,
         };
-        let registration = WaitQueue::subscribe(queue, &waiter)?;
-        Ok(ArmResult::Pending(registration))
+        match WaitQueue::subscribe(queue, waiter) {
+            Ok(registration) => Ok(ArmResult::Pending(registration)),
+            Err(_) if waiter.notified() => Ok(ArmResult::Ready),
+            Err(error) => Err(error),
+        }
     }
     pub fn port_info(&self) -> PortInfo {
         let state = self.state.lock();

@@ -1,6 +1,7 @@
-//! Anonymous/physical VMOs, immutable CoW snapshots, and read-only RAM leases.
+//! Anonymous/physical/paged VMOs, immutable CoW snapshots, and read-only RAM leases.
 use crate::shadow::{Layer, LayerRef, MAX_DEPTH, Parent};
 use crate::{
+    pager::{self, Pager},
     radix::Radix,
     vmo_mapping::{MappingRegistration, MappingRevoke},
 };
@@ -15,9 +16,11 @@ use axon_kmem::accounted::{self, BlockAllocator};
 use axon_object::{
     KernelObject, ObjectBase, ObjectHeader,
     capability::CapRef,
+    port::Port,
     quota::Quota,
     resource::MmioResource,
     scope::{Charge, Scope, ScopeAllocator, ScopeBudget, ScopedArc, ScopedWeak},
+    wait::{WaitQueue, WaitRegistration, Waiter, WakeRef},
 };
 
 pub struct CommittedPage<A: BlockAllocator, F: Frame> {
@@ -82,6 +85,24 @@ impl<A: BlockAllocator, F: Frame> FaultPage<A, F> {
 pub enum VmoKind {
     Anonymous,
     Physical,
+    Paged,
+}
+/// One notification asks the caller to retry page resolution; it does not
+/// reserve a page. Dropping cancels every source of this compound wait.
+#[must_use = "retain until page resolution resumes or is canceled"]
+pub struct PagedWait<A: BlockAllocator> {
+    local: WaitRegistration<A>,
+    _page: Option<WaitRegistration<A>>,
+    _port: Option<WaitRegistration<A>>,
+}
+impl<A: BlockAllocator> PagedWait<A> {
+    pub fn notified(&self) -> bool {
+        self.local.notified()
+    }
+}
+pub enum PagedArm<A: BlockAllocator> {
+    Ready,
+    Pending(PagedWait<A>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmoInfo {
@@ -99,6 +120,7 @@ pub struct VmoInfo {
 struct State<A: BlockAllocator, F: Frame> {
     // Never shared outside this lock. Only retired heads become parent layers.
     head: Option<LayerRef<A, F>>,
+    pager: Option<pager::View<A, F>>,
     cow_copies: u64,
     mappings: Radix<ScopedWeak<dyn MappingRevoke, A>, A>,
     next_mapping: u64,
@@ -113,6 +135,7 @@ pub struct Vmo<A: BlockAllocator, S: FrameSource> {
     budget: ScopeBudget<A>,
     allocator: ScopeAllocator<A>,
     size: u64,
+    kind: VmoKind,
     header: ObjectHeader<A>,
 }
 struct Change<'a, A: BlockAllocator + Send + Sync + 'static, S: FrameSource> {
@@ -120,18 +143,24 @@ struct Change<'a, A: BlockAllocator + Send + Sync + 'static, S: FrameSource> {
 }
 impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Drop for Change<'_, A, S> {
     fn drop(&mut self) {
-        let close = {
+        let (close, wake) = {
             let mut state = self.vmo.state.lock();
             if state.close_requested || self.vmo.header.base().scope_closed() {
                 state.close_requested = true;
-                true
+                (true, None)
             } else {
                 state.changing = false;
-                false
+                (
+                    false,
+                    state.pager.as_ref().map(|view| view.waiters.take_all()),
+                )
             }
         };
         if close {
             self.vmo.finish_close();
+        }
+        if let Some(wake) = wake {
+            wake.wake();
         }
     }
 }
@@ -154,6 +183,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             Ok(Self {
                 state: SpinLock::new(State {
                     head: Some(head),
+                    pager: None,
                     cow_copies: 0,
                     mappings: Radix::new(owner.allocator()),
                     next_mapping: 1,
@@ -166,6 +196,51 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 budget: owner.budget(),
                 allocator: owner.allocator(),
                 size,
+                kind: VmoKind::Anonymous,
+                header,
+            })
+        })
+    }
+    /// Bind a new pager source. Missing pages publish PageRequest packets with
+    /// data [original VMO koid, byte offset, PAGE_SIZE, request id]. The supplied
+    /// baseline is immutable; writes and descendants use ordinary CoW layers.
+    pub fn paged(
+        owner: &Scope<A>,
+        size: u64,
+        source: S,
+        port: ScopedArc<Port<A>, A>,
+        key: u64,
+    ) -> Result<ScopedArc<Self, A>, Status> {
+        let size = size
+            .checked_add(PAGE_SIZE as u64 - 1)
+            .ok_or(Status::INVALID_ARGS)?
+            & !(PAGE_SIZE as u64 - 1);
+        owner.create_object(ObjKind::Vmo, |header| {
+            let head = Layer::new(size / PAGE_SIZE as u64, None, &owner.allocator())
+                .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
+            let pager = Pager::new(owner, port, header.base().info().koid, key)?;
+            Ok(Self {
+                state: SpinLock::new(State {
+                    head: Some(head),
+                    pager: Some(pager::View {
+                        pager,
+                        offset: 0,
+                        root: true,
+                        waiters: WaitQueue::new(owner)?,
+                    }),
+                    cow_copies: 0,
+                    mappings: Radix::new(owner.allocator()),
+                    next_mapping: 1,
+                    changing: false,
+                    close_requested: false,
+                    closed: false,
+                }),
+                source: Some(source),
+                physical: None,
+                budget: owner.budget(),
+                allocator: owner.allocator(),
+                size,
+                kind: VmoKind::Paged,
                 header,
             })
         })
@@ -187,6 +262,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             Ok(Self {
                 state: SpinLock::new(State {
                     head: None,
+                    pager: None,
                     cow_copies: 0,
                     mappings: Radix::new(owner.allocator()),
                     next_mapping: 1,
@@ -199,6 +275,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 budget: owner.budget(),
                 allocator: owner.allocator(),
                 size,
+                kind: VmoKind::Physical,
                 header,
             })
         })
@@ -285,17 +362,25 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 }
                 Ok(())
             });
+            if let Some(view) = &state.pager {
+                let _: Result<(), core::convert::Infallible> = view.pager.for_each(|index| {
+                    if index >= view.offset
+                        && index - view.offset < self.size / PAGE_SIZE as u64
+                        && head.lookup(index - view.offset).is_none()
+                    {
+                        committed_pages += 1;
+                        shared_pages += 1;
+                    }
+                    Ok(())
+                });
+            }
         }
         let closed = state.closed || self.header.base().scope_closed();
         if self.physical.is_some() && !closed {
             committed_pages = self.size / PAGE_SIZE as u64;
         }
         VmoInfo {
-            kind: if self.physical.is_some() {
-                VmoKind::Physical
-            } else {
-                VmoKind::Anonymous
-            },
+            kind: self.kind,
             size: self.size,
             committed_pages,
             shared_pages,
@@ -340,8 +425,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         )
         .map_err(|_| self.allocation_error(Status::NO_MEMORY))
     }
-    /// Resolve a read fault; absent pages are zero-filled lazily. Coherence
-    /// transitions return SHOULD_WAIT so a fault can retry without lock inversion.
+    /// Resolve a read fault. Anonymous holes become zero pages; Paged holes
+    /// request the pager and return SHOULD_WAIT. Coherence transitions also
+    /// return SHOULD_WAIT so a fault can retry without lock inversion.
     pub fn commit_page(&self, offset: u64) -> Result<PageRef<A, S::Frame>, Status> {
         self.resolve_page(offset, false, None)
     }
@@ -368,9 +454,28 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             }
             return Ok(page.clone());
         }
-        let inherited = if write { head.lookup(index) } else { None };
+        let mut inherited = if write {
+            head.lookup(index).cloned()
+        } else {
+            None
+        };
+        if inherited.is_none()
+            && let Some(view) = &state.pager
+        {
+            match view.pager.request(view.offset + index)? {
+                pager::Request::Ready(page) if write => inherited = Some(page),
+                pager::Request::Ready(page) => return Ok(page),
+                pager::Request::Pending(enqueued) => {
+                    drop(state);
+                    if let Some(enqueued) = enqueued {
+                        enqueued.notify();
+                    }
+                    return Err(Status::SHOULD_WAIT);
+                }
+            }
+        }
         let copied = inherited.is_some();
-        let page = self.new_page(inherited)?;
+        let page = self.new_page(inherited.as_ref())?;
         if let Some(input) = input {
             page.write((offset % PAGE_SIZE as u64) as usize, input)?;
         }
@@ -439,12 +544,103 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         }
         let head = self.ready_head(&state)?;
         let index = offset / PAGE_SIZE as u64;
-        let page = FaultPage::Ram(head.lookup(index).ok_or(Status::SHOULD_WAIT)?.clone());
+        let page = head
+            .lookup(index)
+            .cloned()
+            .or_else(|| {
+                state
+                    .pager
+                    .as_ref()
+                    .and_then(|view| view.pager.lookup(view.offset + index))
+            })
+            .ok_or(Status::SHOULD_WAIT)?;
+        let page = FaultPage::Ram(page);
         let private = head.pages.get(index).is_some();
         if !page.same(expected) || (write && !private) {
             return Err(Status::SHOULD_WAIT);
         }
         publish(&page, private)
+    }
+    /// Supply exactly one requested page to the original pager VMO. Invalid,
+    /// stale and duplicate replies do not allocate or overwrite existing pages.
+    /// Preparation failure preserves the request, so the pager may retry.
+    pub fn supply_page(&self, offset: u64, request: u64, input: &[u8]) -> Result<(), Status> {
+        if offset & (PAGE_SIZE as u64 - 1) != 0 || input.len() != PAGE_SIZE {
+            return Err(Status::INVALID_ARGS);
+        }
+        if offset >= self.size {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        let state = self.state.lock();
+        self.ready(&state)?;
+        let view = state.pager.as_ref().ok_or(Status::NOT_SUPPORTED)?;
+        if !view.root {
+            return Err(Status::ACCESS_DENIED);
+        }
+        let wake = view.pager.supply(offset / PAGE_SIZE as u64, request, || {
+            let page = self.new_page(None)?;
+            page.write(0, input)?;
+            Ok(page)
+        })?;
+        drop(state);
+        wake.wake();
+        Ok(())
+    }
+    fn paged_ready(&self, state: &State<A, S::Frame>, index: u64) -> bool {
+        state.closed
+            || self.base().scope_closed()
+            || (!state.changing
+                && (state
+                    .head
+                    .as_ref()
+                    .is_some_and(|head| head.lookup(index).is_some())
+                    || state
+                        .pager
+                        .as_ref()
+                        .is_some_and(|view| view.pager.lookup(view.offset + index).is_some())))
+    }
+    /// Register after page resolution returns SHOULD_WAIT. Completion, this
+    /// VMO's close, pager-source/Port close, or Port backpressure release wakes
+    /// the same one-shot waiter. Trap code must additionally cover mapping
+    /// removal/kick and the scheduler's atomic check-to-block transition.
+    pub fn arm_paged(
+        &self,
+        owner: &Scope<A>,
+        offset: u64,
+        target: WakeRef<A>,
+    ) -> Result<PagedArm<A>, Status> {
+        if self.kind != VmoKind::Paged {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        if offset >= self.size {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        let index = offset / PAGE_SIZE as u64;
+        if self.paged_ready(&self.state.lock(), index) {
+            return Ok(PagedArm::Ready);
+        }
+        let waiter = Waiter::new(owner, target)?;
+        let state = self.state.lock();
+        if self.paged_ready(&state, index) {
+            return Ok(PagedArm::Ready);
+        }
+        let view = state.pager.as_ref().expect("active Paged VMO");
+        let local = WaitQueue::subscribe(&view.waiters, &waiter)?;
+        if state.changing {
+            return Ok(PagedArm::Pending(PagedWait {
+                local,
+                _page: None,
+                _port: None,
+            }));
+        }
+        match view.pager.arm(view.offset + index, &waiter)? {
+            pager::Arm::Ready => Ok(PagedArm::Ready),
+            pager::Arm::Pending { page, port } => Ok(PagedArm::Pending(PagedWait {
+                local,
+                _page: Some(page),
+                _port: Some(port),
+            })),
+        }
     }
     /// Write a byte range contained in one page. Complete validation precedes
     /// allocation/mutation. Empty writes do not commit memory.
@@ -516,9 +712,22 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 &owner.allocator(),
             )
             .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
+            let pager = state
+                .pager
+                .as_ref()
+                .map(|view| {
+                    Ok(pager::View {
+                        pager: view.pager.clone(),
+                        offset: view.offset + offset / PAGE_SIZE as u64,
+                        root: false,
+                        waiters: WaitQueue::new(owner)?,
+                    })
+                })
+                .transpose()?;
             Ok(Self {
                 state: SpinLock::new(State {
                     head: Some(head),
+                    pager,
                     cow_copies: 0,
                     mappings: Radix::new(owner.allocator()),
                     next_mapping: 1,
@@ -531,6 +740,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 budget: owner.budget(),
                 allocator: owner.allocator(),
                 size: len,
+                kind: self.kind,
                 header,
             })
         })?;
@@ -562,11 +772,17 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         self.finish_close();
     }
     fn finish_close(&self) {
-        let removed = {
+        let (removed, pager) = {
             let mut state = self.state.lock();
             state.closed = true;
-            state.head.take()
+            (state.head.take(), state.pager.take())
         };
+        if let Some(view) = &pager {
+            if view.root {
+                view.pager.close();
+            }
+            view.waiters.close().wake();
+        }
         loop {
             let next = self.state.lock().mappings.pop_first();
             let Some((_, target)) = next else { break };
@@ -574,7 +790,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 target.revoke();
             }
         }
-        drop(removed); // final frame/metadata release is outside the VMO lock
+        drop((removed, pager)); // final frame/metadata release is outside the VMO lock
         self.state.lock().changing = false;
     }
 }

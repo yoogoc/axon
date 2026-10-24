@@ -9,13 +9,14 @@ use axon_hal::{
 use axon_object::{
     KernelObject,
     capability::{CapNode, CapTree, Grant},
+    port::Port,
     quota::Quota,
     resource::MmioResource,
     scope::{Charge, Scope, ScopeBudget, ScopeState},
 };
 use axon_vm::{
     vmar::{FaultAccess, MapRequest, Placement, Vmar},
-    vmo::{Vmo, VmoKind},
+    vmo::{PagedArm, Vmo, VmoKind},
 };
 use std::sync::{
     Arc, Barrier, Mutex,
@@ -238,6 +239,124 @@ fn recovered(backend: TestAllocator, owner: Scope<TestAllocator>, source: Source
     drop((owner, source));
     assert_eq!(backend.owners(), 1);
     assert_eq!(backend.stats().0.free_pages, backend.stats().0.total_pages);
+}
+
+#[test]
+fn paged_faults_publish_only_supplied_pages_and_cow_revokes_all_writable_aliases() {
+    let (backend, owner, source) = fixture();
+    let pager_owner = Scope::root(quota(), backend.clone()).unwrap();
+    let port = Port::new(&pager_owner, 1).unwrap();
+    let vmo = Vmo::paged(&pager_owner, 8192, source.clone(), port.clone(), 17).unwrap();
+    let child = vmo.clone_cow(&owner, 0, 8192).unwrap();
+    let space = root(&owner, &source);
+    let remote = root(&owner, &source);
+    let map = space
+        .map(&owner, &vmo, request(0, 8192), no_entropy)
+        .unwrap();
+    let child_map = space
+        .map(&owner, &child, request(0x10000, 8192), no_entropy)
+        .unwrap();
+    let alias = remote
+        .map(&owner, &vmo, request(0, 8192), no_entropy)
+        .unwrap();
+    assert_eq!(
+        space.fault(map.range.start, FaultAccess::Read),
+        Err(Status::SHOULD_WAIT)
+    );
+    assert_eq!(
+        space.fault(child_map.range.start, FaultAccess::Write),
+        Err(Status::SHOULD_WAIT)
+    );
+    assert_eq!(space.translate(map.range.start).unwrap(), None);
+    assert_eq!(space.translate(child_map.range.start).unwrap(), None);
+    let packet = port.try_recv().unwrap();
+    assert_eq!(packet.data[0], vmo.koid().as_raw());
+    vmo.supply_page(0, packet.data[3], &[0x5a; PAGE_SIZE])
+        .unwrap();
+    let baseline = space.fault(map.range.start, FaultAccess::Read).unwrap();
+    assert!(!baseline.flags.writable);
+    remote.fault(alias.range.start, FaultAccess::Read).unwrap();
+    let inherited = space
+        .fault(child_map.range.start, FaultAccess::Read)
+        .unwrap();
+    assert_eq!(inherited.frame, baseline.frame);
+    assert!(!inherited.flags.writable);
+    let private = space.fault(map.range.start, FaultAccess::Write).unwrap();
+    assert!(private.flags.writable);
+    assert_ne!(private.frame, baseline.frame);
+    assert_eq!(remote.translate(alias.range.start).unwrap(), None);
+    assert_eq!(
+        space.translate(child_map.range.start).unwrap().unwrap().0,
+        baseline.frame
+    );
+    let mut bytes = [0; 4];
+    vmo.commit_page(0).unwrap().read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0x5a; 4]);
+    let child_private = space
+        .fault(child_map.range.start, FaultAccess::Write)
+        .unwrap();
+    assert_ne!(child_private.frame, baseline.frame);
+    assert_ne!(child_private.frame, private.frame);
+    pager_owner.begin_dispose();
+    assert_eq!(space.translate(map.range.start).unwrap(), None);
+    assert_eq!(
+        space.translate(child_map.range.start).unwrap().unwrap().0,
+        child_private.frame
+    );
+    assert_eq!(
+        space.fault(child_map.range.start + 4096, FaultAccess::Read),
+        Err(Status::PEER_CLOSED)
+    );
+    assert_eq!(space.translate(child_map.range.start + 4096).unwrap(), None);
+    drop((space, remote, child, vmo, port));
+    owner.begin_dispose();
+    pager_owner.try_finish_dispose().unwrap();
+    drop(pager_owner);
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn paged_coherence_wait_wakes_when_snapshot_invalidation_finishes() {
+    use axon_object::wait::WakeTarget;
+    struct Count(AtomicUsize);
+    impl WakeTarget for Count {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let (backend, owner, source) = fixture();
+    let port = Port::new(&owner, 1).unwrap();
+    let vmo = Vmo::paged(&owner, 4096, source.clone(), port.clone(), 0).unwrap();
+    let target = owner.allocate_arc(Count(AtomicUsize::new(0))).unwrap();
+    let space = root(&owner, &source);
+    let map = space
+        .map(&owner, &vmo, request(0, 4096), no_entropy)
+        .unwrap();
+    assert_eq!(
+        space.fault(map.range.start, FaultAccess::Read),
+        Err(Status::SHOULD_WAIT)
+    );
+    let packet = port.try_recv().unwrap();
+    vmo.supply_page(0, packet.data[3], &[1; PAGE_SIZE]).unwrap();
+    space.fault(map.range.start, FaultAccess::Read).unwrap();
+    let pause = Pause::new();
+    *source.0.unmap_pause.lock().unwrap() = Some(pause.clone());
+    std::thread::scope(|threads| {
+        let clone = threads.spawn(|| vmo.clone_cow(&owner, 0, 4096));
+        pause.entered.wait();
+        assert_eq!(vmo.commit_page(0).err(), Some(Status::SHOULD_WAIT));
+        let PagedArm::Pending(wait) = vmo.arm_paged(&owner, 0, target.clone()).unwrap() else {
+            panic!("coherence still changing")
+        };
+        assert!(!wait.notified());
+        pause.resume.wait();
+        let child = clone.join().unwrap().unwrap();
+        assert!(wait.notified());
+        assert_eq!(target.0.load(Ordering::Relaxed), 1);
+        assert_eq!(child.vmo_info().committed_pages, 1);
+    });
+    drop((space, vmo, port, target));
+    recovered(backend, owner, source);
 }
 
 #[test]

@@ -666,9 +666,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             vmo: mapping.vmo.clone(),
         })
     }
-    /// Resolve a fault without retaining an address-space lock during CoW.
-    /// SHOULD_WAIT asks the trap caller to retry after a concurrent topology or
-    /// snapshot change; a stale prepared page is never installed into a new map.
+    /// Resolve a fault without retaining an address-space lock during CoW or a
+    /// pager request. SHOULD_WAIT requires retry after topology/coherence changes
+    /// or pager completion; a stale prepared page is never installed in a new map.
     pub fn fault(&self, address: u64, access: FaultAccess) -> Result<FaultInfo, Status> {
         let view = self.lookup_inner(address, true).map_err(|error| {
             if error == Status::NOT_FOUND {

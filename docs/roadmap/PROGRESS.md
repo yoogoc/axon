@@ -638,6 +638,25 @@
   本项验证内核 Port 核心与单 CPU 阻塞接线，未将其视为 port_bind/deadline syscall
   或 SMP 等待验收；M1 尚未整体验收或合并。
 
+- T1.5 Paged VMO 内核核心：新增 Port 绑定、原始页索引去重的 PageRequest
+  `[vmo, offset, 4096, request_id]`、满队列回滚/可写重试，以及校验编号的单页供页。
+  供页准备和索引发布失败保留请求、退还临时资源；过期/重复/错误范围响应不能覆盖
+  数据。确定性暂停供页分配并关闭 Scope 的回归复现并修正错误分类，返回 BAD_STATE。
+  共享 pager 基底只保存不可变供页内容，各 VMO 的私有写沿用 CoW/PTE 失效；未供页
+  的切片克隆和 collapse 保留基底偏移，不预读整个范围，也不把空洞当作匿名零页。
+  单个 Waiter 联合等待供页、VMO/源/Port 关闭、Port 可写或 CoW 转换；就绪重查、
+  部分登记失败回滚和锁外回调覆盖并发交接。关闭克隆不关闭源，源关闭后后代仍可
+  使用已供页和私有页，空洞返回 PEER_CLOSED；共享资源按实际寿命保留原 Scope 配额。
+  新增 13 项 Paged 宿主用例和 2 项 VMAR 接线用例，覆盖请求/供页去重、队列背压、
+  各分配阶段失败、克隆偏移/隔离、并发缺页/供页、等待分配窗口、关闭/转换唤醒及
+  页表模型中的 RO 基底/CoW 别名撤销。debug/release 通过；VMAR 合计 25 项。
+  跨 Scope 关闭、存活后代私有复制与最终弱引用路径经 Miri 通过无泄漏（57.98 秒，
+  保留底层整数转指针来源告警）；供页分配中关闭的竞态也经 Miri 通过（54.66 秒）。
+  workspace、host/native clippy、x86_64 裸机核心、格式与 32 文件架构边界检查通过。
+  协议与锁约定见 docs/kernel/vm.md、locking.md。
+  EL0 trap、用户 vmo_supply/syscall、映射撤销/kick 的阻塞接线和 M2 文件 pager
+  仍待后续实现；部分 unmap/protect、ASID/TLB 也尚未完成，M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
