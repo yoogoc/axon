@@ -6,6 +6,7 @@ extern crate alloc;
 pub mod arch;
 pub use arch::{Arch, ContextError, CpuId, ThreadContext};
 pub mod arm_page_table;
+pub mod asid;
 pub mod devices;
 pub mod frame;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
