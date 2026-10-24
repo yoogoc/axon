@@ -25,9 +25,17 @@ KernelObject。外部提供可信调度后端，核心保持架构无关；名�
 提前到达的 kick 在下一次检查中被消费，多个 kick 可以合并。中断等待后由实际
 等待操作向调用者返回 CANCELED，其他普通唤醒仍需重查资源条件。
 
-`read_state` / `write_state` 目前只处理 Blocked 状态下的整数快照，写入经过 HAL
-验证；输入无效时不修改原快照。它们是可信内核接口，INSPECT/MANAGE 权限检查需由
-后续 syscall 层完成。FP/SIMD 镜像仍绑定 HAL 上下文，尚未加入调试读写接口。
+`read_state` / `write_state` 处理 Blocked 状态下的整数快照，写入经过 HAL 验证；
+输入无效时不修改原快照。实现可选 `ThreadFpRuntime` 的后端另提供
+`read_fp_state` / `write_fp_state`，同样只接受活跃 Scope 中的 Blocked 线程。
+它们是可信内核接口，INSPECT/MANAGE 权限检查需由后续 syscall 层完成。
+
+FP/SIMD 镜像绑定 HAL 上下文；读取先同步仍在 CPU 中的目标 owner，写入则撤销
+该 owner 后替换完整镜像，下次 FP 使用必须重新装载。读取/写入其他线程的镜像
+不会影响当前 owner。AArch64 镜像包括全部 32 个 Q 寄存器及 FPCR/FPSR，私有
+padding 保持零。控制寄存器保留输入的 32 位值，实际装载按硬件自身的 EL0 可写/
+RAZ 语义处理；这不是额外的权限控制寄存器。数据复制期间固定 Thread 状态、
+调度代数与 HAL 代数，避免恢复/退休覆盖监督者修改，锁序见[锁规则](locking.md)。
 
 进程记录尚未完成的 Runner 数，包括准备中的线程。首次启动转入 Running；最后
 一个 Runner 退出会关闭进程 Scope。显式进程终止先使地址空间和 handle 表失效，
@@ -41,12 +49,14 @@ Runner 确认表示不会再执行用户代码。调度 trampoline 随后切出�
 操作、kick、停止确认、禁止分配的退出、两处创建/启动发布窗口与 Scope 关闭竞争，
 以及最后线程退出与新线程登记竞争。原生测试通过真实 sched::Task 和 VMAR 进入
 EL0，检查 SVC 后阻塞、整数状态修改、kick 恢复、FP/TLS 保留、显式线程/进程终止
-及取消未启动任务，最后核对配额、物理页、slab 和页表回收。
+及取消未启动任务，最后核对配额、物理页、slab 和页表回收。额外的两个真实 EL0
+线程通过异常监督轮流挂起，检查首次 FP 前的编辑、最新硬件快照、owner/非 owner
+编辑、已经排入 Ready 队列的修改，以及再次执行后的全部 Q/FPCR/FPSR 值。
 
 早期原生验收的固定 SVC 诊断仍保留。现在 `kernel/src/user` 提供持续执行循环，
 通过生成的 syscall 分发处理 clock/handle 操作与 thread_exit，连接 VMAR 缺页、
 复合等待和 IRQ 调度。详见[用户执行循环](user-execution.md)与[异常监督](exceptions.md)。
-其余 thread_* syscall、proc_start 启动 handle 事务及 FP 状态读写尚待接入。SMP 的
+其余 thread_* syscall（含整数/FP 状态 ABI）及 proc_start 启动 handle 事务尚待接入。SMP 的
 远程唤醒/停止与活动地址空间协议随 T1.8 实现。
 
 异常挂起仍使用 Blocked，ThreadInfo.exception 给出待处理序号。报告入队前就保存

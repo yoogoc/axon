@@ -12,8 +12,8 @@ use axon_object::{
 /// Trusted scheduler adapter. Preparation must retain exactly one runner in an
 /// unpublished task; Drop cancels that task and drops the runner outside locks.
 /// start consumes it, publishing once or canceling fully on error. wake is a
-/// nonblocking hint and must reject stale generations. No backend call is made
-/// while the object's state/runtime locks are held.
+/// nonblocking hint and must reject stale generations. These lifecycle methods
+/// are called without the object's state/runtime locks held.
 /// The entry must return normally or consume its runner before a nonreturning
 /// scheduler exit; abandoning a Rust stack cannot acknowledge owned resources.
 pub trait ThreadRuntime: Send + 'static {
@@ -23,6 +23,17 @@ pub trait ThreadRuntime: Send + 'static {
     fn id(&self) -> Self::Id;
     fn start(self) -> Result<(), Status>;
     fn wake(id: Self::Id);
+}
+
+/// Optional stopped FP access. Unlike the lifecycle calls above, these leaf
+/// operations execute under Thread's state lock to serialize with resume/stop.
+/// Implementations must not allocate, block, schedule, call callbacks, or reenter the
+/// Thread/Process/Scope lifecycle. They pin the backend identity until copying
+/// finishes, reject stale/running tasks, and reconcile lazy hardware ownership.
+pub trait ThreadFpRuntime: ThreadRuntime {
+    type FpState: Copy + Send + 'static;
+    fn read_fp(id: Self::Id) -> Result<Self::FpState, Status>;
+    fn write_fp(id: Self::Id, state: &Self::FpState) -> Result<(), Status>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,6 +303,33 @@ impl<
             state.registers = Some(registers);
         }
         Ok(())
+    }
+}
+impl<
+    A: BlockAllocator + Send + Sync + 'static,
+    S: FrameSource,
+    P: PageTable + Send + 'static,
+    R: ThreadFpRuntime,
+> Thread<A, S, P, R>
+{
+    /// Trusted inspector: the syscall layer must check INSPECT authority.
+    pub fn read_fp_state(&self) -> Result<R::FpState, Status> {
+        let state = self.shared.state.lock();
+        self.shared.budget.check_active()?;
+        if state.phase != ThreadState::Blocked {
+            return Err(Status::BAD_STATE);
+        }
+        R::read_fp(state.id.ok_or(Status::BAD_STATE)?)
+    }
+    /// Trusted editor: the syscall layer must check MANAGE authority. The state
+    /// lock prevents a runner from resuming between the check and hardware edit.
+    pub fn write_fp_state(&self, registers: &R::FpState) -> Result<(), Status> {
+        let state = self.shared.state.lock();
+        self.shared.budget.check_active()?;
+        if state.phase != ThreadState::Blocked {
+            return Err(Status::BAD_STATE);
+        }
+        R::write_fp(state.id.ok_or(Status::BAD_STATE)?, registers)
     }
 }
 impl<

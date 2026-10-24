@@ -201,3 +201,8 @@ fn native_user_loop_syscalls_faults_exit_and_scope_reaping() {
 fn user_exception_port_recovery_rebinding_and_scope_reaping() {
     crate::user_test::exception_test();
 }
+
+#[axon_ktest_macros::ktest]
+fn user_thread_fp_inspection_editing_and_isolation() {
+    crate::user_test::fp_test();
+}

@@ -36,10 +36,17 @@ Thread 的运行时锁 → Thread 状态锁 → Process 状态锁 → Scope 配�
 Copy 数据，不在持锁复制时运行 Clone/Drop 回调。Thread 的完成信号由唯一 Runner
 确认，随后释放进程活动登记；Process 在同一状态锁内处理最后一次登记释放与新
 登记拒绝，移出资源后才执行 Scope 关闭。运行期间强制停止只改状态并唤醒，不能
-等待目标线程或在锁内调用调度器。BSP 阻塞使用屏蔽 IRQ 的完整检查/入睡交接。
+等待目标线程或在锁内启动/唤醒/取消调度任务。BSP 阻塞使用屏蔽 IRQ 的完整检查/入睡交接。
 持续用户循环每次从 VMAR 返回后才处理事件。缺页等待的 park、复合登记、停止/
 kick/通知检查和 block 都处于同一 IRQ 屏蔽段；任何 Scope/VMAR/VMO 锁均不跨 block。
 Runner 完成也在锁外释放，随后正常返回调度 trampoline，避免跳过确认与析构。
+
+可选 `ThreadFpRuntime` 的 FP 读写是单独的叶接口：Thread 状态锁 → 调度锁 →
+HAL META → FP bank。Thread 锁跨完整复制，串行化 Runner 恢复和停止；调度锁
+验证完整 ID 并固定对应上下文；允许已经被 wake 排入 Ready 队列、但公开状态
+仍为 Blocked 的任务。实际 Running/Created/Dead 或旧代数均拒绝。该叶路径不
+分配、阻塞、回调或重入 Thread/Process/Scope 生命周期，其他运行时调用仍在
+Thread 锁外；调度取消/回收必须继续在锁外释放 Runner，避免反向锁序。
 
 异常报告发布的锁序为 Thread 状态 → 异常绑定 → Port 状态 → WaitQueue/Scope 叶锁。
 入队与 delivered 标志由 Thread 锁共同发布，Port 通知在全部这些锁外进行，可同步

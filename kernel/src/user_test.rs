@@ -407,3 +407,6 @@ pub fn run() {
 
 mod exception;
 pub use exception::run as exception_test;
+
+mod fp;
+pub use fp::run as fp_test;

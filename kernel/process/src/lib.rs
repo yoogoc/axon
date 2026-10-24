@@ -7,4 +7,4 @@ mod process;
 mod thread;
 pub use exception::{ExceptionArm, ExceptionBinding, ExceptionWait};
 pub use process::{CreatedProcess, Process, ProcessInfo, ProcessResources, ProcessState};
-pub use thread::{Thread, ThreadInfo, ThreadRunner, ThreadRuntime, ThreadState};
+pub use thread::{Thread, ThreadFpRuntime, ThreadInfo, ThreadRunner, ThreadRuntime, ThreadState};

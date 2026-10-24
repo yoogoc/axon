@@ -372,3 +372,6 @@ fn last_exit_and_new_thread_admission_are_serialized() {
 
 #[path = "thread_exception.rs"]
 mod exception;
+
+#[path = "thread/fp.rs"]
+mod fp;

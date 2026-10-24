@@ -45,6 +45,25 @@ EL0 执行。实现与 roadmap 已按 [ARM Cortex-A55 手册的 CPACR_EL1 定义
 SMP 每 CPU 拥有者、迁移前保存及远程确认
 仍须在 T1.8 实现。这里的锁不能代替跨 CPU 活跃 FP 状态的停用协议。
 
+## 阻塞线程的读写
+
+`UserFpContext` 允许读取/写入仍存活且未运行的上下文；META 锁覆盖代数检查及
+整个复制。读取当前 owner 时先保存硬件值再返回快照，保持其 owner 身份；读取
+非 owner 只复制已保存镜像。写入先撤销目标 owner 再替换镜像，使下一次使用
+重新陷入装载，并阻止另一个线程使用 FP 时将旧硬件值保存回新镜像。其他 owner
+不受影响。读路径的 EL1 FP 许可窗口结束后立即恢复 CPACR=0。
+
+FPCR/FPSR 是用户可写控制/状态；镜像保留全部 32 位，装载时由硬件执行正常的
+实现位/RAZ 规则，不用固定的旧架构掩码丢弃可选扩展位。私有 padding 不接受外部
+输入，完整复制时仍置零。这与 Linux 的[完整 FP 状态写入并失效硬件副本](https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/ptrace.c)
+采用相同的基本策略；本实现仍只保存基础 Q/FPCR/FPSR，不提供 SVE/SME/FPMR 状态。
+
+Thread 通过可选 `ThreadFpRuntime` 暴露可信 `read_fp_state` / `write_fp_state`，
+只在活跃 Scope、公开 Blocked 状态下执行，和整数快照共用停止边界。接口持有
+Thread 状态锁直到调度器/HAL 的叶复制结束，避免 runner 在检查之后恢复；叶操作
+不分配、阻塞或回调。已被唤醒但尚未恢复的任务仍可编辑，完整锁序见[锁规则](locking.md)。
+用户 ABI 的数据布局、用户内存复制与 INSPECT/MANAGE 权限检查仍随 syscall 接线实现。
+
 ## 验证
 
 宿主用例检查镜像布局、清零初态、整数/同拥有者无需转移、完整代数比较与退休后
@@ -59,3 +78,10 @@ SMP 每 CPU 拥有者、迁移前保存及远程确认
 
 该诊断手动切换 HAL 上下文；IRQ 回调只确认中断，不调度，以免改变父调度线程身份。
 它验证使用正式 HAL 切换路径的状态隔离，不代表 SMP 迁移或完整 Process 启动验收。
+
+诊断还覆盖当前运行上下文拒绝、首次使用前编辑、最新 owner 同步、owner/非 owner
+编辑、同一线程立即恢复时的强制装载，以及退休复用后的旧 ID 读写拒绝。Thread
+层另通过两个真实调度任务运行 EL0，以异常 Port 挂起/批准恢复，核对全部 Q 与
+控制寄存器的实际写回值，并覆盖 kick 后排队状态的编辑和退出后的拒绝。完成后
+回收 Process Scope、页帧、slab 和页表；宿主测试检查各公开状态的访问限制、
+无分配路径及后端错误传播。

@@ -1018,6 +1018,21 @@
   宿主 3 项 FP 策略测试、TCG debug 46 passed / 0 failed。Thread 对象及用户
   syscall 接线继续独立实现，M1 尚未整体验收或合并。
 
+- T1.7 Thread FP 状态读写：新增可选 `ThreadFpRuntime` 与 Thread 的
+  `read_fp_state`/`write_fp_state`，仅接受活跃 Scope 中的 Blocked 线程。
+  复制期间按 Thread 状态 → 调度器 → HAL META → FP bank 固定状态和代数，
+  已唤醒排入 Ready 的任务仍可编辑；运行、停止、退出和旧身份拒绝访问。
+  该后端叶操作无分配/阻塞/回调，既有生命周期后端调用继续在 Thread 锁外。
+  宿主 Process 共 19 项通过，新增覆盖状态限制、禁止分配时的复制及后端错误。
+  原生两个 EL0 线程经异常 Port 挂起/恢复，核对全部 32 个 Q 与 FPCR/FPSR 的
+  首次使用前编辑、最新 owner 快照、owner/非 owner 修改、跨线程装载不覆盖
+  编辑、kick 后排队状态修改、无其他 FP 任务时重新装载及退出后拒绝；资源全回收。
+  TCG debug/release、HVF debug 各 47 passed / 0 failed；故障注入 48 passed /
+  1 intentional failure，退出码 1，after_failure 通过。workspace、host/native
+  clippy、x86_64 裸机核心、43 文件架构边界和格式检查通过。内核 FP 读写链路
+  已接通，用户状态 ABI/复制/权限检查及其余 proc/thread syscall 仍待继续，
+  M1 尚未整体验收或合并。详见[FP 状态](../kernel/fpsimd.md)。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
