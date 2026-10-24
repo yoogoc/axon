@@ -28,7 +28,7 @@ KernelObject。外部提供可信调度后端，核心保持架构无关；名�
 `read_state` / `write_state` 处理 Blocked 状态下的整数快照，写入经过 HAL 验证；
 输入无效时不修改原快照。实现可选 `ThreadFpRuntime` 的后端另提供
 `read_fp_state` / `write_fp_state`，同样只接受活跃 Scope 中的 Blocked 线程。
-它们是可信内核接口，INSPECT/MANAGE 权限检查需由后续 syscall 层完成。
+它们是可信内核接口，用户调用由 syscall 层先检查 INSPECT/MANAGE 权限。
 
 FP/SIMD 镜像绑定 HAL 上下文；读取先同步仍在 CPU 中的目标 owner，写入则撤销
 该 owner 后替换完整镜像，下次 FP 使用必须重新装载。读取/写入其他线程的镜像
@@ -57,7 +57,8 @@ EL0，检查 SVC 后阻塞、整数状态修改、kick 恢复、FP/TLS 保留、
 早期原生验收的固定 SVC 诊断仍保留。现在 `kernel/src/user` 提供持续执行循环，
 通过生成的 syscall 分发处理 clock/handle 操作与 thread_exit，连接 VMAR 缺页、
 复合等待和 IRQ 调度。详见[用户执行循环](user-execution.md)与[异常监督](exceptions.md)。
-其余 thread_* syscall（含整数/FP 状态 ABI）及 proc_start 启动 handle 事务尚待接入。SMP 的
+整数/FP 状态读写和 kick 已接入用户调用。线程创建/启动 syscall 及 proc_start
+启动 handle 事务尚待接入。SMP 的
 远程唤醒/停止与活动地址空间协议随 T1.8 实现。
 
 异常挂起仍使用 Blocked，ThreadInfo.exception 给出待处理序号。报告入队前就保存

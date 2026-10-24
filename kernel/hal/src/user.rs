@@ -17,7 +17,10 @@ pub enum RegisterImageError {
 /// Decoding checks the entire image and return policy before producing a value;
 /// it must never partly modify a stopped target. No allocation or callbacks.
 pub trait RegisterImage: Copy + Send + 'static {
+    type Buffer: AsRef<[u8]> + AsMut<[u8]>;
     const BYTE_LEN: usize;
+    /// Fixed native storage, zeroed without allocation. Its length is BYTE_LEN.
+    fn buffer() -> Self::Buffer;
     fn encode(&self, output: &mut [u8]) -> Result<(), RegisterImageError>;
     fn decode(input: &[u8]) -> Result<Self, RegisterImageError>;
 }

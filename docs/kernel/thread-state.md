@@ -39,6 +39,34 @@ ABI 的 `to_bytes/from_bytes` 只处理线格式与固定长度，FP 解析另�
 FP 接受全部 Q/FPCR/FPSR 数据位，私有尾部 padding 始终为零；实际装载沿用
 [FP 硬件规则](fpsimd.md)。不要用固定旧硬件掩码丢弃新 CPU 的可选控制位。
 
-本次只固定字节格式与 HAL 编解码。thread_read_state/thread_write_state 的生成
-syscall、INSPECT/MANAGE handle 检查及[用户缓冲区复制](user-access.md)接线继续实现；
-当前尚未发布这两个调用号。
+## 用户调用
+
+`thread_read_state(thread, flavor, buffer, size)` 为编号 5，需要 INSPECT；
+`thread_write_state` 同签名、编号 6，需要 MANAGE。buffer 与 size 是完整 u64，
+flavor 是 u32。size 必须等于所选本机镜像长度，不提供零长度查询或截断读取。
+成功返回空结果，未使用的结果寄存器清零。编号 7 的 `thread_kick(thread)`
+需要 MANAGE，用于取消阻塞中的可取消等待；不能代替异常监督的恢复批准。
+
+生成分发器先拒绝 handle/flavor 的非零高位；`ThreadCalls` 再以可信内核时间
+核对 handle 代数、到期、撤销、Scope、权限及实际 Thread 类型，然后解析选择器
+和长度。实际读写仅接受活跃 Scope 中的 Blocked 目标。错误分别保留 BAD_HANDLE、
+ACCESS_DENIED、INVALID_ARGS 和 BAD_STATE，不将权限错误伪装成用户复制错误。
+Basic 未绑定原生线程后端，单独接收这三个调用时返回 BAD_STATE。
+
+HAL 提供固定大小、零初始化的栈上 Buffer，无临时堆分配。写入先完整取得用户
+字节并校验，最后在 Thread 内重新检查状态/生命周期后替换镜像；不发布部分输入。
+读取先保存目标镜像，再复制到调用者缓冲区；硬件复制中途出错可以留下输出前缀。
+用户地址不转换成内核指针，完整范围、VMAR 权限和实际 EL0 访问均经过
+[用户复制入口](user-access.md)；未映射/只读输出/越界返回 INVALID_ADDRESS。
+
+原生适配器在复制外逐页 fault，处理匿名页和 CoW。需要分页器时先结束 Scope
+临时借用，park 调用者并登记映射/VMO 复合等待；根表不活动，未持有资源锁。
+供页后重试整个调用，重新核对权限、目标状态并重新读入/生成全部字节。原始调用号
+和参数在 SVC 后只捕获一次，监督者对调用者返回快照的编辑不能改变已提交的请求。
+完成时只写回结果寄存器，其余合法编辑继续保留。kick 取消等待返回 CANCELED；
+目标不会因不完整、非法或取消的写输入而改变。普通用户缺页仍重试故障指令。
+
+原生验收从真实 EL0 发起这些调用，覆盖跨页的整数/FP 全字段往返、FP 编辑实际
+装载、权限优先、选择器/长度/地址拒绝、输出供页、两页输入逐次供页、取消和非法
+输入不修改目标、返回快照编辑不改请求、等待中关闭 handle 或解映射。最终检查
+线程退出以及 Scope 配额、页帧、slab 和页表全回收。

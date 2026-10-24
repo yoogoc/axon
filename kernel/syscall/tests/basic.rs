@@ -107,6 +107,16 @@ fn rights_expiry_and_stale_handles_are_checked_by_real_operations() {
         response::thread_exit(dispatch(&mut handler, request::thread_exit())),
         Err(Status::BAD_STATE)
     );
+    for call in [
+        request::thread_read_state(root, 1, 4096, 288),
+        request::thread_write_state(root, 1, 4096, 288),
+        request::thread_kick(root),
+    ] {
+        assert_eq!(
+            dispatch(&mut handler, call),
+            axon_abi::syscall::Reply::error(Status::BAD_STATE)
+        );
+    }
     let duplicate =
         response::handle_dup(dispatch(&mut handler, request::handle_dup(root))).unwrap();
     assert_ne!(duplicate, root);

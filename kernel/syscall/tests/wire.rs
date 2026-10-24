@@ -8,6 +8,7 @@ use axon_syscall::{Handler, dispatch};
 struct Backend {
     calls: Vec<(&'static str, Handle)>,
     error: Option<Status>,
+    state_calls: Vec<(Handle, u32, u64, u64)>,
 }
 impl Backend {
     fn operation(&mut self, name: &'static str, handle: Handle) -> Result<(), Status> {
@@ -16,6 +17,29 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn thread_read_state(
+        &mut self,
+        thread: Handle,
+        flavor: u32,
+        buffer: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        self.state_calls.push((thread, flavor, buffer, size));
+        self.operation("read_state", thread)
+    }
+    fn thread_write_state(
+        &mut self,
+        thread: Handle,
+        flavor: u32,
+        buffer: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        self.state_calls.push((thread, flavor, buffer, size));
+        self.operation("write_state", thread)
+    }
+    fn thread_kick(&mut self, thread: Handle) -> Result<(), Status> {
+        self.operation("kick", thread)
+    }
     fn thread_exit(&mut self) -> Result<(), Status> {
         self.operation("exit", Handle::INVALID)
     }
@@ -77,7 +101,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [5, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [8, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -161,11 +185,14 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::HANDLE_CLOSE,
             number::HANDLE_DUP,
             number::HANDLE_REVOKE,
-            number::THREAD_EXIT
+            number::THREAD_EXIT,
+            number::THREAD_READ_STATE,
+            number::THREAD_WRITE_STATE,
+            number::THREAD_KICK,
         ],
-        [0, 1, 2, 3, 4]
+        [0, 1, 2, 3, 4, 5, 6, 7]
     );
-    assert_eq!(syscall::CALLS.len(), 5);
+    assert_eq!(syscall::CALLS.len(), 8);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -175,6 +202,37 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[2].rights[0].rights, Rights::DUP);
     assert_eq!(syscall::CALLS[3].rights[0].rights, Rights::REVOKE);
     assert_eq!(syscall::CALLS[2].rights[0].argument, 0);
+    assert_eq!(syscall::CALLS[5].rights[0].rights, Rights::INSPECT);
+    assert_eq!(syscall::CALLS[6].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[7].rights[0].rights, Rights::MANAGE);
+}
+
+#[test]
+fn state_calls_preserve_full_addresses_sizes_and_reject_wide_selectors() {
+    let mut backend = Backend::default();
+    let thread = Handle::from_raw(0x1234);
+    for make in [request::thread_read_state, request::thread_write_state] {
+        let call = make(thread, 2, u64::MAX - 1, u64::MAX);
+        assert_eq!(call.args, [0x1234, 2, u64::MAX - 1, u64::MAX, 0, 0, 0, 0]);
+        assert_eq!(dispatch(&mut backend, call), Reply::success([0; 7]));
+        for index in [0, 1] {
+            let mut invalid = call;
+            invalid.args[index] |= 1 << 32;
+            assert_eq!(
+                dispatch(&mut backend, invalid),
+                Reply::error(Status::INVALID_ARGS)
+            );
+        }
+    }
+    assert_eq!(
+        backend.state_calls,
+        [(thread, 2, u64::MAX - 1, u64::MAX); 2]
+    );
+    assert_eq!(
+        dispatch(&mut backend, request::thread_kick(thread)),
+        Reply::success([0; 7])
+    );
+    assert_eq!(backend.calls.last(), Some(&("kick", thread)));
 }
 
 #[test]

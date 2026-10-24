@@ -3,6 +3,18 @@ fn a_host_build_never_issues_an_axon_svc_to_the_host_kernel() {
     // SAFETY: the host backend cannot act on these deliberately invalid handles.
     unsafe {
         assert_eq!(
+            axon_sys::thread_read_state(axon_sys::Handle::INVALID, 1, 0, 288),
+            Err(axon_sys::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            axon_sys::thread_write_state(axon_sys::Handle::INVALID, 2, 0, 528),
+            Err(axon_sys::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            axon_sys::thread_kick(axon_sys::Handle::INVALID),
+            Err(axon_sys::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
             axon_sys::thread_exit(),
             Err(axon_sys::Status::NOT_SUPPORTED)
         );

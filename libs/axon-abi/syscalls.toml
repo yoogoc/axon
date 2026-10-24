@@ -44,3 +44,29 @@ args = []
 returns = []
 rights = []
 errors = []
+
+# Native fixed images; exact sizes/layouts live in thread_state. User addresses
+# are full u64 byte addresses, never kernel pointers. Successful calls return ().
+[[syscall]]
+number = 5
+name = "thread_read_state"
+args = [{ name = "thread", type = "handle" }, { name = "flavor", type = "u32" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "thread", flags = ["INSPECT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+[[syscall]]
+number = 6
+name = "thread_write_state"
+args = [{ name = "thread", type = "handle" }, { name = "flavor", type = "u32" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "thread", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+[[syscall]]
+number = 7
+name = "thread_kick"
+args = [{ name = "thread", type = "handle" }]
+returns = []
+rights = [{ arg = "thread", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]

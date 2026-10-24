@@ -5,6 +5,8 @@
 //! supplies operations and checks authority against its live handle table.
 mod basic;
 pub use basic::Basic;
+mod thread;
+pub use thread::{ThreadCalls, UserMemory};
 include!(concat!(env!("OUT_DIR"), "/syscalls.rs"));
 
 /// Dispatch an already-classified native syscall exit. The process loop owns

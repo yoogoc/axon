@@ -48,6 +48,12 @@ HAL META → FP bank。Thread 锁跨完整复制，串行化 Runner 恢复和停
 分配、阻塞、回调或重入 Thread/Process/Scope 生命周期，其他运行时调用仍在
 Thread 锁外；调度取消/回收必须继续在锁外释放 Runner，避免反向锁序。
 
+线程状态 syscall 不跨用户复制持有 Thread 锁：读取先取得完整镜像再写用户缓冲，
+写入先复制/校验全部输入再进入目标线程的状态检查。原生缓冲适配器在 VMAR 复制
+之外处理逐页 fault；需要等待时结束本次处理器及 Scope 临时借用，再 park/登记/
+block。供页后重新分发固定的原始请求并重新核对权限；等待取消先撤销订阅再恢复
+调用者快照。没有 Thread 锁 → VMAR 锁或活动用户根跨调度的嵌套。
+
 异常报告发布的锁序为 Thread 状态 → 异常绑定 → Port 状态 → WaitQueue/Scope 叶锁。
 入队与 delivered 标志由 Thread 锁共同发布，Port 通知在全部这些锁外进行，可同步
 读取快照、修改或回复。Process 替换/移走绑定后先释放进程锁，再撤销绑定并唤醒。

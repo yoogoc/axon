@@ -1070,6 +1070,20 @@
   0 failed。workspace、host/native clippy、x86_64 裸机核心及 43 文件架构边界
   通过。此接口供线程/进程等对象 syscall 的权限分发使用；M1 尚未整体验收。
 
+- T1.6/T1.7 线程状态与 kick 用户调用：追加固定编号 5/6/7，生成原始用户封装、
+  权限/错误元数据及分发桩；实际 Thread 类型查找先核对 INSPECT/MANAGE 权限。
+  General/FP 镜像使用 HAL 固定栈缓冲，完整输入复制与校验成功后才编辑 Blocked
+  目标。原生适配器逐页处理匿名/CoW/分页请求，等待前结束 Scope 临时借用，根表
+  不活动且无资源锁跨阻塞；供页后重新核对权限并重试固定的原始 SVC 请求。
+  kick 取消复制等待返回 CANCELED，不授权异常恢复。新增真实 EL0 验收覆盖跨页
+  全字段往返、FP 修改实际装载、权限/格式/地址拒绝、输出供页、两页输入逐次
+  到达、取消/非法输入不修改目标、返回寄存器编辑不改变请求，以及等待中关闭
+  handle/解映射；最终 Scope/页帧/slab/页表全回收。TCG debug/release、HVF debug
+  各 49 passed / 0 failed；故障注入 50 passed / 1 intentional failure、退出码 1，
+  after_failure 通过。workspace、host/native clippy、x86_64 裸机核心、45 文件架构
+  边界与格式检查通过。线程/进程创建启动及异常监督用户调用仍待接入，M1 未整体
+  验收或合并。详见[线程状态调用](../kernel/thread-state.md)。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

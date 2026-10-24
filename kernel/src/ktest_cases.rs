@@ -210,3 +210,7 @@ fn user_exception_port_recovery_rebinding_and_scope_reaping() {
 fn user_thread_fp_inspection_editing_and_isolation() {
     crate::user_test::fp_test();
 }
+#[axon_ktest_macros::ktest]
+fn user_thread_state_syscalls_permissions_paging_and_kick() {
+    crate::user_test::state_calls_test();
+}

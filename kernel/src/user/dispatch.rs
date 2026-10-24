@@ -1,13 +1,48 @@
-use axon_abi::{Handle, Instant, Status};
-use axon_hal::{slab::SlabAllocator, user::SyscallContext};
+use super::{
+    Region, Table,
+    memory::{Memory, Missing},
+};
+use axon_abi::{
+    Handle, Instant, Status,
+    syscall::{Call, Reply},
+};
+use axon_hal::{data_frames::RamFrames, slab::SlabAllocator, user_context::State};
 use axon_object::{handle_table::HandleTable, scope::Scope};
-use axon_syscall::{Basic, Handler, dispatch_context};
+use axon_syscall::{Basic, Handler, ThreadCalls, dispatch};
 
-struct Running<H> {
+type Threads<'a> =
+    ThreadCalls<'a, SlabAllocator, RamFrames, Table, crate::sched::Task<State>, Memory<'a>>;
+pub(super) enum Outcome {
+    Complete { reply: Reply, exit: bool },
+    Pending(Missing),
+}
+struct Running<'a, H> {
     basic: H,
+    threads: Threads<'a>,
     exit: bool,
 }
-impl<H: Handler> Handler for Running<H> {
+impl<H: Handler> Handler for Running<'_, H> {
+    fn thread_read_state(
+        &mut self,
+        thread: Handle,
+        flavor: u32,
+        buffer: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        self.threads.read_state(thread, flavor, buffer, size)
+    }
+    fn thread_write_state(
+        &mut self,
+        thread: Handle,
+        flavor: u32,
+        buffer: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        self.threads.write_state(thread, flavor, buffer, size)
+    }
+    fn thread_kick(&mut self, thread: Handle) -> Result<(), Status> {
+        self.threads.kick(thread)
+    }
     fn clock_get(&mut self) -> Result<Instant, Status> {
         self.basic.clock_get()
     }
@@ -28,12 +63,20 @@ impl<H: Handler> Handler for Running<H> {
 pub(super) fn call(
     owner: &Scope<SlabAllocator>,
     table: &HandleTable<SlabAllocator>,
-    context: &mut impl SyscallContext,
-) -> Result<bool, Status> {
+    root: &Region,
+    call: Call,
+) -> Result<Outcome, Status> {
     let mut handler = Running {
         basic: Basic::new(owner, table, crate::time::now)?,
+        threads: Threads::new(table, crate::time::now(), Memory::new(root)),
         exit: false,
     };
-    dispatch_context(&mut handler, context);
-    Ok(handler.exit)
+    let reply = dispatch(&mut handler, call);
+    if let Some(missing) = handler.threads.memory().pending {
+        return Ok(Outcome::Pending(missing));
+    }
+    Ok(Outcome::Complete {
+        reply,
+        exit: handler.exit,
+    })
 }

@@ -115,6 +115,7 @@ dependencies = [
  "axon-hal",
  "axon-kmem",
  "axon-object",
+ "axon-process",
  "axon-syscall-gen",
 ]
 

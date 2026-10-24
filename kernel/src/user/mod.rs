@@ -5,7 +5,7 @@ use axon_hal::{
     data_frames::RamFrames,
     slab::SlabAllocator,
     sync,
-    user::{MemoryAccess, UserEvent},
+    user::{MemoryAccess, SyscallContext, UserEvent},
     user_context::State,
     user_tables::{RamTablePages, UserPageTable},
 };
@@ -19,6 +19,7 @@ use axon_vm::{
     vmar::{FaultAccess, FaultArm, Vmar},
 };
 mod dispatch;
+mod memory;
 mod supervision;
 
 pub type Table =
@@ -77,13 +78,51 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
         }
         match trap.event() {
             UserEvent::Syscall => {
-                let mut context = state.native_syscall(trap).ok_or(Status::BAD_STATE)?;
-                let exit = runner
-                    .process()
-                    .with_scope(|owner| dispatch::call(owner, &resources.handles, &mut context))?;
-                if exit {
-                    return Ok(());
-                }
+                // Capture this operation once. A debugger can edit the parked
+                // return state during paging; that does not change its already
+                // submitted arguments. Complete only after wait/cancel finishes.
+                let call = {
+                    let context = state.native_syscall(trap).ok_or(Status::BAD_STATE)?;
+                    axon_abi::syscall::Call {
+                        number: context.number(),
+                        args: context.arguments(),
+                    }
+                };
+                let reply = loop {
+                    if runner.stopping() {
+                        return Err(Status::CANCELED);
+                    }
+                    let outcome = runner.process().with_scope(|owner| {
+                        dispatch::call(owner, &resources.handles, &resources.root_vmar, call)
+                    })?;
+                    match outcome {
+                        dispatch::Outcome::Complete { reply, exit } => {
+                            if exit {
+                                return Ok(());
+                            }
+                            break reply;
+                        }
+                        dispatch::Outcome::Pending(missing) => {
+                            if let Err(error) = wait_memory(
+                                runner,
+                                &resources.root_vmar,
+                                &mut state,
+                                missing.address,
+                                missing.access,
+                                true,
+                            ) {
+                                if runner.stopping() {
+                                    return Err(Status::CANCELED);
+                                }
+                                break axon_abi::syscall::Reply::error(error);
+                            }
+                        }
+                    }
+                };
+                state
+                    .native_syscall(trap)
+                    .ok_or(Status::BAD_STATE)?
+                    .complete(reply.registers);
             }
             UserEvent::PageFault { address, access } => {
                 let access = match access {
@@ -135,6 +174,16 @@ fn wait_fault(
     address: u64,
     access: FaultAccess,
 ) -> Result<(), Status> {
+    wait_memory(runner, root, state, address, access, false)
+}
+fn wait_memory(
+    runner: &mut Runner,
+    root: &Region,
+    state: &mut State,
+    address: u64,
+    access: FaultAccess,
+    cancellable: bool,
+) -> Result<(), Status> {
     runner.park(*state)?;
     let arm = runner.process().with_scope(|owner| {
         let target = owner.allocate_arc(ThreadWake(crate::sched::current().0))?;
@@ -149,8 +198,16 @@ fn wait_fault(
             return Err(error);
         }
     };
+    let mut kicked = false;
     if let FaultArm::Pending(wait) = arm {
-        while !runner.stopping() && !runner.take_kick() && !wait.notified() {
+        while !runner.stopping() {
+            if runner.take_kick() {
+                kicked = true;
+                break;
+            }
+            if wait.notified() {
+                break;
+            }
             crate::sched::block();
         }
         // Cancel every subscription before resuming the edited register state.
@@ -158,6 +215,13 @@ fn wait_fault(
         // If still unresolved it parks again, rather than abandoning the access.
         drop(wait);
     }
+    if cancellable && runner.take_kick() {
+        kicked = true;
+    }
     *state = runner.resume()?;
-    Ok(())
+    if cancellable && kicked {
+        Err(Status::CANCELED)
+    } else {
+        Ok(())
+    }
 }

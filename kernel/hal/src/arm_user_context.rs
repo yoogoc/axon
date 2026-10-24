@@ -21,7 +21,11 @@ impl crate::user::UserRegisters for State {
     }
 }
 impl crate::user::RegisterImage for State {
+    type Buffer = [u8; Self::BYTE_LEN];
     const BYTE_LEN: usize = axon_abi::thread_state::Arm64GeneralState::BYTE_LEN;
+    fn buffer() -> Self::Buffer {
+        [0; Self::BYTE_LEN]
+    }
     fn encode(&self, output: &mut [u8]) -> Result<(), crate::user::RegisterImageError> {
         if output.len() != Self::BYTE_LEN {
             return Err(crate::user::RegisterImageError::InvalidSize);
