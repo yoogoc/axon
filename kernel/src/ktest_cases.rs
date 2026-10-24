@@ -156,6 +156,17 @@ fn unmapped_access() {
 fn forbidden_fp() {
     axon_hal::exception::floating_point_probe();
 }
+#[ktest]
+fn floating_point_lazy_ownership() {
+    let frames = axon_hal::mmu::frame_stats().free_pages;
+    let slab = axon_hal::slab::stats(0).unwrap();
+    let tables = axon_hal::mmu::table_count();
+    let result = axon_hal::fpsimd::self_test(crate::irq::dispatch);
+    assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
+    assert_eq!(axon_hal::slab::stats(0).unwrap(), slab);
+    assert_eq!(axon_hal::mmu::table_count(), tables);
+    result.expect("lazy FP ownership");
+}
 #[ktest(should_panic = "kernel stack overflow:")]
 fn stack_guard_overflow() {
     axon_hal::context::stack_overflow_probe();

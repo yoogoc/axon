@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod arch;
 pub use arch::{Arch, ContextError, CpuId, ThreadContext};
+pub mod arm_fpsimd;
 pub mod arm_page_table;
 pub mod arm_tlb;
 pub mod arm_user_access;
@@ -42,6 +43,8 @@ pub use aarch64::data_frames;
 pub use aarch64::diagnostics;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::exception;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use aarch64::fpsimd;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::gicv3::Gic as IrqChip;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]

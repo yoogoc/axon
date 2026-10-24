@@ -9,7 +9,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const CAPACITY: usize = 128;
+pub(super) const CAPACITY: usize = 128;
 #[repr(C)]
 struct Registers {
     callee: [u64; 12],
@@ -46,8 +46,8 @@ static CURRENT_NAME: SpinLock<&'static str> = SpinLock::new("boot");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextId {
-    slot: usize,
-    generation: u64,
+    pub(super) slot: usize,
+    pub(super) generation: u64,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -89,10 +89,12 @@ pub fn initialize() -> ContextId {
         name: "boot",
     });
     super::diagnostics::set_stack_bounds(super::diagnostics::boot_stack_bounds());
-    ContextId {
+    let id = ContextId {
         slot: 0,
         generation: bank.generations[0],
-    }
+    };
+    super::fpsimd::create(id);
+    id
 }
 pub fn create(name: &'static str, entry: extern "C" fn() -> !) -> Option<ContextId> {
     let mut bank = META.lock();
@@ -111,15 +113,17 @@ pub fn create(name: &'static str, entry: extern "C" fn() -> !) -> Option<Context
     unsafe {
         IMAGES.0[slot].get().write(registers);
     }
+    let id = ContextId {
+        slot,
+        generation: bank.generations[slot],
+    };
+    super::fpsimd::create(id);
     bank.slots[slot] = Some(Slot {
         state: State::Ready,
         stack: Some(stack),
         name,
     });
-    Some(ContextId {
-        slot,
-        generation: bank.generations[slot],
-    })
+    Some(id)
 }
 pub fn switch_to(next: ContextId) {
     switch(next, false);
@@ -140,6 +144,7 @@ fn switch(next: ContextId, finish: bool) {
     );
     let old = CURRENT.load(Ordering::Relaxed);
     assert_ne!(next.slot, old, "cannot switch to the active context");
+    super::fpsimd::kernel_enter();
     {
         let mut bank = META.lock();
         assert!(
@@ -176,9 +181,11 @@ pub fn destroy(id: ContextId) {
             "cannot free the active stack"
         );
         assert!(bank.slot(id).state == State::Dead, "context has not exited");
-        bank.generations[id.slot] = bank.generations[id.slot]
+        let generation = bank.generations[id.slot]
             .checked_add(1)
             .expect("context generation exhausted");
+        super::fpsimd::destroy(id);
+        bank.generations[id.slot] = generation;
         bank.slots[id.slot].take().unwrap().stack
     };
     drop(stack);

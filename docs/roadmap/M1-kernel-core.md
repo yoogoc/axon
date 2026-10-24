@@ -171,7 +171,7 @@ pub enum ObjKind {
    - 使用 `LDTR/STTR`（以 EL0 权限访问）实现 `copy_from_user` / `copy_to_user`，PAN 保持开启。
    - 访问出错通过异常修复表（fixup table）返回 `Status::INVALID_ADDRESS`，而不是 panic。
    - 用户指针类型 `UserPtr<T>` / `UserSlice<T>`，不能直接解引用。
-5. **FP/SIMD**：EL0 启用 FP（`CPACR_EL1.FPEN = 0b01`）。惰性保存：切换到另一线程时把 `CPACR` 设为陷入，首次使用时再保存 / 恢复 `q0–q31`、`FPCR`、`FPSR`。
+5. **FP/SIMD**：EL0 启用 FP（`CPACR_EL1.FPEN = 0b11`；`0b01` 只允许 EL1、仍拦截 EL0）。惰性保存：切换到另一线程时把 `CPACR` 设为陷入，首次使用时再保存 / 恢复 `q0–q31`、`FPCR`、`FPSR`。
 6. **Status 码**：`OK, INVALID_ARGS, BAD_HANDLE, ACCESS_DENIED, NO_MEMORY, NO_RESOURCES, BAD_STATE, TIMED_OUT, SHOULD_WAIT, PEER_CLOSED, NOT_FOUND, ALREADY_EXISTS, INVALID_ADDRESS, NOT_SUPPORTED, CANCELED, PROTOCOL_MISMATCH`。
 
 ### T1.7 进程与线程（5 天）

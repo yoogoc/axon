@@ -38,6 +38,8 @@ unsafe extern "C" {
 /// User mappings cannot alias kernel Rust references. The caller must dispatch
 /// returned IRQs and stop/reinstall the root around scheduling or blocking; the
 /// HAL does not own the process, resolve faults, or implement syscall policy.
+/// FP/SIMD belongs to the current kernel thread context: use one such context
+/// per user thread, not several user threads sharing only integer State values.
 pub unsafe fn run(state: &mut State) -> Result<Trap, Error> {
     state.validate()?;
     if sync::interrupts_enabled()
@@ -59,6 +61,7 @@ pub unsafe fn run(state: &mut State) -> Result<Trap, Error> {
     let kernel_pstate = (daif & 0x3c0) | 5 | (u64::from(pan) << 22);
     let user_pstate = state.return_pstate(pan);
     let mut event = core::mem::MaybeUninit::<Trap>::uninit();
+    super::fpsimd::prepare_user();
     // SAFETY: the assembly's stack return frame retains these exclusive pointers
     // until the exit handler initializes event, captures state and clears the
     // CPU-local return record. ERET back to this continuation has IRQ masked.

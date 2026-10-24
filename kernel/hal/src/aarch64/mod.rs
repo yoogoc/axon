@@ -16,6 +16,8 @@ pub mod diagnostics;
 mod early;
 pub mod exception;
 mod fault_probe;
+pub mod fpsimd;
+mod fpsimd_test;
 pub mod gicv3;
 pub mod managed_asid;
 mod managed_asid_test;

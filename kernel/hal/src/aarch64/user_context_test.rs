@@ -263,11 +263,8 @@ fn exercise() -> Result {
         0,
         0,
     );
-    check!(
-        resume(&mut table, &mut state)?.kind,
-        Kind::Synchronous(ExceptionClass::FloatingPoint),
-        "EL0 FP must trap before lazy-state support"
-    );
+    // First use is resolved internally, then retries FMOV and reaches the SVC.
+    syscall(resume(&mut table, &mut state)?, 5)?;
     state = State::new(
         pc(core::ptr::addr_of!(__user_payload_bad_sp)),
         STACK + 4096,

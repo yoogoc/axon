@@ -41,7 +41,8 @@ handle、rights 和 instant；新增用户地址或结构体必须先定义其�
 寄存器；错误清零全部附加寄存器。处理器错误地返回 `Err(OK)` 会变为 BAD_STATE；
 用户端也拒绝正数 Status 和超过目标字段宽度的成功结果。未使用的输入寄存器被
 忽略。一般调用保留 x8–x30、用户 SP/TLS/条件标志和 SIMD 状态；IPC 的额外寄存器
-载荷协议随 T1.10 单独接入。
+载荷协议随 T1.10 单独接入。SIMD 状态由当前 HAL 线程的[惰性拥有者机制](fpsimd.md)
+维护，不属于整数 `State` 的复制内容。
 
 用户库的 SVC 汇编将 x0–x7 声明为输入/输出，不声明 `nomem` 或 `readonly`，以免
 编译器跨 syscall 错误重排用户内存操作。宿主平台的封装只返回 NOT_SUPPORTED，

@@ -9,6 +9,8 @@ core::arch::global_asm!(include_str!("vectors.S"), handler = sym dispatch,
     tpidrro = const super::cpu_entry::TPIDRRO, overflow = sym stack_overflow);
 
 extern "C" fn stack_overflow(sp: usize) -> ! {
+    // The guard path reaches Rust before the ordinary dispatcher does.
+    super::fpsimd::kernel_enter();
     super::diagnostics::set_stack_bounds(super::diagnostics::emergency_stack_bounds());
     panic!(
         "kernel stack overflow: thread {} SP={sp:#x}",
@@ -26,14 +28,18 @@ pub fn install(handler: Handler) {
     }
     let base = core::ptr::addr_of!(__exception_vectors) as u64;
     assert_eq!(base & 2047, 0);
-    // SAFETY: vectors point to the aligned table above; FP/SIMD are forbidden
-    // by the softfloat kernel ABI, so CPACR can remain zero.
+    // SAFETY: vectors point to the aligned table above. Start with FP disabled;
+    // the lazy owner permits user access only after restoring the right image.
     unsafe {
         core::arch::asm!("msr vbar_el1, {}", "msr cpacr_el1, xzr", "isb", in(reg) base, options(nostack));
     }
 }
 
 pub(super) extern "C" fn dispatch(frame: &mut TrapFrame, vector: u64) {
+    super::fpsimd::kernel_enter();
+    if super::fpsimd::recover(frame, vector) {
+        return;
+    }
     if super::user_context::exit(frame, vector) {
         return;
     }
@@ -88,7 +94,8 @@ pub fn invalid_access_probe() {
 }
 
 pub fn floating_point_probe() {
-    // SAFETY: CPACR disables FP; no FP state is live with the softfloat ABI.
+    // SAFETY: kernel CPACR disables FP even if a user image remains in hardware.
+    // This deliberate EL1 fault must not be treated as user first-use recovery.
     unsafe {
         core::arch::asm!(
             ".arch_extension fp",
