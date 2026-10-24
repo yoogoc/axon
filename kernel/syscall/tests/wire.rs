@@ -16,6 +16,10 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn thread_exit(&mut self) -> Result<(), Status> {
+        self.operation("exit", Handle::INVALID)
+    }
+
     fn clock_get(&mut self) -> Result<Instant, Status> {
         self.operation("clock", Handle::INVALID)?;
         Ok(Instant(u64::MAX))
@@ -73,7 +77,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [4, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [5, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -156,11 +160,12 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::CLOCK_GET,
             number::HANDLE_CLOSE,
             number::HANDLE_DUP,
-            number::HANDLE_REVOKE
+            number::HANDLE_REVOKE,
+            number::THREAD_EXIT
         ],
-        [0, 1, 2, 3]
+        [0, 1, 2, 3, 4]
     );
-    assert_eq!(syscall::CALLS.len(), 4);
+    assert_eq!(syscall::CALLS.len(), 5);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -212,4 +217,18 @@ fn context_dispatch_uses_full_number_and_updates_only_result_words() {
         assert_eq!(context.completed, Some(expected));
     }
     assert_eq!(backend.calls, [("dup", Handle::from_raw(123))]);
+}
+
+#[test]
+fn thread_exit_routes_without_arguments_and_propagates_errors() {
+    let mut backend = Backend::default();
+    let call = request::thread_exit();
+    assert_eq!(call.args, [0; 8]);
+    assert_eq!(dispatch(&mut backend, call), Reply::success([0; 7]));
+    backend.error = Some(Status::BAD_STATE);
+    assert_eq!(
+        response::thread_exit(dispatch(&mut backend, call)),
+        Err(Status::BAD_STATE)
+    );
+    assert_eq!(backend.calls, [("exit", Handle::INVALID); 2]);
 }

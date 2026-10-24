@@ -19,6 +19,7 @@ crate。`axon-syscall` 同样禁止 unsafe，纳入 `xtask check-arch`。
 | 1 | `handle_close(handle) -> ()` | NONE | BAD_HANDLE |
 | 2 | `handle_dup(handle) -> Handle` | DUP | BAD_HANDLE、ACCESS_DENIED、NO_MEMORY、NO_RESOURCES |
 | 3 | `handle_revoke(handle) -> ()` | REVOKE | BAD_HANDLE、ACCESS_DENIED |
+| 4 | `thread_exit()` | 无 | 无 |
 
 `clock_get` 表示从启动单调时钟纪元起的纳秒数。所有调用还包含共同错误
 `INVALID_ARGS`、`BAD_STATE`、`NOT_SUPPORTED`。数字显式指定，不依赖文件中的排序；
@@ -50,14 +51,14 @@ handle、rights 和 instant；新增用户地址或结构体必须先定义其�
 
 ## 验证与接线边界
 
-宿主测试覆盖四个调用的双向编码、固定编号、权限元数据、错误清零、未知负错误、
+宿主测试覆盖五个调用的双向编码、固定编号、权限元数据、错误清零、未知负错误、
 畸形结果和 30,000 组高位 handle 拒绝。生成器拒绝重复编号/名称、未知字段/类型/
 权限/错误、缺少权限声明、重复参数及超过 8 入/7 出的签名，并验证最大寄存器
 签名生成的 Rust 语法和文件重排的确定性。宿主用户库另有不执行 SVC 的测试。
 
 生成层的宿主往返测试使用测试处理器，单独验证线格式。真实能力操作的接线与
 验证见下节；EL0 SVC 的寄存器接线见最后一节。用户指针到 INVALID_ADDRESS 的
-转换与生产进程执行循环仍待实现。
+转换仍待具体指针类调用接入；生产执行循环见下节链接。
 
 ## 基础内核处理器
 
@@ -104,3 +105,14 @@ Process/axon-sys 用户库；其启动、生命周期和完整 syscall 集继续
 VMAR 的[安全用户运行入口](user-execution.md)现另外通过实际 VMO 代码/栈完成
 clock_get 的 EL0 往返：运行返回后才构造寄存器视图并调用 Basic，写回后重入。
 需求缺页与 CoW 通过 VMAR 修复；每次分发前均验证根已停用、抢占计数为零。
+
+## 当前线程退出
+
+`thread_exit()` 使用显式编号 4，无参数/数据返回；执行端成功处理后不会 ERET。
+仅运行中的线程适配器可接受它，Basic 单独收到该调用返回 BAD_STATE，避免把普通
+资源处理器的成功答复误认为线程已退出。生成的原始用户封装仍返回 `Result<(), Status>`，
+以表达宿主 NOT_SUPPORTED 等失败；实际内核的成功路径不会返回该函数。
+
+[持续执行循环](user-execution.md)把 SVC、缺页、IRQ 和 Runner 生命周期连在一起。
+它借用调用进程的 Scope/handle 表，分发后检查退出请求，仅结束当前线程；最后一个
+线程退出才销毁进程 Scope。线程创建/启动/kick/状态读写等其余调用仍待实现。

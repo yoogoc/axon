@@ -191,3 +191,8 @@ fn floating_point_lazy_ownership() {
 fn stack_guard_overflow() {
     axon_hal::context::stack_overflow_probe();
 }
+
+#[axon_ktest_macros::ktest]
+fn native_user_loop_syscalls_faults_exit_and_scope_reaping() {
+    crate::user_test::run();
+}

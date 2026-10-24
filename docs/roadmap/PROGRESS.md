@@ -961,6 +961,24 @@
   IRQ 与平台致命异常分别保留。8 项 HAL user_context 测试通过，含 fault status
   穷举与畸形 syndrome；连续执行循环接线另行提交。
 
+- T1.6/T1.7 持续原生用户循环与 thread_exit：新增 `kernel/src/user`，将真实
+  ThreadRunner/调度上下文、VMAR.run、HAL 事件、生成的 SVC 分发和 IRQ 抢占连接。
+  每次事件处理前停用用户根并释放地址空间锁；SHOULD_WAIT 保存整数快照，登记
+  映射/VMO 复合等待，在同一 IRQ 屏蔽段检查停止、kick、通知并阻塞。借用 Scope
+  的分配回调在阻塞前结束；唤醒先撤销登记再恢复快照。kick 对故障指令触发重试，
+  未供页时重新等待。无异常监督者的同步异常/无效访问终止进程 Scope；FIQ/SError
+  保留平台致命诊断。schema 追加编号 4 的 `thread_exit()`，运行适配器成功后
+  正常释放 Runner 并返回调度 trampoline，不再 ERET；Basic 无执行端时返回
+  BAD_STATE，宿主用户封装仍为 NOT_SUPPORTED。原生新增 9 种情形覆盖连续时钟/
+  句柄 SVC、高位调用号拒绝、FP/TLS、匿名与 paged 缺页、供页、kick、解除映射、
+  线程终止、Scope 关闭、未定义指令、只读保护、无限 EL0 的真实 IRQ 抢占，以及
+  一个线程退出后保留阻塞同伴；核对退出后指令不执行与全部资源回收。TCG
+  debug/release、HVF debug 各 45 passed / 0 failed；故障注入 46 passed /
+  1 intentional failure，退出码 1，after_failure 继续通过。workspace、host/native
+  clippy、x86_64 裸机核心、41 文件架构边界及格式检查通过。异常 Port、其余
+  proc/thread syscall、启动 handle 事务、FP 状态读写及 M1 其他任务仍待继续，
+  本阶段尚未整体验收或合并。详见[持续用户执行](../kernel/user-execution.md)。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

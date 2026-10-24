@@ -27,6 +27,10 @@ impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler for Basic<'_, A, C> {
+    fn thread_exit(&mut self) -> Result<(), Status> {
+        // Only a running-thread adapter may acknowledge an exit request.
+        Err(Status::BAD_STATE)
+    }
     fn clock_get(&mut self) -> Result<Instant, Status> {
         Ok((self.clock)())
     }

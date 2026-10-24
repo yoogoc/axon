@@ -1,0 +1,140 @@
+//! Native user-thread execution. HAL owns register/exception interpretation;
+//! VMAR owns the activated root; a unique Runner owns completion acknowledgement.
+use axon_abi::Status;
+use axon_hal::{
+    data_frames::RamFrames,
+    slab::SlabAllocator,
+    sync,
+    user::{MemoryAccess, UserEvent},
+    user_context::State,
+    user_tables::{RamTablePages, UserPageTable},
+};
+use axon_object::{
+    scope::{Scope, ScopeAllocator, ScopedArc},
+    wait::WakeTarget,
+};
+use axon_process::{Process, Thread, ThreadRunner};
+use axon_vm::{
+    table_pages::ScopedTablePages,
+    vmar::{FaultAccess, FaultArm, Vmar},
+};
+mod dispatch;
+
+pub type Table =
+    UserPageTable<ScopedTablePages<SlabAllocator, RamTablePages>, ScopeAllocator<SlabAllocator>>;
+pub type Proc = Process<SlabAllocator, RamFrames, Table>;
+pub type UserThread = Thread<SlabAllocator, RamFrames, Table, crate::sched::Task<State>>;
+type Runner = ThreadRunner<SlabAllocator, RamFrames, Table, crate::sched::Task<State>>;
+type Region = Vmar<SlabAllocator, RamFrames, Table>;
+
+/// Prepare a native thread; start remains an explicit, fallible publication.
+/// The entry captures the Runner alone, never the public Thread/Scope owner.
+pub fn create(
+    owner: &Scope<SlabAllocator>,
+    process: &ScopedArc<Proc, SlabAllocator>,
+    name: &str,
+    priority: u8,
+) -> Result<ScopedArc<UserThread, SlabAllocator>, Status> {
+    UserThread::create(owner, process, name, |runner| {
+        crate::sched::Task::prepare(owner, priority, move || run(runner))
+    })
+}
+
+fn run(mut runner: Runner) {
+    // EL0 return policy enables its IRQs. Kernel dispatch and the BSP
+    // check-to-block handoff stay masked, with no resource lock across a switch.
+    let irq = sync::disable_interrupts();
+    let result = execute(&mut runner);
+    let code = match result {
+        Ok(()) => 0,
+        Err(error) => {
+            if !runner.stopping() {
+                // No exception Port is bound yet: terminate the process Scope.
+                runner.process().terminate(error.as_raw());
+            }
+            error.as_raw()
+        }
+    };
+    // Normal return lets the trampoline retire its context/stack after this
+    // execution acknowledgement. Calling sched::exit with Runner live leaks it.
+    runner.finish(code);
+    sync::restore_interrupts(irq);
+}
+
+fn execute(runner: &mut Runner) -> Result<(), Status> {
+    let mut state = runner.resume()?;
+    loop {
+        if runner.stopping() {
+            return Err(Status::CANCELED);
+        }
+        let resources = runner.process().resources()?;
+        let trap = resources.root_vmar.run(&mut state)?;
+        // run has stopped the user root and released its lock before any
+        // dispatch, callback, allocation, disposal or scheduler transition.
+        if runner.stopping() {
+            return Err(Status::CANCELED);
+        }
+        match trap.event() {
+            UserEvent::Syscall => {
+                let mut context = state.native_syscall(trap).ok_or(Status::BAD_STATE)?;
+                let exit = runner
+                    .process()
+                    .with_scope(|owner| dispatch::call(owner, &resources.handles, &mut context))?;
+                if exit {
+                    return Ok(());
+                }
+            }
+            UserEvent::PageFault { address, access } => {
+                let access = match access {
+                    MemoryAccess::Read => FaultAccess::Read,
+                    MemoryAccess::Write => FaultAccess::Write,
+                    MemoryAccess::Execute => FaultAccess::Execute,
+                };
+                match resources.root_vmar.fault(address, access) {
+                    Ok(_) => {}
+                    Err(Status::SHOULD_WAIT) => {
+                        wait_fault(runner, &resources.root_vmar, &mut state, address, access)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            UserEvent::Irq => {
+                crate::irq::dispatch();
+                crate::sched::preempt();
+            }
+            UserEvent::Exception => return Err(Status::BAD_STATE),
+            UserEvent::Fatal => panic!("fatal user-context trap: {trap:?}"),
+        }
+    }
+}
+
+struct ThreadWake(axon_kernel::runqueue::ThreadId);
+impl WakeTarget for ThreadWake {
+    fn wake(&self) {
+        crate::sched::wake(self.0);
+    }
+}
+fn wait_fault(
+    runner: &mut Runner,
+    root: &Region,
+    state: &mut State,
+    address: u64,
+    access: FaultAccess,
+) -> Result<(), Status> {
+    runner.park(*state)?;
+    let arm = runner.process().with_scope(|owner| {
+        let target = owner.allocate_arc(ThreadWake(crate::sched::current().0))?;
+        root.arm_fault(owner, address, access, target)
+    })?;
+    if let FaultArm::Pending(wait) = arm {
+        while !runner.stopping() && !runner.take_kick() && !wait.notified() {
+            crate::sched::block();
+        }
+        // Cancel every subscription before resuming the edited register state.
+        // A kick cannot return a Status to a faulting instruction: retry it.
+        // If still unresolved it parks again, rather than abandoning the access.
+        drop(wait);
+    }
+    *state = runner.resume()?;
+    Ok(())
+}

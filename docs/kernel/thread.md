@@ -43,6 +43,8 @@ Runner 确认表示不会再执行用户代码。调度 trampoline 随后切出�
 EL0，检查 SVC 后阻塞、整数状态修改、kick 恢复、FP/TLS 保留、显式线程/进程终止
 及取消未启动任务，最后核对配额、物理页、slab 和页表回收。
 
-原生验收中的 SVC 是诊断边界，使用固定指令程序。生产用户执行循环、分页器等待、
-异常 Port、生成的 thread_* syscall、proc_start 启动 handle 事务及 FP 状态读写
-尚待接入。SMP 的远程唤醒/停止与活动地址空间协议随 T1.8 实现。
+早期原生验收的固定 SVC 诊断仍保留。现在 `kernel/src/user` 提供持续执行循环，
+通过生成的 syscall 分发处理 clock/handle 操作与 thread_exit，连接 VMAR 缺页、
+复合等待和 IRQ 调度。详见[用户执行循环](user-execution.md)。异常 Port、其余
+thread_* syscall、proc_start 启动 handle 事务及 FP 状态读写尚待接入。SMP 的
+远程唤醒/停止与活动地址空间协议随 T1.8 实现。

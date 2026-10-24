@@ -28,9 +28,9 @@ IRQ 事件仍由调用者分发，不能直接解除屏蔽并丢弃它。
 当前接口适用于 BSP。完整扫描成本与已分配表页数相关，不是 syscall 快路径；
 同进程多个线程也不能同时运行这一地址空间。设备/非缓存映射及块页暂不接受。
 T1.8 的每 CPU 状态、远程停止确认和 shootdown 完成后，才能替换为并发运行的
-活动引用协议。Process 已有[Scope 资源容器与终止](process.md)；Thread 生命周期、
-分页器阻塞执行循环、完整 syscall 集与 bootfs 装载仍在后续任务中；每个用户线程
-必须绑定独立 HAL 上下文以隔离 FP 状态。
+活动引用协议。Process 已有[Scope 资源容器与终止](process.md)，Thread 与持续
+执行循环见下节。完整 syscall 集与 bootfs 装载仍待接入；每个用户线程绑定独立
+HAL 上下文以隔离 FP 状态。
 
 验证包括宿主页表畸形输入、类型封闭的编译失败用例、嵌套映射解析，以及在运行
 暂停点并发关闭 Scope 的生命周期检查。原生验收使用实际 VMAR/VMO，按需执行
@@ -47,3 +47,33 @@ permission fault（4 KiB、48 位地址空间的 0–3 级）交给 VMAR；无�
 指令中止一律是 Execute。分类参考 [Linux arm64 ESR 定义](https://kernel.googlesource.com/pub/scm/linux/kernel/git/arm64/linux/+/f7a5d72edc522b9210521d9b3969eac221eb6ecb/arch/arm64/include/asm/esr.h)。
 SVC 继续严格核对类别与指令长度；FIQ/SError 保留平台致命诊断策略。宿主测试
 遍历 64 个 fault status、两种读写方向和 lower/current EL，并拒绝无效 FAR 等组合。
+
+## 持续执行循环
+
+`kernel/src/user::create` 在进程 Scope 内准备 `sched::Task<State>`，入口仅捕获唯一
+ThreadRunner。显式 `Thread::start` 发布后，循环以 `Vmar::run` 执行任意次数的 EL0
+片段。每次返回都先停用根、释放地址空间锁，再做 syscall、IRQ 分发/抢占或缺页
+处理；核心目录纳入 `check-arch`，无 unsafe 或架构条件。内核片段保持 IRQ 屏蔽，
+EL0 的返回策略恢复用户 IRQ；这仍依赖当前 BSP 调度协议。
+
+SVC 通过 HAL 寄存器视图进入生成的分发器。进程临时借用 Scope，使用 Basic 执行
+时钟和 handle 操作，返回前结束借用。编号 4 的 `thread_exit()` 只请求结束当前
+执行端，成功后不再返回 EL0，退出码为 0。Runner 正常释放以确认退出；同进程仍有
+线程时继续运行，最后一个线程退出才关闭进程 Scope。内核入口随后正常返回，由
+调度 trampoline 切出并回收上下文/栈。
+
+可重试缺页交给 VMAR。SHOULD_WAIT 时先 park 整数快照，再借用 Scope 分配当前
+调度线程的唤醒目标、登记映射/VMO 复合等待；临时借用在阻塞前结束。IRQ 屏蔽覆盖
+登记、检查 stopping/kick/notified 与 block，防止丢失提前唤醒。普通唤醒重查条件，
+kick 取消登记并恢复快照、重新执行故障指令；缺页不是能返回 CANCELED 的 syscall，
+尚未供页时会再次等待。退出等待时先撤销登记再读取监督者修改的快照。
+
+资源失效、权限拒绝或不可重试同步异常走无监督者回退：终止进程 Scope，而不是
+panic 内核。FIQ/SError 保留平台致命诊断。异常 Port、FP 状态读写与完整进程启动
+syscall 尚待 T1.7 后续实现；这里的内核构造器不是用户权限检查或 ELF 装载器。
+
+端到端 ktest 使用真实 Thread/VMAR 执行固定 EL0 指令，覆盖连续时钟/句柄调用、
+64 位调用号拒绝、FP/TLS 保留、匿名读写缺页、分页器等待/供页、kick 后重试、映射
+撤销、线程终止、Scope 关闭、未定义指令、写只读页和无限循环的定时器抢占。
+另一线程退出时保留仍在缺页等待的同进程线程，之后供页成功完成。退出后指令不能
+执行，最终核对线程/进程状态、页帧、slab、页表与 Scope 配额全部回收。

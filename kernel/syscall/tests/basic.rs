@@ -103,6 +103,10 @@ fn rights_expiry_and_stale_handles_are_checked_by_real_operations() {
         response::handle_revoke(dispatch(&mut handler, request::handle_revoke(read))),
         Err(Status::ACCESS_DENIED)
     );
+    assert_eq!(
+        response::thread_exit(dispatch(&mut handler, request::thread_exit())),
+        Err(Status::BAD_STATE)
+    );
     let duplicate =
         response::handle_dup(dispatch(&mut handler, request::handle_dup(root))).unwrap();
     assert_ne!(duplicate, root);

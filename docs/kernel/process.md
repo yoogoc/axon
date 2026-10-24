@@ -31,7 +31,7 @@ VMAR，再关闭 handle 表和强制关闭 Scope。资源清理及全部线程�
 不能把仍有执行端的进程提前标为 Terminated。最后一个线程确认退出时，在同一进程锁
 内关闭新线程登记，再于锁外销毁资源，避免新创建者插入退出与清理之间的空隙。
 详见[Thread 生命周期](thread.md)。proc_start 的 bootstrap handle、用户态
-proc_create / thread_* syscall、生产执行循环、异常 Port 和 FP 状态管理仍按
+proc_create / 其余 thread_* syscall、异常 Port 和 FP 状态管理仍按
 T1.7 继续；不能把内核对象接线等同于完整的进程启动验收。
 
 宿主测试覆盖作用域归属、名称/配额拒绝、逐次分配失败回滚、创建途中关闭父 Scope、
