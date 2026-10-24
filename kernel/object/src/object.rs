@@ -187,7 +187,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Scope<A> {
         Ok(result)
     }
 
-    fn prepare_object<T: KernelObject>(
+    pub(crate) fn prepare_object<T: KernelObject>(
         &self,
         kind: ObjKind,
         build: impl FnOnce(ObjectHeader<A>) -> Result<T, Status>,

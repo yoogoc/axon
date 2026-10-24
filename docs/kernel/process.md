@@ -30,9 +30,9 @@ VMAR，再关闭 handle 表和强制关闭 Scope。资源清理及全部线程�
 计数，首次启动转入 Running；线程入口被撤销或执行端退出时各确认一次。进程终止
 不能把仍有执行端的进程提前标为 Terminated。最后一个线程确认退出时，在同一进程锁
 内关闭新线程登记，再于锁外销毁资源，避免新创建者插入退出与清理之间的空隙。
-详见[Thread 生命周期](thread.md)。proc_start 的 bootstrap handle、用户态
-proc_create / 其余 thread_* syscall、异常监督的用户接口和 FP 状态管理仍按
-T1.7 继续；不能把内核对象接线等同于完整的进程启动验收。
+详见[Thread 生命周期](thread.md)。thread_create/start/exit/kick 与整数/FP 状态
+读写已接入用户调用。proc_start 的 bootstrap handle、用户态 proc_create 和异常
+监督的用户接口仍按 T1.7 继续；不能把内核对象接线等同于完整的进程启动验收。
 
 宿主测试覆盖作用域归属、名称/配额拒绝、逐次分配失败回滚、创建途中关闭父 Scope、
 Scope 所有者丢弃、禁用分配后的终止、并发终止和 handle 关闭回调重入。原生测试
@@ -48,3 +48,32 @@ Scope 所有者丢弃、禁用分配后的终止、并发终止和 handle 关闭
 进程状态还持有可替换的异常 Port 绑定。绑定拥有自己的撤销队列，替换/解除或进程
 终止在锁外撤销它，使各线程退出旧 Port 等待；存储与登记按进程 Scope 记账。
 报告、回复序号和恢复策略见[异常监督](exceptions.md)。
+
+## Scope 控制对象
+
+`ScopeObject::adopt_with(parent, child, publish)` 将直接子 Scope 的唯一生命周期
+所有者转入可放入能力表的 Scope 对象。控制对象的 ObjectHeader、存储、能力树和
+登记由父 Scope 记账；其 `scope_id()` 标识被管理的子 Scope，普通 ObjectInfo.scope
+仍表示控制对象自身所属的父 Scope。持有控制 handle 不占用子 Scope 资源配额，
+因此空的子 Scope 可以在 handle 仍有效时完成 Disposed，并继续接受状态查询。
+
+对象先登记到父 Scope，再执行发布闭包；闭包须在最后一个不可失败步骤发布其
+首个 handle，或撤销自己的部分发布。失败时幂等关闭子 Scope 并取消父登记。
+父 Scope 并发销毁可能在登记返回前就回调控制对象；安装 token 时会核对关闭状态，
+不会遗失登记或重新打开它。成功对象保留可取消的弱登记 token，最后一个逻辑
+handle 关闭时取出子 Scope 所有者和登记，在锁外驱动销毁/撤销及释放全部父引用。
+内部 Arc 不延长这项控制权限。父 Scope 销毁也走同一路径，深层链使用既有迭代
+驱动，不等待外部保留的对象元数据先释放。
+
+`bootstrap_with(root, publish)` 是仅供内核根 Scope 的非拥有视图，原始 root 所有者
+仍由内核保留；关闭这个视图只移除控制对象，不替内核丢弃 root。它仍可经授权调用
+显式处置接口。普通子 Scope 不接受 bootstrap，adopt 拒绝错误父节点。
+
+控制对象通过弱 ScopeControl 提供临时活跃借用、查询、设置 disposer、请求/推进
+deadline、ack 与完成检查。查询和处置允许在 Disposing 后继续，活跃分配借用则
+拒绝。调用期间仅短暂升级节点，无控制对象锁跨资源回调或调度等待。权限检查和
+定时器/等待接线仍由后续 syscall 层负责；当前接口不能单独证明 proc_create 完成。
+
+验证包括逐次分配/发布失败、保留控制 handle 时子配额归还、最后关闭撤销导出
+handle、disposer ack/deadline、根视图语义及父销毁竞争；1,000 层拥有控制对象在
+根所有者 Drop 后完全回收。原生重复创建/处置/关闭 64 次并检查页帧/slab/配额。

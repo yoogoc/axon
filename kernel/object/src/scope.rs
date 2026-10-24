@@ -269,6 +269,33 @@ impl<A: BlockAllocator> Clone for ScopeControl<A> {
     }
 }
 impl<A: BlockAllocator> ScopeControl<A> {
+    fn with_node<T>(&self, operation: impl FnOnce(&Scope<A>) -> T) -> Result<T, Status> {
+        let node = self.node.upgrade().ok_or(Status::BAD_STATE)?;
+        Ok(operation(&tree::Node::borrow_scope(&node)))
+    }
+    /// Inspection and disposal must remain available after admission closes.
+    /// Each temporary node reference ends before the caller can block.
+    pub fn info(&self) -> Result<ScopeInfo, Status> {
+        self.with_node(Scope::info)
+    }
+    pub fn request_dispose(&self, deadline: Instant, now: Instant) -> Result<(), Status> {
+        self.with_node(|scope| scope.request_dispose(deadline, now))?
+    }
+    pub fn ack_dispose(&self, now: Instant) -> Result<(), Status> {
+        self.with_node(|scope| scope.ack_dispose(now))?
+    }
+    pub fn advance_dispose(&self, now: Instant) -> Result<(), Status> {
+        self.with_node(|scope| scope.advance_dispose(now))?
+    }
+    pub fn try_finish_dispose(&self) -> Result<(), Status> {
+        self.with_node(Scope::try_finish_dispose)?
+    }
+    pub fn set_disposer(
+        &self,
+        notification: Option<ScopedArc<crate::notification::Notification<A>, A>>,
+    ) -> Result<(), Status> {
+        self.with_node(|scope| scope.set_disposer(notification))?
+    }
     /// Temporarily borrow allocation/publication authority without creating a
     /// lifecycle owner. No lock is held across the callback. The original owner
     /// may still close the Scope; every operation retains its normal phase check.

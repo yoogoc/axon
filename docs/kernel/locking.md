@@ -38,6 +38,12 @@ Process 的 ScopeControl 仅持弱节点；调用时临时升级并沿 Scope 既
 弱引用；不通过遗忘 token 泄漏账本。Scope 并发销毁可能已取走记录，回滚仍只停止
 一次，无分配、无锁内回调。此接口用于对象构造后的能力/返回 handle 发布事务。
 
+Scope 控制对象的 ownership 锁仅移入/取出子 Scope 所有者与父登记 token。
+登记先入父 journal，安装 token 前再次核对 closed，覆盖销毁回调抢先运行的情况。
+最后 handle 关闭、父 Scope 回调及发布失败都会幂等取出资源，然后在锁外销毁子
+Scope、取消父登记；所有查询/处置借用通过弱控制引用进行，不持该锁调用驱动。
+控制对象按父 Scope 记账，避免活跃控制 handle 自身阻止子 Scope 的配额完成。
+
 Thread 的运行时锁 → Thread 状态锁 → Process 状态锁 → Scope 配额叶锁。
 准备/启动/唤醒/取消后端、寄存器验证和回调析构均在 Thread 锁外执行。整数快照为
 Copy 数据，不在持锁复制时运行 Clone/Drop 回调。Thread 的完成信号由唯一 Runner

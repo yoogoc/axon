@@ -1123,6 +1123,19 @@
   workspace、host/native clippy、x86_64 裸机核心、45 文件架构边界及格式检查通过。
   proc_create/proc_start、异常监督用户调用与 M1 其余任务继续实现，未整体验收或合并。
 
+- T1.4/T1.7 Scope 能力对象：新增 `ScopeObject`，把直接子 Scope 的生命周期
+  所有者转入父 Scope 记账的控制对象；保留控制 handle 不阻止子 Scope 完成配额
+  回收。对象以可取消登记保留于父 journal，最后 handle 关闭、父销毁或发布失败
+  都在锁外释放子所有者与登记，撤销导出能力且归还父引用；登记返回前已被销毁的
+  竞争会拒绝安装 token。bootstrap 仅提供内核保留所有权的 root 非拥有视图。
+  弱 ScopeControl 补齐关闭后的查询、disposer、请求/ack/deadline/完成检查，不跨
+  回调持控制对象锁。7 项宿主用例覆盖配额独立、最后关闭、逐次失败、根/父约束、
+  grace 与发布销毁竞争，1,000 层控制对象链在 root Drop 后完整回收。竞争用例
+  经 Miri 通过（93.74 秒，既有整数转指针警告仍在，非 strict-provenance 验证）。
+  原生循环创建/处置/关闭 64 次，TCG debug/release、HVF debug 各 50 passed /
+  0 failed；workspace、host/native clippy、x86_64 裸机核心、46 文件架构边界及
+  格式检查通过。多句柄发布和 proc_create/syscall 接线继续实现，未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。

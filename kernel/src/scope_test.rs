@@ -16,6 +16,7 @@ fn quota(bytes: u64) -> Quota {
 }
 
 pub fn run() {
+    controllers();
     // Reserve the test's unowned container first, excluding bootstrap-heap
     // growth from the exact slab/frame reclamation measurement below.
     let mut objects = Vec::with_capacity(1000);
@@ -86,4 +87,59 @@ pub fn run() {
     crate::kprintln!(
         "SCOPE ALLOC PASS: 1000 allocations, weak lifetime, quota failures and complete frame/accounting recovery"
     );
+}
+
+fn controllers() {
+    use axon_abi::{Instant, Rights};
+    use axon_object::{
+        capability::{CapTree, Grant},
+        handle_table::HandleTable,
+        scope_object::ScopeObject,
+    };
+    let frames = axon_hal::mmu::frame_stats().free_pages;
+    let slabs = axon_hal::slab::stats(0).unwrap();
+    let root = Scope::root(quota(4 << 20), SlabAllocator).unwrap();
+    let table = HandleTable::new(&root, 11).unwrap();
+    for _ in 0..64 {
+        // Leave parent object/handle budget for the controller and its lease.
+        let child = root
+            .child(Quota {
+                kernel_bytes: 1 << 20,
+                objects: 16,
+                handles: 16,
+                phys_pages: 16,
+            })
+            .unwrap();
+        let handle = ScopeObject::adopt_with(&root, child, |object| {
+            let caps = CapTree::new(
+                &root,
+                object.clone(),
+                Grant {
+                    rights: Rights::ALL,
+                    badge: 0,
+                    expiry: None,
+                },
+                Instant(0),
+            )?;
+            table.insert_cap(&root, caps.root(), Instant(0))
+        })
+        .unwrap();
+        let controller = table
+            .lookup_object::<ScopeObject<SlabAllocator>>(handle, Instant(0), Rights::MANAGE)
+            .unwrap();
+        assert_eq!(controller.request_dispose(Instant(10), Instant(1)), Ok(()));
+        assert_eq!(controller.scope_info().unwrap().state, ScopeState::Disposed);
+        table.close(handle).unwrap();
+        drop(controller);
+        assert_eq!(root.info().effects, 0);
+        assert_eq!(root.info().quota.used.objects, 0);
+        assert_eq!(root.info().quota.used.handles, 0);
+        assert_eq!(root.info().quota.delegated, Quota::ZERO);
+    }
+    drop(table);
+    root.begin_dispose();
+    root.try_finish_dispose().unwrap();
+    drop(root);
+    assert_eq!(axon_hal::mmu::frame_stats().free_pages, frames);
+    assert_eq!(axon_hal::slab::stats(0).unwrap(), slabs);
 }

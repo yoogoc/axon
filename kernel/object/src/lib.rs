@@ -16,6 +16,7 @@ pub mod quota;
 mod registry;
 pub mod resource;
 pub mod scope;
+pub mod scope_object;
 pub mod signal;
 pub mod wait;
 pub use object::{KernelObject, ObjectBase, ObjectHandle, ObjectHeader, ObjectRef};
