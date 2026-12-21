@@ -79,7 +79,14 @@ fn tick() {
     NEXT_TICK.store(next, Ordering::Relaxed);
     let previous = TICKS.fetch_add(elapsed, Ordering::Relaxed);
     let count = previous + elapsed;
-    if elapsed != 0 {
+    // Consume the one-shot deadline before rearming, even if preemption
+    // is deferred until the interrupted critical section exits.
+    let expiry = &BUDGET_EXPIRY[this_cpu()];
+    let expired = counter >= expiry.load(Ordering::Relaxed);
+    if expired {
+        expiry.store(u64::MAX, Ordering::Relaxed);
+    }
+    if elapsed != 0 || expired {
         crate::sched::request_reschedule();
     }
     let now = now();
