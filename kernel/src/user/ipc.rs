@@ -30,11 +30,40 @@ impl Wake for ThreadWake {
         crate::sched::wake(self.0);
     }
 }
+/// Wire fallback: handle words immediately follow the payload, little endian.
+pub(super) fn snapshot(
+    owner: &super::Scope<SlabAllocator>,
+    table: &ScopedArc<HandleTable<SlabAllocator>, SlabAllocator>,
+    memory: &mut Memory<'_>,
+    mut header: MsgHeader,
+    payload: u64,
+) -> Result<Message<SlabAllocator>, Status> {
+    header.validate()?;
+    let count = header.handles as usize;
+    header.handles = 0;
+    header.flags &= !MsgHeader::HAS_HANDLES;
+    let message = Message::snapshot(owner, header, |data| memory.read(payload, data))?;
+    if count == 0 {
+        return Ok(message);
+    }
+    let mut bytes = [0; axon_abi::ipc::MAX_HANDLES * 4];
+    memory.read(
+        payload
+            .checked_add(header.len as u64)
+            .ok_or(Status::INVALID_ADDRESS)?,
+        &mut bytes[..count * 4],
+    )?;
+    let mut handles = [Handle::INVALID; axon_abi::ipc::MAX_HANDLES];
+    for (slot, raw) in handles.iter_mut().zip(bytes.chunks_exact(4)).take(count) {
+        *slot = Handle::from_raw(u32::from_le_bytes(raw.try_into().unwrap()));
+    }
+    message.attach(owner, table, &handles[..count], crate::time::now())
+}
 impl Request {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         owner: &super::Scope<SlabAllocator>,
-        table: &HandleTable<SlabAllocator>,
+        table: &ScopedArc<HandleTable<SlabAllocator>, SlabAllocator>,
         memory: &mut Memory<'_>,
         handle: Handle,
         header: [u64; 2],
@@ -55,7 +84,7 @@ impl Request {
             if header.flags & MsgHeader::ONEWAY != 0 {
                 return Err(Status::INVALID_ARGS);
             }
-            let msg = Message::snapshot(owner, header, |data| memory.read(payload, data))?;
+            let msg = snapshot(owner, table, memory, header, payload)?;
             if call {
                 Operation::Call(msg)
             } else {
@@ -130,6 +159,26 @@ impl Request {
                     super::wait_memory(runner, root, state, missing.address, missing.access, true)?;
                 } else {
                     write?;
+                    break;
+                }
+            }
+        }
+        if message.header().handles != 0 {
+            let address = payload
+                .checked_add(message.header().len as u64)
+                .ok_or(Status::INVALID_ADDRESS)?;
+            let resources = runner.process().resources()?;
+            loop {
+                let mut memory = Memory::new(root);
+                let result = runner.process().with_live_scope(|owner| {
+                    message.deliver_handles(owner, &resources.handles, crate::time::now, |bytes| {
+                        memory.write(address, bytes)
+                    })
+                });
+                if let Some(missing) = memory.pending {
+                    super::wait_memory(runner, root, state, missing.address, missing.access, true)?;
+                } else {
+                    result?;
                     break;
                 }
             }

@@ -35,7 +35,7 @@ pub(super) enum Outcome {
 type Vmars<'a> = VmarCalls<'a, SlabAllocator, RamFrames, Table>;
 struct Running<'a, H> {
     owner: &'a Scope<SlabAllocator>,
-    table: &'a HandleTable<SlabAllocator>,
+    table: &'a super::ScopedArc<HandleTable<SlabAllocator>, SlabAllocator>,
     basic: H,
     threads: Threads<'a>,
     processes: Processes<'a>,
@@ -94,8 +94,7 @@ impl<H: Handler> Handler for Running<'_, H> {
     }
     fn ipc_send(&mut self, handle: Handle, lo: u64, hi: u64, payload: u64) -> Result<(), Status> {
         use axon_abi::{MsgHeader, Rights};
-        use axon_object::endpoint::{Endpoint, Message};
-        use axon_syscall::UserMemory;
+        use axon_object::endpoint::Endpoint;
         let (ep, badge) = self.table.lookup_badged::<Endpoint<SlabAllocator>>(
             handle,
             crate::time::now(),
@@ -105,9 +104,13 @@ impl<H: Handler> Handler for Running<'_, H> {
         if header.flags & MsgHeader::ONEWAY == 0 {
             return Err(Status::INVALID_ARGS);
         }
-        let message = Message::snapshot(self.owner, header, |data| {
-            self.scope_memory.read(payload, data)
-        })?;
+        let message = super::ipc::snapshot(
+            self.owner,
+            self.table,
+            &mut self.scope_memory,
+            header,
+            payload,
+        )?;
         Endpoint::submit(&ep, badge, message)?;
         Ok(())
     }
@@ -358,7 +361,7 @@ impl<H: Handler> Handler for Running<'_, H> {
 }
 pub(super) fn call(
     owner: &Scope<SlabAllocator>,
-    table: &HandleTable<SlabAllocator>,
+    table: &super::ScopedArc<HandleTable<SlabAllocator>, SlabAllocator>,
     root: &Region,
     call: Call,
 ) -> Result<Outcome, Status> {

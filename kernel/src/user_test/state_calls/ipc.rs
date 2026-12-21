@@ -255,6 +255,57 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
                 return Err("buffered snapshot changed");
             }
         }
+        let [h0, h1] = axon_abi::MsgHeader {
+            flags: axon_abi::MsgHeader::ONEWAY | axon_abi::MsgHeader::HAS_HANDLES,
+            handles: 1,
+            ..Default::default()
+        }
+        .words()
+        .unwrap();
+        write(&report, 4000, &read.as_raw().to_le_bytes())?;
+        client.invoke(
+            calls::ipc_send(handle, h0, h1, REPORT + 4000),
+            Status::ACCESS_DENIED,
+        )?;
+        let original = resources
+            .handles
+            .duplicate(&caller.scope, handle, crate::time::now())
+            .map_err(|_| "transfer original")?;
+        write(&report, 4000, &original.as_raw().to_le_bytes())?;
+        client.invoke(calls::ipc_send(handle, h0, h1, REPORT + 4000), Status::OK)?;
+        let received =
+            axon_object::endpoint::Endpoint::receive(&endpoint).map_err(|_| "handle receive")?;
+        let dest =
+            axon_object::handle_table::HandleTable::new(root, 88).map_err(|_| "receiver table")?;
+        if received
+            .message
+            .deliver_handles(root, &dest, crate::time::now, |_| {
+                Err(Status::INVALID_ADDRESS)
+            })
+            != Err(Status::INVALID_ADDRESS)
+            || dest.info().live != 0
+        {
+            return Err("copy rollback");
+        }
+        let mut incoming = Handle::INVALID;
+        received
+            .message
+            .deliver_handles(root, &dest, crate::time::now, |bytes| {
+                incoming = Handle::from_raw(u32::from_le_bytes(bytes.try_into().unwrap()));
+                Ok(())
+            })
+            .map_err(|_| "handle commit")?;
+        if resources
+            .handles
+            .lookup(original, crate::time::now(), Rights::READ)
+            .is_ok()
+            || dest
+                .lookup(incoming, crate::time::now(), Rights::READ)
+                .is_err()
+        {
+            return Err("authority not moved");
+        }
+        dest.close(incoming).map_err(|_| "receiver close")?;
         client.invoke(calls::handle_close(read), Status::OK)?;
         client.invoke(calls::handle_close(handle), Status::OK)?;
         if axon_object::endpoint::Endpoint::receive(&endpoint).err() != Some(Status::PEER_CLOSED) {

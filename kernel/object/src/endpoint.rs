@@ -2,21 +2,28 @@
 //! callbacks and payload destructors always run outside the state lock.
 use crate::{
     KernelObject, ObjectBase, ObjectHeader,
-    scope::{Scope, ScopeAllocator, ScopedArc},
+    handle_table::HandleTable,
+    scope::{Scope, ScopeAllocator, ScopedArc, ScopedWeak},
     wait::{WaitQueue, WaitRegistration, Waiter},
 };
 use axon_abi::{MsgHeader, ObjKind, Status, signals};
 use axon_hal::sync::SpinLock;
 use axon_kmem::accounted::BlockAllocator;
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use axon_abi::ipc::INLINE_BYTES;
+use axon_abi::{Handle, Instant, Rights};
 
 enum Payload<A: BlockAllocator> {
     Inline([u8; INLINE_BYTES]),
     Buffered(Vec<u8, ScopeAllocator<A>>),
 }
+struct Attachments<A: BlockAllocator> {
+    source: ScopedWeak<HandleTable<A>, A>,
+    handles: Vec<Handle, ScopeAllocator<A>>,
+}
 pub struct Message<A: BlockAllocator> {
+    attachments: Option<Attachments<A>>,
     header: MsgHeader,
     data: Payload<A>,
 }
@@ -31,6 +38,7 @@ impl<A: BlockAllocator> Message<A> {
         Ok(Self {
             header,
             data: Payload::Inline(data),
+            attachments: None,
         })
     }
     /// Copy once into sender-accounted storage before queue publication.
@@ -59,7 +67,11 @@ impl<A: BlockAllocator> Message<A> {
             read(&mut bytes)?;
             Payload::Buffered(bytes)
         };
-        Ok(Self { header, data })
+        Ok(Self {
+            header,
+            data,
+            attachments: None,
+        })
     }
     pub fn header(&self) -> MsgHeader {
         self.header
@@ -69,6 +81,63 @@ impl<A: BlockAllocator> Message<A> {
             Payload::Inline(bytes) => &bytes[..self.header.len as usize],
             Payload::Buffered(bytes) => bytes,
         }
+    }
+}
+impl<A: BlockAllocator + Send + Sync + 'static> Message<A> {
+    /// Keep only a weak table reference: sending the endpoint itself must not
+    /// create a cycle. Handles are generation checked again at delivery.
+    pub fn attach(
+        mut self,
+        owner: &Scope<A>,
+        source: &ScopedArc<HandleTable<A>, A>,
+        handles: &[Handle],
+        now: Instant,
+    ) -> Result<Self, Status> {
+        if self.attachments.is_some()
+            || handles.is_empty()
+            || handles.len() > axon_abi::ipc::MAX_HANDLES
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut values = Vec::new_in(owner.allocator());
+        values
+            .try_reserve_exact(handles.len())
+            .map_err(|_| Status::NO_MEMORY)?;
+        for &handle in handles {
+            if values.contains(&handle) {
+                return Err(Status::INVALID_ARGS);
+            }
+            source.lookup(handle, now, Rights::TRANSFER)?;
+            values.push(handle);
+        }
+        self.header.flags |= MsgHeader::HAS_HANDLES;
+        self.header.handles = handles.len() as u8;
+        self.attachments = Some(Attachments {
+            source: Arc::downgrade(source),
+            handles: values,
+        });
+        Ok(self)
+    }
+    /// Copy hidden destination values to the receiver before committing. A
+    /// failed copy or final revalidation cancels the entire provisional batch.
+    pub fn deliver_handles(
+        &self,
+        owner: &Scope<A>,
+        destination: &HandleTable<A>,
+        clock: impl Fn() -> Instant,
+        copy: impl FnOnce(&[u8]) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        let Some(attachments) = &self.attachments else {
+            return Ok(());
+        };
+        let source = attachments.source.upgrade().ok_or(Status::PEER_CLOSED)?;
+        let mut batch = source.prepare_batch(&attachments.handles, destination, owner, clock())?;
+        let mut bytes = [0; axon_abi::ipc::MAX_HANDLES * 4];
+        for (chunk, handle) in bytes.chunks_exact_mut(4).zip(batch.handles()) {
+            chunk.copy_from_slice(&handle.as_raw().to_le_bytes());
+        }
+        copy(&bytes[..attachments.handles.len() * 4])?;
+        batch.commit(clock())
     }
 }
 impl<A: BlockAllocator> PartialEq for Message<A> {
