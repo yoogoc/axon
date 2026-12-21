@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Canonical AXBOOTFS v1: LE header (24 bytes), sorted 56-byte records,
 //! contiguous UTF-8 names, then page-aligned file extents. No allocation.
+pub mod elf;
 use sha2::{Digest, Sha256};
 pub const MAGIC: &[u8; 8] = b"AXBOOTFS";
 pub const VERSION: u32 = 1;
