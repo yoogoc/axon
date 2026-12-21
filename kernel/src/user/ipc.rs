@@ -19,14 +19,16 @@ enum Operation {
     Receive(Option<Message<SlabAllocator>>),
 }
 enum Target {
+    Next,
     Direct(ScopedArc<Ep, SlabAllocator>),
     Routed(axon_object::slot::Route<SlabAllocator>),
 }
 impl Target {
-    fn endpoint(&self) -> &ScopedArc<Ep, SlabAllocator> {
+    fn endpoint(&self) -> Result<&ScopedArc<Ep, SlabAllocator>, Status> {
         match self {
-            Self::Direct(ep) => ep,
-            Self::Routed(route) => route.endpoint(),
+            Self::Direct(ep) => Ok(ep),
+            Self::Routed(route) => Ok(route.endpoint()),
+            Self::Next => Err(Status::BAD_HANDLE),
         }
     }
     fn resolve(
@@ -36,6 +38,9 @@ impl Target {
         call: bool,
         protocol: u32,
     ) -> Result<(Self, u64), Status> {
+        if call && handle == axon_abi::ipc::NEXT {
+            return Ok((Self::Next, 0));
+        }
         let cap = table.lookup(handle, crate::time::now(), rights)?;
         let object: ScopedArc<dyn core::any::Any + Send + Sync, SlabAllocator> =
             cap.object().clone();
@@ -141,14 +146,26 @@ impl Request {
         slot: &mut Slot,
         inline_only: bool,
     ) -> Result<(Message<SlabAllocator>, u64, Slot), Status> {
-        let endpoint = self.endpoint.endpoint();
         let deadline = self.deadline;
         let (message, badge, reply) = match self.operation {
             Operation::Call(message) => {
                 if crate::time::now() >= deadline {
                     return Err(Status::TIMED_OUT);
                 }
-                let (call, hint) = Ep::submit_directed(endpoint, self.badge, message)?;
+                // Keep the downstream lease alive through reply, even after detach.
+                let forwarded;
+                let (call, hint) = match &self.endpoint {
+                    Target::Direct(ep) => Ep::submit_directed(ep, self.badge, message)?,
+                    Target::Routed(route) => Ep::submit_route(route, self.badge, message)?,
+                    Target::Next => {
+                        let (route, badge) = slot
+                            .as_mut()
+                            .ok_or(Status::BAD_HANDLE)?
+                            .take_next(message.header().protocol)?;
+                        forwarded = route;
+                        Ep::submit_route(&forwarded, badge, message)?
+                    }
+                };
                 let call = call.ok_or(Status::BAD_STATE)?;
                 let msg = wait(
                     runner,
@@ -161,6 +178,7 @@ impl Request {
                 (msg, 0, None)
             }
             Operation::Receive(message) => {
+                let endpoint = self.endpoint.endpoint()?;
                 let mut hint = None;
                 if let Some(msg) = message {
                     if !slot.as_ref().is_some_and(|s| s.belongs_to(endpoint)) {
@@ -337,7 +355,7 @@ pub(super) fn registers(
     let operation = match frame.number {
         number::IPC_CALL => Operation::Call(message),
         number::IPC_SEND => {
-            Ep::submit(endpoint.endpoint(), badge, message)?;
+            Ep::submit(endpoint.endpoint()?, badge, message)?;
             return RegisterMessage::new(MsgHeader::default(), &[]);
         }
         _ => Operation::Receive(if slot.is_some() {

@@ -1,6 +1,9 @@
 //! Architecture-independent IPC wire format. No implicit padding crosses EL0.
 use crate::Status;
 
+/// A generation-zero pseudo-handle, valid only for IPC_CALL on the current
+/// interceptor thread while its one-shot continuation is outstanding.
+pub const NEXT: crate::Handle = crate::Handle::from_raw(1);
 pub const INLINE_BYTES: usize = 64;
 pub const IPC_BUFFER_BYTES: usize = 4096;
 /// One page per live scheduler slot below the user address-space ceiling.
