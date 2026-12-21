@@ -25,9 +25,10 @@ type ContextId = <Cpu as Arch>::Context;
 const CAPACITY: usize = ContextId::CAPACITY;
 const _: () = assert!(CAPACITY >= 2); // permanent boot/idle tasks; generation increment cannot wrap
 
+mod donation;
 mod tests;
-pub use tests::migration_test;
 pub use tests::{budget_test as budget_self_test, self_test};
+pub use tests::{donation_test, migration_test};
 mod prepared_tests;
 pub use prepared_tests::prepared_self_test;
 mod thread;
@@ -39,6 +40,8 @@ pub enum ThreadState {
     Ready,
     Running,
     Blocked,
+    Passive,
+    AwaitingReply,
     Sleeping,
     /// Budget exhausted; will become Ready at the SchedContext's next_refill.
     Throttled,
@@ -162,6 +165,7 @@ struct Thread {
     idle: bool,
     /// MCS scheduling context. `None` for passive (server) threads that
     /// borrow the caller's SchedContext during IPC.
+    caller: Option<ThreadId>,
     sched_ctx: Option<SchedContext>,
 }
 struct Slot {
@@ -262,6 +266,7 @@ pub fn enter_ap(boot: ContextId) -> ! {
             _charge: None,
             affinity: 1u64 << cpu,
             idle: true,
+            caller: None,
             sched_ctx: Some(SchedContext::unlimited(0)),
         });
         scheduler.current[cpu] = id;
@@ -305,6 +310,7 @@ pub fn init(boot: ContextId) {
             _charge: None,
             affinity: 1, // BSP owns boot services and the initial managed root.
             idle: false,
+            caller: None,
             sched_ctx: Some(SchedContext::unlimited(20)),
         }),
     };
@@ -458,6 +464,7 @@ fn prepare(
         affinity: if budget.is_some() { 1 } else { u64::MAX },
         budget,
         idle: false,
+        caller: None,
         sched_ctx: Some(SchedContext::unlimited(priority)),
     });
     Ok(PreparedTask { id, armed: true })
@@ -542,7 +549,7 @@ pub fn sleep(duration: Duration) {
             .saturating_add(duration.as_nanos().min(u128::from(u64::MAX)) as u64),
     );
     let mut timer = None;
-    schedule_with(ThreadState::Sleeping, || {
+    schedule_with(ThreadState::Sleeping, None, || {
         timer = Some(crate::time::enqueue(deadline, waker.into()));
     });
     crate::time::cancel(timer.unwrap());
@@ -641,9 +648,9 @@ pub fn exit() -> ! {
     panic!("exited thread resumed")
 }
 fn schedule(state: ThreadState) {
-    schedule_with(state, || {});
+    schedule_with(state, None, || {});
 }
-fn schedule_with(state: ThreadState, after_publish: impl FnOnce()) {
+fn schedule_with(state: ThreadState, transfer: Option<ThreadId>, after_publish: impl FnOnce()) {
     assert!(!sync::interrupts_enabled());
     let cpu = this_cpu();
     let mut throttle_info: Option<(ThreadId, Instant)> = None;
@@ -678,6 +685,18 @@ fn schedule_with(state: ThreadState, after_publish: impl FnOnce()) {
                     .expect("ready slot occupied");
             }
         }
+        // Move only after accounting the outgoing slice, under the same lock
+        // as publication. An exiting server returns its borrowed context too.
+        let recipient = transfer.or_else(|| {
+            if state == ThreadState::Dead {
+                scheduler.get(old).unwrap().caller
+            } else {
+                None
+            }
+        });
+        if let Some(target) = recipient {
+            throttle_info = scheduler.transfer_budget(old, target, state);
+        }
         let slots = &scheduler.slots;
         let next = scheduler
             .ready
@@ -695,6 +714,7 @@ fn schedule_with(state: ThreadState, after_publish: impl FnOnce()) {
         if let (Some(now), Some(ctx)) = (now, &mut next_thread.sched_ctx) {
             ctx.refresh(now);
         }
+        assert!(next_thread.sched_ctx.is_some());
         next_thread.state = ThreadState::Running;
         let next_context = next_thread.context;
         let next_idle = next_thread.idle;

@@ -154,3 +154,77 @@ pub fn migration_test() {
     assert_eq!(seen.load(Ordering::Acquire), online);
     crate::kprintln!("MIGRATION PASS: visited CPU mask {online:#x}");
 }
+
+pub fn donation_test() {
+    fn worker(f: impl FnOnce() + Send + 'static) -> PreparedTask {
+        prepare("donation", 5, Entry::Kernel(Box::new(f)), None, None).unwrap()
+    }
+    fn charged() -> u64 {
+        let global = SCHEDULER.lock();
+        let scheduler = global.as_ref().unwrap();
+        let current = scheduler.get(scheduler.current[this_cpu()]).unwrap();
+        assert_eq!(current.priority, 12);
+        current.sched_ctx.as_ref().unwrap().runtime_ns
+    }
+    let leaf = worker(|| {
+        for round in 0..2 {
+            let before = charged();
+            let until = crate::time::now().0 + 1_000_000;
+            while crate::time::now().0 < until {
+                core::hint::spin_loop();
+            }
+            yield_now();
+            assert!(charged() > before);
+            if round == 0 {
+                donation::reply_and_wait().unwrap();
+            }
+        }
+    })
+    .start_passive()
+    .unwrap();
+    let middle = worker(move || {
+        donation::call(leaf).unwrap();
+        donation::reply_and_wait().unwrap();
+        donation::call(leaf).unwrap();
+    })
+    .start_passive()
+    .unwrap();
+    wake(middle);
+    assert_eq!(
+        SCHEDULER
+            .lock()
+            .as_ref()
+            .unwrap()
+            .get(middle)
+            .unwrap()
+            .state,
+        ThreadState::Passive
+    );
+    let completed = Arc::new(AtomicBool::new(false));
+    let done = completed.clone();
+    let client = worker(move || {
+        assert_eq!(donation::reply_and_wait(), Err(Status::BAD_STATE));
+        for _ in 0..2 {
+            let before = charged();
+            donation::call(middle).unwrap();
+            assert!(charged() > before);
+        }
+        assert_eq!(donation::call(middle), Err(Status::BAD_STATE));
+        done.store(true, Ordering::Release);
+    });
+    configure_sched_context(
+        client.id(),
+        Duration::from_millis(50),
+        Duration::from_millis(10),
+        12,
+    )
+    .unwrap();
+    let id = client.start().unwrap();
+    let limit = crate::time::now().0 + 1_000_000_000;
+    while is_alive(id) {
+        assert!(crate::time::now().0 < limit, "donation chain stalled");
+        sleep(Duration::from_millis(5));
+    }
+    assert!(completed.load(Ordering::Acquire));
+    assert!(!is_alive(leaf) && !is_alive(middle));
+}
