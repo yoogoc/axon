@@ -38,7 +38,18 @@ pub extern "C" fn _start(raw: u64, completion: u64) -> ! {
 fn launch(boot: Handle, stage: &mut u64) -> Result<(), Status> {
     let empty = RegisterMessage::new(Default::default(), &[])?;
     let msg = axon_sys::ipc_registers(number::IPC_REPLY_RECV, boot, empty, Instant(u64::MAX))?;
-    let [root, base, len, _, _, _, _, _] = msg.words;
+    if msg.header.len != 64 {
+        return Err(Status::INVALID_ARGS);
+    }
+    let [root, base, len, cpus, memory, files, _, _] = msg.words;
+    // SAFETY: kernel-provided process-lifetime log capability.
+    unsafe {
+        axon_rt::console::install(Handle::from_raw((files >> 32) as u32))?;
+    }
+    axon_rt::println!(
+        "init: {cpus} CPUs, {} MiB, bootfs {len} bytes",
+        memory >> 20
+    );
     let scope = Handle::from_raw(root as u32);
     // SAFETY: bootstrap pins an immutable read-only mapping until init exits.
     let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, len as usize) };
@@ -80,13 +91,15 @@ fn launch(boot: Handle, stage: &mut u64) -> Result<(), Status> {
         if report.header.len != 8 || report.words[0] != 1 {
             return Err(Status::BAD_STATE);
         }
+        axon_rt::println!("utest-runner: handles, clock, IPC page and futex passed");
         *stage = 9;
         axon_sys::scope_dispose(child, Instant(0))?;
     }
     Ok(())
 }
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    axon_rt::println!("init panic: {info}");
     fail()
 }
 fn fail() -> ! {
