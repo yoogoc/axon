@@ -421,5 +421,6 @@ pub use state_calls::scope_create_test;
 pub use state_calls::scope_info_test;
 pub use state_calls::scope_tree_test;
 pub use state_calls::supervision_test;
+pub use state_calls::ipc_test;
 pub use state_calls::vmo_create_test;
 pub use state_calls::vmo_read_write_test;

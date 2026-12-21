@@ -1,0 +1,141 @@
+use super::*;
+use axon_abi::{Handle, syscall::response};
+use axon_object::scope_object::ScopeObject;
+type Controller = ScopeObject<SlabAllocator>;
+fn grant(rights: Rights) -> Grant {
+    Grant {
+        rights,
+        badge: 0,
+        expiry: None,
+    }
+}
+
+pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
+    let caller = process(root, "ipc-caller")?;
+    let resources = caller
+        .process
+        .resources()
+        .map_err(|_| "ipc caller resources")?;
+    let target = root
+        .child(Quota {
+            kernel_bytes: 2 << 20,
+            objects: 16,
+            handles: 0,
+            phys_pages: 4,
+        })
+        .map_err(|_| "ipc target")?;
+    let (controller, target) = Controller::adopt_with(root, target, |controller| {
+        let cap = CapTree::new(
+            root,
+            controller.clone(),
+            grant(Rights::ALL),
+            crate::time::now(),
+        )?;
+        Ok((
+            controller.clone(),
+            resources
+                .handles
+                .insert_cap(&caller.scope, cap.root(), crate::time::now())?,
+        ))
+    })
+    .map_err(|_| "ipc target publication")?;
+    let read_only = resources
+        .handles
+        .attenuate(
+            &caller.scope,
+            target,
+            grant(Rights::INSPECT),
+            crate::time::now(),
+        )
+        .map_err(|_| "ipc read scope")?;
+    let code = Vmo::anonymous(&caller.scope, 4096, RamFrames).map_err(|_| "ipc code")?;
+    let mut words = alloc::vec![0xd400_0001];
+    for i in 0..4 {
+        words.push(0xa900_0280 | ((2 * i) << 15) | ((2 * i + 1) << 10) | (2 * i));
+    }
+    call(&mut words, number::THREAD_EXIT);
+    words.push(0x1400_0000);
+    program(&code, &words)?;
+    let report = Vmo::anonymous(&caller.scope, 4096, RamFrames).map_err(|_| "ipc report")?;
+    write(&report, 0, &[0xff; 4096])?;
+    map(&caller, &code, CODE, 4096, MapFlags::USER_RX)?;
+    map(&caller, &report, REPORT, 4096, MapFlags::USER_RW)?;
+    let mut tasks = Vec::new_in(root.allocator());
+    tasks
+        .try_reserve_exact(32)
+        .map_err(|_| "ipc task tracking")?;
+    tasks.push(
+        crate::user::create(&caller.scope, &caller.process, "ipc-anchor", 20)
+            .map_err(|_| "ipc anchor")?,
+    );
+    let irq = sync::disable_interrupts();
+    let result = (|| {
+        let mut client = Client {
+            created: &caller,
+            tasks: &mut tasks,
+            report: &report,
+        };
+        client.invoke(calls::endpoint_create(read_only), Status::ACCESS_DENIED)?;
+        client.invoke(calls::endpoint_create(Handle::INVALID), Status::BAD_HANDLE)?;
+        let before = controller.scope_info().map_err(|_| "endpoint baseline")?;
+        let held = caller
+            .scope
+            .reserve(Quota {
+                handles: caller.scope.info().quota.available.handles,
+                ..Quota::ZERO
+            })
+            .map_err(|_| "reserve handles")?;
+        client.invoke(calls::endpoint_create(target), Status::NO_MEMORY)?;
+        drop(held);
+        if controller.scope_info().map_err(|_| "endpoint rollback")? != before {
+            return Err("endpoint publication leak");
+        }
+        let pending = client.start(calls::endpoint_create(target))?;
+        let handle = response::endpoint_create(client.reply(pending, Status::OK)?)
+            .map_err(|_| "endpoint result")?;
+        let endpoint = resources
+            .handles
+            .lookup_object::<axon_object::endpoint::Endpoint<SlabAllocator>>(
+                handle,
+                crate::time::now(),
+                Rights::READ | Rights::WRITE,
+            )
+            .map_err(|_| "endpoint lookup")?;
+        client.invoke(calls::handle_close(handle), Status::OK)?;
+        if axon_object::endpoint::Endpoint::receive(&endpoint).err() != Some(Status::PEER_CLOSED) {
+            return Err("endpoint close");
+        }
+        Ok(())
+    })();
+    // Native ktest does not unwind; reap every published client before errors.
+    controller
+        .request_dispose(Instant(0), crate::time::now())
+        .ok();
+    caller.process.terminate(Status::CANCELED.as_raw());
+    for _ in 0..1024 {
+        crate::sched::yield_now();
+        if tasks
+            .iter()
+            .all(|thread| thread.thread_info().state == ThreadState::Terminated)
+        {
+            break;
+        }
+    }
+    crate::sched::yield_now();
+    sync::restore_interrupts(irq);
+    drop((
+        tasks,
+        controller,
+        resources,
+        code,
+        report,
+        caller.process,
+        caller.root_vmar,
+    ));
+    let completed = caller.scope.try_finish_dispose();
+    drop(caller.scope);
+    let idle = dispose::until(crate::scope_disposal::idle);
+    result?;
+    completed.map_err(|_| "ipc caller receipts")?;
+    idle
+}

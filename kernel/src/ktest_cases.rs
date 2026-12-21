@@ -115,6 +115,10 @@ fn user_scope_process_tree_reclaims_thousand_objects_mappings_and_handles() {
     crate::user_test::scope_tree_test();
 }
 #[ktest]
+fn user_endpoint_authority_and_publication() {
+    crate::user_test::ipc_test();
+}
+#[ktest]
 fn user_vmo_create_scope_authority_lazy_pages_and_atomic_publication() {
     crate::user_test::vmo_create_test();
 }

@@ -45,6 +45,9 @@ struct Running<'a, H> {
     disposal: Option<DisposalWait<SlabAllocator>>,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn endpoint_create(&mut self, scope: Handle) -> Result<Handle, Status> {
+        self.basic.endpoint_create(scope)
+    }
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.create(self.owner, scope, size, RamFrames)
     }

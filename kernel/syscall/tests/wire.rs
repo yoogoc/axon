@@ -29,6 +29,10 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn endpoint_create(&mut self, scope: Handle) -> Result<Handle, Status> {
+        self.operation("endpoint_create", scope)?;
+        Ok(Handle::from_raw(42))
+    }
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.push((scope, size));
         self.operation("vmo_create", scope)?;
@@ -283,7 +287,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [28, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [29, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -391,13 +395,14 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::VMAR_UNMAP,
             number::VMAR_PROTECT,
             number::SCHED_CONFIGURE,
+            number::ENDPOINT_CREATE,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26, 27
+            24, 25, 26, 27, 28
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 28);
+    assert_eq!(syscall::CALLS.len(), 29);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));

@@ -688,7 +688,11 @@ mod dispose;
 pub fn dispose_test() {
     check(dispose::case);
 }
+mod ipc;
 mod scope_tree;
+pub fn ipc_test() {
+    check(ipc::case);
+}
 mod vmo_create;
 pub fn vmo_create_test() {
     check(vmo_create::case);

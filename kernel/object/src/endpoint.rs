@@ -66,18 +66,28 @@ pub struct Delivery<A: BlockAllocator> {
 
 impl<A: BlockAllocator + Send + Sync + 'static> Endpoint<A> {
     pub fn new(owner: &Scope<A>) -> Result<ScopedArc<Self, A>, Status> {
-        owner.create_object(ObjKind::Endpoint, |header| {
-            Ok(Self {
-                header,
-                state: SpinLock::new(State {
-                    sequence: 0,
-                    phase: Phase::Idle,
-                    closed: false,
-                }),
-                receivers: WaitQueue::new(owner)?,
-                callers: WaitQueue::new(owner)?,
-            })
-        })
+        Self::new_with(owner, |ep| Ok(ep.clone()))
+    }
+    pub fn new_with<T>(
+        owner: &Scope<A>,
+        publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        owner.create_object_with(
+            ObjKind::Endpoint,
+            |header| {
+                Ok(Self {
+                    header,
+                    state: SpinLock::new(State {
+                        sequence: 0,
+                        phase: Phase::Idle,
+                        closed: false,
+                    }),
+                    receivers: WaitQueue::new(owner)?,
+                    callers: WaitQueue::new(owner)?,
+                })
+            },
+            publish,
+        )
     }
 }
 impl<A: BlockAllocator> Endpoint<A> {

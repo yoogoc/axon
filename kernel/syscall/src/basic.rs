@@ -27,6 +27,33 @@ impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler for Basic<'_, A, C> {
+    fn endpoint_create(&mut self, scope: Handle) -> Result<Handle, Status> {
+        use axon_abi::Rights;
+        use axon_object::{
+            capability::{CapTree, Grant},
+            endpoint::Endpoint,
+            scope_object::ScopeObject,
+        };
+        let now = (self.clock)();
+        let controller = self
+            .table
+            .lookup_object::<ScopeObject<A>>(scope, now, Rights::MANAGE)?;
+        controller.with_scope(|owner| {
+            Endpoint::new_with(owner, |ep| {
+                let cap = CapTree::new(
+                    owner,
+                    ep.clone(),
+                    Grant {
+                        rights: Rights::ALL,
+                        badge: 0,
+                        expiry: None,
+                    },
+                    now,
+                )?;
+                self.table.insert_cap(self.owner, cap.root(), now)
+            })
+        })
+    }
     fn vmo_create(&mut self, _: Handle, _: u64) -> Result<Handle, Status> {
         // The native adapter supplies its owned-RAM frame source.
         Err(Status::BAD_STATE)
