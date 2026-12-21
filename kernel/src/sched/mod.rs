@@ -39,7 +39,66 @@ pub enum ThreadState {
     Running,
     Blocked,
     Sleeping,
+    /// Budget exhausted; will become Ready at the SchedContext's next_refill.
+    Throttled,
     Dead,
+}
+
+/// MCS scheduling context. A thread must bind a SchedContext to be scheduled;
+/// threads without one are passive (server) threads that borrow the caller's
+/// SchedContext during IPC (T1.10).
+///
+/// Budget is consumed while the bound thread runs. When `remaining` reaches
+/// zero the thread enters `Throttled` and is re-enqueued at `next_refill`.
+#[derive(Clone, Debug)]
+pub struct SchedContext {
+    /// Refill period: budget is restored to `budget` every `period`.
+    pub period: Duration,
+    /// Total CPU time budget per period.
+    pub budget: Duration,
+    /// Remaining budget in the current period.
+    pub remaining: Duration,
+    /// Absolute time when the next refill occurs.
+    pub next_refill: Instant,
+    /// Scheduling priority (0 = idle, higher = more important).
+    pub priority: u8,
+}
+impl SchedContext {
+    /// Unlimited budget for kernel-internal threads that should never throttle.
+    pub fn unlimited(priority: u8) -> Self {
+        Self {
+            period: Duration::from_secs(1),
+            budget: Duration::from_secs(1),
+            remaining: Duration::from_secs(1),
+            next_refill: Instant(0),
+            priority,
+        }
+    }
+    /// Create a SchedContext with a given period and budget.
+    /// `budget` must be <= `period`.
+    pub fn new(period: Duration, budget: Duration, priority: u8) -> Self {
+        assert!(budget <= period, "budget exceeds period");
+        assert!(!period.is_zero(), "zero period");
+        Self {
+            period,
+            budget,
+            remaining: budget,
+            next_refill: Instant(0), // set when first scheduled
+            priority,
+        }
+    }
+    /// True when the remaining budget is zero or practically zero.
+    pub fn exhausted(&self) -> bool {
+        self.remaining.is_zero()
+    }
+    /// Refill budget for a new period.
+    pub fn refill(&mut self, now: Instant) {
+        self.remaining = self.budget;
+        self.next_refill = Instant(
+            now.0
+                .saturating_add(self.period.as_nanos().min(u128::from(u64::MAX)) as u64),
+        );
+    }
 }
 enum Entry {
     Kernel(Box<dyn FnOnce() + Send>),
@@ -69,6 +128,9 @@ struct Thread {
     /// True for per-CPU idle threads. Idle threads inform the IDLE_CPUS bitmap
     /// and are never migrated.
     idle: bool,
+    /// MCS scheduling context. `None` for passive (server) threads that
+    /// borrow the caller's SchedContext during IPC.
+    sched_ctx: Option<SchedContext>,
 }
 struct Slot {
     generation: u64,
@@ -155,6 +217,7 @@ pub fn enter_ap(boot: ContextId) -> ! {
             _charge: None,
             affinity: 1u64 << cpu,
             idle: true,
+            sched_ctx: Some(SchedContext::unlimited(0)),
         });
         scheduler.current[cpu] = id;
         id
@@ -190,6 +253,7 @@ pub fn init(boot: ContextId) {
             _charge: None,
             affinity: u64::MAX,
             idle: false,
+            sched_ctx: Some(SchedContext::unlimited(20)),
         }),
     };
     // Sentinel: u64::MAX is unreachable by the generation*CAPACITY scheme,
@@ -340,6 +404,7 @@ fn prepare(
         _charge: charge,
         affinity: u64::MAX,
         idle: false,
+        sched_ctx: Some(SchedContext::unlimited(priority)),
     });
     Ok(PreparedTask { id, armed: true })
 }
