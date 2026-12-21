@@ -119,6 +119,45 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// Per-CPU reschedule flag. Indexed by logical CPU ID.
 static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
+/// AP scheduler entry point. Called on each secondary CPU after its context
+/// and GIC are initialized. Creates an idle thread for this CPU and enters
+/// the idle loop. Never returns.
+pub fn enter_ap(boot: ContextId) -> ! {
+    let cpu = this_cpu();
+    assert!(cpu > 0, "enter_ap called on BSP");
+
+    // Register this AP's boot context in the scheduler as a running thread.
+    let idle_id = {
+        let mut global = SCHEDULER.lock();
+        let scheduler = global.as_mut().expect("scheduler not initialized");
+        let (slot, id) = scheduler
+            .vacant()
+            .expect("no vacant scheduler slot for AP idle");
+        scheduler.slots[slot].generation += 1;
+        scheduler.slots[slot].thread = Some(Thread {
+            id,
+            name: "ap-idle",
+            state: ThreadState::Running,
+            priority: 0,
+            context: boot,
+            entry: None,
+            budget: None,
+            _charge: None,
+        });
+        scheduler.current[cpu] = id;
+        id
+    };
+    log::info!("CPU {cpu}: scheduler joined, idle={idle_id:?}");
+
+    // Enable interrupts and idle. The timer and IPI will preempt us when
+    // there is work to do on this CPU.
+    sync::enable_interrupts();
+    loop {
+        Cpu::idle();
+        yield_now();
+    }
+}
+
 pub fn init(boot: ContextId) {
     let mut slots: Vec<_> = (0..CAPACITY)
         .map(|_| Slot {

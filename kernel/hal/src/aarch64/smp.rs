@@ -6,9 +6,28 @@
 use super::cpu_entry;
 use super::mmu;
 use crate::devices::MAX_CPUS;
-use crate::sync::{self, SpinLock};
+use crate::sync::{self, Once, SpinLock};
 use crate::timer::ArchTimer;
 use core::sync::atomic::{AtomicU32, Ordering};
+
+use super::context::ContextId;
+
+/// Callback type for AP scheduler entry. The kernel registers this before
+/// booting secondaries. The function receives the AP's boot ContextId and
+/// must never return.
+type ApEntry = fn(ContextId) -> !;
+
+/// Registered AP entry callback. Set by the kernel before `boot_secondary_cpus`.
+static AP_ENTRY: Once<ApEntry> = Once::new();
+
+/// Register the kernel's AP entry function. Must be called before
+/// `boot_secondary_cpus`. The function is invoked on each AP after its
+/// GIC and context are initialized; it must never return.
+pub fn set_ap_entry(entry: ApEntry) {
+    AP_ENTRY
+        .set(entry)
+        .unwrap_or_else(|_| panic!("AP entry callback already registered"));
+}
 
 /// Boot data passed to each secondary CPU's trampoline.
 #[repr(C, align(64))]
@@ -66,13 +85,20 @@ pub extern "C" fn secondary_main() -> ! {
     // Initialize the local GIC redistributor and CPU interface.
     super::gicv3::initialize_local();
 
+    // Create a boot context for this AP so the context switch backend
+    // can track it. This must happen before signalling readiness because
+    // the scheduler may start sending work immediately after.
+    let boot_ctx = super::context::initialize_ap();
+
     // Signal that this AP is ready
     AP_READY.fetch_add(1, Ordering::Release);
 
-    // Enter the idle loop — the kernel's scheduler will assign work.
-    // The AP parks here until the scheduler gives it something to run.
-    // For now (initial SMP commit), just loop idle. The scheduler integration
-    // comes in a subsequent commit.
+    // Hand off to the kernel's scheduler entry, if registered.
+    if let Some(entry) = AP_ENTRY.get() {
+        entry(boot_ctx);
+    }
+
+    // Fallback idle loop if no AP entry was registered.
     loop {
         sync::enable_interrupts();
         super::idle();

@@ -170,6 +170,7 @@ fn kernel_main() -> ! {
     time::init(devices.timer_irq);
     scope_disposal::init().expect("Scope disposal service");
     irq::register_ipi_handlers();
+    axon_hal::set_ap_entry(sched::enter_ap);
     let ap_count = axon_hal::boot_secondary_cpus(&devices);
     if ap_count > 0 {
         log::info!("SMP: {ap_count} secondary CPU(s) online");

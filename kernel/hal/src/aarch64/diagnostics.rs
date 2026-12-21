@@ -24,12 +24,10 @@ pub fn registers() -> Registers {
 }
 
 pub fn cpu_id() -> u64 {
-    let mpidr: u64;
-    // SAFETY: reading the current CPU's affinity register at EL1.
-    unsafe {
-        core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack));
-    }
-    mpidr & 0xff
+    // Defer to the per-CPU entry's logical ID once the entry subsystem is up.
+    // Before that (early boot), cpu_entry::cpu_id() returns 0, which is correct
+    // for the BSP. This avoids relying on raw MPIDR Aff0 matching logical IDs.
+    super::cpu_entry::cpu_id() as u64
 }
 
 use core::ops::Range;

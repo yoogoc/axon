@@ -60,7 +60,7 @@ pub use aarch64::pl011;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::psci::{PsciError, cpu_on, system_off};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub use aarch64::smp::boot_secondary_cpus;
+pub use aarch64::smp::{boot_secondary_cpus, set_ap_entry};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64::timer::Timer;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]

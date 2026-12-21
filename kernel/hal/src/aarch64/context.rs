@@ -1,7 +1,11 @@
-//! Single-CPU context storage. Register images have permanent, distinct addresses
+//! Per-CPU context storage. Register images have permanent, distinct addresses
 //! in UnsafeCells; no Rust reference into an image crosses an assembly switch.
 //! Metadata and stack ownership remain locked only while preparing the switch.
+//!
+//! Each CPU tracks its own current context slot via per-CPU `CURRENT` and
+//! `CURRENT_NAME` arrays indexed by logical CPU ID.
 use super::mmu::KernelStack;
+use crate::devices::MAX_CPUS;
 use crate::sync::{self, SpinLock};
 use core::{
     cell::UnsafeCell,
@@ -27,8 +31,9 @@ const _: () = {
     assert!(core::mem::offset_of!(Registers, tpidrro) == 112);
 };
 struct Images([UnsafeCell<Registers>; CAPACITY]);
-// SAFETY: M0 executes on one CPU. All access requires IRQs masked and checks the
-// context state; the assembly writer is the sole currently-running context.
+// SAFETY: each CPU switches only its own current context with IRQs masked.
+// The assembly writer is the sole currently-running context on that CPU.
+// META serializes all metadata access across CPUs.
 unsafe impl Sync for Images {}
 static IMAGES: Images = Images(
     [const {
@@ -45,8 +50,16 @@ static META: SpinLock<Bank> = SpinLock::new(Bank {
     slots: [const { None }; CAPACITY],
     generations: [0; CAPACITY],
 });
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-static CURRENT_NAME: SpinLock<&'static str> = SpinLock::new("boot");
+/// Per-CPU current context slot index.
+static CURRENT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+/// Per-CPU current context name (for diagnostics).
+static CURRENT_NAME: [SpinLock<&'static str>; MAX_CPUS] =
+    [const { SpinLock::new("boot") }; MAX_CPUS];
+
+/// Return the calling CPU's logical ID for per-CPU state indexing.
+fn this_cpu() -> usize {
+    super::cpu_entry::cpu_id()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextId {
@@ -63,6 +76,8 @@ enum State {
 struct Slot {
     state: State,
     stack: Option<KernelStack>,
+    /// Stack bounds for boot contexts that have no KernelStack (BSP/AP boot).
+    boot_bounds: Option<Range<usize>>,
     name: &'static str,
 }
 struct Bank {
@@ -90,6 +105,7 @@ pub fn initialize() -> ContextId {
     bank.slots[0] = Some(Slot {
         state: State::Running,
         stack: None,
+        boot_bounds: Some(super::diagnostics::boot_stack_bounds()),
         name: "boot",
     });
     super::diagnostics::set_stack_bounds(super::diagnostics::boot_stack_bounds());
@@ -98,8 +114,52 @@ pub fn initialize() -> ContextId {
         generation: bank.generations[0],
     };
     super::fpsimd::create(id);
+    // BSP is CPU 0
+    CURRENT[0].store(0, Ordering::Relaxed);
+    *CURRENT_NAME[0].lock() = "boot";
     id
 }
+
+/// Create a boot context for a secondary AP. Called from `secondary_main()`
+/// after GIC init but before the AP signals readiness.
+///
+/// The AP's stack was allocated by `allocate_ap_stack()` and leaked; this
+/// context represents the AP's currently executing code on that stack.
+pub fn initialize_ap() -> ContextId {
+    let cpu = this_cpu();
+    assert!(cpu > 0, "initialize_ap called on BSP");
+
+    // Read the AP's stack bounds from cpu_entry (set during AP boot prep).
+    let bounds = super::cpu_entry::stack_bounds();
+    assert!(bounds.start != 0, "AP stack bounds not set");
+
+    let mut bank = META.lock();
+    assert!(bank.initialized, "context backend not initialized");
+
+    // Find a free slot for this AP's boot context.
+    let slot = (1..CAPACITY)
+        .find(|&s| bank.slots[s].is_none() && bank.generations[s] != u64::MAX)
+        .expect("no free context slot for AP boot");
+
+    bank.slots[slot] = Some(Slot {
+        state: State::Running,
+        stack: None,
+        boot_bounds: Some(bounds),
+        name: "ap-boot",
+    });
+
+    let id = ContextId {
+        slot,
+        generation: bank.generations[slot],
+    };
+    super::fpsimd::create(id);
+
+    CURRENT[cpu].store(slot, Ordering::Relaxed);
+    *CURRENT_NAME[cpu].lock() = "ap-boot";
+
+    id
+}
+
 pub fn create(name: &'static str, entry: extern "C" fn() -> !) -> Option<ContextId> {
     let mut bank = META.lock();
     assert!(bank.initialized, "context backend not initialized");
@@ -126,6 +186,7 @@ pub fn create(name: &'static str, entry: extern "C" fn() -> !) -> Option<Context
     bank.slots[slot] = Some(Slot {
         state: State::Ready,
         stack: Some(stack),
+        boot_bounds: None,
         name,
     });
     Some(id)
@@ -147,7 +208,8 @@ fn switch(next: ContextId, finish: bool) {
         0,
         "context switch while holding a lock"
     );
-    let old = CURRENT.load(Ordering::Relaxed);
+    let cpu = this_cpu();
+    let old = CURRENT[cpu].load(Ordering::Relaxed);
     assert_ne!(next.slot, old, "cannot switch to the active context");
     super::fpsimd::kernel_enter();
     {
@@ -164,8 +226,8 @@ fn switch(next: ContextId, finish: bool) {
             State::Suspended
         };
         bank.slots[next.slot].as_mut().unwrap().state = State::Running;
-        CURRENT.store(next.slot, Ordering::Relaxed);
-        *CURRENT_NAME.lock() = bank.slot(next).name;
+        CURRENT[cpu].store(next.slot, Ordering::Relaxed);
+        *CURRENT_NAME[cpu].lock() = bank.slot(next).name;
         let bounds = bounds_of(bank.slot(next));
         super::diagnostics::set_stack_bounds(bounds);
     }
@@ -175,15 +237,21 @@ fn switch(next: ContextId, finish: bool) {
     unsafe {
         __context_switch(IMAGES.0[old].get(), IMAGES.0[next.slot].get());
     }
-    assert_eq!(CURRENT.load(Ordering::Relaxed), old);
+    // After resuming, we may be on the same CPU or a different one (if thread
+    // migration is implemented). Re-read this_cpu() for correctness.
+    let resume_cpu = this_cpu();
+    assert_eq!(CURRENT[resume_cpu].load(Ordering::Relaxed), old);
 }
 pub fn destroy(id: ContextId) {
     let mut bank = META.lock();
-    assert_ne!(
-        id.slot,
-        CURRENT.load(Ordering::Relaxed),
-        "cannot free the active stack"
-    );
+    // Check that no CPU is currently running this context.
+    for cpu in 0..MAX_CPUS {
+        assert_ne!(
+            id.slot,
+            CURRENT[cpu].load(Ordering::Relaxed),
+            "cannot free a context running on CPU {cpu}"
+        );
+    }
     assert!(bank.slot(id).state == State::Dead, "context has not exited");
     retire(&mut bank, id);
 }
@@ -235,16 +303,21 @@ pub fn stack_bounds(id: ContextId) -> Range<usize> {
     bounds_of(META.lock().slot(id))
 }
 fn bounds_of(slot: &Slot) -> Range<usize> {
-    slot.stack
-        .as_ref()
-        .map_or_else(super::diagnostics::boot_stack_bounds, KernelStack::bounds)
+    if let Some(stack) = &slot.stack {
+        return stack.bounds();
+    }
+    if let Some(bounds) = &slot.boot_bounds {
+        return bounds.clone();
+    }
+    super::diagnostics::boot_stack_bounds()
 }
 pub fn current_name() -> &'static str {
-    *CURRENT_NAME.lock()
+    *CURRENT_NAME[this_cpu()].lock()
 }
 pub fn current_id() -> ContextId {
+    let cpu = this_cpu();
     let bank = META.lock();
-    let slot = CURRENT.load(Ordering::Relaxed);
+    let slot = CURRENT[cpu].load(Ordering::Relaxed);
     ContextId {
         slot,
         generation: bank.generations[slot],
@@ -257,8 +330,9 @@ pub fn register_probe(callback: extern "C" fn()) -> bool {
 }
 
 pub fn stack_overflow_probe() -> ! {
+    let cpu = this_cpu();
     assert!(
-        META.lock().slots[CURRENT.load(Ordering::Relaxed)]
+        META.lock().slots[CURRENT[cpu].load(Ordering::Relaxed)]
             .as_ref()
             .unwrap()
             .stack
