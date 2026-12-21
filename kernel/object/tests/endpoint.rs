@@ -119,11 +119,14 @@ fn slot_retains_only_in_flight_generations() {
     let a = make(5);
     let b = make(5);
     assert_eq!(slot.route(5).err(), Some(Status::SHOULD_WAIT));
-    assert_eq!(slot.rebind(&scope, a.clone()), Ok(1));
+    assert_eq!(Slot::rebind(&slot, &scope, a.clone()), Ok(1));
     let route = slot.route(5).unwrap();
-    assert_eq!(slot.rebind(&scope, make(6)), Err(Status::PROTOCOL_MISMATCH));
+    assert_eq!(
+        Slot::rebind(&slot, &scope, make(6)),
+        Err(Status::PROTOCOL_MISMATCH)
+    );
     assert_eq!(slot.route(5).unwrap().generation, 1);
-    assert_eq!(slot.rebind(&scope, b.clone()), Ok(2));
+    assert_eq!(Slot::rebind(&slot, &scope, b.clone()), Ok(2));
     assert_ne!(slot.base().info().signals & signals::PEER_CHANGED, 0);
     assert_eq!(route.endpoint().base().info().koid, a.base().info().koid);
     assert_eq!(
@@ -136,4 +139,42 @@ fn slot_retains_only_in_flight_generations() {
     drop((slot, a, b));
     scope.begin_dispose();
     scope.try_finish_dispose().unwrap();
+}
+
+#[test]
+fn interceptor_scope_detaches_without_rewriting_inflight_routes() {
+    use axon_object::slot::Slot;
+    use std::sync::Arc;
+    let root = owner();
+    let child = root
+        .child(Quota {
+            kernel_bytes: 1 << 17,
+            objects: 2,
+            handles: 2,
+            phys_pages: 0,
+        })
+        .unwrap();
+    let slot = Slot::new_with(&root, 1, 0, |s| Ok(s.clone())).unwrap();
+    let provider = Endpoint::new(&root).unwrap();
+    let first = Endpoint::new(&root).unwrap();
+    let second = Endpoint::new(&root).unwrap();
+    Slot::rebind(&slot, &root, provider.clone()).unwrap();
+    let id = Slot::intercept(&slot, &root, second.clone(), 0).unwrap();
+    let child_id = Slot::intercept(&slot, &child, first.clone(), 0).unwrap();
+    let route = slot.route(0).unwrap();
+    assert!(Arc::ptr_eq(route.endpoint(), &first));
+    child.begin_dispose();
+    assert!(Arc::ptr_eq(slot.route(0).unwrap().endpoint(), &second));
+    assert_eq!(slot.detach(child_id), Err(Status::BAD_HANDLE));
+    slot.detach(id).unwrap();
+    assert!(Arc::ptr_eq(slot.route(0).unwrap().endpoint(), &provider));
+    let route = route.advance().unwrap();
+    assert!(Arc::ptr_eq(route.endpoint(), &second));
+    let route = route.advance().unwrap();
+    assert!(Arc::ptr_eq(route.endpoint(), &provider));
+    assert!(route.advance().is_none());
+    child.try_finish_dispose().unwrap();
+    drop((child, slot, first, second, provider));
+    root.begin_dispose();
+    root.try_finish_dispose().unwrap();
 }

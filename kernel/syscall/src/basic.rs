@@ -191,7 +191,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
                 now,
                 Rights::WRITE | Rights::DUP,
             )?;
-        slot.rebind(self.owner, ep).map(|_| ())
+        axon_object::slot::Slot::rebind(&slot, self.owner, ep).map(|_| ())
     }
     fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
         let now = (self.clock)();
