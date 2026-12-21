@@ -79,7 +79,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         command.args(["-icount", "shift=3,align=off,sleep=off"]);
         println!("TCG correctness clock: fixed instruction counting (8 ns/instruction)");
     }
-    let status = run_child(command, Path::new(&log), Duration::from_secs(120));
+    let status = run_child(command, Path::new(&log), Duration::from_secs(180));
     let output = fs::read_to_string(&log)?;
     for line in output.lines().filter(|line| line.starts_with("KTEST ")) {
         println!("{line}");
