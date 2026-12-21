@@ -6,11 +6,29 @@ const SHA256: &str = "847334bc4bc142de996fbd132806b89ed73ac9ab34dbc1e90cfebf1fcc
 
 pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::Error>> {
     // Keep user linker flags and build products separate from the kernel.
-    let status=Command::new("rustup").args(["run","nightly-2026-10-01","cargo","build","-p","axon-userspace","--target",super::TARGET,"--release"]).env("RUSTFLAGS","-C link-arg=-Tuser/user.ld -C relocation-model=static -C strip=symbols -C link-arg=-zmax-page-size=4096").status()?;
+    let status = Command::new("rustup")
+        .args([
+            "run",
+            "nightly-2026-10-01",
+            "cargo",
+            "build",
+            "-Zjson-target-spec",
+            "-Zbuild-std=core,alloc",
+            "-Zbuild-std-features=compiler-builtins-mem",
+            "-p",
+            "axon-userspace",
+            "--target",
+            "targets/aarch64-unknown-axon.json",
+            "--release",
+        ])
+        .env("RUSTFLAGS", "-C link-arg=-Tuser/user.ld -C strip=symbols")
+        .status()?;
     if !status.success() {
         return Err("userspace build failed".into());
     }
-    let bin = Path::new("target").join(super::TARGET).join("release");
+    let bin = Path::new("target")
+        .join("aarch64-unknown-axon")
+        .join("release");
     let init = fs::read(bin.join("init"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
     for (name, bytes) in [("init", &init), ("utest-runner", &runner)] {
