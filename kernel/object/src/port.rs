@@ -79,36 +79,47 @@ pub struct Port<A: BlockAllocator> {
 }
 impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
     pub fn new(owner: &Scope<A>, capacity: usize) -> Result<ScopedArc<Self, A>, Status> {
+        Self::new_with(owner, capacity, |object| Ok(object.clone()))
+    }
+    pub fn new_with<T>(
+        owner: &Scope<A>,
+        capacity: usize,
+        publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<T, Status>,
+    ) -> Result<T, Status> {
         if capacity == 0 {
             return Err(Status::INVALID_ARGS);
         }
-        owner.create_object(ObjKind::Port, |header| {
-            let mut packets = Vec::new_in(owner.allocator());
-            packets.try_reserve_exact(capacity).map_err(|_| {
-                owner
-                    .budget()
-                    .check_active()
-                    .err()
-                    .unwrap_or(Status::NO_MEMORY)
-            })?;
-            packets.resize(capacity, None);
-            header.base().signal_state().update(0, signals::WRITABLE);
-            Ok(Self {
-                state: SpinLock::new(State {
-                    packets: Some(packets),
-                    deferred: Vec::new_in(owner.allocator()),
-                    head: 0,
-                    len: 0,
-                    closed: false,
-                    coalesced: 0,
-                }),
-                readers: WaitQueue::new(owner)?,
-                writers: WaitQueue::new(owner)?,
-                closers: WaitQueue::new(owner)?,
-                capacity,
-                header,
-            })
-        })
+        owner.create_object_with(
+            ObjKind::Port,
+            |header| {
+                let mut packets = Vec::new_in(owner.allocator());
+                packets.try_reserve_exact(capacity).map_err(|_| {
+                    owner
+                        .budget()
+                        .check_active()
+                        .err()
+                        .unwrap_or(Status::NO_MEMORY)
+                })?;
+                packets.resize(capacity, None);
+                header.base().signal_state().update(0, signals::WRITABLE);
+                Ok(Self {
+                    state: SpinLock::new(State {
+                        packets: Some(packets),
+                        deferred: Vec::new_in(owner.allocator()),
+                        head: 0,
+                        len: 0,
+                        closed: false,
+                        coalesced: 0,
+                    }),
+                    readers: WaitQueue::new(owner)?,
+                    writers: WaitQueue::new(owner)?,
+                    closers: WaitQueue::new(owner)?,
+                    capacity,
+                    header,
+                })
+            },
+            publish,
+        )
     }
 }
 impl<A: BlockAllocator> Port<A> {

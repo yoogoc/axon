@@ -38,16 +38,26 @@ pub struct Notification<A: BlockAllocator> {
 }
 impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
     pub fn new(owner: &Scope<A>) -> Result<ScopedArc<Self, A>, Status> {
-        owner.create_object(ObjKind::Notification, |header| {
-            Ok(Self {
-                header,
-                bits: SignalState::new(0),
-                state: SpinLock::new(State {
-                    closed: false,
-                    bindings: Vec::new_in(owner.allocator()),
-                }),
-            })
-        })
+        Self::new_with(owner, |object| Ok(object.clone()))
+    }
+    pub fn new_with<T>(
+        owner: &Scope<A>,
+        publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        owner.create_object_with(
+            ObjKind::Notification,
+            |header| {
+                Ok(Self {
+                    header,
+                    bits: SignalState::new(0),
+                    state: SpinLock::new(State {
+                        closed: false,
+                        bindings: Vec::new_in(owner.allocator()),
+                    }),
+                })
+            },
+            publish,
+        )
     }
 }
 impl<A: BlockAllocator> Notification<A> {
