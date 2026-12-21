@@ -215,3 +215,38 @@ args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { 
 returns = []
 rights = [{ arg = "vmo", flags = ["WRITE"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "PEER_CLOSED"]
+
+# Map a range of a VMO into a VMAR. When bit 4 (FIXED) of `flags` is set,
+# `offset` is the absolute placement address; otherwise it is the minimum
+# alignment (0 = PAGE_SIZE) and the kernel chooses the address. Bits 0-1 set
+# writable/executable (W^X enforced); bits 2-3 select memory type. No data
+# page or PTE is installed: faults fill lazily.
+[[syscall]]
+number = 24
+name = "vmar_map"
+args = [{ name = "vmar", type = "handle" }, { name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "vmo_offset", type = "u64" }, { name = "len", type = "u64" }, { name = "flags", type = "u64" }]
+returns = [{ name = "address", type = "u64" }]
+rights = [{ arg = "vmar", flags = ["MAP"] }, { arg = "vmo", flags = ["MAP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "ALREADY_EXISTS"]
+
+# Unmap a page-aligned absolute range within a VMAR. Holes are accepted;
+# child VMAR reservations remain intact. Split storage is prepared first so
+# failure preserves both metadata and PTEs.
+[[syscall]]
+number = 25
+name = "vmar_unmap"
+args = [{ name = "vmar", type = "handle" }, { name = "address", type = "u64" }, { name = "len", type = "u64" }]
+returns = []
+rights = [{ arg = "vmar", flags = ["MAP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS"]
+
+# Change permissions over a fully mapped absolute range within a VMAR. Holes
+# reject the entire operation. Cache attributes and user ownership cannot
+# change. Affected PTEs are revoked; subsequent faults install new flags.
+[[syscall]]
+number = 26
+name = "vmar_protect"
+args = [{ name = "vmar", type = "handle" }, { name = "address", type = "u64" }, { name = "len", type = "u64" }, { name = "flags", type = "u64" }]
+returns = []
+rights = [{ arg = "vmar", flags = ["MAP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NOT_FOUND"]

@@ -18,7 +18,9 @@ use axon_object::{
     quota::Quota,
     scope::{DisposalArm, DisposalWait, Scope},
 };
-use axon_syscall::{Basic, Handler, ProcessCalls, ScopeCalls, ThreadCalls, VmoCalls, dispatch};
+use axon_syscall::{
+    Basic, Handler, ProcessCalls, ScopeCalls, ThreadCalls, VmarCalls, VmoCalls, dispatch,
+};
 use axon_vm::table_pages::ScopedTablePages;
 
 type Threads<'a> =
@@ -29,6 +31,7 @@ pub(super) enum Outcome {
     Pending(Missing),
     Disposal(DisposalWait<SlabAllocator>),
 }
+type Vmars<'a> = VmarCalls<'a, SlabAllocator, RamFrames, Table>;
 struct Running<'a, H> {
     owner: &'a Scope<SlabAllocator>,
     basic: H,
@@ -36,6 +39,7 @@ struct Running<'a, H> {
     processes: Processes<'a>,
     scopes: ScopeCalls<'a, SlabAllocator>,
     vmos: VmoCalls<'a, SlabAllocator, RamFrames>,
+    vmars: Vmars<'a>,
     scope_memory: Memory<'a>,
     exit: bool,
     disposal: Option<DisposalWait<SlabAllocator>>,
@@ -62,6 +66,38 @@ impl<H: Handler> Handler for Running<'_, H> {
     ) -> Result<(), Status> {
         self.vmos
             .supply(vmo, offset, request, buffer, &mut self.scope_memory)
+    }
+    fn vmar_map(
+        &mut self,
+        vmar: Handle,
+        vmo: Handle,
+        offset: u64,
+        vmo_offset: u64,
+        len: u64,
+        flags: u64,
+    ) -> Result<u64, Status> {
+        self.vmars.map(
+            self.owner,
+            vmar,
+            vmo,
+            offset,
+            vmo_offset,
+            len,
+            flags,
+            || Ok(crate::time::now().0),
+        )
+    }
+    fn vmar_unmap(&mut self, vmar: Handle, address: u64, len: u64) -> Result<(), Status> {
+        self.vmars.unmap(vmar, address, len)
+    }
+    fn vmar_protect(
+        &mut self,
+        vmar: Handle,
+        address: u64,
+        len: u64,
+        flags: u64,
+    ) -> Result<(), Status> {
+        self.vmars.protect(vmar, address, len, flags)
     }
     fn vmo_read(&mut self, vmo: Handle, offset: u64, buffer: u64, size: u64) -> Result<(), Status> {
         self.vmos
@@ -249,6 +285,7 @@ pub(super) fn call(
         processes: Processes::new(table, now, now.0 as u8, Memory::new(root)),
         scopes: ScopeCalls::new(table, now),
         vmos: VmoCalls::new(table, now),
+        vmars: Vmars::new(table, now),
         scope_memory: Memory::new(root),
         exit: false,
         disposal: None,

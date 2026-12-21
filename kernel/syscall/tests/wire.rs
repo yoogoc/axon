@@ -18,6 +18,9 @@ struct Backend {
     vmo_clone_ios: Vec<(Handle, Handle, u64, u64)>,
     vmo_supply_ios: Vec<(Handle, u64, u64, u64)>,
     vmo_ios: Vec<(&'static str, Handle, u64, u64, u64)>,
+    vmar_map_ios: Vec<(Handle, Handle, u64, u64, u64, u64)>,
+    vmar_unmap_ios: Vec<(Handle, u64, u64)>,
+    vmar_protect_ios: Vec<(Handle, u64, u64, u64)>,
 }
 impl Backend {
     fn operation(&mut self, name: &'static str, handle: Handle) -> Result<(), Status> {
@@ -65,6 +68,34 @@ impl Handler for Backend {
     ) -> Result<(), Status> {
         self.vmo_ios.push(("write", vmo, offset, buffer, size));
         self.operation("vmo_write", vmo)
+    }
+    fn vmar_map(
+        &mut self,
+        vmar: Handle,
+        vmo: Handle,
+        offset: u64,
+        vmo_offset: u64,
+        len: u64,
+        flags: u64,
+    ) -> Result<u64, Status> {
+        self.vmar_map_ios
+            .push((vmar, vmo, offset, vmo_offset, len, flags));
+        self.operation("vmar_map", vmar)?;
+        Ok(0x4000_0000)
+    }
+    fn vmar_unmap(&mut self, vmar: Handle, address: u64, len: u64) -> Result<(), Status> {
+        self.vmar_unmap_ios.push((vmar, address, len));
+        self.operation("vmar_unmap", vmar)
+    }
+    fn vmar_protect(
+        &mut self,
+        vmar: Handle,
+        address: u64,
+        len: u64,
+        flags: u64,
+    ) -> Result<(), Status> {
+        self.vmar_protect_ios.push((vmar, address, len, flags));
+        self.operation("vmar_protect", vmar)
     }
     fn scope_dispose(&mut self, scope: Handle, deadline: Instant) -> Result<(), Status> {
         self.exception_calls.push(("dispose", scope, deadline.0));
@@ -249,7 +280,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [24, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [27, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -353,12 +384,16 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::VMO_WRITE,
             number::VMO_CLONE,
             number::VMO_SUPPLY,
+            number::VMAR_MAP,
+            number::VMAR_UNMAP,
+            number::VMAR_PROTECT,
         ],
         [
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 24);
+    assert_eq!(syscall::CALLS.len(), 27);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -389,6 +424,10 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[22].rights[0].rights, Rights::DUP);
     assert_eq!(syscall::CALLS[22].rights[1].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[23].rights[0].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[24].rights[0].rights, Rights::MAP);
+    assert_eq!(syscall::CALLS[24].rights[1].rights, Rights::MAP);
+    assert_eq!(syscall::CALLS[25].rights[0].rights, Rights::MAP);
+    assert_eq!(syscall::CALLS[26].rights[0].rights, Rights::MAP);
     for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([
         (0, Rights::MANAGE),
         (1, Rights::MANAGE),
@@ -577,6 +616,120 @@ fn vmo_supply_preserves_offset_request_buffer_and_validates_handle_high_bits() {
         let reply = dispatch(&mut backend, request::vmo_supply(vmo, 0, 0, 0));
         assert_eq!(reply, Reply::error(error));
         assert_eq!(response::vmo_supply(reply), Err(error));
+    }
+}
+
+#[test]
+fn vmar_map_preserves_all_six_args_and_validates_both_handle_high_bits() {
+    let mut backend = Backend::default();
+    let vmar = Handle::from_raw(0xaaaa_bbbb);
+    let vmo = Handle::from_raw(0xcccc_dddd);
+    for (offset, vmo_offset, len, flags) in [(0, 0, 4096, 0u64), (0x1000, u64::MAX, u64::MAX, 0x11)]
+    {
+        let call = request::vmar_map(vmar, vmo, offset, vmo_offset, len, flags);
+        assert_eq!(call.number, number::VMAR_MAP);
+        assert_eq!(
+            call.args,
+            [
+                vmar.as_raw() as u64,
+                vmo.as_raw() as u64,
+                offset,
+                vmo_offset,
+                len,
+                flags,
+                0,
+                0
+            ]
+        );
+        let reply = dispatch(&mut backend, call);
+        assert_eq!(reply, Reply::success([0x4000_0000, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(response::vmar_map(reply), Ok(0x4000_0000));
+        for index in [0, 1] {
+            let mut bad = call;
+            bad.args[index] |= 1 << 32;
+            let count = backend.vmar_map_ios.len();
+            assert_eq!(
+                dispatch(&mut backend, bad),
+                Reply::error(Status::INVALID_ARGS)
+            );
+            assert_eq!(backend.vmar_map_ios.len(), count);
+        }
+    }
+    assert_eq!(backend.vmar_map_ios.len(), 2);
+    for &(h_vmar, h_vmo, _, _, _, _) in &backend.vmar_map_ios {
+        assert_eq!(h_vmar, vmar);
+        assert_eq!(h_vmo, vmo);
+    }
+    for &error in syscall::CALLS[24].errors {
+        backend.error = Some(error);
+        let reply = dispatch(&mut backend, request::vmar_map(vmar, vmo, 0, 0, 4096, 0));
+        assert_eq!(reply, Reply::error(error));
+        assert_eq!(response::vmar_map(reply), Err(error));
+    }
+    assert_eq!(response::vmar_map(Reply::success([0; 7])), Ok(0));
+}
+
+#[test]
+fn vmar_unmap_preserves_address_len_and_validates_handle_high_bits() {
+    let mut backend = Backend::default();
+    let vmar = Handle::from_raw(0xaaaa_bbbb);
+    for (address, len) in [(0x1000, 4096u64), (u64::MAX, u64::MAX)] {
+        let call = request::vmar_unmap(vmar, address, len);
+        assert_eq!(call.number, number::VMAR_UNMAP);
+        assert_eq!(
+            call.args,
+            [vmar.as_raw() as u64, address, len, 0, 0, 0, 0, 0]
+        );
+        let reply = dispatch(&mut backend, call);
+        assert_eq!(reply, Reply::success([0; 7]));
+        assert_eq!(response::vmar_unmap(reply), Ok(()));
+        let mut bad = call;
+        bad.args[0] |= 1 << 32;
+        let count = backend.vmar_unmap_ios.len();
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+        assert_eq!(backend.vmar_unmap_ios.len(), count);
+    }
+    assert_eq!(backend.vmar_unmap_ios.len(), 2);
+    for &error in syscall::CALLS[25].errors {
+        backend.error = Some(error);
+        let reply = dispatch(&mut backend, request::vmar_unmap(vmar, 0, 0));
+        assert_eq!(reply, Reply::error(error));
+        assert_eq!(response::vmar_unmap(reply), Err(error));
+    }
+}
+
+#[test]
+fn vmar_protect_preserves_address_len_flags_and_validates_handle_high_bits() {
+    let mut backend = Backend::default();
+    let vmar = Handle::from_raw(0xaaaa_bbbb);
+    for (address, len, flags) in [(0x1000, 4096u64, 1u64), (u64::MAX, u64::MAX, 0x13)] {
+        let call = request::vmar_protect(vmar, address, len, flags);
+        assert_eq!(call.number, number::VMAR_PROTECT);
+        assert_eq!(
+            call.args,
+            [vmar.as_raw() as u64, address, len, flags, 0, 0, 0, 0]
+        );
+        let reply = dispatch(&mut backend, call);
+        assert_eq!(reply, Reply::success([0; 7]));
+        assert_eq!(response::vmar_protect(reply), Ok(()));
+        let mut bad = call;
+        bad.args[0] |= 1 << 32;
+        let count = backend.vmar_protect_ios.len();
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+        assert_eq!(backend.vmar_protect_ios.len(), count);
+    }
+    assert_eq!(backend.vmar_protect_ios.len(), 2);
+    for &error in syscall::CALLS[26].errors {
+        backend.error = Some(error);
+        let reply = dispatch(&mut backend, request::vmar_protect(vmar, 0, 0, 0));
+        assert_eq!(reply, Reply::error(error));
+        assert_eq!(response::vmar_protect(reply), Err(error));
     }
 }
 

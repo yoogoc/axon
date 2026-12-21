@@ -23,6 +23,25 @@ fn a_host_build_never_issues_an_axon_svc_to_the_host_kernel() {
             Err(axon_sys::Status::NOT_SUPPORTED)
         );
         assert_eq!(
+            axon_sys::vmar_map(
+                axon_sys::Handle::INVALID,
+                axon_sys::Handle::INVALID,
+                0,
+                0,
+                0,
+                0
+            ),
+            Err(axon_sys::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            axon_sys::vmar_unmap(axon_sys::Handle::INVALID, 0, 0),
+            Err(axon_sys::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            axon_sys::vmar_protect(axon_sys::Handle::INVALID, 0, 0, 0),
+            Err(axon_sys::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
             axon_sys::scope_dispose(axon_sys::Handle::INVALID, axon_sys::Instant(u64::MAX)),
             Err(axon_sys::Status::NOT_SUPPORTED)
         );

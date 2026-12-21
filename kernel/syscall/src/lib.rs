@@ -11,6 +11,8 @@ mod process;
 pub use process::ProcessCalls;
 mod scope;
 pub use scope::ScopeCalls;
+mod vmar;
+pub use vmar::VmarCalls;
 mod vmo;
 pub use vmo::VmoCalls;
 include!(concat!(env!("OUT_DIR"), "/syscalls.rs"));
