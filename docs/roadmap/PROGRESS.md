@@ -1380,6 +1380,21 @@
   x86_64 裸机核心、52 文件架构边界及格式检查通过。继续实现 VMO/VMAR 其余用户
   调用，M1 尚未整体验收或合并。
 
+- **vmo_read / vmo_write** (T1.5, commit `6f88078`, branch `codex/m1-kernel-core`)
+  新增 syscall 20 `vmo_read` 和 syscall 21 `vmo_write`：ABI 定义带 READ/WRITE
+  权限约束；handler 以页粒度循环，逐页 commit 后通过栈缓冲传输，每次用户拷贝
+  前释放页租约，避免 VMO 锁跨越 wait/retry；native dispatch 通过 scope_memory
+  接入 LDTR/STTR 用户拷贝；Basic 路径返回 BAD_STATE 桩。
+  Handler 宿主测试（4 项）：单页/跨页/全 VMO 三页往返、READ-only 拒绝写 /
+  WRITE-only 拒绝读、越界/溢出/空操作、短用户缓冲错误传播。
+  线格式测试：hostile boundary 更新至 22、稳定目录 22 条、READ/WRITE 权限校验、
+  offset/buffer/size 完整保留与 handle 高位拒绝。
+  新增真实 EL0 ktest：通过 vmo_create 创建 VMO、vmo_write 128 字节已知模式、
+  清空用户缓冲、vmo_read 读回并由内核侧比对验证往返数据一致；错误用例覆盖
+  ACCESS_DENIED（衰减权限）、INVALID_ARGS（越界）、BAD_HANDLE、空操作成功。
+  TCG 61 passed / 0 failed；workspace 测试通过、clippy 无警告、52 文件架构边界
+  及格式检查通过。继续实现 VMO/VMAR 其余用户调用。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
