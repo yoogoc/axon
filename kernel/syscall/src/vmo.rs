@@ -56,6 +56,44 @@ where
             })
         })
     }
+    /// CoW-clone a page-aligned range of a VMO into a new VMO under `scope`.
+    /// The source handle needs DUP and the scope handle needs MANAGE. The new
+    /// VMO shares committed pages with the source until either side writes.
+    pub fn clone(
+        &self,
+        caller: &Scope<A>,
+        vmo: Handle,
+        scope: Handle,
+        offset: u64,
+        len: u64,
+    ) -> Result<Handle, Status>
+    where
+        S: Clone,
+    {
+        if caller.id() != self.table.info().scope {
+            return Err(Status::INVALID_ARGS);
+        }
+        let source = self
+            .table
+            .lookup_object::<Vmo<A, S>>(vmo, self.now, Rights::DUP)?;
+        let scope = self
+            .table
+            .lookup_object::<ScopeObject<A>>(scope, self.now, Rights::MANAGE)?;
+        scope.with_scope(|owner| {
+            let child = source.clone_cow(owner, offset, len)?;
+            let cap = CapTree::new(
+                owner,
+                child,
+                Grant {
+                    rights: Rights::ALL,
+                    badge: 0,
+                    expiry: None,
+                },
+                self.now,
+            )?;
+            self.table.insert_cap(caller, cap.root(), self.now)
+        })
+    }
     /// Read bytes from a VMO into the caller's user buffer. The VMO handle
     /// must carry READ. Each page is committed on demand; paged VMOs may
     /// return SHOULD_WAIT. The object lease is released before each user copy

@@ -44,6 +44,15 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.create(self.owner, scope, size, RamFrames)
     }
+    fn vmo_clone(
+        &mut self,
+        vmo: Handle,
+        scope: Handle,
+        offset: u64,
+        len: u64,
+    ) -> Result<Handle, Status> {
+        self.vmos.clone(self.owner, vmo, scope, offset, len)
+    }
     fn vmo_read(&mut self, vmo: Handle, offset: u64, buffer: u64, size: u64) -> Result<(), Status> {
         self.vmos
             .read(vmo, offset, buffer, size, &mut self.scope_memory)

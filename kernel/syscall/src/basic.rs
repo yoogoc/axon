@@ -31,6 +31,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         // The native adapter supplies its owned-RAM frame source.
         Err(Status::BAD_STATE)
     }
+    fn vmo_clone(&mut self, _: Handle, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
     fn vmo_read(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
         // Requires the native user-memory and frame-source adapters.
         Err(Status::BAD_STATE)
