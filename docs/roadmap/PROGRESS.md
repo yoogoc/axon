@@ -1362,6 +1362,24 @@
   负载、EL0 执行处置；完全由用户调用创建负载的独立 utest-runner 仍待 VM syscall
   和 bootfs 接线。继续 M1 后续功能，未整体验收或合并。
 
+- T1.5 vmo_create 用户调用：追加编号 19，先授权实际 ScopeObject 的 MANAGE，
+  字节大小向上对齐到 4 KiB 页；新增 Vmo::anonymous_with 事务发布器，在 Scope
+  登记后由外部闭包创建能力树和 handle 表项，失败停止临时 VMO 并移除 journal
+  条目。对象与能力计入目标 Scope，调用者 handle 计入调用者自身 Scope；零大小
+  创建合法的空 VMO，不分配物理页。Basic 因无帧源返回 BAD_STATE，原生适配器
+  传入 RamFrames。宿主 4 项新增测试覆盖创建元数据/稀疏页、权限/到期/撤销/类型/
+  Scope 销毁拒绝、逐次分配失败全回滚、目标对象/字节与调用者 handle 配额耗尽
+  及零物理页配额下延迟提交；线格式覆盖全宽 size、高位 handle 拒绝、错误目录
+  及稳定编号/权限。宿主用户库测试更新。新增匿名 VMO 发布失败宿主用例，核对
+  停止后页租约与弱引用的配额保留与最终回收。
+  新增真实 EL0 ktest 覆盖权限/类型/到期/撤销/高位 handle 拒绝、目标对象/字节与
+  调用者 handle 配额不足的重复回滚、零物理配额下四种大小的稀疏创建、延迟提交
+  与清零页验证、handle 关闭后 Scope 仍拥有对象、scope_dispose 被物理页租约阻塞，
+  最终配额/slab/页帧/页表数量完全恢复。
+  TCG debug/release 各 60 passed / 0 failed；workspace、host/native clippy、
+  x86_64 裸机核心、52 文件架构边界及格式检查通过。继续实现 VMO/VMAR 其余用户
+  调用，M1 尚未整体验收或合并。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
