@@ -19,6 +19,7 @@ use axon_vm::{
     vmar::{FaultAccess, FaultArm, Vmar},
 };
 mod dispatch;
+mod ipc;
 mod memory;
 mod supervision;
 
@@ -65,6 +66,7 @@ fn run(mut runner: Runner) {
 
 fn execute(runner: &mut Runner) -> Result<(), Status> {
     let mut state = runner.resume()?;
+    let mut reply_slot = None;
     loop {
         if runner.stopping() {
             return Err(Status::CANCELED);
@@ -116,6 +118,21 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
                                 }
                                 break axon_abi::syscall::Reply::error(error);
                             }
+                        }
+                        dispatch::Outcome::Ipc(request) => {
+                            let result = request.execute(
+                                runner,
+                                &mut state,
+                                &resources.root_vmar,
+                                &mut reply_slot,
+                            );
+                            if runner.stopping() {
+                                return Err(Status::CANCELED);
+                            }
+                            break match result {
+                                Ok(()) => axon_abi::syscall::Reply::success([0; 7]),
+                                Err(error) => axon_abi::syscall::Reply::error(error),
+                            };
                         }
                         dispatch::Outcome::Disposal(wait) => {
                             let result = wait_disposal(runner, &mut state, wait);

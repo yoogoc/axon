@@ -138,6 +138,59 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
         {
             return Err("oneway payload");
         }
+        let deadline = Instant(u64::MAX);
+        let request = calls::ipc_call(handle, 0, hi, REPORT + 4000, REPORT + 3600, deadline);
+        client.invoke(
+            calls::ipc_call(handle, 0, hi, REPORT + 4000, REPORT + 3600, Instant(0)),
+            Status::TIMED_OUT,
+        )?;
+        client.invoke(
+            calls::ipc_reply_recv(handle, 0, hi, REPORT + 4000, REPORT + 3600, deadline),
+            Status::BAD_STATE,
+        )?;
+        let pending = client.start(request)?;
+        blocked(&pending.thread)?;
+        let received =
+            axon_object::endpoint::Endpoint::receive(&endpoint).map_err(|_| "call not queued")?;
+        let response =
+            axon_object::endpoint::InlineMessage::new(received.message.header(), b"world").unwrap();
+        received
+            .reply
+            .unwrap()
+            .send(response)
+            .map_err(|_| "call reply")?;
+        client.finish(pending, Status::OK)?;
+        let mut bytes = [0; 5];
+        super::read(&report, 3624, &mut bytes)?;
+        if bytes != *b"world" {
+            return Err("call payload");
+        }
+        let pending = client.start(request)?;
+        blocked(&pending.thread)?;
+        let canceled = axon_object::endpoint::Endpoint::receive(&endpoint)
+            .map_err(|_| "missing kicked request")?
+            .reply
+            .unwrap();
+        pending.thread.kick().map_err(|_| "kick caller")?;
+        client.finish(pending, Status::CANCELED)?;
+        if canceled.send(response) != Err(Status::CANCELED) {
+            return Err("stale reply");
+        }
+        let pending = client.start(calls::ipc_reply_recv(
+            read,
+            0,
+            0,
+            0,
+            REPORT + 3600,
+            deadline,
+        ))?;
+        blocked(&pending.thread)?;
+        client.invoke(calls::ipc_send(handle, lo, hi, REPORT + 4000), Status::OK)?;
+        client.finish(pending, Status::OK)?;
+        super::read(&report, 3624, &mut bytes)?;
+        if bytes != *b"hello" {
+            return Err("receive payload");
+        }
         client.invoke(calls::handle_close(read), Status::OK)?;
         client.invoke(calls::handle_close(handle), Status::OK)?;
         if axon_object::endpoint::Endpoint::receive(&endpoint).err() != Some(Status::PEER_CLOSED) {

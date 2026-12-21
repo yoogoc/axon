@@ -29,6 +29,7 @@ type Processes<'a> = ProcessCalls<'a, SlabAllocator, RamFrames, Table, Memory<'a
 pub(super) enum Outcome {
     Complete { reply: Reply, exit: bool },
     Pending(Missing),
+    Ipc(super::ipc::Request),
     Disposal(DisposalWait<SlabAllocator>),
 }
 type Vmars<'a> = VmarCalls<'a, SlabAllocator, RamFrames, Table>;
@@ -43,9 +44,52 @@ struct Running<'a, H> {
     vmars: Vmars<'a>,
     scope_memory: Memory<'a>,
     exit: bool,
+    ipc: Option<super::ipc::Request>,
     disposal: Option<DisposalWait<SlabAllocator>>,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn ipc_call(
+        &mut self,
+        endpoint: Handle,
+        lo: u64,
+        hi: u64,
+        payload: u64,
+        output: u64,
+        deadline: Instant,
+    ) -> Result<(), Status> {
+        self.ipc = Some(super::ipc::Request::prepare(
+            self.table,
+            &mut self.scope_memory,
+            endpoint,
+            [lo, hi],
+            payload,
+            output,
+            deadline,
+            true,
+        )?);
+        Ok(())
+    }
+    fn ipc_reply_recv(
+        &mut self,
+        endpoint: Handle,
+        lo: u64,
+        hi: u64,
+        payload: u64,
+        output: u64,
+        deadline: Instant,
+    ) -> Result<(), Status> {
+        self.ipc = Some(super::ipc::Request::prepare(
+            self.table,
+            &mut self.scope_memory,
+            endpoint,
+            [lo, hi],
+            payload,
+            output,
+            deadline,
+            false,
+        )?);
+        Ok(())
+    }
     fn ipc_send(&mut self, handle: Handle, lo: u64, hi: u64, payload: u64) -> Result<(), Status> {
         use axon_abi::{MsgHeader, Rights, ipc::INLINE_BYTES};
         use axon_object::endpoint::{Endpoint, InlineMessage};
@@ -334,9 +378,13 @@ pub(super) fn call(
         vmars: Vmars::new(table, now),
         scope_memory: Memory::new(root),
         exit: false,
+        ipc: None,
         disposal: None,
     };
     let reply = dispatch(&mut handler, call);
+    if let Some(request) = handler.ipc {
+        return Ok(Outcome::Ipc(request));
+    }
     if let Some(wait) = handler.disposal {
         return Ok(Outcome::Disposal(wait));
     }

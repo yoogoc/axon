@@ -224,6 +224,9 @@ impl<A: BlockAllocator> Drop for Call<A> {
     }
 }
 impl<A: BlockAllocator> Reply<A> {
+    pub fn belongs_to(&self, endpoint: &Endpoint<A>) -> bool {
+        core::ptr::eq(&*self.endpoint, endpoint)
+    }
     pub fn send(self, message: InlineMessage) -> Result<(), Status> {
         let mut state = self.endpoint.state.lock();
         if state.sequence != self.sequence || !matches!(state.phase, Phase::Delivered) {
