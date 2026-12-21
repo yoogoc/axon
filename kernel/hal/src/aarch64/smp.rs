@@ -73,6 +73,17 @@ unsafe extern "C" {
 /// TPIDR_EL1, VBAR_EL1 and the stack pointer. This function completes
 /// per-CPU initialization and then joins the kernel.
 pub extern "C" fn secondary_main() -> ! {
+    // Re-disable TTBR0 walks (EPD0=1) now that we're running at kernel VAs.
+    // The trampoline needed TTBR0 enabled for the identity map; that map is
+    // no longer needed.
+    // SAFETY: TCR_EL1 write at EL1 with exceptions masked.
+    unsafe {
+        let mut tcr: u64;
+        core::arch::asm!("mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack));
+        tcr |= 1 << 7; // EPD0 = 1
+        core::arch::asm!("msr tcr_el1, {}", "isb", in(reg) tcr, options(nostack));
+    }
+
     // Enable PAN and clear UAO on this CPU
     mmu::enable_user_access_checks();
 
@@ -154,10 +165,13 @@ pub fn boot_secondary_cpus(devices: &crate::devices::Devices<'_>) -> u32 {
         // Initialize the per-CPU entry struct for this AP
         let entry_ptr = cpu_entry::initialize_ap(logical_id, stack_top);
 
-        // Prepare boot data
+        // Prepare boot data.
+        // Clear EPD0 (bit 7) in TCR so the identity map in TTBR0 is active
+        // while the trampoline runs at a physical address. secondary_main()
+        // re-enables EPD0 after the AP is executing at kernel virtual addresses.
         let data = SecondaryData {
             ttbr1,
-            tcr,
+            tcr: tcr & !(1 << 7),
             mair,
             sctlr,
             sp: stack_top,
@@ -234,12 +248,16 @@ fn build_identity_map(trampoline_pa: u64, _mair: u64) -> u64 {
         l0.add(l0_index).write_volatile(l1_pa | 3); // table descriptor
 
         // L1[index] → 1 GiB block covering the trampoline
-        // Attributes: AF, Inner Shareable, Normal WB (MAIR index 0), RX at EL1
+        // Attributes: AF, Inner Shareable, Normal WB (MAIR index 0), RO at EL1
+        // AP[2]=1 (read-only) is required because SCTLR.WXN is enabled:
+        // writable pages are non-executable under WXN, so the identity map
+        // must be read-only for the trampoline code to be executable.
         let block_base = (trampoline_pa >> 30) << 30;
         l1.add(l1_index).write_volatile(
             block_base
                 | 1                     // block descriptor
                 | (0 << 2)              // AttrIndx=0 (Normal WB)
+                | (1 << 7)              // AP[2]=1 (read-only at EL1; WXN-safe)
                 | (3 << 8)              // Inner Shareable
                 | (1 << 10)             // AF
                 | (0 << 53)             // PXN=0 (allow execute)

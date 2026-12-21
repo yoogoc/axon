@@ -178,7 +178,9 @@ pub fn init(boot: ContextId) {
             _charge: None,
         }),
     };
-    let mut current = [ThreadId(0); MAX_CPUS];
+    // Sentinel: u64::MAX is unreachable by the generation*CAPACITY scheme,
+    // so .contains() in reap() never matches an uninitialised CPU slot.
+    let mut current = [ThreadId(u64::MAX); MAX_CPUS];
     current[0] = ThreadId(0); // BSP boot thread
     *SCHEDULER.lock() = Some(Scheduler {
         slots,

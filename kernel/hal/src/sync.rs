@@ -5,10 +5,28 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-static PREEMPT_COUNT: AtomicU32 = AtomicU32::new(0);
+use crate::devices::MAX_CPUS;
+
+/// Per-CPU preempt count. Indexed by logical CPU ID so each CPU tracks only
+/// its own held spin locks, not other CPUs'.
+static PREEMPT_COUNT: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+
+/// Return the calling CPU's logical ID for per-CPU state indexing.
+/// On bare metal this reads the per-CPU entry; on the host it returns 0.
+#[inline]
+fn this_cpu() -> usize {
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    {
+        crate::aarch64::diagnostics::cpu_id() as usize
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+    {
+        0
+    }
+}
 
 pub fn preempt_count() -> u32 {
-    PREEMPT_COUNT.load(Ordering::Relaxed)
+    PREEMPT_COUNT[this_cpu()].load(Ordering::Relaxed)
 }
 
 /// CPU-local saved mask; cannot be transferred to another thread/CPU.
@@ -67,7 +85,7 @@ pub fn disable_interrupts() -> IrqState {
 pub fn restore_interrupts(state: IrqState) {
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     // SAFETY: callers must restore the token on the CPU where it was acquired;
-    // SpinLockGuard is !Send, and M0 only runs one CPU.
+    // SpinLockGuard is !Send, so the guard stays on the same CPU.
     unsafe {
         core::arch::asm!("msr daif, {}", in(reg) state.0, options(nostack));
     }
@@ -92,7 +110,7 @@ impl<T> SpinLock<T> {
     }
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let irq = disable_interrupts();
-        PREEMPT_COUNT.fetch_add(1, Ordering::Relaxed);
+        PREEMPT_COUNT[this_cpu()].fetch_add(1, Ordering::Relaxed);
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -129,7 +147,7 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
-        PREEMPT_COUNT.fetch_sub(1, Ordering::Relaxed);
+        PREEMPT_COUNT[this_cpu()].fetch_sub(1, Ordering::Relaxed);
         restore_interrupts(self.irq.take().unwrap());
     }
 }

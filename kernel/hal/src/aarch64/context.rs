@@ -51,7 +51,9 @@ static META: SpinLock<Bank> = SpinLock::new(Bank {
     generations: [0; CAPACITY],
 });
 /// Per-CPU current context slot index.
-static CURRENT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+/// Sentinel: usize::MAX means "no context running on this CPU yet".
+/// destroy() skips sentinel entries so it never matches an uninitialised slot.
+static CURRENT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(usize::MAX) }; MAX_CPUS];
 /// Per-CPU current context name (for diagnostics).
 static CURRENT_NAME: [SpinLock<&'static str>; MAX_CPUS] =
     [const { SpinLock::new("boot") }; MAX_CPUS];

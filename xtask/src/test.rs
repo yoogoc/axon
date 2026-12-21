@@ -26,14 +26,24 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         .filter(|arg| !matches!(arg.as_str(), "--inject-failure" | "--wall-clock"))
         .cloned()
         .collect();
-    if options_args
-        .iter()
-        .any(|arg| !matches!(arg.as_str(), "--release" | "--accel" | "tcg" | "hvf"))
+    // Validate remaining args: allow --release, --accel tcg|hvf, and --smp N.
     {
-        return Err(
-            "test accepts only --release, --accel tcg|hvf, --inject-failure and --wall-clock"
-                .into(),
-        );
+        let mut it = options_args.iter().map(String::as_str).peekable();
+        while let Some(arg) = it.next() {
+            match arg {
+                "--release" | "tcg" | "hvf" => {}
+                "--accel" | "--smp" => {
+                    // consume the value token
+                    let _ = it.next();
+                }
+                _ => {
+                    return Err(
+                        "test accepts only --release, --accel tcg|hvf, --smp N, --inject-failure and --wall-clock"
+                            .into(),
+                    );
+                }
+            }
+        }
     }
     let mut options = crate::qemu::Options::parse(
         &[vec!["--accel".into(), "tcg".into()], options_args].concat(),
