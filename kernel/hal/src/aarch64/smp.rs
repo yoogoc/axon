@@ -63,6 +63,9 @@ pub extern "C" fn secondary_main() -> ! {
         core::arch::asm!("msr cpacr_el1, xzr", "isb", options(nostack));
     }
 
+    // Initialize the local GIC redistributor and CPU interface.
+    super::gicv3::initialize_local();
+
     // Signal that this AP is ready
     AP_READY.fetch_add(1, Ordering::Release);
 
@@ -80,7 +83,13 @@ pub extern "C" fn secondary_main() -> ! {
 /// GIC, timer and scheduler are initialized.
 ///
 /// Returns the number of APs successfully started.
-pub fn boot_secondary_cpus(devices: &crate::devices::Devices<'_>, bsp_mpidr: u64) -> u32 {
+pub fn boot_secondary_cpus(devices: &crate::devices::Devices<'_>) -> u32 {
+    let bsp_mpidr: u64;
+    // SAFETY: read the boot CPU's MPIDR_EL1 at EL1.
+    unsafe {
+        core::arch::asm!("mrs {}, mpidr_el1", out(reg) bsp_mpidr, options(nomem, nostack));
+    }
+    let bsp_mpidr = bsp_mpidr & 0xff00_ffffff;
     let topology = &devices.cpus;
     if topology.count() <= 1 {
         return 0;

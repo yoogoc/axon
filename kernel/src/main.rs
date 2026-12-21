@@ -169,6 +169,10 @@ fn kernel_main() -> ! {
     sched::init(boot_context);
     time::init(devices.timer_irq);
     scope_disposal::init().expect("Scope disposal service");
+    let ap_count = axon_hal::boot_secondary_cpus(&devices);
+    if ap_count > 0 {
+        log::info!("SMP: {ap_count} secondary CPU(s) online");
+    }
     axon_hal::sync::enable_interrupts();
     if boot.cmdline().split_whitespace().any(|arg| arg == "ktest") {
         let inject_failure = boot
