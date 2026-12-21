@@ -121,6 +121,15 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             },
         )
     }
+    fn futex_wait(&mut self, _: u64, _: u64, _: Instant) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn futex_wake(&mut self, _: u64, _: u64) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn futex_requeue(&mut self, _: u64, _: u64, _: u64, _: u64) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
     fn port_wait(
         &mut self,
         _: Handle,

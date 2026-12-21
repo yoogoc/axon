@@ -10,7 +10,7 @@ pub(super) struct Missing {
     pub access: FaultAccess,
 }
 pub(super) struct Memory<'a> {
-    root: &'a Region,
+    pub(super) root: &'a Region,
     pub pending: Option<Missing>,
 }
 impl<'a> Memory<'a> {

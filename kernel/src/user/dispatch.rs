@@ -28,6 +28,7 @@ type Threads<'a> =
 type Processes<'a> = ProcessCalls<'a, SlabAllocator, RamFrames, Table, Memory<'a>>;
 type PortRef = super::ScopedArc<axon_object::port::Port<SlabAllocator>, SlabAllocator>;
 pub(super) enum Outcome {
+    Futex(super::futex::Ticket, Instant),
     Port(PortRef, Instant),
     Complete { reply: Reply, exit: bool },
     Pending(Missing),
@@ -46,6 +47,7 @@ struct Running<'a, H> {
     vmars: Vmars<'a>,
     scope_memory: Memory<'a>,
     exit: bool,
+    futex: Option<(super::futex::Ticket, Instant)>,
     port_wait: Option<(PortRef, Instant)>,
     ipc: Option<super::ipc::Request>,
     disposal: Option<DisposalWait<SlabAllocator>>,
@@ -69,6 +71,30 @@ impl<H: Handler> Handler for Running<'_, H> {
         mode: u64,
     ) -> Result<(), Status> {
         self.basic.port_bind(port, notification, mask, key, mode)
+    }
+    fn futex_wait(&mut self, address: u64, expected: u64, deadline: Instant) -> Result<(), Status> {
+        self.futex = Some((
+            super::futex::compare(&mut self.scope_memory, address, expected)?,
+            deadline,
+        ));
+        Err(Status::SHOULD_WAIT)
+    }
+    fn futex_wake(&mut self, address: u64, count: u64) -> Result<u64, Status> {
+        super::futex::wake(&mut self.scope_memory, address, count, None)
+    }
+    fn futex_requeue(
+        &mut self,
+        address: u64,
+        count: u64,
+        target: u64,
+        limit: u64,
+    ) -> Result<u64, Status> {
+        super::futex::wake(
+            &mut self.scope_memory,
+            address,
+            count,
+            Some((target, limit)),
+        )
     }
     fn port_wait(
         &mut self,
@@ -419,10 +445,14 @@ pub(super) fn call(
         scope_memory: Memory::new(root),
         exit: false,
         port_wait: None,
+        futex: None,
         ipc: None,
         disposal: None,
     };
     let reply = dispatch(&mut handler, call);
+    if let Some((ticket, deadline)) = handler.futex {
+        return Ok(Outcome::Futex(ticket, deadline));
+    }
     if let Some((port, deadline)) = handler.port_wait {
         return Ok(Outcome::Port(port, deadline));
     }

@@ -22,7 +22,7 @@ use core::{
 };
 
 type ContextId = <Cpu as Arch>::Context;
-const CAPACITY: usize = ContextId::CAPACITY;
+pub(crate) const CAPACITY: usize = ContextId::CAPACITY;
 const _: () = assert!(CAPACITY >= 2); // permanent boot/idle tasks; generation increment cannot wrap
 
 mod donation;

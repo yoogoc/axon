@@ -19,6 +19,7 @@ use axon_vm::{
     vmar::{FaultAccess, FaultArm, Vmar},
 };
 mod dispatch;
+mod futex;
 mod ipc;
 mod memory;
 mod supervision;
@@ -177,6 +178,12 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
                                 }
                                 break axon_abi::syscall::Reply::error(error);
                             }
+                        }
+                        dispatch::Outcome::Futex(ticket, deadline) => {
+                            break match ticket.wait(runner, &mut state, deadline) {
+                                Ok(()) => axon_abi::syscall::Reply::success([0; 7]),
+                                Err(e) => axon_abi::syscall::Reply::error(e),
+                            };
                         }
                         dispatch::Outcome::Port(port, deadline) => {
                             use axon_object::port::{ArmResult, Interest, Port};
