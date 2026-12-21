@@ -215,6 +215,10 @@ fn preemption_and_sleep() {
     crate::sched::self_test();
 }
 #[ktest]
+fn sched_context_budget_throttle() {
+    crate::sched::budget_self_test();
+}
+#[ktest]
 fn breakpoint_return() {
     assert_eq!(
         axon_hal::exception::breakpoint_probe(),

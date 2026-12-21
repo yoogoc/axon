@@ -2,6 +2,65 @@ use super::*;
 use alloc::vec;
 use core::sync::atomic::AtomicU64;
 
+/// Measure charged CPU time, not the throughput of voluntary yields.
+pub fn budget_test() {
+    let mut ctx = SchedContext::new(Duration::from_nanos(100), Duration::from_nanos(20), 10);
+    ctx.account(10, Instant(30));
+    assert!(ctx.exhausted());
+    assert_eq!(ctx.next_refill, Instant(110));
+    ctx.refresh(Instant(325));
+    assert_eq!(ctx.next_refill, Instant(410));
+    ctx.account(405, Instant(414));
+    assert_eq!(ctx.remaining, Duration::from_nanos(16));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = stop.clone();
+    let task = prepare(
+        "budget-20pct",
+        10,
+        Entry::Kernel(Box::new(move || {
+            while !done.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        })),
+        None,
+        None,
+    )
+    .unwrap();
+    configure_sched_context(
+        task.id(),
+        Duration::from_millis(50),
+        Duration::from_millis(10),
+        10,
+    )
+    .unwrap();
+    let id = task.start().unwrap();
+    let start = crate::time::now().0;
+    sleep(Duration::from_millis(250));
+    let (runtime, throttles, elapsed) = {
+        let global = SCHEDULER.lock();
+        let ctx = global
+            .as_ref()
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .sched_ctx
+            .as_ref()
+            .unwrap();
+        (ctx.runtime_ns, ctx.throttles, crate::time::now().0 - start)
+    };
+    stop.store(true, Ordering::Release);
+    while is_alive(id) {
+        sleep(Duration::from_millis(1));
+    }
+    assert!(throttles >= 5, "only {throttles} throttle events");
+    assert!(
+        (18 * elapsed..=22 * elapsed).contains(&(100 * runtime)),
+        "budget outside 20% ± 2%: {runtime}/{elapsed} ns"
+    );
+    crate::kprintln!("BUDGET PASS: {runtime}/{elapsed} ns, {throttles} throttles");
+}
+
 pub fn self_test() {
     let before = crate::time::now().0;
     sleep(Duration::from_millis(500));
