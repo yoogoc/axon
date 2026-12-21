@@ -39,6 +39,7 @@ mod panic;
 #[cfg(target_os = "none")]
 mod physical_vmo_test;
 #[cfg(target_os = "none")]
+mod ipc_test;
 mod port_test;
 #[cfg(target_os = "none")]
 mod process_test;

@@ -163,6 +163,10 @@ fn notification_signals_and_scope_lifecycle() {
     crate::notification_test::run();
 }
 #[ktest]
+fn endpoint_inline_ping_pong() {
+    crate::ipc_test::ping_pong();
+}
+#[ktest]
 fn port_packets_waits_and_scope_reclamation() {
     crate::port_test::run();
 }
