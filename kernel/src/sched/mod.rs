@@ -264,6 +264,7 @@ pub fn enter_ap(boot: ContextId) -> ! {
         RUN_START[cpu].store(now.0, Ordering::Relaxed);
     }
 
+    crate::time::init_local();
     IDLE_CPUS.fetch_or(1u64 << cpu, Ordering::Release);
     // Enable interrupts and idle. The timer and IPI will preempt us when
     // there is work to do on this CPU.

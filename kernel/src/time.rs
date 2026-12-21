@@ -16,7 +16,8 @@ const HZ: u64 = 100;
 static CLOCK: Once<(TimeScale, u64)> = Once::new();
 static PERIOD: AtomicU32 = AtomicU32::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
-static NEXT_TICK: AtomicU64 = AtomicU64::new(0);
+static TIMER_IRQ: AtomicU32 = AtomicU32::new(0);
+static NEXT_TICK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static QUEUE: SpinLock<TimerQueue> = SpinLock::new(TimerQueue::new());
 /// Per-CPU budget-expiry deadline in hardware counter ticks.
 /// Set by the scheduler when switching to a thread with a bounded budget.
@@ -36,10 +37,16 @@ pub fn init(irq: u32) {
         .unwrap_or_else(|_| panic!("clock already initialized"));
     PERIOD.store(period as u32, Ordering::Relaxed);
     crate::irq::register(IrqNum(irq), tick).expect("timer IRQ already registered");
-    crate::irq::chip().enable(IrqNum(irq)).expect("timer PPI");
+    TIMER_IRQ.store(irq, Ordering::Release);
+    init_local();
     log::info!("timer: frequency={frequency} Hz, tick={HZ} Hz, IRQ={irq}");
+}
+pub fn init_local() {
+    let irq = TIMER_IRQ.load(Ordering::Acquire);
+    let period = u64::from(PERIOD.load(Ordering::Relaxed));
+    crate::irq::chip().enable(IrqNum(irq)).expect("timer PPI");
     let first = Timer::now_ticks() + period;
-    NEXT_TICK.store(first, Ordering::Relaxed);
+    NEXT_TICK[this_cpu()].store(first, Ordering::Relaxed);
     Timer::set_deadline(first);
 }
 pub fn now() -> Instant {
@@ -67,7 +74,7 @@ pub fn cancel(id: TimerId) {
 fn tick() {
     let period = u64::from(PERIOD.load(Ordering::Relaxed));
     let counter = Timer::now_ticks();
-    let expected = NEXT_TICK.load(Ordering::Relaxed);
+    let expected = NEXT_TICK[this_cpu()].load(Ordering::Relaxed);
     // Keep the original phase instead of accumulating handler/host wakeup
     // latency every period. A delayed CPU accounts for missed logical ticks.
     let elapsed = if counter >= expected {
@@ -76,9 +83,10 @@ fn tick() {
         0
     };
     let next = expected + elapsed * period;
-    NEXT_TICK.store(next, Ordering::Relaxed);
-    let previous = TICKS.fetch_add(elapsed, Ordering::Relaxed);
-    let count = previous + elapsed;
+    NEXT_TICK[this_cpu()].store(next, Ordering::Relaxed);
+    let wall_ticks = if this_cpu() == 0 { elapsed } else { 0 };
+    let previous = TICKS.fetch_add(wall_ticks, Ordering::Relaxed);
+    let count = previous + wall_ticks;
     // Consume the one-shot deadline before rearming, even if preemption
     // is deferred until the interrupted critical section exits.
     let expiry = &BUDGET_EXPIRY[this_cpu()];
@@ -104,7 +112,7 @@ fn tick() {
     arm_next();
 }
 fn arm_next() {
-    let mut deadline = NEXT_TICK.load(Ordering::Relaxed);
+    let mut deadline = NEXT_TICK[this_cpu()].load(Ordering::Relaxed);
     let queued = QUEUE.lock().next_deadline();
     let service = crate::scope_disposal::next_deadline();
     let first = match (queued, service) {
