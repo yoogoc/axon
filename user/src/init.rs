@@ -1,5 +1,8 @@
 #![no_std]
 #![no_main]
+extern crate alloc;
+#[global_allocator]
+static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, Status, ipc::RegisterMessage, syscall::number};
 use axon_boot::{BootFs, elf::Elf};
 
@@ -41,7 +44,7 @@ fn launch(boot: Handle, stage: &mut u64) -> Result<(), Status> {
     if msg.header.len != 64 {
         return Err(Status::INVALID_ARGS);
     }
-    let [root, base, len, cpus, memory, files, _, _] = msg.words;
+    let [root, base, len, cpus, memory, files, objects, _] = msg.words;
     // SAFETY: kernel-provided process-lifetime log capability.
     unsafe {
         axon_rt::console::install(Handle::from_raw((files >> 32) as u32))?;
@@ -51,17 +54,18 @@ fn launch(boot: Handle, stage: &mut u64) -> Result<(), Status> {
         memory >> 20
     );
     let scope = Handle::from_raw(root as u32);
+    // SAFETY: init owns this root VMAR and never unmaps the runtime heap.
+    unsafe {
+        HEAP.init(scope, Handle::from_raw((objects >> 32) as u32))?;
+    }
+    let name = alloc::string::String::from("utest-runner");
     // SAFETY: bootstrap pins an immutable read-only mapping until init exits.
     let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, len as usize) };
     *stage = 1;
     let fs = BootFs::parse(bytes).map_err(|_| Status::INVALID_ARGS)?;
-    let image = Elf::parse(
-        fs.get("utest-runner").ok_or(Status::BAD_STATE)?,
-        183,
-        0x6000_0000,
-    )
-    .map_err(|_| Status::INVALID_ARGS)?;
-    let name = b"utest-runner";
+    let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
+        .map_err(|_| Status::INVALID_ARGS)?;
+
     // SAFETY: all handles come from this process's bootstrap or creation calls.
     unsafe {
         *stage = 2;
