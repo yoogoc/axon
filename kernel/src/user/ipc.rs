@@ -113,22 +113,25 @@ impl Request {
                 if crate::time::now() >= deadline {
                     return Err(Status::TIMED_OUT);
                 }
-                let call = Ep::submit(endpoint, self.badge, message)?.ok_or(Status::BAD_STATE)?;
+                let (call, hint) = Ep::submit_directed(endpoint, self.badge, message)?;
+                let call = call.ok_or(Status::BAD_STATE)?;
                 let msg = wait(
                     runner,
                     state,
                     deadline,
+                    if inline_only { hint } else { None },
                     || call.try_reply(),
                     |w| call.arm(w),
                 )?;
                 (msg, 0, None)
             }
             Operation::Receive(message) => {
+                let mut hint = None;
                 if let Some(msg) = message {
                     if !slot.as_ref().is_some_and(|s| s.belongs_to(endpoint)) {
                         return Err(Status::BAD_STATE);
                     }
-                    slot.take().unwrap().send(msg)?;
+                    hint = slot.take().unwrap().send_directed(msg)?;
                 } else if slot.is_some() {
                     return Err(Status::BAD_STATE);
                 }
@@ -136,6 +139,7 @@ impl Request {
                     runner,
                     state,
                     deadline,
+                    if inline_only { hint } else { None },
                     || Ep::receive_if(endpoint, inline_only),
                     |w| endpoint.arm_receive(w),
                 )?;
@@ -206,6 +210,7 @@ fn wait<T>(
     runner: &mut Runner,
     state: &mut State,
     deadline: Instant,
+    mut hint: Option<u64>,
     poll: impl Fn() -> Result<T, Status>,
     arm: impl Fn(
         &ScopedArc<Waiter<SlabAllocator>, SlabAllocator>,
@@ -240,7 +245,11 @@ fn wait<T>(
         if let Some(registration) = arm(&waiter)?
             && !registration.notified()
         {
-            token.block();
+            if let Some(id) = hint.take() {
+                token.block_to(axon_kernel::runqueue::ThreadId(id));
+            } else {
+                token.block();
+            }
         }
     })();
     if let Some(timer) = timer {

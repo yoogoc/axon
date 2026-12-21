@@ -249,6 +249,9 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
 
 struct ThreadWake(axon_kernel::runqueue::ThreadId);
 impl WakeTarget for ThreadWake {
+    fn handoff_hint(&self) -> Option<u64> {
+        Some(self.0.0)
+    }
     fn wake(&self) {
         crate::sched::wake(self.0);
     }

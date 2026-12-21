@@ -583,7 +583,72 @@ pub fn prepare_wait() -> WaitToken {
     let id = scheduler.current[this_cpu()];
     WaitToken(id, scheduler.get(id).unwrap().wake_epoch)
 }
+static IPC_HANDOFFS: AtomicU64 = AtomicU64::new(0);
+pub fn ipc_handoffs() -> u64 {
+    IPC_HANDOFFS.load(Ordering::Relaxed)
+}
 impl WaitToken {
+    /// A pinned, already-woken peer can take over this CPU directly. Fall back
+    /// for migration, racing notifications, expired reservations or FIFO conflicts.
+    pub fn block_to(self, target: ThreadId) {
+        assert_eq!(sync::preempt_count(), 0);
+        let irq = sync::disable_interrupts();
+        if !self.try_handoff(target) {
+            self.block();
+        }
+        sync::restore_interrupts(irq);
+    }
+    fn try_handoff(&self, target: ThreadId) -> bool {
+        let cpu = this_cpu();
+        let next = {
+            let mut global = SCHEDULER.lock();
+            let scheduler = global.as_mut().unwrap();
+            let old = scheduler.current[cpu];
+            let current = scheduler.get(old).unwrap();
+            if old != self.0
+                || current.wake_epoch != self.1
+                || current.affinity != 1u64 << cpu
+                || current.idle
+                || scheduler.outgoing.contains(&Some(target))
+            {
+                return false;
+            }
+            let Some(peer) = scheduler.get(target) else {
+                return false;
+            };
+            if peer.state != ThreadState::Ready
+                || peer.affinity != 1u64 << cpu
+                || peer.idle
+                || !peer
+                    .sched_ctx
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.budget == Duration::MAX)
+                || !current
+                    .sched_ctx
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.budget == Duration::MAX)
+            {
+                return false;
+            }
+            let next = peer.context;
+            if scheduler.ready.take_head(target).is_none() {
+                return false;
+            }
+            scheduler.get_mut(old).unwrap().state = ThreadState::Blocked;
+            scheduler.get_mut(target).unwrap().state = ThreadState::Running;
+            scheduler.outgoing[cpu] = Some(old);
+            scheduler.current[cpu] = target;
+            NEED_RESCHED[cpu].store(false, Ordering::Relaxed);
+            RUN_START[cpu].store(crate::time::now().0, Ordering::Relaxed);
+            next
+        };
+        IPC_HANDOFFS.fetch_add(1, Ordering::Relaxed);
+        next.switch_to();
+        complete_switch();
+        reap();
+        true
+    }
+
     pub fn block(self) {
         assert_eq!(sync::preempt_count(), 0);
         let irq = sync::disable_interrupts();
