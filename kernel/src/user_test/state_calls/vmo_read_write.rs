@@ -1,7 +1,6 @@
 use super::*;
 use axon_abi::{Handle, syscall::response};
-use axon_object::{scope::ScopeState, scope_object::ScopeObject};
-use axon_vm::vmo::VmoKind;
+use axon_object::scope_object::ScopeObject;
 type Controller = ScopeObject<SlabAllocator>;
 fn grant(rights: Rights) -> Grant {
     Grant {
