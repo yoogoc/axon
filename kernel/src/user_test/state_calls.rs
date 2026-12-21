@@ -648,6 +648,10 @@ fn case(parent: &Scope<SlabAllocator>) -> Result {
     ));
     target.scope.begin_dispose();
     caller.scope.begin_dispose();
+    // An AP may have claimed the dead stack for reaping without having
+    // returned its charge yet. Wait only on the documented asynchronous status.
+    dispose::until(|| target.scope.try_finish_dispose() != Err(Status::SHOULD_WAIT))?;
+    dispose::until(|| caller.scope.try_finish_dispose() != Err(Status::SHOULD_WAIT))?;
     let target_done = target.scope.try_finish_dispose();
     let caller_done = caller.scope.try_finish_dispose();
     result?;
