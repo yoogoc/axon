@@ -168,32 +168,27 @@ pub fn run(
     )?;
     let logger = root.create_object(axon_abi::ObjKind::DebugLog, |header| Ok(DebugLog(header)))?;
     let log = export(&child, &root, logger, Rights::WRITE)?;
-    let words = [
-        scope.as_raw() as u64 | ((fuzz_seconds as u64) << 32),
-        FS,
-        archive.len() as u64,
+    use axon_abi::bootstrap::Bootstrap;
+    let words = Bootstrap {
+        scope,
+        fuzz_seconds,
+        base: FS,
+        len: archive.len() as u64,
         cpus,
         memory,
-        fs_handle.as_raw() as u64 | ((log.as_raw() as u64) << 32),
-        process.as_raw() as u64 | ((region.as_raw() as u64) << 32),
-        own.as_raw() as u64 | ((report_handle.as_raw() as u64) << 32),
-    ];
+        bootfs: fs_handle,
+        log,
+        process,
+        region,
+        thread: own,
+        completion: report_handle,
+    }
+    .words();
     let mut payload = [0; 64];
     for (dst, w) in payload.as_chunks_mut::<8>().0.iter_mut().zip(words) {
         dst.copy_from_slice(&w.to_le_bytes());
     }
-    Endpoint::submit(
-        &endpoint,
-        0,
-        Message::new(
-            MsgHeader {
-                flags: MsgHeader::ONEWAY,
-                len: 64,
-                ..Default::default()
-            },
-            &payload,
-        )?,
-    )?;
+    Endpoint::submit(&endpoint, 0, Message::new(Bootstrap::HEADER, &payload)?)?;
     let call = Endpoint::submit(&completion, 0, Message::new(MsgHeader::default(), &[])?)?
         .ok_or(Status::BAD_STATE)?;
     thread.start(State::new(
