@@ -91,3 +91,34 @@ impl SlotGeneration {
         self.last == u8::MAX
     }
 }
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(10)]
+fn closed_generation_cannot_alias_new_entry() {
+    let mut slot = SlotGeneration { last: kani::any() };
+    let Some(old) = NonZeroU8::new(kani::any()) else {
+        return;
+    };
+    kani::assume(old.get() <= slot.last);
+    let index = kani::any::<u32>() % HANDLE_CAPACITY;
+    let codec = HandleCodec::new(kani::any());
+    let stale = codec
+        .encode(HandleParts {
+            index,
+            generation: old,
+        })
+        .unwrap();
+    match slot.issue() {
+        Ok(generation) => {
+            let new = HandleParts { index, generation };
+            assert!(generation > old);
+            assert_ne!(codec.decode(stale), Ok(new));
+            assert_ne!(stale, codec.encode(new).unwrap());
+        }
+        Err(e) => {
+            assert_eq!(e, Status::NO_RESOURCES);
+            assert!(slot.exhausted());
+        }
+    }
+}

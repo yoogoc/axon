@@ -405,3 +405,25 @@ impl<A: BlockAllocator> Drop for Membership<A> {
         drop(removed);
     }
 }
+
+#[cfg(kani)]
+#[kani::proof]
+fn attenuation_never_adds_rights() {
+    let grant = || Grant {
+        rights: Rights::from_bits(kani::any::<u32>() & Rights::ALL.bits()).unwrap(),
+        badge: kani::any(),
+        expiry: if kani::any() {
+            Some(Instant(kani::any()))
+        } else {
+            None
+        },
+    };
+    let parent = grant();
+    let child = grant();
+    if child.attenuation(parent, Instant(kani::any())).is_ok() {
+        assert_eq!(child.rights.bits() & !parent.rights.bits(), 0);
+        if let Some(end) = parent.expiry {
+            assert!(child.expiry.is_some_and(|v| v <= end));
+        }
+    }
+}

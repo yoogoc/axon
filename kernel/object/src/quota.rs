@@ -174,3 +174,39 @@ impl QuotaLedger {
         Ok(())
     }
 }
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn delegation_conserves_all_dimensions() {
+    let quota = || Quota {
+        kernel_bytes: kani::any(),
+        objects: kani::any(),
+        handles: kani::any(),
+        phys_pages: kani::any(),
+    };
+    let limit = quota();
+    let mut parent = QuotaLedger::root(limit);
+    let Ok(own) = parent.reserve(quota()) else {
+        return;
+    };
+    let Ok(mut child) = parent.delegate(quota()) else {
+        return;
+    };
+    let Ok(charge) = child.reserve(quota()) else {
+        return;
+    };
+    let p = parent.info();
+    let c = child.info();
+    assert_eq!(c.used.checked_add(c.available), Some(p.delegated));
+    assert_eq!(
+        p.used
+            .checked_add(p.available)
+            .and_then(|v| v.checked_add(p.delegated)),
+        Some(limit)
+    );
+    child.release(charge).unwrap();
+    parent.reclaim(child).unwrap();
+    parent.release(own).unwrap();
+    assert_eq!(parent.info().available, limit);
+}
