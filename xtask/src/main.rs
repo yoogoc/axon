@@ -1,7 +1,7 @@
 use std::{env, path::Path, process::Command};
 
-mod check_arch;
 mod bootfs;
+mod check_arch;
 mod image;
 mod qemu;
 mod symbolize;

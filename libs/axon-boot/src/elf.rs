@@ -39,7 +39,7 @@ impl<'a> Elf<'a> {
         let entry = u64_at(bytes, 24)?;
         let mut end = PAGE as u64;
         let mut found = false;
-        for h in headers.chunks_exact(56) {
+        for h in headers.as_chunks::<56>().0 {
             match u32_at(h, 0)? {
                 2 | 3 => return Err(Error::Elf),
                 1 => {}
@@ -68,7 +68,9 @@ impl<'a> Elf<'a> {
     }
     pub fn segments(&self) -> impl Iterator<Item = Segment<'a>> + '_ {
         self.headers
-            .chunks_exact(56)
+            .as_chunks::<56>()
+            .0
+            .iter()
             .filter(|h| h[..4] == 1u32.to_le_bytes())
             .map(|h| Self::segment(self.bytes, h).expect("validated immutable ELF"))
     }
@@ -80,7 +82,7 @@ impl<'a> Elf<'a> {
         let mem = u64_at(h, 40)?;
         let align = u64_at(h, 48)?;
         let mask = PAGE as u64 - 1;
-        if !matches!(flags, 4 | 5 | 6)
+        if !matches!(flags, 4..=6)
             || mem == 0
             || file > mem
             || (addr ^ offset) & mask != 0

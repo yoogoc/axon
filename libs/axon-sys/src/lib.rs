@@ -4,9 +4,9 @@
 //! Raw native syscall wrappers. Host builds deliberately return NOT_SUPPORTED;
 //! they never issue an Axon call against a host operating system.
 mod owned;
-pub use owned::OwnedHandle;
 use axon_abi::syscall::{Call, Reply};
 pub use axon_abi::{Handle, Instant, Rights, Status};
+pub use owned::OwnedHandle;
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "none", target_os = "axon")))]
 unsafe fn invoke(call: Call) -> Reply {

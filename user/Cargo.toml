@@ -4,17 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+freestanding = []
+
 [[bin]]
 name = "init"
 path = "src/init.rs"
 test = false
 bench = false
+required-features = ["freestanding"]
 
 [[bin]]
 name = "utest-runner"
 path = "src/utest.rs"
 test = false
 bench = false
+required-features = ["freestanding"]
 
 [dependencies]
 axon-boot = { path = "../libs/axon-boot" }

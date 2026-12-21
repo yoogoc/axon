@@ -20,6 +20,11 @@ pub struct Heap {
 }
 // SAFETY: the spinlock serializes every bitmap access; base is published once.
 unsafe impl Sync for Heap {}
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Heap {
     pub const fn new() -> Self {
         Self {

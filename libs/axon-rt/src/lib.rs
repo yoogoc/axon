@@ -2,5 +2,5 @@
 
 pub mod channel;
 pub mod console;
-pub mod loader;
 pub mod heap;
+pub mod loader;

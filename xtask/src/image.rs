@@ -17,6 +17,8 @@ pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::E
             "-Zbuild-std-features=compiler-builtins-mem",
             "-p",
             "axon-userspace",
+            "--features",
+            "freestanding",
             "--target",
             "targets/aarch64-unknown-axon.json",
             "--release",

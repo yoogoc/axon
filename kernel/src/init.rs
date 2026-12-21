@@ -173,7 +173,7 @@ pub fn run(image: &Elf<'_>, archive: &[u8], cpus: u64, memory: u64) -> Result<()
         own.as_raw() as u64 | ((report_handle.as_raw() as u64) << 32),
     ];
     let mut payload = [0; 64];
-    for (dst, w) in payload.chunks_exact_mut(8).zip(words) {
+    for (dst, w) in payload.as_chunks_mut::<8>().0.iter_mut().zip(words) {
         dst.copy_from_slice(&w.to_le_bytes());
     }
     Endpoint::submit(
