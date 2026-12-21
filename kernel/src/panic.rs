@@ -1,3 +1,4 @@
+use axon_hal::interrupt::{IpiKind, IpiTarget, IrqController};
 use core::{
     panic::PanicInfo,
     sync::atomic::{AtomicBool, Ordering},
@@ -12,6 +13,10 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     if PANICKING.swap(true, Ordering::SeqCst) {
         print(format_args!("DOUBLE PANIC: stopping CPU\n"));
         axon_hal::halt();
+    }
+    // Stop all other CPUs so they don't corrupt shared state.
+    if let Some(chip) = crate::irq::try_chip() {
+        let _ = chip.send_ipi(IpiTarget::AllOther, IpiKind::Stop);
     }
     print(format_args!(
         "PANIC: {info}\nCPU={} thread={}\n",

@@ -250,6 +250,11 @@ pub(super) fn initialize_local() {
         );
     }
 
+    // Enable the three IPI SGIs (Reschedule=0, TlbShootdown=1, Stop=2) on
+    // this AP's redistributor. The BSP's handlers are already in the global
+    // handler table, so dispatch will route them correctly.
+    write32(sgi, 0x100, 0x7); // ISENABLER0: enable SGIs 0-2
+
     // Register this CPU's affinity in the topology table.
     let cpu_id = super::cpu_entry::cpu_id();
     CPU_AFFINITY[cpu_id].store(affinity, Ordering::Release);
