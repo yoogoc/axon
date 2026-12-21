@@ -544,7 +544,10 @@ fn case(parent: &Scope<SlabAllocator>) -> Result {
         if packet.data[1] != 16384 {
             return Err("state first input page");
         }
-        let mut page = [0; 4096];
+        let mut page = Vec::new_in(parent.allocator());
+        page.try_reserve_exact(4096)
+            .map_err(|_| "state page scratch")?;
+        page.resize(4096, 0);
         page[4032..].copy_from_slice(&expected[..64]);
         paged
             .supply_page(16384, packet.data[3], &page)
