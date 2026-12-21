@@ -85,6 +85,33 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
     }
     call(&mut words, number::THREAD_EXIT);
     words.push(0x1400_0000);
+    let ping_pc = CODE + words.len() as u64 * 4;
+    // x19 = endpoint, x20 = report, x21 = remaining, x22 = deadline.
+    // The server receives once, echoes each payload and polls after its last reply.
+    let svc = 0xd400_0001 | (u32::from(axon_abi::ipc::REGISTER_SVC) << 5);
+    words.extend([
+        mov(0, 19),
+        mov(11, 22),
+        svc,
+        0xb500_0060,
+        0xf100_06b5,
+        0x54ff_ff61,
+    ]); // cbnz x0,+3; subs x21,x21,#1; b.ne -5
+    words.extend([store(0, 0), store(21, 1), store(8, 2)]);
+    call(&mut words, number::THREAD_EXIT);
+    words.push(0x1400_0000);
+    let pong_pc = CODE + words.len() as u64 * 4;
+    words.extend([
+        mov(0, 19),
+        mov(11, 22),
+        svc,
+        0xb500_00c0,
+        0xf100_06b5,
+        0x54ff_ff61,
+    ]);
+    words.extend([mov(0, 19), immediate(11, 0), svc, store(0, 0), store(21, 1)]);
+    call(&mut words, number::THREAD_EXIT);
+    words.push(0x1400_0000);
     program(&code, &words)?;
     let report = Vmo::anonymous(&caller.scope, 12288, RamFrames).map_err(|_| "ipc report")?;
     write(&report, 0, &[0xff; 4096])?;
@@ -355,6 +382,7 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
                 return Err("register return payload");
             }
         }
+        register_rounds(&mut client, handle, ping_pc, pong_pc)?;
         let [h0, h1] = axon_abi::MsgHeader {
             flags: axon_abi::MsgHeader::ONEWAY | axon_abi::MsgHeader::HAS_HANDLES,
             handles: 1,
@@ -444,4 +472,71 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
     result?;
     completed.map_err(|_| "ipc caller receipts")?;
     idle
+}
+
+#[inline(never)]
+fn register_rounds(client: &mut Client<'_>, handle: Handle, ping_pc: u64, pong_pc: u64) -> Result {
+    let rounds = if option_env!("AXON_IPC_BENCH").is_some() {
+        100_000u64
+    } else {
+        128
+    };
+    let launch = |client: &mut Client<'_>, pc, operation, offset| -> Result<ThreadRef> {
+        let thread = crate::user::create(
+            &client.created.scope,
+            &client.created.process,
+            "ipc-rounds",
+            20,
+        )
+        .map_err(|_| "benchmark task")?;
+        client.tasks.push(thread.clone());
+        let mut state = State::new(pc, REPORT + 4096, 0, 0);
+        state.x[12] = operation;
+        state.x[16] = axon_abi::ipc::REGISTER_TAG;
+        state.x[19] = handle.as_raw() as u64;
+        state.x[20] = REPORT + offset;
+        state.x[21] = rounds;
+        state.x[22] = u64::MAX;
+        if operation == number::IPC_CALL {
+            state.x[10] = 64;
+            state.x[8] = 0xface;
+        }
+        thread.start(state).map_err(|_| "benchmark start")?;
+        Ok(thread)
+    };
+    let server = launch(client, pong_pc, number::IPC_REPLY_RECV, 2456u64)?;
+    blocked(&server)?;
+    let start = crate::time::now().0;
+    let before = crate::sched::ipc_handoffs();
+    let caller = launch(client, ping_pc, number::IPC_CALL, 2400u64)?;
+    sync::enable_interrupts();
+    while caller.thread_info().state != ThreadState::Terminated
+        || server.thread_info().state != ThreadState::Terminated
+    {
+        if crate::time::now().0 - start > rounds * 10_000_000 + 2_000_000_000 {
+            let _ = sync::disable_interrupts();
+            return Err("register benchmark timeout");
+        }
+        crate::sched::sleep(core::time::Duration::from_millis(50));
+    }
+    let _ = sync::disable_interrupts();
+    let elapsed = crate::time::now().0 - start;
+    let hits = crate::sched::ipc_handoffs() - before;
+    let mut out = [0; 24];
+    read(client.report, 2400, &mut out)?;
+    if out[..16] != [0; 16] || out[16..] != 0xfaceu64.to_le_bytes() {
+        return Err("EL0 ping failed");
+    }
+    read(client.report, 2456, &mut out[..16])?;
+    if out[..8] != Status::TIMED_OUT.as_raw().to_le_bytes() || out[8..16] != [0; 8] {
+        return Err("EL0 pong failed");
+    }
+    crate::kprintln!(
+        "IPC EL0: rounds={rounds} handoffs={hits} mean={} guest ns/RTT",
+        elapsed / rounds
+    );
+    if hits * 100 <= 95 * 2 * rounds {
+        return Err("EL0 handoff rate below target");
+    }
+    Ok(())
 }
