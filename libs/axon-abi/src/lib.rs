@@ -6,6 +6,7 @@ extern crate self as axon_abi;
 
 mod exception;
 mod handle;
+pub mod ipc;
 mod object;
 mod port;
 pub mod scope_info;
@@ -14,6 +15,7 @@ pub mod thread_state;
 mod time;
 pub use exception::{ExceptionKind, ExceptionReport};
 pub use handle::{Handle, Rights};
+pub use ipc::MsgHeader;
 pub use object::{
     Koid, OBJECT_LAST_HANDLE_CLOSED, OBJECT_SCOPE_CLOSED, ObjInfoTopic, ObjKind, ObjectInfo,
     signals,
