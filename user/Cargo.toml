@@ -1,0 +1,23 @@
+[package]
+name = "axon-userspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "init"
+path = "src/init.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "utest-runner"
+path = "src/utest.rs"
+test = false
+bench = false
+
+[dependencies]
+axon-boot = { path = "../libs/axon-boot" }
+axon-abi = { path = "../libs/axon-abi" }
+axon-sys = { path = "../libs/axon-sys" }
+axon-rt = { path = "../libs/axon-rt" }
