@@ -264,6 +264,23 @@ fn case(parent: &Scope<SlabAllocator>) -> Result {
             tasks: &mut tasks,
             report: &report,
         };
+        client.invoke(
+            calls::sched_configure(inspect, 100, 10, 1),
+            Status::ACCESS_DENIED,
+        )?;
+        client.invoke(
+            calls::sched_configure(manage, 100, 10, 256),
+            Status::INVALID_ARGS,
+        )?;
+        client.invoke(
+            calls::sched_configure(manage, 100, 101, 1),
+            Status::INVALID_ARGS,
+        )?;
+        // An unlimited system thread cannot mint a user reservation.
+        client.invoke(
+            calls::sched_configure(manage, 100, 10, 1),
+            Status::ACCESS_DENIED,
+        )?;
         // Launch the target from another EL0 thread. Permission and bad entry
         // requests must leave the prepared task reusable for a later start.
         client.invoke(

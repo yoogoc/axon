@@ -224,6 +224,15 @@ impl<
     pub fn name(&self) -> &str {
         core::str::from_utf8(&self.shared.name[..usize::from(self.shared.name_len)]).unwrap()
     }
+    /// Hold the same gate as start until the runtime binding is committed.
+    pub fn configure_prepared(
+        &self,
+        configure: impl FnOnce(R::Id) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        let runtime = self.runtime.lock();
+        self.shared.budget.check_active()?;
+        configure(runtime.as_ref().ok_or(Status::BAD_STATE)?.id())
+    }
     pub fn thread_info(&self) -> ThreadInfo {
         let state = self.shared.state.lock();
         ThreadInfo {

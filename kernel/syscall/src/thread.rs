@@ -111,6 +111,15 @@ where
             .lookup_object::<Thread<A, S, P, R>>(handle, self.now, Rights::MANAGE)?
             .start(registers)
     }
+    pub fn configure_prepared(
+        &self,
+        handle: Handle,
+        configure: impl FnOnce(R::Id) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        self.table
+            .lookup_object::<Thread<A, S, P, R>>(handle, self.now, Rights::MANAGE)?
+            .configure_prepared(configure)
+    }
     pub fn kick(&self, handle: Handle) -> Result<(), Status> {
         self.table
             .lookup_object::<Thread<A, S, P, R>>(handle, self.now, Rights::MANAGE)?

@@ -251,6 +251,22 @@ impl<H: Handler> Handler for Running<'_, H> {
     ) -> Result<(), Status> {
         self.threads.write_state(thread, flavor, buffer, size)
     }
+    fn sched_configure(
+        &mut self,
+        thread: Handle,
+        period_ns: u64,
+        budget_ns: u64,
+        priority: u64,
+    ) -> Result<(), Status> {
+        self.threads.configure_prepared(thread, |id| {
+            crate::sched::split_budget(
+                id,
+                period_ns,
+                budget_ns,
+                priority.try_into().map_err(|_| Status::INVALID_ARGS)?,
+            )
+        })
+    }
     fn thread_kick(&mut self, thread: Handle) -> Result<(), Status> {
         self.threads.kick(thread)
     }

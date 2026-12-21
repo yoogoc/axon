@@ -134,6 +134,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn thread_write_state(&mut self, _: Handle, _: u32, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
+    fn sched_configure(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn thread_kick(&mut self, _: Handle) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }

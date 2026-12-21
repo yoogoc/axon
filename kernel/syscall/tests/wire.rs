@@ -216,6 +216,9 @@ impl Handler for Backend {
         self.state_calls.push((thread, flavor, buffer, size));
         self.operation("write_state", thread)
     }
+    fn sched_configure(&mut self, thread: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        self.operation("sched_configure", thread)
+    }
     fn thread_kick(&mut self, thread: Handle) -> Result<(), Status> {
         self.operation("kick", thread)
     }
@@ -280,7 +283,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [27, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [28, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -387,13 +390,14 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::VMAR_MAP,
             number::VMAR_UNMAP,
             number::VMAR_PROTECT,
+            number::SCHED_CONFIGURE,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26
+            24, 25, 26, 27
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 27);
+    assert_eq!(syscall::CALLS.len(), 28);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -1166,4 +1170,23 @@ fn thread_exit_routes_without_arguments_and_propagates_errors() {
         Err(Status::BAD_STATE)
     );
     assert_eq!(backend.calls, [("exit", Handle::INVALID); 2]);
+}
+
+#[test]
+fn sched_configure_validates_handle_and_preserves_budget_words() {
+    let mut backend = Backend::default();
+    let thread = Handle::from_raw(43);
+    let mut call = request::sched_configure(thread, u64::MAX, 1 << 40, 255);
+    assert_eq!(call.args, [43, u64::MAX, 1 << 40, 255, 0, 0, 0, 0]);
+    assert_eq!(syscall::CALLS[27].rights[0].rights, Rights::MANAGE);
+    assert_eq!(
+        response::sched_configure(dispatch(&mut backend, call)),
+        Ok(())
+    );
+    call.args[0] |= 1 << 32;
+    assert_eq!(
+        dispatch(&mut backend, call).status(),
+        Err(Status::INVALID_ARGS)
+    );
+    assert_eq!(backend.calls, [("sched_configure", thread)]);
 }
