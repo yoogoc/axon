@@ -147,7 +147,8 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
             report: &report,
         };
         if matches!(case, Case::Futex) {
-            return futex_case(&mut client);
+            futex_case(&mut client)?;
+            return shared_futex(root, &mut client, &code, &report);
         }
         if matches!(case, Case::Port) {
             return port_case(&mut client, target, read_only);
@@ -623,5 +624,44 @@ fn futex_case(client: &mut Client<'_>) -> Result {
     if response::futex_wake(client.reply(p, Status::OK)?) != Ok(0) {
         return Err("stale futex");
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn shared_futex(
+    root: &Scope<SlabAllocator>,
+    client: &mut Client<'_>,
+    code: &ScopedArc<Buffer, SlabAllocator>,
+    report: &ScopedArc<Buffer, SlabAllocator>,
+) -> Result {
+    let peer = process(root, "futex-peer")?;
+    let alias = REPORT + 0x10000;
+    map(&peer, code, CODE, 4096, MapFlags::USER_RX)?;
+    map(&peer, report, REPORT, 4096, MapFlags::USER_RW)?;
+    map(&peer, report, alias, 12288, MapFlags::USER_RW)?;
+    let waiting = client.start(calls::futex_wait(REPORT + 8192, 0, Instant(u64::MAX)))?;
+    blocked(&waiting.thread)?;
+    let mut tasks = Vec::new_in(root.allocator());
+    tasks.try_reserve_exact(1).map_err(|_| "peer tracking")?;
+    let mut other = Client {
+        created: &peer,
+        tasks: &mut tasks,
+        report,
+    };
+    let p = other.start(calls::futex_wake(alias + 8192, 1))?;
+    let n = response::futex_wake(other.reply(p, Status::OK)?).map_err(|_| "peer wake")?;
+    if n != 1 {
+        return Err("shared futex key");
+    }
+    client.finish(waiting, Status::OK)?;
+    peer.scope
+        .request_dispose(Instant(0), crate::time::now())
+        .ok();
+    peer.process.terminate(Status::CANCELED.as_raw());
+    drop((tasks, peer.process, peer.root_vmar));
+    dispose::until(|| peer.scope.try_finish_dispose() != Err(Status::SHOULD_WAIT))?;
+    peer.scope
+        .try_finish_dispose()
+        .map_err(|_| "futex peer receipts")?;
     Ok(())
 }
