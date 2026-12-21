@@ -518,9 +518,11 @@ pub fn sleep(duration: Duration) {
             .0
             .saturating_add(duration.as_nanos().min(u128::from(u64::MAX)) as u64),
     );
-    let timer = crate::time::enqueue(deadline, waker.into());
-    schedule(ThreadState::Sleeping);
-    crate::time::cancel(timer);
+    let mut timer = None;
+    schedule_with(ThreadState::Sleeping, || {
+        timer = Some(crate::time::enqueue(deadline, waker.into()));
+    });
+    crate::time::cancel(timer.unwrap());
     sync::restore_interrupts(irq);
 }
 /// Blocking and waking share the same IRQ-masked transition used by sleep.
@@ -616,6 +618,9 @@ pub fn exit() -> ! {
     panic!("exited thread resumed")
 }
 fn schedule(state: ThreadState) {
+    schedule_with(state, || {});
+}
+fn schedule_with(state: ThreadState, after_publish: impl FnOnce()) {
     assert!(!sync::interrupts_enabled());
     let cpu = this_cpu();
     let mut throttle_info: Option<(ThreadId, Instant)> = None;
@@ -695,6 +700,9 @@ fn schedule(state: ThreadState) {
         }
         (old_context, next_context, budget_remaining_ns)
     };
+    // Another CPU may immediately drain a due timer. Publish Sleeping first;
+    // the outgoing handoff prevents premature execution until the switch.
+    after_publish();
     // Enqueue refill timer for throttled thread (outside scheduler lock).
     if let Some((id, refill_at)) = throttle_info {
         crate::time::enqueue(refill_at, Arc::new(ThrottleWake(id)).into());
