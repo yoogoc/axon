@@ -162,6 +162,37 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn ipc_send(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
+    fn slot_create(&mut self, scope: Handle, key: u64, protocol_id: u64) -> Result<Handle, Status> {
+        let now = (self.clock)();
+        let controller = self
+            .table
+            .lookup_object::<axon_object::scope_object::ScopeObject<A>>(
+                scope,
+                now,
+                axon_abi::Rights::MANAGE,
+            )?;
+        let protocol = u32::try_from(protocol_id).map_err(|_| Status::INVALID_ARGS)?;
+        controller.with_scope(|owner| {
+            axon_object::slot::Slot::new_with(owner, key, protocol, |s| {
+                self.publish(owner, s.clone(), now)
+            })
+        })
+    }
+    fn slot_rebind(&mut self, slot: Handle, provider: Handle) -> Result<(), Status> {
+        use axon_abi::Rights;
+        let now = (self.clock)();
+        let slot =
+            self.table
+                .lookup_object::<axon_object::slot::Slot<A>>(slot, now, Rights::MANAGE)?;
+        let ep = self
+            .table
+            .lookup_object::<axon_object::endpoint::Endpoint<A>>(
+                provider,
+                now,
+                Rights::WRITE | Rights::DUP,
+            )?;
+        slot.rebind(self.owner, ep).map(|_| ())
+    }
     fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
         let now = (self.clock)();
         let controller = self

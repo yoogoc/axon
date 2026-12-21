@@ -177,6 +177,12 @@ impl<H: Handler> Handler for Running<'_, H> {
         Endpoint::submit(&ep, badge, message)?;
         Ok(())
     }
+    fn slot_create(&mut self, scope: Handle, key: u64, protocol_id: u64) -> Result<Handle, Status> {
+        self.basic.slot_create(scope, key, protocol_id)
+    }
+    fn slot_rebind(&mut self, slot: Handle, provider: Handle) -> Result<(), Status> {
+        self.basic.slot_rebind(slot, provider)
+    }
     fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
         self.basic.endpoint_create(scope, protocol_id)
     }

@@ -369,3 +369,19 @@ args = [{ name = "address", type = "u64" }, { name = "count", type = "u64" }, { 
 returns = [{ name = "affected", type = "u64" }]
 rights = []
 errors = ["INVALID_ADDRESS", "ACCESS_DENIED", "TIMED_OUT", "CANCELED", "SHOULD_WAIT", "NO_MEMORY"]
+
+[[syscall]]
+number = 41
+name = "slot_create"
+args = [{ name = "scope", type = "handle" }, { name = "key", type = "u64" }, { name = "protocol_id", type = "u64" }]
+returns = [{ name = "slot", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 42
+name = "slot_rebind"
+args = [{ name = "slot", type = "handle" }, { name = "provider", type = "handle" }]
+returns = []
+rights = [{ arg = "slot", flags = ["MANAGE"] }, { arg = "provider", flags = ["WRITE", "DUP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PROTOCOL_MISMATCH", "PEER_CLOSED", "NO_MEMORY", "NO_RESOURCES"]
