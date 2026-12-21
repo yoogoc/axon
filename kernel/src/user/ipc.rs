@@ -18,8 +18,41 @@ enum Operation {
     Call(Message<SlabAllocator>),
     Receive(Option<Message<SlabAllocator>>),
 }
+enum Target {
+    Direct(ScopedArc<Ep, SlabAllocator>),
+    Routed(axon_object::slot::Route<SlabAllocator>),
+}
+impl Target {
+    fn endpoint(&self) -> &ScopedArc<Ep, SlabAllocator> {
+        match self {
+            Self::Direct(ep) => ep,
+            Self::Routed(route) => route.endpoint(),
+        }
+    }
+    fn resolve(
+        table: &HandleTable<SlabAllocator>,
+        handle: Handle,
+        rights: Rights,
+        call: bool,
+        protocol: u32,
+    ) -> Result<(Self, u64), Status> {
+        let cap = table.lookup(handle, crate::time::now(), rights)?;
+        let object: ScopedArc<dyn core::any::Any + Send + Sync, SlabAllocator> =
+            cap.object().clone();
+        let target = match Arc::downcast::<Ep>(object) {
+            Ok(ep) => Self::Direct(ep),
+            Err(obj) if call => {
+                let service = Arc::downcast::<axon_object::slot::Slot<SlabAllocator>>(obj)
+                    .map_err(|_| Status::BAD_HANDLE)?;
+                Self::Routed(service.route(protocol)?)
+            }
+            _ => return Err(Status::BAD_HANDLE),
+        };
+        Ok((target, cap.grant().badge))
+    }
+}
 pub(super) struct Request {
-    endpoint: ScopedArc<Ep, SlabAllocator>,
+    endpoint: Target,
     badge: u64,
     operation: Operation,
     output: u64,
@@ -72,10 +105,12 @@ impl Request {
         deadline: Instant,
         call: bool,
     ) -> Result<Self, Status> {
-        let (endpoint, badge) = table.lookup_badged::<Ep>(
+        let (endpoint, badge) = Target::resolve(
+            table,
             handle,
-            crate::time::now(),
             if call { Rights::WRITE } else { Rights::READ },
+            call,
+            header[0] as u32,
         )?;
         let operation = if !call && header == [0; 2] && payload == 0 {
             Operation::Receive(None)
@@ -106,7 +141,7 @@ impl Request {
         slot: &mut Slot,
         inline_only: bool,
     ) -> Result<(Message<SlabAllocator>, u64, Slot), Status> {
-        let endpoint = &self.endpoint;
+        let endpoint = self.endpoint.endpoint();
         let deadline = self.deadline;
         let (message, badge, reply) = match self.operation {
             Operation::Call(message) => {
@@ -280,7 +315,13 @@ pub(super) fn registers(
             .try_into()
             .map_err(|_| Status::INVALID_ARGS)?,
     );
-    let (endpoint, badge) = table.lookup_badged::<Ep>(handle, crate::time::now(), rights)?;
+    let (endpoint, badge) = Target::resolve(
+        table,
+        handle,
+        rights,
+        frame.number == number::IPC_CALL,
+        frame.header[0] as u32,
+    )?;
     let header = MsgHeader::from_words(frame.header)?;
     if header.handles != 0
         || header.len > 64
@@ -296,7 +337,7 @@ pub(super) fn registers(
     let operation = match frame.number {
         number::IPC_CALL => Operation::Call(message),
         number::IPC_SEND => {
-            Ep::submit(&endpoint, badge, message)?;
+            Ep::submit(endpoint.endpoint(), badge, message)?;
             return RegisterMessage::new(MsgHeader::default(), &[]);
         }
         _ => Operation::Receive(if slot.is_some() {
