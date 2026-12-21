@@ -575,7 +575,7 @@ fn schedule(state: ThreadState) {
     assert!(!sync::interrupts_enabled());
     let cpu = this_cpu();
     let mut throttle_info: Option<(ThreadId, Instant)> = None;
-    let (old, next) = {
+    let (old, next, budget_remaining_ns) = {
         let mut global = SCHEDULER.lock();
         let scheduler = global.as_mut().expect("scheduler not initialized");
         let now = crate::time::try_now();
@@ -625,6 +625,12 @@ fn schedule(state: ThreadState) {
         next_thread.state = ThreadState::Running;
         let next_context = next_thread.context;
         let next_idle = next_thread.idle;
+        // Extract budget info before releasing the mutable borrow on scheduler.
+        let budget_remaining_ns = next_thread
+            .sched_ctx
+            .as_ref()
+            .map(|ctx| ctx.remaining.as_nanos().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(u64::MAX);
         scheduler.current[cpu] = next;
         NEED_RESCHED[cpu].store(false, Ordering::Relaxed);
         // Update idle CPU bitmap: set bit when entering idle, clear otherwise.
@@ -639,12 +645,14 @@ fn schedule(state: ThreadState) {
         if let Some(now) = now {
             RUN_START[cpu].store(now.0, Ordering::Relaxed);
         }
-        (old_context, next_context)
+        (old_context, next_context, budget_remaining_ns)
     };
     // Enqueue refill timer for throttled thread (outside scheduler lock).
     if let Some((id, refill_at)) = throttle_info {
         crate::time::enqueue(refill_at, Arc::new(ThrottleWake(id)).into());
     }
+    // Program the hardware timer for the incoming thread's budget expiry.
+    crate::time::set_budget_deadline(budget_remaining_ns);
     if old != next {
         if state == ThreadState::Dead {
             next.finish_and_switch_to();
@@ -665,6 +673,17 @@ fn poke_idle_cpu(affinity: u64) {
         if let Some(chip) = crate::irq::try_chip() {
             let _ = chip.send_ipi(IpiTarget::Cpu(target), IpiKind::Reschedule);
         }
+    }
+}
+
+/// Configure a thread's MCS scheduling context (period, budget, priority).
+/// The thread must exist and not be Dead. `budget` must be <= `period`.
+pub fn configure_sched_context(id: ThreadId, period: Duration, budget: Duration, priority: u8) {
+    let mut global = SCHEDULER.lock();
+    let scheduler = global.as_mut().unwrap();
+    if let Some(thread) = scheduler.get_mut(id) {
+        thread.sched_ctx = Some(SchedContext::new(period, budget, priority));
+        thread.priority = priority;
     }
 }
 

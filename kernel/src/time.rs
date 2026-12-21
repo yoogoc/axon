@@ -1,6 +1,7 @@
 use alloc::{sync::Arc, task::Wake};
 use axon_hal::{
     Arch, Cpu,
+    devices::MAX_CPUS,
     interrupt::{IrqController, IrqNum},
     sync::{Once, SpinLock},
     timer::{ArchTimer, TimeScale},
@@ -17,6 +18,10 @@ static PERIOD: AtomicU32 = AtomicU32::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static NEXT_TICK: AtomicU64 = AtomicU64::new(0);
 static QUEUE: SpinLock<TimerQueue> = SpinLock::new(TimerQueue::new());
+/// Per-CPU budget-expiry deadline in hardware counter ticks.
+/// Set by the scheduler when switching to a thread with a bounded budget.
+/// `u64::MAX` means no budget deadline (unlimited thread).
+static BUDGET_EXPIRY: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
 
 pub fn init(irq: u32) {
     Timer::stop();
@@ -103,6 +108,10 @@ fn arm_next() {
         let &(scale, epoch) = CLOCK.get().unwrap();
         deadline = deadline.min(epoch.saturating_add(scale.ticks_ceil(first.0)));
     }
+    // Include per-CPU budget-expiry deadline so the timer fires when the
+    // current thread's budget runs out, even before the next periodic tick.
+    let budget = BUDGET_EXPIRY[this_cpu()].load(Ordering::Relaxed);
+    deadline = deadline.min(budget);
     // Program the absolute comparator: a preemption/VM exit between sampling
     // the counter and writing a relative TVAL must not push the deadline later.
     // An already elapsed deadline fires immediately. Periodic ticks retain
@@ -114,6 +123,27 @@ fn arm_next() {
 pub fn refresh_deadline() {
     assert!(!axon_hal::sync::interrupts_enabled());
     arm_next();
+}
+/// Set the current CPU's budget-expiry deadline. Called by the scheduler
+/// after switching to a new thread. `remaining_ns` is the thread's remaining
+/// budget in nanoseconds; `u64::MAX` for unlimited threads.
+pub fn set_budget_deadline(remaining_ns: u64) {
+    let cpu = this_cpu();
+    if remaining_ns == u64::MAX {
+        BUDGET_EXPIRY[cpu].store(u64::MAX, Ordering::Relaxed);
+    } else if let Some(&(scale, _)) = CLOCK.get() {
+        let ticks = scale.ticks_ceil(remaining_ns);
+        let deadline = Timer::now_ticks().saturating_add(ticks);
+        BUDGET_EXPIRY[cpu].store(deadline, Ordering::Relaxed);
+    }
+    // Re-arm so the hardware comparator picks up the new budget deadline.
+    arm_next();
+}
+/// Return the calling CPU's logical ID. Delegates to HAL diagnostics which
+/// handles the host-test fallback internally.
+#[inline]
+fn this_cpu() -> usize {
+    axon_hal::diagnostics::cpu_id() as usize
 }
 struct Probe(AtomicBool);
 impl Wake for Probe {
