@@ -1,6 +1,9 @@
 //! Platform discovery; no privileged operations, also testable on the host.
 use fdt::{Fdt, node::FdtNode};
 
+/// Maximum number of CPUs supported by the kernel.
+pub const MAX_CPUS: usize = 64;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Region {
     pub base: usize,
@@ -13,6 +16,30 @@ pub enum PsciMethod {
     Smc,
 }
 
+/// CPU topology discovered from the DTB `/cpus` node.
+#[derive(Debug)]
+pub struct CpuTopology {
+    /// MPIDR values in DTB enumeration order. Index 0 is the boot CPU.
+    mpidrs: [u64; MAX_CPUS],
+    /// Number of CPUs discovered.
+    count: usize,
+}
+
+impl CpuTopology {
+    /// Number of CPUs in the topology.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+    /// MPIDR values, one per CPU, in DTB order.
+    pub fn mpidrs(&self) -> &[u64] {
+        &self.mpidrs[..self.count]
+    }
+    /// Return the MPIDR for logical CPU `id`.
+    pub fn mpidr(&self, id: usize) -> Option<u64> {
+        self.mpidrs.get(id).copied().filter(|_| id < self.count)
+    }
+}
+
 #[derive(Debug)]
 pub struct Devices<'a> {
     pub memory_bytes: Option<usize>,
@@ -21,6 +48,7 @@ pub struct Devices<'a> {
     pub gicr: Region,
     pub timer_irq: u32,
     pub psci: PsciMethod,
+    pub cpus: CpuTopology,
     pub bootargs: &'a str,
 }
 
@@ -82,6 +110,47 @@ pub fn parse<'a>(fdt: &Fdt<'a>) -> Result<Devices<'a>, &'static str> {
                 .ok_or("memory size overflow")?;
         }
     }
+    // Enumerate CPUs from /cpus node. The `reg` property holds the MPIDR
+    // affinity value. Only PSCI-enabled CPUs are included.
+    let cpus_node = fdt.find_node("/cpus").ok_or("missing /cpus node")?;
+    let address_cells = cpus_node
+        .property("#address-cells")
+        .and_then(|p| {
+            let bytes = p.value;
+            (bytes.len() >= 4).then(|| u32::from_be_bytes(bytes[..4].try_into().unwrap()))
+        })
+        .unwrap_or(1);
+    let mut topology = CpuTopology {
+        mpidrs: [0; MAX_CPUS],
+        count: 0,
+    };
+    for node in fdt.all_nodes().filter(|n| {
+        n.property("device_type")
+            .and_then(|p| p.as_str())
+            == Some("cpu")
+    }) {
+        let method = node.property("enable-method").and_then(|p| p.as_str());
+        if method != Some("psci") {
+            continue;
+        }
+        let reg_bytes = node.property("reg").ok_or("CPU missing reg")?.value;
+        let mpidr = if address_cells >= 2 && reg_bytes.len() >= 8 {
+            u64::from_be_bytes(reg_bytes[..8].try_into().unwrap())
+        } else if reg_bytes.len() >= 4 {
+            u32::from_be_bytes(reg_bytes[..4].try_into().unwrap()) as u64
+        } else {
+            return Err("CPU reg too short");
+        };
+        if topology.count >= MAX_CPUS {
+            return Err("too many CPUs in DTB");
+        }
+        topology.mpidrs[topology.count] = mpidr;
+        topology.count += 1;
+    }
+    if topology.count == 0 {
+        return Err("no PSCI-enabled CPUs in DTB");
+    }
+
     Ok(Devices {
         memory_bytes: (memory_bytes != 0).then_some(memory_bytes),
         uart: region(compatible(fdt, "arm,pl011")?, 0)?,
@@ -89,6 +158,7 @@ pub fn parse<'a>(fdt: &Fdt<'a>) -> Result<Devices<'a>, &'static str> {
         gicr: region(gic, 1)?,
         timer_irq: 16 + cell(7)?,
         psci,
+        cpus: topology,
         bootargs: fdt
             .find_node("/chosen")
             .and_then(|n| n.property("bootargs"))

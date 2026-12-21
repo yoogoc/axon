@@ -121,6 +121,11 @@ fn kernel_main() -> ! {
         devices.psci,
         devices.bootargs
     );
+    log::info!(
+        "CPUs: {} (MPIDRs: {:?})",
+        devices.cpus.count(),
+        devices.cpus.mpidrs()
+    );
     log::debug!("kernel command line: {:?}", boot.cmdline());
     let frames = boot.take_frames();
     let initial = frames.stats();
