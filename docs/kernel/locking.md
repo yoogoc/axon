@@ -1,7 +1,25 @@
 # 内核锁与生命周期接线
 
-当前为单 CPU 内核加宿主并发验证；ticket 锁、每 CPU preempt_count 和 lockdep
-仍随 T1.8 接入。本文件记录已实现路径的次序，不代表多核锁验收已完成。
+T1.8 已接入 SMP 支持：每 CPU `preempt_count`、共享就绪队列、Reschedule IPI
+和空闲 CPU 位图。当前 SpinLock 仍为 test-and-set 语义；ticket 锁和 lockdep
+尚未实现。本文件记录已实现路径的次序与 SMP 锁层次。
+
+### SMP 锁层次
+
+| 锁 / 原子量 | 粒度 | 说明 |
+|---|---|---|
+| `SCHEDULER` (全局 SpinLock) | 全局唯一 | 保护就绪队列、线程状态、per-CPU current 数组 |
+| `IDLE_CPUS` (AtomicU64) | 无锁 | 空闲 CPU 位图，schedule() 在切换后更新 |
+| `NEED_RESCHED[cpu]` (AtomicBool) | per-CPU | 调度器锁内或 IPI handler 中设置 |
+| `PREEMPT_COUNT[cpu]` (AtomicU32) | per-CPU | SpinLock 自动管理，禁止抢占期间关中断 |
+| `CURRENT[cpu]` (AtomicUsize) | per-CPU | HAL 上下文层，schedule 锁内更新 |
+
+**IPI 发送规则**：`wake()` 和 `try_start_with()` 在释放调度器锁**之后**发送
+Reschedule IPI，避免目标 CPU 的 IPI handler 尝试获取已被持有的调度器锁。
+`poke_idle_cpu()` 读取 `IDLE_CPUS` 并向匹配亲和掩码的一个空闲 CPU 发送 SGI 0。
+
+**Panic 路径**：panic handler 先打印诊断、尝试 ktest `record_panic` 恢复，仅在
+真正致命 panic 时才发送 Stop IPI (SGI 2) 并停机。ktest 预期 panic 不会停止其他 CPU。
 
 ## 调度任务与内核上下文
 
@@ -179,8 +197,9 @@ ASID 池的位图、代数和每 CPU 活跃记录必须由同一平台锁串行�
 次序为地址空间/页表所有者 → RUNTIME；运行期回调只访问寄存器与 TLB，不分配。
 根表析构先 retire，释放 RUNTIME 锁后做最终失效，再归还物理页及其配额。原始安装
 在池初始化后被拒绝，不能绕过活跃记录。零 ASID 诊断期间只暂时挂起受管根，原根
-所有者必须存活，窗口内不得停用或销毁它。调度器所有者保留和跨 CPU 激活入口尚未
-接入；不能把池中纯数值记录当作页表存储的所有者。
+所有者必须存活，窗口内不得停用或销毁它。跨 CPU TLB shootdown 通过 SGI 1 发送，
+目标 CPU 在 IPI handler 中完成失效；调度器所有者保留和完整跨 CPU 激活协议
+仍随后续 milestone 接入。不能把池中纯数值记录当作页表存储的所有者。
 
 ## Port / 等待登记
 
@@ -199,7 +218,8 @@ ASID 池的位图、代数和每 CPU 活跃记录必须由同一平台锁串行�
   登记的 Scope 负责记账，Scope 关闭不代替等待线程的取消协议。
 - 内核单 CPU 调用方在 IRQ 屏蔽期间检查 `notified` 并转入 blocked；恢复中断后再
   取消登记。队列订阅本身不能代替调度器的 check-to-block 原子交接。SMP 的跨 CPU
-  交接、超时和线程 kick 仍随调度/线程系统接入。
+  交接、超时和线程 kick 仍随调度/线程系统接入。SMP 的 Reschedule IPI 在调度器锁
+  外发送；Stop IPI 仅在 panic 最终路径发送，不在资源锁内。
 
 ## Paged VMO
 

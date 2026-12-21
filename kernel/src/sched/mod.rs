@@ -4,6 +4,7 @@ use axon_hal::{
     Arch, Cpu, ThreadContext,
     arch::PreparedContext,
     devices::MAX_CPUS,
+    interrupt::{IpiKind, IpiTarget, IrqController},
     slab::SlabAllocator,
     sync::{self, SpinLock},
 };
@@ -16,7 +17,7 @@ use axon_object::{
     scope::{Charge, Scope, ScopeBudget, ScopedBox},
 };
 use core::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -62,6 +63,12 @@ struct Thread {
     budget: Option<ScopeBudget<SlabAllocator>>,
     // Kept until context.destroy/cancel has unmapped and returned the stack.
     _charge: Option<Charge<SlabAllocator>>,
+    /// CPU affinity bitmask. Bit N set = thread may run on CPU N.
+    /// Default `u64::MAX` = any CPU. Used as a soft hint for IPI targeting.
+    affinity: u64,
+    /// True for per-CPU idle threads. Idle threads inform the IDLE_CPUS bitmap
+    /// and are never migrated.
+    idle: bool,
 }
 struct Slot {
     generation: u64,
@@ -118,6 +125,9 @@ static SCHEDULER: SpinLock<Option<Scheduler>> = SpinLock::new(None);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// Per-CPU reschedule flag. Indexed by logical CPU ID.
 static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Bitmask of CPUs currently idle. Bit N set = CPU N is in its idle loop.
+/// Used to target Reschedule IPIs at idle cores on thread wake.
+static IDLE_CPUS: AtomicU64 = AtomicU64::new(0);
 
 /// AP scheduler entry point. Called on each secondary CPU after its context
 /// and GIC are initialized. Creates an idle thread for this CPU and enters
@@ -143,6 +153,8 @@ pub fn enter_ap(boot: ContextId) -> ! {
             entry: None,
             budget: None,
             _charge: None,
+            affinity: 1u64 << cpu,
+            idle: true,
         });
         scheduler.current[cpu] = id;
         id
@@ -176,6 +188,8 @@ pub fn init(boot: ContextId) {
             entry: None,
             budget: None,
             _charge: None,
+            affinity: u64::MAX,
+            idle: false,
         }),
     };
     // Sentinel: u64::MAX is unreachable by the generation*CAPACITY scheme,
@@ -188,12 +202,20 @@ pub fn init(boot: ContextId) {
         current,
         dead: Vec::with_capacity(CAPACITY),
     });
-    spawn("idle", 0, || {
+    let idle_id = spawn("idle", 0, || {
         loop {
             Cpu::idle();
             yield_now();
         }
     });
+    // Mark BSP idle thread so schedule() can track idle state.
+    {
+        let mut global = SCHEDULER.lock();
+        let scheduler = global.as_mut().unwrap();
+        let idle = scheduler.get_mut(idle_id).unwrap();
+        idle.idle = true;
+        idle.affinity = 1; // pinned to CPU 0
+    }
     INITIALIZED.store(true, Ordering::Release);
 }
 /// Scoped task preparation never publishes runnable work. The caller can fill
@@ -221,22 +243,27 @@ impl PreparedTask {
         if !self.armed {
             return Err(Status::BAD_STATE);
         }
-        let mut global = SCHEDULER.lock();
-        let scheduler = global.as_mut().ok_or(Status::BAD_STATE)?;
-        let thread = scheduler.get_mut(self.id).ok_or(Status::BAD_STATE)?;
-        assert_eq!(thread.state, ThreadState::Created);
-        if let Some(budget) = &thread.budget {
-            budget.check_active()?;
-        }
-        commit()?;
-        let priority = thread.priority;
-        thread.state = ThreadState::Ready;
-        scheduler
-            .ready
-            .push(priority, self.id)
-            .expect("admitted ready slot occupied");
-        self.armed = false;
-        NEED_RESCHED[this_cpu()].store(true, Ordering::Relaxed);
+        let affinity = {
+            let mut global = SCHEDULER.lock();
+            let scheduler = global.as_mut().ok_or(Status::BAD_STATE)?;
+            let thread = scheduler.get_mut(self.id).ok_or(Status::BAD_STATE)?;
+            assert_eq!(thread.state, ThreadState::Created);
+            if let Some(budget) = &thread.budget {
+                budget.check_active()?;
+            }
+            commit()?;
+            let priority = thread.priority;
+            let aff = thread.affinity;
+            thread.state = ThreadState::Ready;
+            scheduler
+                .ready
+                .push(priority, self.id)
+                .expect("admitted ready slot occupied");
+            self.armed = false;
+            NEED_RESCHED[this_cpu()].store(true, Ordering::Relaxed);
+            aff
+        };
+        poke_idle_cpu(affinity);
         Ok(())
     }
 }
@@ -311,6 +338,8 @@ fn prepare(
         entry: Some(entry),
         budget,
         _charge: charge,
+        affinity: u64::MAX,
+        idle: false,
     });
     Ok(PreparedTask { id, armed: true })
 }
@@ -398,21 +427,27 @@ pub fn block() {
     schedule(ThreadState::Blocked);
 }
 pub fn wake(id: ThreadId) {
-    let mut global = SCHEDULER.lock();
-    let scheduler = global.as_mut().unwrap();
-    if let Some(thread) = scheduler.get_mut(id)
-        && matches!(thread.state, ThreadState::Sleeping | ThreadState::Blocked)
-    {
-        thread.state = ThreadState::Ready;
-        let priority = thread.priority;
-        scheduler
-            .ready
-            .push(priority, id)
-            .expect("ready slot occupied");
-        // Set the current CPU's reschedule flag. Full SMP load balancing
-        // (cross-CPU IPI on wake) comes in a follow-up commit.
-        NEED_RESCHED[this_cpu()].store(true, Ordering::Relaxed);
-    }
+    let affinity = {
+        let mut global = SCHEDULER.lock();
+        let scheduler = global.as_mut().unwrap();
+        if let Some(thread) = scheduler.get_mut(id)
+            && matches!(thread.state, ThreadState::Sleeping | ThreadState::Blocked)
+        {
+            thread.state = ThreadState::Ready;
+            let priority = thread.priority;
+            let aff = thread.affinity;
+            scheduler
+                .ready
+                .push(priority, id)
+                .expect("ready slot occupied");
+            NEED_RESCHED[this_cpu()].store(true, Ordering::Relaxed);
+            aff
+        } else {
+            return;
+        }
+    };
+    // Poke an idle CPU matching the thread's affinity so it picks up work.
+    poke_idle_cpu(affinity);
 }
 struct ThreadWake(ThreadId);
 impl Wake for ThreadWake {
@@ -453,8 +488,17 @@ fn schedule(state: ThreadState) {
         assert_eq!(next_thread.state, ThreadState::Ready);
         next_thread.state = ThreadState::Running;
         let next_context = next_thread.context;
+        let next_idle = next_thread.idle;
         scheduler.current[cpu] = next;
         NEED_RESCHED[cpu].store(false, Ordering::Relaxed);
+        // Update idle CPU bitmap: set bit when entering idle, clear otherwise.
+        if cpu < 64 {
+            if next_idle {
+                IDLE_CPUS.fetch_or(1u64 << cpu, Ordering::Release);
+            } else {
+                IDLE_CPUS.fetch_and(!(1u64 << cpu), Ordering::Release);
+            }
+        }
         (old_context, next_context)
     };
     if old != next {
@@ -465,6 +509,31 @@ fn schedule(state: ThreadState) {
     }
     reap();
 }
+/// Send a Reschedule IPI to one idle CPU whose bit is set in `affinity`.
+/// Skips the calling CPU. If no idle CPU matches, no IPI is sent — the thread
+/// will be picked up when an idle CPU next calls schedule().
+fn poke_idle_cpu(affinity: u64) {
+    let idle = IDLE_CPUS.load(Ordering::Acquire);
+    let self_bit = 1u64.checked_shl(this_cpu() as u32).unwrap_or(0);
+    let candidates = idle & affinity & !self_bit;
+    if candidates != 0 {
+        let target = candidates.trailing_zeros();
+        if let Some(chip) = crate::irq::try_chip() {
+            let _ = chip.send_ipi(IpiTarget::Cpu(target), IpiKind::Reschedule);
+        }
+    }
+}
+
+/// Set a thread's CPU affinity mask. Bit N set = thread may run on CPU N.
+/// `u64::MAX` means any CPU (the default).
+pub fn set_affinity(id: ThreadId, mask: u64) {
+    let mut global = SCHEDULER.lock();
+    let scheduler = global.as_mut().unwrap();
+    if let Some(thread) = scheduler.get_mut(id) {
+        thread.affinity = mask;
+    }
+}
+
 fn reap() {
     loop {
         let thread = {
