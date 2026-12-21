@@ -2,20 +2,39 @@
 //! the user signal word: READABLE means that at least one payload bit is set.
 use crate::{
     KernelObject, ObjectBase, ObjectHeader,
-    scope::{Scope, ScopedArc},
+    port::Port,
+    scope::{Scope, ScopeAllocator, ScopedArc, ScopedWeak},
     signal::SignalState,
 };
-use axon_abi::{Koid, ObjKind, Status, signals};
+use alloc::{sync::Arc, vec::Vec};
+use axon_abi::{Koid, ObjKind, PacketKind, PortPacket, Status, signals};
 use axon_hal::sync::SpinLock;
 use axon_kmem::accounted::BlockAllocator;
 
-/// The lock serializes payload/readiness changes and the terminal close. It is
-/// never held across a wait. Port subscriptions/wake delivery attach to these
-/// transitions in T1.11; observing READABLE alone is not a wait registration.
+struct Binding<A: BlockAllocator> {
+    port: ScopedWeak<Port<A>, A>,
+    id: Koid,
+    key: u64,
+    mask: u64,
+    once: bool,
+    pending: u64,
+}
+impl<A: BlockAllocator> Drop for Binding<A> {
+    fn drop(&mut self) {
+        if let Some(port) = self.port.upgrade() {
+            port.release_signal(self.id);
+        }
+    }
+}
+struct State<A: BlockAllocator> {
+    closed: bool,
+    bindings: Vec<Binding<A>, ScopeAllocator<A>>,
+}
+/// Payload publication is serialized with binding and terminal close.
 pub struct Notification<A: BlockAllocator> {
     header: ObjectHeader<A>,
     bits: SignalState,
-    closed: SpinLock<bool>,
+    state: SpinLock<State<A>>,
 }
 impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
     pub fn new(owner: &Scope<A>) -> Result<ScopedArc<Self, A>, Status> {
@@ -23,7 +42,10 @@ impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
             Ok(Self {
                 header,
                 bits: SignalState::new(0),
-                closed: SpinLock::new(false),
+                state: SpinLock::new(State {
+                    closed: false,
+                    bindings: Vec::new_in(owner.allocator()),
+                }),
             })
         })
     }
@@ -35,18 +57,108 @@ impl<A: BlockAllocator> Notification<A> {
     fn readiness(&self) -> &SignalState {
         self.header.base().signal_state()
     }
-    /// Kernel operation after the caller's SIGNAL authority has been checked.
-    /// OR preserves all concurrent publishers' bits and repeated signals
-    /// coalesce. Zero is a successful no-op on an open notification.
+    /// Deliver existing matching bits as well as future signals. Ports are
+    /// weak so cross-Scope subscriptions cannot keep a closed peer alive.
+    pub fn bind(
+        &self,
+        port: &ScopedArc<Port<A>, A>,
+        mask: u64,
+        key: u64,
+        once: bool,
+    ) -> Result<(), Status> {
+        if mask == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut state = self.state.lock();
+        if state.closed || port.port_info().closed {
+            return Err(Status::PEER_CLOSED);
+        }
+        let weak = Arc::downgrade(port);
+        if state
+            .bindings
+            .iter()
+            .any(|b| b.key == key && b.port.ptr_eq(&weak))
+        {
+            return Err(Status::ALREADY_EXISTS);
+        }
+        state
+            .bindings
+            .try_reserve(1)
+            .map_err(|_| Status::NO_MEMORY)?;
+        state.bindings.push(Binding {
+            id: port.reserve_signal()?,
+            port: weak,
+            mask,
+            key,
+            once,
+            pending: self.bits.load() & mask,
+        });
+        drop(state);
+        self.flush();
+        Ok(())
+    }
     pub fn signal(&self, bits: u64) -> Result<(), Status> {
-        let closed = self.closed.lock();
-        if *closed {
+        let mut state = self.state.lock();
+        if state.closed {
             return Err(Status::PEER_CLOSED);
         }
         if self.bits.update(0, bits) != 0 {
             self.readiness().update(0, signals::READABLE);
         }
+        for binding in &mut state.bindings {
+            binding.pending |= bits & binding.mask;
+        }
+        drop(state);
+        self.flush();
         Ok(())
+    }
+    /// Never invoke a waiter under the notification lock.
+    fn flush(&self) {
+        let mut index = 0;
+        loop {
+            let mut state = self.state.lock();
+            let Some(binding) = state.bindings.get_mut(index) else {
+                break;
+            };
+            let Some(port) = binding.port.upgrade() else {
+                state.bindings.swap_remove(index);
+                continue;
+            };
+            let queued = if binding.pending != 0 {
+                let packet = PortPacket {
+                    key: binding.key,
+                    kind: PacketKind::Signal,
+                    signals: binding.pending,
+                    data: [self.id().as_raw(), 0, 0, 0],
+                };
+                match port.enqueue_signal(binding.id, packet) {
+                    Ok(sent) => {
+                        binding.pending = 0;
+                        if binding.once {
+                            state.bindings.swap_remove(index);
+                        } else {
+                            index += 1;
+                        }
+                        Some(sent)
+                    }
+                    Err(Status::PEER_CLOSED) => {
+                        state.bindings.swap_remove(index);
+                        None
+                    }
+                    Err(_) => {
+                        index += 1;
+                        None
+                    }
+                }
+            } else {
+                index += 1;
+                None
+            };
+            drop(state);
+            if let Some(queued) = queued {
+                queued.notify();
+            }
+        }
     }
     /// Consume currently pending bits from mask, preserving all other bits.
     /// Buffered signals remain readable after close; once matching bits are
@@ -56,14 +168,14 @@ impl<A: BlockAllocator> Notification<A> {
         if mask == 0 {
             return Err(Status::INVALID_ARGS);
         }
-        let closed = self.closed.lock();
+        let state = self.state.lock();
         let taken = self.bits.take(mask);
         if self.bits.load() == 0 {
             self.readiness().update(signals::READABLE, 0);
         }
         if taken != 0 {
             Ok(taken)
-        } else if *closed {
+        } else if state.closed {
             Err(Status::PEER_CLOSED)
         } else {
             Err(Status::SHOULD_WAIT)
@@ -73,11 +185,12 @@ impl<A: BlockAllocator> Notification<A> {
         self.bits.load()
     }
     pub fn is_closed(&self) -> bool {
-        *self.closed.lock()
+        self.state.lock().closed
     }
     fn close(&self) {
-        let mut closed = self.closed.lock();
-        *closed = true;
+        let mut state = self.state.lock();
+        state.closed = true;
+        state.bindings.clear();
         // Pending bits and READABLE survive closure until consumed. Object
         // DISPOSING/DISPOSED and other readiness bits are preserved as well.
         self.readiness().update(0, signals::PEER_CLOSED);

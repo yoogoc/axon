@@ -220,3 +220,32 @@ fn racing_scope_disposal_never_reopens_a_closed_notification_or_loses_other_bits
         finish(scope, &backend);
     }
 }
+
+#[test]
+fn bindings_preserve_overflow_and_once_across_a_full_queue() {
+    use axon_object::port::Port;
+    let backend = TestAllocator::new();
+    let scope = owner(&backend);
+    let port = Port::new(&scope, 1).unwrap();
+    let note = Notification::new(&scope).unwrap();
+    port.try_send(axon_abi::PortPacket::user(0, [0; 4]))
+        .unwrap();
+    note.signal(1).unwrap();
+    note.bind(&port, 3, 11, false).unwrap();
+    assert_eq!(note.bind(&port, 3, 11, false), Err(Status::ALREADY_EXISTS));
+    note.bind(&port, 4, 22, true).unwrap();
+    note.signal(6).unwrap();
+    assert_eq!(port.try_recv().unwrap().key, 0);
+    let first = port.try_recv().unwrap();
+    assert_eq!(
+        (first.key, first.signals, first.data[0]),
+        (11, 3, note.koid().as_raw())
+    );
+    let second = port.try_recv().unwrap();
+    assert_eq!((second.key, second.signals), (22, 4));
+    note.signal(7).unwrap();
+    assert_eq!(port.try_recv().unwrap().key, 11);
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    drop((note, port));
+    finish(scope, &backend);
+}

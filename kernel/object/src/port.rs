@@ -46,8 +46,14 @@ pub enum ArmResult<A: BlockAllocator> {
     Ready,
     Pending(WaitRegistration<A>),
 }
+struct Deferred {
+    id: axon_abi::Koid,
+    packet: Option<PortPacket>,
+    detached: bool,
+}
 struct State<A: BlockAllocator> {
     packets: Option<Vec<Option<PortPacket>, ScopeAllocator<A>>>,
+    deferred: Vec<Deferred, ScopeAllocator<A>>,
     head: usize,
     len: usize,
     closed: bool,
@@ -90,6 +96,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
             Ok(Self {
                 state: SpinLock::new(State {
                     packets: Some(packets),
+                    deferred: Vec::new_in(owner.allocator()),
                     head: 0,
                     len: 0,
                     closed: false,
@@ -103,6 +110,43 @@ impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
             })
         })
     }
+}
+impl<A: BlockAllocator> Port<A> {
+    // Reserve overflow storage at bind time. Signal publication cannot allocate.
+    pub(crate) fn reserve_signal(&self) -> Result<axon_abi::Koid, Status> {
+        let mut state = self.state.lock();
+        if state.closed {
+            return Err(Status::PEER_CLOSED);
+        }
+        let id = crate::identity::next()?;
+        state
+            .deferred
+            .try_reserve(1)
+            .map_err(|_| Status::NO_MEMORY)?;
+        state.deferred.push(Deferred {
+            id,
+            packet: None,
+            detached: false,
+        });
+        Ok(id)
+    }
+    pub(crate) fn release_signal(&self, id: axon_abi::Koid) {
+        let mut state = self.state.lock();
+        if let Some(index) = state.deferred.iter().position(|d| d.id == id) {
+            if state.deferred[index].packet.is_none() {
+                state.deferred.swap_remove(index);
+            } else {
+                state.deferred[index].detached = true;
+            }
+        }
+    }
+    pub(crate) fn enqueue_signal(
+        &self,
+        id: axon_abi::Koid,
+        packet: PortPacket,
+    ) -> Result<Enqueued<A>, Status> {
+        self.enqueue_inner(packet, Some(id))
+    }
     /// Internal producer after authority validation. User and reliable protocol
     /// packets stay distinct even if byte-identical. Signal coalescing requires
     /// the same key, kind and data so different sources cannot lose payloads.
@@ -112,9 +156,16 @@ impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
     /// Publish without invoking callbacks, for producers holding another
     /// resource lock. Complete Enqueued::notify only after dropping that lock.
     pub fn enqueue(&self, packet: PortPacket) -> Result<Enqueued<A>, Status> {
+        self.enqueue_inner(packet, None)
+    }
+    fn enqueue_inner(
+        &self,
+        packet: PortPacket,
+        binding: Option<axon_abi::Koid>,
+    ) -> Result<Enqueued<A>, Status> {
         let (outcome, wake) = {
             let mut state = self.state.lock();
-            if state.closed || self.base().scope_closed() {
+            if state.closed || self.header.base().scope_closed() {
                 return Err(Status::PEER_CLOSED);
             }
             let mut merged = false;
@@ -137,7 +188,24 @@ impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
                 SendOutcome::Coalesced
             } else {
                 if state.len == self.capacity {
-                    return Err(Status::SHOULD_WAIT);
+                    let id = binding.ok_or(Status::SHOULD_WAIT)?;
+                    let pending = state
+                        .deferred
+                        .iter_mut()
+                        .find(|d| d.id == id)
+                        .ok_or(Status::BAD_STATE)?;
+                    let outcome = if let Some(old) = &mut pending.packet {
+                        old.signals |= packet.signals;
+                        state.coalesced = state.coalesced.saturating_add(1);
+                        SendOutcome::Coalesced
+                    } else {
+                        pending.packet = Some(packet);
+                        SendOutcome::Queued
+                    };
+                    return Ok(Enqueued {
+                        outcome,
+                        wake: self.readers.take_all(),
+                    });
                 }
                 let at = (state.head + state.len) % self.capacity;
                 assert!(
@@ -153,7 +221,8 @@ impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
             } else {
                 0
             };
-            self.signals()
+            self.header
+                .signals()
                 .update(signals::WRITABLE, signals::READABLE | writable);
             (outcome, self.readers.take_all())
         };
@@ -173,9 +242,21 @@ impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
             let packet = state.packets.as_mut().unwrap()[head].take().unwrap();
             state.head = (head + 1) % self.capacity;
             state.len -= 1;
+            if let Some(i) = state.deferred.iter().position(|d| d.packet.is_some()) {
+                let deferred = state.deferred[i].packet.take().unwrap();
+                state.packets.as_mut().unwrap()[head] = Some(deferred);
+                state.len += 1;
+                if state.deferred[i].detached {
+                    state.deferred.swap_remove(i);
+                } else {
+                    let last = state.deferred.len() - 1;
+                    state.deferred[i..=last].rotate_left(1);
+                }
+            }
             let readable = if state.len != 0 { signals::READABLE } else { 0 };
             let writable = if !state.closed { signals::WRITABLE } else { 0 };
-            self.signals()
+            self.header
+                .signals()
                 .update(signals::READABLE | signals::WRITABLE, readable | writable);
             let retired = (state.closed && state.len == 0).then(|| state.packets.take());
             (packet, self.writers.take_all(), retired)
@@ -235,7 +316,8 @@ impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
         let (readers, writers, closers, retired) = {
             let mut state = self.state.lock();
             state.closed = true;
-            self.signals()
+            self.header
+                .signals()
                 .update(signals::WRITABLE, signals::PEER_CLOSED);
             let retired = (state.len == 0).then(|| state.packets.take());
             (
