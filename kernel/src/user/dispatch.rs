@@ -177,6 +177,12 @@ impl<H: Handler> Handler for Running<'_, H> {
         Endpoint::submit(&ep, badge, message)?;
         Ok(())
     }
+    fn slot_intercept(&mut self, slot: Handle, ep: Handle, pos: u64) -> Result<u64, Status> {
+        self.basic.slot_intercept(slot, ep, pos)
+    }
+    fn slot_detach(&mut self, slot: Handle, id: u64) -> Result<(), Status> {
+        self.basic.slot_detach(slot, id)
+    }
     fn slot_create(&mut self, scope: Handle, key: u64, protocol_id: u64) -> Result<Handle, Status> {
         self.basic.slot_create(scope, key, protocol_id)
     }

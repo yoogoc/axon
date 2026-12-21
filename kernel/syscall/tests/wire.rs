@@ -82,6 +82,12 @@ impl Handler for Backend {
     fn ipc_send(&mut self, endpoint: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
         self.operation("ipc_send", endpoint)
     }
+    fn slot_intercept(&mut self, _: Handle, _: Handle, _: u64) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn slot_detach(&mut self, _: Handle, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn slot_create(&mut self, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
         Err(Status::BAD_STATE)
     }
@@ -350,7 +356,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [43, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [45, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -473,13 +479,15 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::FUTEX_REQUEUE,
             number::SLOT_CREATE,
             number::SLOT_REBIND,
+            number::SLOT_INTERCEPT,
+            number::SLOT_DETACH,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
+            24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 43);
+    assert_eq!(syscall::CALLS.len(), 45);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));

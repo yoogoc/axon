@@ -162,6 +162,41 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn ipc_send(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
+    fn slot_intercept(
+        &mut self,
+        slot: Handle,
+        interceptor: Handle,
+        position: u64,
+    ) -> Result<u64, Status> {
+        use axon_abi::Rights;
+        use axon_object::slot::Slot;
+        let now = (self.clock)();
+        let slot = self
+            .table
+            .lookup_object::<Slot<A>>(slot, now, Rights::MANAGE)?;
+        let ep = self
+            .table
+            .lookup_object::<axon_object::endpoint::Endpoint<A>>(
+                interceptor,
+                now,
+                Rights::WRITE | Rights::DUP,
+            )?;
+        Slot::intercept(
+            &slot,
+            self.owner,
+            ep,
+            usize::try_from(position).map_err(|_| Status::INVALID_ARGS)?,
+        )
+    }
+    fn slot_detach(&mut self, slot: Handle, id: u64) -> Result<(), Status> {
+        self.table
+            .lookup_object::<axon_object::slot::Slot<A>>(
+                slot,
+                (self.clock)(),
+                axon_abi::Rights::MANAGE,
+            )?
+            .detach(id)
+    }
     fn slot_create(&mut self, scope: Handle, key: u64, protocol_id: u64) -> Result<Handle, Status> {
         let now = (self.clock)();
         let controller = self
