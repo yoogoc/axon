@@ -21,6 +21,8 @@ mod handle_table_test;
 #[cfg(target_os = "none")]
 mod handle_test;
 #[cfg(target_os = "none")]
+mod ipc_test;
+#[cfg(target_os = "none")]
 mod irq;
 #[cfg(target_os = "none")]
 mod ktest;
@@ -38,8 +40,6 @@ mod paged_vmo_test;
 mod panic;
 #[cfg(target_os = "none")]
 mod physical_vmo_test;
-#[cfg(target_os = "none")]
-mod ipc_test;
 #[cfg(target_os = "none")]
 mod port_test;
 #[cfg(target_os = "none")]
@@ -138,6 +138,15 @@ fn kernel_main() -> ! {
         initial.free_blocks
     );
     let reclaimed = axon_hal::mmu::initialize(&boot, frames);
+    let archive = boot.bootfs().expect("missing bootfs module");
+    let fs = axon_boot::BootFs::parse(archive).expect("bootfs validation");
+    let init = fs.get("init").expect("missing init");
+    let image = axon_boot::elf::Elf::parse(init, 183, 0x6000_0000).expect("init ELF");
+    log::info!(
+        "bootfs: {} bytes, init entry {:#x}",
+        archive.len(),
+        image.entry()
+    );
     axon_hal::managed_asid::initialize().expect("user ASID namespace");
     let (root, tcr, sctlr) = axon_hal::mmu::registers();
     log::info!(

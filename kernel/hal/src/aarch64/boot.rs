@@ -58,6 +58,27 @@ pub struct BootInfo {
 }
 
 impl BootInfo {
+    /// The first Limine module remains reserved in the kernel direct map.
+    pub fn bootfs(&self) -> Option<&'static [u8]> {
+        let &(base, len) = self.modules.first()?;
+        let end = base.checked_add(len)?;
+        if len == 0
+            || len > isize::MAX as u64
+            || !self.memory_map.iter().any(|r| {
+                r.entry_type == memory_map::EntryType::EXECUTABLE_AND_MODULES
+                    && base >= r.base
+                    && r.base
+                        .checked_add(r.length)
+                        .is_some_and(|limit| end <= limit)
+            })
+        {
+            return None;
+        }
+        self.hhdm.checked_add(end - 1)?;
+        // SAFETY: Limine supplied a contiguous module inside reserved RAM;
+        // both the boot and permanent HHDM map it and the PMM excludes it.
+        Some(unsafe { core::slice::from_raw_parts((self.hhdm + base) as *const u8, len as usize) })
+    }
     pub fn hhdm(&self) -> u64 {
         self.hhdm
     }
