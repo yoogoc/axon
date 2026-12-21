@@ -4,6 +4,15 @@
 .type axon_copy_from_user, %function
 axon_copy_from_user:
     cbz x2, .Lfrom_success
+    // A futex comparison must observe one aligned word, not four byte loads.
+    cmp x2, #4
+    b.ne .Lfrom_loop
+    tst x1, #3
+    b.ne .Lfrom_loop
+.Lword_fault:
+    ldtr w3, [x1]
+    str w3, [x0]
+    b .Lfrom_success
 .Lfrom_loop:
 .Lfrom_fault:
     ldtrb w3, [x1]
@@ -43,5 +52,6 @@ axon_copy_to_user:
 
 .section .user_fixups, "a"
 .balign 8
+.quad .Lword_fault, .Lfrom_resume, 0
 .quad .Lfrom_fault, .Lfrom_resume, 0
 .quad .Lto_fault, .Lto_resume, 1
