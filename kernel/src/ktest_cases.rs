@@ -119,6 +119,10 @@ fn user_futex_wait_wake_requeue() {
     crate::user_test::futex_test();
 }
 #[ktest]
+fn user_slot_rebind_during_call() {
+    crate::user_test::slot_test();
+}
+#[ktest]
 fn user_notification_port_wait_and_close() {
     crate::user_test::port_test();
 }

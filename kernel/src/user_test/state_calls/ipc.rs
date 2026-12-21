@@ -19,7 +19,11 @@ pub(super) fn signals(root: &Scope<SlabAllocator>) -> Result {
 pub(super) fn futex(root: &Scope<SlabAllocator>) -> Result {
     fixture(root, Case::Futex)
 }
+pub(super) fn slots(root: &Scope<SlabAllocator>) -> Result {
+    fixture(root, Case::Slot)
+}
 enum Case {
+    Slot,
     Endpoint,
     Port,
     Futex,
@@ -146,6 +150,9 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
             tasks: &mut tasks,
             report: &report,
         };
+        if matches!(case, Case::Slot) {
+            return slot_case(&mut client, target, ping_pc, pong_pc);
+        }
         if matches!(case, Case::Futex) {
             futex_case(&mut client)?;
             return shared_futex(root, &mut client, &code, &report);
@@ -410,7 +417,7 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
                 return Err("register return payload");
             }
         }
-        register_rounds(&mut client, handle, ping_pc, pong_pc)?;
+        register_rounds(&mut client, handle, handle, ping_pc, pong_pc)?;
         let [h0, h1] = axon_abi::MsgHeader {
             flags: axon_abi::MsgHeader::ONEWAY | axon_abi::MsgHeader::HAS_HANDLES,
             handles: 1,
@@ -503,7 +510,13 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
 }
 
 #[inline(never)]
-fn register_rounds(client: &mut Client<'_>, handle: Handle, ping_pc: u64, pong_pc: u64) -> Result {
+fn register_rounds(
+    client: &mut Client<'_>,
+    service: Handle,
+    handle: Handle,
+    ping_pc: u64,
+    pong_pc: u64,
+) -> Result {
     let rounds = if option_env!("AXON_IPC_BENCH").is_some() {
         100_000u64
     } else {
@@ -521,7 +534,12 @@ fn register_rounds(client: &mut Client<'_>, handle: Handle, ping_pc: u64, pong_p
         let mut state = State::new(pc, REPORT + 4096, 0, 0);
         state.x[12] = operation;
         state.x[16] = axon_abi::ipc::REGISTER_TAG;
-        state.x[19] = handle.as_raw() as u64;
+        state.x[19] = if operation == number::IPC_CALL {
+            service
+        } else {
+            handle
+        }
+        .as_raw() as u64;
         state.x[20] = REPORT + offset;
         state.x[21] = rounds;
         state.x[22] = u64::MAX;
@@ -671,4 +689,43 @@ fn shared_futex(
         .try_finish_dispose()
         .map_err(|_| "futex peer receipts")?;
     Ok(())
+}
+
+#[inline(never)]
+fn slot_case(client: &mut Client<'_>, target: Handle, ping: u64, pong: u64) -> Result {
+    use axon_object::endpoint::Endpoint;
+    let p = client.start(calls::slot_create(target, 42, 0))?;
+    let slot = response::slot_create(client.reply(p, Status::OK)?).map_err(|_| "slot creation")?;
+    let mut make = |protocol| {
+        let p = client.start(calls::endpoint_create(target, protocol))?;
+        response::endpoint_create(client.reply(p, Status::OK)?).map_err(|_| "slot endpoint")
+    };
+    let a = make(0)?;
+    let b = make(0)?;
+    let wrong = make(1)?;
+    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
+    client.invoke(call, Status::SHOULD_WAIT)?;
+    client.invoke(calls::slot_rebind(slot, a), Status::OK)?;
+    client.invoke(calls::slot_rebind(slot, wrong), Status::PROTOCOL_MISMATCH)?;
+    let resources = client
+        .created
+        .process
+        .resources()
+        .map_err(|_| "slot resources")?;
+    for (old, new) in [(a, b), (b, a), (a, b)] {
+        let pending = client.start(call)?;
+        blocked(&pending.thread)?;
+        client.invoke(calls::slot_rebind(slot, new), Status::OK)?;
+        let ep = resources
+            .handles
+            .lookup_object::<Endpoint<SlabAllocator>>(old, crate::time::now(), Rights::READ)
+            .map_err(|_| "old provider")?;
+        let d = Endpoint::receive(&ep).map_err(|_| "lost in-flight slot call")?;
+        d.reply
+            .ok_or("slot reply")?
+            .send(d.message)
+            .map_err(|_| "old reply")?;
+        client.finish(pending, Status::OK)?;
+    }
+    register_rounds(client, slot, b, ping, pong)
 }

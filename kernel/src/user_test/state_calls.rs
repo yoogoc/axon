@@ -700,6 +700,9 @@ mod scope_tree;
 pub fn futex_test() {
     check(ipc::futex);
 }
+pub fn slot_test() {
+    check(ipc::slots);
+}
 pub fn port_test() {
     check(ipc::signals);
 }
