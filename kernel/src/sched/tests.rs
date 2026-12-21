@@ -126,3 +126,31 @@ pub fn self_test() {
         "SCHED PASS: three non-yielding threads preempted, counts={counts:?}; exit, block/wake and sleep"
     );
 }
+
+/// The same stack must resume on every requested CPU, including the BSP.
+pub fn migration_test() {
+    let online = SCHEDULER.lock().as_ref().unwrap().online_mask();
+    let seen = Arc::new(AtomicU64::new(0));
+    let visited = seen.clone();
+    let worker = spawn("migration", 10, move || {
+        let id = current().0;
+        assert_eq!(set_affinity(id, 0), Err(Status::INVALID_ARGS));
+        for cpu in (0..MAX_CPUS).rev() {
+            let bit = 1u64 << cpu;
+            if online & bit == 0 {
+                continue;
+            }
+            set_affinity(id, bit).unwrap();
+            assert_eq!(this_cpu(), cpu);
+            assert_eq!(current().0, id);
+            visited.fetch_or(bit, Ordering::Release);
+        }
+    });
+    let limit = crate::time::now().0 + 1_000_000_000;
+    while is_alive(worker) {
+        assert!(crate::time::now().0 < limit, "migration stalled");
+        sleep(Duration::from_millis(5));
+    }
+    assert_eq!(seen.load(Ordering::Acquire), online);
+    crate::kprintln!("MIGRATION PASS: visited CPU mask {online:#x}");
+}

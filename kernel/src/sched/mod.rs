@@ -26,6 +26,7 @@ const CAPACITY: usize = ContextId::CAPACITY;
 const _: () = assert!(CAPACITY >= 2); // permanent boot/idle tasks; generation increment cannot wrap
 
 mod tests;
+pub use tests::migration_test;
 pub use tests::{budget_test as budget_self_test, self_test};
 mod prepared_tests;
 pub use prepared_tests::prepared_self_test;
@@ -183,6 +184,15 @@ fn this_cpu() -> usize {
     axon_hal::diagnostics::cpu_id() as usize
 }
 impl Scheduler {
+    fn online_mask(&self) -> u64 {
+        self.current.iter().enumerate().fold(0, |mask, (cpu, id)| {
+            if id.0 == u64::MAX {
+                mask
+            } else {
+                mask | (1u64 << cpu)
+            }
+        })
+    }
     fn get(&self, id: ThreadId) -> Option<&Thread> {
         self.slots[(id.0 % CAPACITY as u64) as usize]
             .thread
@@ -460,7 +470,7 @@ pub fn spawn_on_bsp(
 ) -> ThreadId {
     let task =
         prepare(name, priority, Entry::Kernel(Box::new(f)), None, None).expect("prepare BSP task");
-    set_affinity(task.id(), 1);
+    set_affinity(task.id(), 1).expect("BSP online");
     task.start().expect("start BSP task")
 }
 pub fn spawn(name: &'static str, priority: u8, f: impl FnOnce() + Send + 'static) -> ThreadId {
@@ -795,12 +805,35 @@ pub fn configure_sched_context(
 
 /// Set a thread's CPU affinity mask. Bit N set = thread may run on CPU N.
 /// `u64::MAX` means any CPU (the default).
-pub fn set_affinity(id: ThreadId, mask: u64) {
-    let mut global = SCHEDULER.lock();
-    let scheduler = global.as_mut().unwrap();
-    if let Some(thread) = scheduler.get_mut(id) {
+pub fn set_affinity(id: ThreadId, mask: u64) -> Result<(), Status> {
+    let irq = sync::disable_interrupts();
+    let result = (|| {
+        let mut global = SCHEDULER.lock();
+        let scheduler = global.as_mut().ok_or(Status::BAD_STATE)?;
+        if mask & scheduler.online_mask() == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let cpu = this_cpu();
+        let local = scheduler.current[cpu] == id;
+        let thread = scheduler.get_mut(id).ok_or(Status::BAD_STATE)?;
+        if thread.idle
+            || thread.state == ThreadState::Dead
+            || (thread.budget.is_some() && mask != 1)
+            || (thread.state == ThreadState::Running && !local)
+        {
+            return Err(Status::BAD_STATE);
+        }
         thread.affinity = mask;
-    }
+        drop(global);
+        if local && mask & (1 << cpu) == 0 {
+            schedule(ThreadState::Ready);
+        } else {
+            poke_idle_cpu(mask);
+        }
+        Ok(())
+    })();
+    sync::restore_interrupts(irq);
+    result
 }
 
 fn reap() {
