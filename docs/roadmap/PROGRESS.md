@@ -1419,6 +1419,22 @@
   TCG 61 passed / 0 failed；workspace 测试通过、clippy 无警告、52 文件架构边界
   及格式检查通过。继续实现 VMAR 用户调用。
 
+- **vmar_map / vmar_unmap / vmar_protect** (T1.5, commit `61708d3`, branch `codex/m1-kernel-core`)
+  新增 syscall 24 `vmar_map`、25 `vmar_unmap`、26 `vmar_protect`，将内核 VMAR 操作
+  暴露给用户空间。新增 `kernel/syscall/src/vmar.rs` 的 VmarCalls handler 模块，
+  定义 5 位 flag 编码（writable / executable / memory type / fixed placement），
+  含完整解码与保留位拒绝。
+  vmar_map 创建惰性映射保留，FLAG_FIXED 选择固定地址或 ASLR 随机放置（offset
+  作为最小对齐，0 = PAGE_SIZE）；native dispatch 使用定时器纳秒作为 ASLR 熵源。
+  vmar_unmap 移除页对齐范围，接受空洞；vmar_protect 修改已映射范围权限，空洞拒绝。
+  三者均要求 vmar:MAP 权限；vmar_map 额外要求 vmo:MAP。
+  ABI 定义；Basic 路径返回 BAD_STATE 桩；native dispatch 接线。
+  线格式测试：hostile boundary 更新至 27、稳定目录 27 条、MAP 权限校验、
+  六参数/三参数/四参数完整保留与 handle 高位拒绝、错误目录校验。
+  宿主用户库测试更新。
+  TCG 61 passed / 0 failed；workspace 测试通过、clippy 无警告、53 文件架构边界
+  及格式检查通过。T1.5 VMO/VMAR 用户调用全部实现完成。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
