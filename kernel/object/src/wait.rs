@@ -15,6 +15,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// object or wait-queue lock held; a wake may race with cancellation.
 pub trait WakeTarget: Send + Sync + 'static {
     fn wake(&self);
+    /// Opaque scheduler identity; callers must revalidate under scheduler lock.
+    fn handoff_hint(&self) -> Option<u64> {
+        None
+    }
 }
 pub type WakeRef<A> = ScopedArc<dyn WakeTarget, A>;
 pub struct Waiter<A: BlockAllocator> {
@@ -158,11 +162,20 @@ pub struct WakeBatch<A: BlockAllocator> {
     entries: Entries<A>,
 }
 impl<A: BlockAllocator> WakeBatch<A> {
-    pub fn wake(mut self) {
+    pub fn wake(self) {
+        self.wake_with_hint();
+    }
+    pub fn wake_with_hint(mut self) -> Option<u64> {
+        let single = self.entries.len() == 1;
+        let mut hint = None;
         while let Some(waiter) = self.entries.pop() {
             if let Some(waiter) = waiter.upgrade() {
+                if single {
+                    hint = waiter.target.handoff_hint();
+                }
                 waiter.notify();
             }
         }
+        hint
     }
 }

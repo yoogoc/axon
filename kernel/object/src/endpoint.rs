@@ -218,6 +218,13 @@ impl<A: BlockAllocator> Endpoint<A> {
         badge: u64,
         message: Message<A>,
     ) -> Result<Option<Call<A>>, Status> {
+        Self::submit_directed(this, badge, message).map(|(call, _)| call)
+    }
+    pub fn submit_directed(
+        this: &ScopedArc<Self, A>,
+        badge: u64,
+        message: Message<A>,
+    ) -> Result<(Option<Call<A>>, Option<u64>), Status> {
         let mut state = this.state.lock();
         if state.closed {
             return Err(Status::PEER_CLOSED);
@@ -237,8 +244,7 @@ impl<A: BlockAllocator> Endpoint<A> {
             .update(0, signals::READABLE);
         let wake = this.receivers.take_all();
         drop(state);
-        wake.wake();
-        Ok(call)
+        Ok((call, wake.wake_with_hint()))
     }
     pub fn arm_receive(
         &self,
@@ -369,6 +375,9 @@ impl<A: BlockAllocator> Reply<A> {
         core::ptr::eq(&*self.endpoint, endpoint)
     }
     pub fn send(self, message: Message<A>) -> Result<(), Status> {
+        self.send_directed(message).map(|_| ())
+    }
+    pub fn send_directed(self, message: Message<A>) -> Result<Option<u64>, Status> {
         let mut state = self.endpoint.state.lock();
         if state.sequence != self.sequence || !matches!(state.phase, Phase::Delivered) {
             return Err(Status::CANCELED);
@@ -379,8 +388,7 @@ impl<A: BlockAllocator> Reply<A> {
         state.phase = Phase::Replied(message);
         let wake = self.endpoint.callers.take_all();
         drop(state);
-        wake.wake();
-        Ok(())
+        Ok(wake.wake_with_hint())
     }
 }
 impl<A: BlockAllocator> Drop for Reply<A> {
