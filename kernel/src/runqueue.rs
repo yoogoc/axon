@@ -53,6 +53,24 @@ impl<const N: usize> RunQueue<N> {
         self.ready[level / 64] |= 1 << (level % 64);
         Ok(())
     }
+    /// Constant-time directed handoff only when it also respects global
+    /// priority and FIFO order. A mismatch leaves the entire queue untouched.
+    pub fn take_head(&mut self, expected: ThreadId) -> Option<ThreadId> {
+        let word = (0..4).rev().find(|&word| self.ready[word] != 0)?;
+        let level = word * 64 + (63 - self.ready[word].leading_zeros() as usize);
+        let index = self.heads[level] as usize;
+        let entry = self.entries[index]?;
+        if entry.id != expected {
+            return None;
+        }
+        self.entries[index] = None;
+        self.heads[level] = entry.next;
+        if entry.next == NONE {
+            self.tails[level] = NONE;
+            self.ready[word] &= !(1 << (level % 64));
+        }
+        Some(entry.id)
+    }
     pub fn pop(&mut self) -> Option<ThreadId> {
         self.pop_matching(|_| true)
     }
@@ -95,6 +113,20 @@ impl<const N: usize> RunQueue<N> {
 mod tests {
     use super::*;
     use alloc::collections::VecDeque;
+    #[test]
+    fn handoff_cannot_jump_priority_fifo_or_generation() {
+        let mut q = RunQueue::<8>::new();
+        for (id, prio) in [(1, 1), (2, 64), (3, 64)] {
+            q.push(prio, ThreadId(id)).unwrap();
+        }
+        for id in [1, 3, 10] {
+            assert_eq!(q.take_head(ThreadId(id)), None);
+        }
+        for id in [2, 3, 1] {
+            assert_eq!(q.take_head(ThreadId(id)), Some(ThreadId(id)));
+        }
+        assert_eq!(q.pop(), None);
+    }
     #[test]
     fn eligibility_preserves_skipped_peers_and_tail() {
         let mut queue = RunQueue::<8>::new();
