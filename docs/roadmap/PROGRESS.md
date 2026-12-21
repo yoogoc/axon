@@ -1395,6 +1395,18 @@
   TCG 61 passed / 0 failed；workspace 测试通过、clippy 无警告、52 文件架构边界
   及格式检查通过。继续实现 VMO/VMAR 其余用户调用。
 
+- **vmo_clone** (T1.5, commit `eb56fe3`, branch `codex/m1-kernel-core`)
+  新增 syscall 22 `vmo_clone`：以 CoW 语义在目标 Scope 配额下克隆 VMO，共享未修改
+  页面，任一侧写入触发私有拷贝；offset/len 选择源 VMO 的字节窗口（0/0 = 全范围）。
+  ABI 定义带 DUP（源 VMO）和 MANAGE（目标 Scope）权限约束；handler 查找源 VMO
+  和目标 Scope，调用 clone_cow 创建子对象后以 ALL 权限发布根能力并插入调用者表。
+  native dispatch 接线；Basic 路径返回 BAD_STATE 桩。
+  线格式测试：hostile boundary 更新至 23、稳定目录 23 条、DUP/MANAGE 权限校验、
+  offset/len 完整保留与双 handle 高位拒绝、错误目录及 BAD_STATE 返回值校验。
+  宿主用户库测试更新。
+  TCG 61 passed / 0 failed；workspace 测试通过、clippy 无警告、52 文件架构边界
+  及格式检查通过。继续实现 VMO/VMAR 其余用户调用。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
