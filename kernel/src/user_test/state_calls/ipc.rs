@@ -228,6 +228,17 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
         if bytes != *b"hello" {
             return Err("EL0 request mismatch");
         }
+        // Sending wakes the client before the server returns to EL0 and
+        // stores its receive status. Join before inspecting that store.
+        for _ in 0..128 {
+            if server.thread_info().state == ThreadState::Terminated {
+                break;
+            }
+            crate::sched::yield_now();
+        }
+        if server.thread_info().exit_code != Some(0) {
+            return Err("IPC server completion");
+        }
         let mut results = [0; 16];
         super::read(&report, 3000, &mut results)?;
         if results[..8] != [0; 8] || results[8..] != Status::TIMED_OUT.as_raw().to_le_bytes() {
