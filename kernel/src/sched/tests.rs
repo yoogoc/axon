@@ -115,6 +115,10 @@ pub fn self_test() {
     sleep(Duration::from_millis(50));
     assert!(threads.into_iter().all(|thread| !is_alive(thread)));
 
+    // Force a notification in the condition-check to park gap.
+    let token = prepare_wait();
+    wake(current().0);
+    token.block();
     let boot = current().0;
     let waker = spawn_on_bsp("block-waker", 10, move || wake(boot));
     let irq = sync::disable_interrupts();

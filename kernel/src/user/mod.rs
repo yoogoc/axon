@@ -186,13 +186,14 @@ fn wait_disposal(
     // guard: a caller in its own disposal subtree cannot await its own receipt.
     runner.park(*state)?;
     let result = loop {
+        let token = crate::sched::prepare_wait();
         if runner.stopping() || runner.take_kick() {
             break Err(Status::CANCELED);
         }
         if wait.notified() {
             break Ok(());
         }
-        crate::sched::block();
+        token.block();
     };
     drop(wait);
     *state = runner.resume()?;
@@ -231,7 +232,11 @@ fn wait_memory(
     };
     let mut kicked = false;
     if let FaultArm::Pending(wait) = arm {
-        while !runner.stopping() {
+        loop {
+            let token = crate::sched::prepare_wait();
+            if runner.stopping() {
+                break;
+            }
             if runner.take_kick() {
                 kicked = true;
                 break;
@@ -239,7 +244,7 @@ fn wait_memory(
             if wait.notified() {
                 break;
             }
-            crate::sched::block();
+            token.block();
         }
         // Cancel every subscription before resuming the edited register state.
         // A kick cannot return a Status to a faulting instruction: retry it.

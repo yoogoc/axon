@@ -124,8 +124,12 @@ fn run(queue: Queue, wake: ScopedArc<Wake, SlabAllocator>) -> ! {
         *wake.deadline.lock() = deadline;
         crate::time::refresh_deadline();
         wake.idle.store(true, Ordering::Release);
-        while !wake.dirty.load(Ordering::Acquire) {
-            crate::sched::block();
+        loop {
+            let token = crate::sched::prepare_wait();
+            if wake.dirty.load(Ordering::Acquire) {
+                break;
+            }
+            token.block();
         }
         wake.idle.store(false, Ordering::Release);
         *wake.deadline.lock() = None;

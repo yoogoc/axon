@@ -166,6 +166,7 @@ struct Thread {
     idle: bool,
     /// MCS scheduling context. `None` for passive (server) threads that
     /// borrow the caller's SchedContext during IPC.
+    wake_epoch: u64,
     caller: Option<ThreadId>,
     sched_ctx: Option<SchedContext>,
 }
@@ -267,6 +268,7 @@ pub fn enter_ap(boot: ContextId) -> ! {
             _charge: None,
             affinity: 1u64 << cpu,
             idle: true,
+            wake_epoch: 0,
             caller: None,
             sched_ctx: Some(SchedContext::unlimited(0)),
         });
@@ -311,6 +313,7 @@ pub fn init(boot: ContextId) {
             _charge: None,
             affinity: 1, // BSP owns boot services and the initial managed root.
             idle: false,
+            wake_epoch: 0,
             caller: None,
             sched_ctx: Some(SchedContext::unlimited(20)),
         }),
@@ -465,6 +468,7 @@ fn prepare(
         affinity: if budget.is_some() { 1 } else { u64::MAX },
         budget,
         idle: false,
+        wake_epoch: 0,
         caller: None,
         sched_ctx: Some(SchedContext::unlimited(priority)),
     });
@@ -550,7 +554,7 @@ pub fn sleep(duration: Duration) {
             .saturating_add(duration.as_nanos().min(u128::from(u64::MAX)) as u64),
     );
     let mut timer = None;
-    schedule_with(ThreadState::Sleeping, None, || {
+    schedule_with(ThreadState::Sleeping, None, None, || {
         timer = Some(crate::time::enqueue(deadline, waker.into()));
     });
     crate::time::cancel(timer.unwrap());
@@ -567,10 +571,37 @@ pub fn block() {
     assert_eq!(sync::preempt_count(), 0);
     schedule(ThreadState::Blocked);
 }
+/// Snapshot before checking an external condition. A concurrent wake either
+/// advances this epoch before publication or sees a blocked thread afterwards.
+pub struct WaitToken(ThreadId, u64);
+pub fn prepare_wait() -> WaitToken {
+    let global = SCHEDULER.lock();
+    let scheduler = global.as_ref().unwrap();
+    let id = scheduler.current[this_cpu()];
+    WaitToken(id, scheduler.get(id).unwrap().wake_epoch)
+}
+impl WaitToken {
+    pub fn block(self) {
+        assert_eq!(sync::preempt_count(), 0);
+        let irq = sync::disable_interrupts();
+        schedule_with(ThreadState::Blocked, None, Some(self), || {});
+        sync::restore_interrupts(irq);
+    }
+}
+
 pub fn wake(id: ThreadId) {
     let affinity = {
         let mut global = SCHEDULER.lock();
         let scheduler = global.as_mut().unwrap();
+        if let Some(thread) = scheduler.get_mut(id)
+            && matches!(
+                thread.state,
+                ThreadState::Running | ThreadState::Ready | ThreadState::Throttled
+            )
+        {
+            thread.wake_epoch = thread.wake_epoch.wrapping_add(1);
+            return;
+        }
         if let Some(thread) = scheduler.get_mut(id)
             && matches!(thread.state, ThreadState::Sleeping | ThreadState::Blocked)
         {
@@ -649,9 +680,14 @@ pub fn exit() -> ! {
     panic!("exited thread resumed")
 }
 fn schedule(state: ThreadState) {
-    schedule_with(state, None, || {});
+    schedule_with(state, None, None, || {});
 }
-fn schedule_with(state: ThreadState, transfer: Option<ThreadId>, after_publish: impl FnOnce()) {
+fn schedule_with(
+    state: ThreadState,
+    transfer: Option<ThreadId>,
+    wait: Option<WaitToken>,
+    after_publish: impl FnOnce(),
+) {
     assert!(!sync::interrupts_enabled());
     let cpu = this_cpu();
     let mut throttle_info: Option<(ThreadId, Instant)> = None;
@@ -663,6 +699,12 @@ fn schedule_with(state: ThreadState, transfer: Option<ThreadId>, after_publish: 
         let thread = scheduler.get_mut(old).unwrap();
         assert_eq!(thread.state, ThreadState::Running);
 
+        if let Some(WaitToken(id, epoch)) = wait {
+            assert_eq!(old, id);
+            if thread.wake_epoch != epoch {
+                return;
+            }
+        }
         // Deduct elapsed CPU time from outgoing thread's budget.
         if let (Some(now), Some(ctx)) = (now, &mut thread.sched_ctx) {
             let start_ns = RUN_START[cpu].load(Ordering::Relaxed);

@@ -54,10 +54,14 @@ pub(super) fn handle(
                 binding.arm(owner, delivered, target)
             })?;
             if let ExceptionArm::Pending(wait) = arm {
-                while !runner.stopping() && !runner.exception_resumed() && !wait.notified() {
+                loop {
+                    let token = crate::sched::prepare_wait();
+                    if runner.stopping() || runner.exception_resumed() || wait.notified() {
+                        break;
+                    }
                     // Discard ordinary kick hints; this report remains suspended.
                     runner.take_kick();
-                    crate::sched::block();
+                    token.block();
                 }
                 drop(wait);
             }

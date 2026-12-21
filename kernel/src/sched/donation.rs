@@ -37,7 +37,7 @@ pub(super) fn call(server: ThreadId) -> Result<(), Status> {
         }
     };
     if accepted {
-        schedule_with(ThreadState::AwaitingReply, Some(server), || {});
+        schedule_with(ThreadState::AwaitingReply, Some(server), None, || {});
     }
     sync::restore_interrupts(irq);
     if accepted {
@@ -55,7 +55,7 @@ pub(super) fn reply_and_wait() -> Result<(), Status> {
         scheduler.get(scheduler.current[this_cpu()]).unwrap().caller
     };
     if let Some(id) = caller {
-        schedule_with(ThreadState::Passive, Some(id), || {});
+        schedule_with(ThreadState::Passive, Some(id), None, || {});
     }
     sync::restore_interrupts(irq);
     caller.map(|_| ()).ok_or(Status::BAD_STATE)

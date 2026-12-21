@@ -52,11 +52,12 @@ fn join(thread: ThreadId) {
     }
 }
 fn block_until_notified(registration: &WaitRegistration<SlabAllocator>) {
-    // Caller holds the single-CPU IRQ-masked condition-to-block transition.
-    // SMP will require the scheduler's cross-CPU wait handoff protocol.
-    assert!(!registration.notified());
-    while !registration.notified() {
-        crate::sched::block();
+    loop {
+        let token = crate::sched::prepare_wait();
+        if registration.notified() {
+            return;
+        }
+        token.block();
     }
 }
 fn blocked_threads() {
