@@ -1407,6 +1407,18 @@
   TCG 61 passed / 0 failed；workspace 测试通过、clippy 无警告、52 文件架构边界
   及格式检查通过。继续实现 VMO/VMAR 其余用户调用。
 
+- **vmo_supply** (T1.5, commit `0e58fa8`, branch `codex/m1-kernel-core`)
+  新增 syscall 23 `vmo_supply`：向 pager VMO 供应单个 PAGE_SIZE 页面，调用者从用户
+  缓冲区读取整页数据写入 VMO 的页对齐偏移处。request token 匹配未完成的 page-in
+  请求，过期或重复 token 被静默忽略；仅原始 pager VMO（非 clone）接受 supply。
+  ABI 定义带 WRITE 权限约束；handler 查找 VMO 后从用户空间读取整页到栈缓冲，
+  调用 supply_page 转发；native dispatch 接线；Basic 路径返回 BAD_STATE 桩。
+  线格式测试：hostile boundary 更新至 24、稳定目录 24 条、WRITE 权限校验、
+  offset/request/buffer 完整保留与 handle 高位拒绝、错误目录校验。
+  宿主用户库测试更新。
+  TCG 61 passed / 0 failed；workspace 测试通过、clippy 无警告、52 文件架构边界
+  及格式检查通过。继续实现 VMAR 用户调用。
+
 ## 后续阶段
 
 M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
