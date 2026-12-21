@@ -26,3 +26,10 @@ axon-boot = { path = "../libs/axon-boot" }
 axon-abi = { path = "../libs/axon-abi" }
 axon-sys = { path = "../libs/axon-sys" }
 axon-rt = { path = "../libs/axon-rt" }
+
+[[bin]]
+name = "fuzz"
+path = "src/fuzz.rs"
+test = false
+bench = false
+required-features = ["freestanding"]

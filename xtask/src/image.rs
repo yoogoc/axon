@@ -32,12 +32,14 @@ pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::E
         .join("aarch64-unknown-axon")
         .join("release");
     let init = fs::read(bin.join("init"))?;
+    let fuzz = fs::read(bin.join("fuzz"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
-    for (name, bytes) in [("init", &init), ("utest-runner", &runner)] {
+    for (name, bytes) in [("init", &init), ("utest-runner", &runner), ("fuzz", &fuzz)] {
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
     }
-    let archive_bytes = crate::bootfs::pack(&mut [("init", &init), ("utest-runner", &runner)])?;
+    let archive_bytes =
+        crate::bootfs::pack(&mut [("init", &init), ("utest-runner", &runner), ("fuzz", &fuzz)])?;
     let cache = Path::new("target/limine");
     fs::create_dir_all(cache)?;
     let archive = cache.join(format!("limine-{VERSION}.tar.gz"));

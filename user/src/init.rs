@@ -53,6 +53,7 @@ fn launch(boot: Handle, stage: &mut u64) -> Result<(), Status> {
         "init: {cpus} CPUs, {} MiB, bootfs {len} bytes",
         memory >> 20
     );
+    let seconds = root >> 32;
     let scope = Handle::from_raw(root as u32);
     // SAFETY: init owns this root VMAR and never unmaps the runtime heap.
     unsafe {
@@ -98,6 +99,10 @@ fn launch(boot: Handle, stage: &mut u64) -> Result<(), Status> {
         axon_rt::println!("utest-runner: handles, clock, IPC page and futex passed");
         *stage = 9;
         axon_sys::scope_dispose(child, Instant(0))?;
+        if seconds != 0 {
+            *stage = 10;
+            fuzz(&fs, scope, seconds)?;
+        }
     }
     Ok(())
 }
@@ -108,4 +113,70 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 fn fail() -> ! {
     unsafe { core::arch::asm!("brk #1", options(noreturn)) }
+}
+
+fn fuzz(fs: &BootFs<'_>, scope: Handle, seconds: u64) -> Result<(), Status> {
+    use axon_abi::scope_info::ScopeInfo;
+    let image = Elf::parse(fs.get("fuzz").ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
+        .map_err(|_| Status::INVALID_ARGS)?;
+    let name = b"fuzz";
+    // SAFETY: init retains the child controller and receives progress only
+    // while the child is parked on a synchronous checkpoint call.
+    unsafe {
+        let (process, region, child) =
+            axon_sys::proc_create(scope, 8 << 20, 128, 128, 512, name.as_ptr() as u64, 4)?;
+        let (entry, sp) = axon_rt::loader::load(child, region, &image)?;
+        let thread = axon_sys::thread_create(process, name.as_ptr() as u64, 4)?;
+        let result = axon_sys::endpoint_create(scope, 0)?;
+        axon_sys::proc_start(
+            process,
+            thread,
+            entry,
+            sp,
+            seconds,
+            axon_sys::handle_dup(result)?,
+        )?;
+        let empty = RegisterMessage::new(Default::default(), &[])?;
+        let mut baseline = None;
+        let mut batches = 0u64;
+        axon_rt::println!("fuzz: start {seconds}s seed=4d595df4d0f33173");
+        loop {
+            let deadline = Instant(axon_sys::clock_get()?.0 + 30_000_000_000);
+            let report = axon_sys::ipc_registers(number::IPC_REPLY_RECV, result, empty, deadline)?;
+            if report.header.len != 8 {
+                return Err(Status::BAD_STATE);
+            }
+            let mut snapshot = [0; ScopeInfo::BYTE_LEN];
+            axon_sys::scope_info(child, snapshot.as_mut_ptr() as u64, snapshot.len() as u64)?;
+            let info = ScopeInfo::from_bytes(&snapshot)?;
+            let counts = (
+                info.used,
+                info.delegated,
+                info.effects,
+                info.pending_charges,
+                info.children,
+            );
+            if *baseline.get_or_insert(counts) != counts {
+                axon_rt::println!("fuzz: scope drift at batch {batches}");
+                return Err(Status::BAD_STATE);
+            }
+            batches += 1;
+            if batches % 10 == 0 {
+                axon_rt::println!("fuzz: {batches} checkpoints, stable quota");
+            }
+            if report.words[0] != 0 {
+                if axon_sys::ipc_registers(number::IPC_REPLY_RECV, result, empty, Instant(0)).err()
+                    != Some(Status::TIMED_OUT)
+                {
+                    return Err(Status::BAD_STATE);
+                }
+                break;
+            }
+            // Next iteration's reply-receive acknowledges this checkpoint
+            // and waits for the next, without an intermediate polling race.
+        }
+        axon_sys::scope_dispose(child, Instant(0))?;
+        axon_rt::println!("fuzz: PASS {batches} batches of 10000 dispatch cases");
+    }
+    Ok(())
 }

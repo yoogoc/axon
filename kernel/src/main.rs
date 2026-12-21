@@ -226,8 +226,15 @@ fn kernel_main() -> ! {
         panic::probe();
     }
     kprintln!("Starting init at EL0");
+    let fuzz_seconds = boot
+        .cmdline()
+        .split_whitespace()
+        .find_map(|arg| arg.strip_prefix("fuzz-seconds="))
+        .map_or(0, |s| s.parse::<u32>().expect("fuzz duration"))
+        .min(3600);
     init::run(
         &image,
+        fuzz_seconds,
         archive,
         (ap_count + 1) as u64,
         devices

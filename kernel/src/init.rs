@@ -86,7 +86,13 @@ fn export(
         .handles
         .insert_cap(&child.scope, cap.root(), now)
 }
-pub fn run(image: &Elf<'_>, archive: &[u8], cpus: u64, memory: u64) -> Result<(), Status> {
+pub fn run(
+    image: &Elf<'_>,
+    fuzz_seconds: u32,
+    archive: &[u8],
+    cpus: u64,
+    memory: u64,
+) -> Result<(), Status> {
     let quota = Quota {
         kernel_bytes: 32 << 20,
         objects: 512,
@@ -163,7 +169,7 @@ pub fn run(image: &Elf<'_>, archive: &[u8], cpus: u64, memory: u64) -> Result<()
     let logger = root.create_object(axon_abi::ObjKind::DebugLog, |header| Ok(DebugLog(header)))?;
     let log = export(&child, &root, logger, Rights::WRITE)?;
     let words = [
-        scope.as_raw() as u64,
+        scope.as_raw() as u64 | ((fuzz_seconds as u64) << 32),
         FS,
         archive.len() as u64,
         cpus,
@@ -220,7 +226,7 @@ pub fn run(image: &Elf<'_>, archive: &[u8], cpus: u64, memory: u64) -> Result<()
                 Err(Status::BAD_STATE)
             };
         }
-        if crate::time::now().0 - start > 20_000_000_000 {
+        if crate::time::now().0 - start > 20_000_000_000 + u64::from(fuzz_seconds) * 1_000_000_000 {
             return Err(Status::TIMED_OUT);
         }
         crate::sched::sleep(core::time::Duration::from_millis(1));
