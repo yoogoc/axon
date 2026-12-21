@@ -93,6 +93,12 @@ pub fn restore_interrupts(state: IrqState) {
     let _ = state.0;
 }
 
+/// Test-and-set spin lock with per-CPU preempt_count tracking.
+///
+/// A ticket lock (FIFO fairness) was attempted but causes livelock under
+/// QEMU TCG because the strict next-in-line CPU may not be scheduled by
+/// the host emulator promptly, stalling all waiters behind it.
+/// Ticket lock is deferred to KVM / real hardware testing.
 pub struct SpinLock<T> {
     locked: AtomicBool,
     value: UnsafeCell<T>,

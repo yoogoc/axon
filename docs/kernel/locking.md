@@ -1,8 +1,9 @@
 # 内核锁与生命周期接线
 
 T1.8 已接入 SMP 支持：每 CPU `preempt_count`、共享就绪队列、Reschedule IPI
-和空闲 CPU 位图。当前 SpinLock 仍为 test-and-set 语义；ticket 锁和 lockdep
-尚未实现。本文件记录已实现路径的次序与 SMP 锁层次。
+和空闲 CPU 位图。当前 SpinLock 为 test-and-set 语义；ticket 锁在 QEMU TCG
+下因 vCPU 调度导致 FIFO 交接活锁，推迟到 KVM / 真机验证后启用。lockdep
+简化版尚未实现。本文件记录已实现路径的次序与 SMP 锁层次。
 
 ### SMP 锁层次
 
