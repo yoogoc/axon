@@ -12,18 +12,25 @@ use core::time::Duration;
 
 struct Wake(ThreadId);
 impl WakeTarget for Wake {
+    fn handoff_hint(&self) -> Option<u64> {
+        Some(self.0.0)
+    }
     fn wake(&self) {
         sched::wake(self.0);
     }
 }
-fn park(registration: Option<WaitRegistration<SlabAllocator>>) {
+fn park(registration: Option<WaitRegistration<SlabAllocator>>, mut peer: Option<u64>) {
     if let Some(registration) = registration {
         loop {
             let token = sched::prepare_wait();
             if registration.notified() {
                 break;
             }
-            token.block();
+            if let Some(id) = peer.take() {
+                token.block_to(ThreadId(id));
+            } else {
+                token.block();
+            }
         }
     }
 }
@@ -45,6 +52,10 @@ pub fn ping_pong() {
     } else {
         128
     };
+    run::<ROUNDS>(false);
+    run::<ROUNDS>(true);
+}
+fn run<const ROUNDS: u64>(direct: bool) {
     let scope = Scope::root(
         Quota {
             objects: 4,
@@ -57,7 +68,8 @@ pub fn ping_pong() {
     let endpoint = Endpoint::new(&scope).unwrap();
     let peer = endpoint.clone();
     let owner = scope.clone();
-    let server = sched::spawn("ipc-pong", 20, move || {
+    let worker = move || {
+        let mut hint = None;
         let target = owner.allocate_arc(Wake(sched::current().0)).unwrap();
         for i in 0..ROUNDS {
             let delivery = loop {
@@ -65,22 +77,34 @@ pub fn ping_pong() {
                     Ok(delivery) => break delivery,
                     Err(Status::SHOULD_WAIT) => {
                         let waiter = Waiter::new(&owner, target.clone()).unwrap();
-                        park(peer.arm_receive(&waiter).unwrap());
+                        park(peer.arm_receive(&waiter).unwrap(), hint.take());
                     }
                     Err(error) => panic!("receive: {error:?}"),
                 }
             };
             assert_eq!(delivery.badge, 0xabcd);
             assert_eq!(delivery.message, message(i));
-            delivery.reply.unwrap().send(message(i + 1)).unwrap();
+            let next = delivery
+                .reply
+                .unwrap()
+                .send_directed(message(i + 1))
+                .unwrap();
+            if direct {
+                hint = next;
+            }
         }
-    });
+    };
+    let server = if direct {
+        sched::spawn_on_bsp("ipc-direct", 20, worker)
+    } else {
+        sched::spawn("ipc-pong", 20, worker)
+    };
+    let before = sched::ipc_handoffs();
     let target = scope.allocate_arc(Wake(sched::current().0)).unwrap();
     let start = crate::time::now().0;
     for i in 0..ROUNDS {
-        let call = Endpoint::submit(&endpoint, 0xabcd, message(i))
-            .unwrap()
-            .unwrap();
+        let (call, mut hint) = Endpoint::submit_directed(&endpoint, 0xabcd, message(i)).unwrap();
+        let call = call.unwrap();
         loop {
             match call.try_reply() {
                 Ok(reply) => {
@@ -89,7 +113,10 @@ pub fn ping_pong() {
                 }
                 Err(Status::SHOULD_WAIT) => {
                     let waiter = Waiter::new(&scope, target.clone()).unwrap();
-                    park(call.arm(&waiter).unwrap());
+                    park(
+                        call.arm(&waiter).unwrap(),
+                        if direct { hint.take() } else { None },
+                    );
                 }
                 Err(error) => panic!("reply: {error:?}"),
             }
@@ -103,8 +130,12 @@ pub fn ping_pong() {
     scope.begin_dispose();
     scope.try_finish_dispose().unwrap();
     assert_eq!(scope.info().quota.used, Quota::ZERO);
+    let hits = sched::ipc_handoffs() - before;
+    if direct {
+        assert!(hits * 100 > 95 * 2 * ROUNDS, "only {hits} direct switches");
+    }
     crate::kprintln!(
-        "IPC PASS: {ROUNDS} inline kernel round trips in {elapsed} guest ns, mean={} ns/RTT (wait queue)",
+        "IPC PASS: direct={direct} rounds={ROUNDS} handoffs={hits} guest_ns={elapsed} mean={} ns/RTT",
         elapsed / ROUNDS
     );
 }
