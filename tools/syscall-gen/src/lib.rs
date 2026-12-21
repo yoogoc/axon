@@ -203,6 +203,12 @@ fn tuple(items: &[String]) -> String {
     }
 }
 fn returns(call: &Call) -> String {
+    if call.returns.len() >= 5 {
+        return format!(
+            "Result<axon_abi::syscall::results::{}, axon_abi::Status>",
+            call.name.to_uppercase()
+        );
+    }
     format!(
         "Result<{}, axon_abi::Status>",
         tuple(
@@ -215,6 +221,24 @@ fn returns(call: &Call) -> String {
     )
 }
 fn abi(schema: &Schema, out: &mut String) {
+    out.push_str("pub mod results {\n");
+    for c in &schema.syscall {
+        if c.returns.len() >= 5 {
+            let types = c
+                .returns
+                .iter()
+                .map(|p| p.ty.rust().into())
+                .collect::<Vec<_>>();
+            writeln!(
+                out,
+                "#[allow(non_camel_case_types)] pub type {} = {};",
+                c.name.to_uppercase(),
+                tuple(&types)
+            )
+            .unwrap();
+        }
+    }
+    out.push_str("}\n");
     out.push_str("pub mod number {\n");
     for c in &schema.syscall {
         writeln!(
