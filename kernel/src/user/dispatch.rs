@@ -177,8 +177,8 @@ impl<H: Handler> Handler for Running<'_, H> {
         Endpoint::submit(&ep, badge, message)?;
         Ok(())
     }
-    fn endpoint_create(&mut self, scope: Handle) -> Result<Handle, Status> {
-        self.basic.endpoint_create(scope)
+    fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
+        self.basic.endpoint_create(scope, protocol_id)
     }
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.create(self.owner, scope, size, RamFrames)

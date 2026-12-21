@@ -82,7 +82,8 @@ impl Handler for Backend {
     fn ipc_send(&mut self, endpoint: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
         self.operation("ipc_send", endpoint)
     }
-    fn endpoint_create(&mut self, scope: Handle) -> Result<Handle, Status> {
+    fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
+        let _ = u32::try_from(protocol_id).map_err(|_| Status::INVALID_ARGS)?;
         self.operation("endpoint_create", scope)?;
         Ok(Handle::from_raw(42))
     }

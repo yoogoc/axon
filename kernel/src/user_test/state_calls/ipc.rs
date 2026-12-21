@@ -153,8 +153,15 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
         if matches!(case, Case::Port) {
             return port_case(&mut client, target, read_only);
         }
-        client.invoke(calls::endpoint_create(read_only), Status::ACCESS_DENIED)?;
-        client.invoke(calls::endpoint_create(Handle::INVALID), Status::BAD_HANDLE)?;
+        client.invoke(calls::endpoint_create(read_only, 0), Status::ACCESS_DENIED)?;
+        client.invoke(
+            calls::endpoint_create(Handle::INVALID, 0),
+            Status::BAD_HANDLE,
+        )?;
+        client.invoke(
+            calls::endpoint_create(target, 1 << 32),
+            Status::INVALID_ARGS,
+        )?;
         let before = controller.scope_info().map_err(|_| "endpoint baseline")?;
         let held = caller
             .scope
@@ -163,12 +170,12 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
                 ..Quota::ZERO
             })
             .map_err(|_| "reserve handles")?;
-        client.invoke(calls::endpoint_create(target), Status::NO_MEMORY)?;
+        client.invoke(calls::endpoint_create(target, 0), Status::NO_MEMORY)?;
         drop(held);
         if controller.scope_info().map_err(|_| "endpoint rollback")? != before {
             return Err("endpoint publication leak");
         }
-        let pending = client.start(calls::endpoint_create(target))?;
+        let pending = client.start(calls::endpoint_create(target, 0))?;
         let handle = response::endpoint_create(client.reply(pending, Status::OK)?)
             .map_err(|_| "endpoint result")?;
         let endpoint = resources

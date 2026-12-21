@@ -165,6 +165,7 @@ struct State<A: BlockAllocator> {
     closed: bool,
 }
 pub struct Endpoint<A: BlockAllocator> {
+    protocol: u32,
     header: ObjectHeader<A>,
     state: SpinLock<State<A>>,
     receivers: ScopedArc<WaitQueue<A>, A>,
@@ -193,11 +194,19 @@ impl<A: BlockAllocator + Send + Sync + 'static> Endpoint<A> {
         owner: &Scope<A>,
         publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<T, Status>,
     ) -> Result<T, Status> {
+        Self::with_protocol(owner, 0, publish)
+    }
+    pub fn with_protocol<T>(
+        owner: &Scope<A>,
+        protocol: u32,
+        publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<T, Status>,
+    ) -> Result<T, Status> {
         owner.create_object_with(
             ObjKind::Endpoint,
             |header| {
                 Ok(Self {
                     header,
+                    protocol,
                     state: SpinLock::new(State {
                         sequence: 0,
                         phase: Phase::Idle,
@@ -212,6 +221,9 @@ impl<A: BlockAllocator + Send + Sync + 'static> Endpoint<A> {
     }
 }
 impl<A: BlockAllocator> Endpoint<A> {
+    pub fn protocol(&self) -> u32 {
+        self.protocol
+    }
     /// Badge comes from the authorized capability, not the message payload.
     pub fn submit(
         this: &ScopedArc<Self, A>,

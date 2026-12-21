@@ -162,7 +162,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn ipc_send(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
-    fn endpoint_create(&mut self, scope: Handle) -> Result<Handle, Status> {
+    fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
         let now = (self.clock)();
         let controller = self
             .table
@@ -172,9 +172,11 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
                 axon_abi::Rights::MANAGE,
             )?;
         controller.with_scope(|owner| {
-            axon_object::endpoint::Endpoint::new_with(owner, |object| {
-                self.publish(owner, object.clone(), now)
-            })
+            axon_object::endpoint::Endpoint::with_protocol(
+                owner,
+                u32::try_from(protocol_id).map_err(|_| Status::INVALID_ARGS)?,
+                |object| self.publish(owner, object.clone(), now),
+            )
         })
     }
     fn vmo_create(&mut self, _: Handle, _: u64) -> Result<Handle, Status> {
