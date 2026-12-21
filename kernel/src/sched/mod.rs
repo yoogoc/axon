@@ -292,7 +292,7 @@ pub fn init(boot: ContextId) {
             entry: None,
             budget: None,
             _charge: None,
-            affinity: u64::MAX,
+            affinity: 1, // BSP owns boot services and the initial managed root.
             idle: false,
             sched_ctx: Some(SchedContext::unlimited(20)),
         }),
@@ -442,13 +442,25 @@ fn prepare(
         priority,
         context: context.publish(),
         entry: Some(entry),
-        budget,
         _charge: charge,
-        affinity: u64::MAX,
+        // Scoped tasks may enter EL0. Managed roots are BSP-only until remote retirement.
+        affinity: if budget.is_some() { 1 } else { u64::MAX },
+        budget,
         idle: false,
         sched_ctx: Some(SchedContext::unlimited(priority)),
     });
     Ok(PreparedTask { id, armed: true })
+}
+/// For kernel callers that install a managed TTBR0 root directly.
+pub fn spawn_on_bsp(
+    name: &'static str,
+    priority: u8,
+    f: impl FnOnce() + Send + 'static,
+) -> ThreadId {
+    let task =
+        prepare(name, priority, Entry::Kernel(Box::new(f)), None, None).expect("prepare BSP task");
+    set_affinity(task.id(), 1);
+    task.start().expect("start BSP task")
 }
 pub fn spawn(name: &'static str, priority: u8, f: impl FnOnce() + Send + 'static) -> ThreadId {
     prepare(name, priority, Entry::Kernel(Box::new(f)), None, None)
