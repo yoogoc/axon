@@ -27,6 +27,7 @@ const _: () = assert!(CAPACITY >= 2); // permanent boot/idle tasks; generation i
 
 mod donation;
 mod tests;
+pub use tests::partition_test;
 pub use tests::{budget_test as budget_self_test, self_test};
 pub use tests::{donation_test, migration_test};
 mod prepared_tests;
@@ -797,6 +798,67 @@ fn poke_idle_cpu(affinity: u64) {
             let _ = chip.send_ipi(IpiTarget::Cpu(target), IpiKind::Reschedule);
         }
     }
+}
+
+/// Partition one fixed-period reservation. Both children keep the parent's
+/// phase; unspent time is moved, never copied, even in the first window.
+pub fn split_budget(
+    id: ThreadId,
+    period_ns: u64,
+    budget_ns: u64,
+    priority: u8,
+) -> Result<(), Status> {
+    if budget_ns == 0 || budget_ns > period_ns {
+        return Err(Status::INVALID_ARGS);
+    }
+    let period = Duration::from_nanos(period_ns);
+    let budget = Duration::from_nanos(budget_ns);
+    let irq = sync::disable_interrupts();
+    let result = (|| {
+        let mut global = SCHEDULER.lock();
+        let scheduler = global.as_mut().unwrap();
+        let child = scheduler.get(id).ok_or(Status::BAD_STATE)?;
+        if child.state != ThreadState::Created
+            || !child
+                .sched_ctx
+                .as_ref()
+                .is_some_and(|ctx| ctx.budget == Duration::MAX)
+        {
+            return Err(Status::BAD_STATE);
+        }
+        let cpu = this_cpu();
+        let current = scheduler.current[cpu];
+        let thread = scheduler.get_mut(current).unwrap();
+        if thread.caller.is_some() {
+            return Err(Status::ACCESS_DENIED);
+        }
+        let parent = thread.sched_ctx.as_mut().unwrap();
+        if parent.period != period || priority > parent.priority {
+            return Err(Status::ACCESS_DENIED);
+        }
+        if parent.budget <= budget {
+            return Err(Status::NO_RESOURCES);
+        }
+        let now = crate::time::now();
+        parent.account(RUN_START[cpu].load(Ordering::Relaxed), now);
+        RUN_START[cpu].store(now.0, Ordering::Relaxed);
+        if parent.remaining <= budget {
+            return Err(Status::NO_RESOURCES);
+        }
+        let mut ctx = SchedContext::new(period, budget, priority);
+        ctx.next_refill = parent.next_refill;
+        parent.budget -= budget;
+        parent.remaining -= budget;
+        let remaining = parent.remaining.as_nanos() as u64;
+        let child = scheduler.get_mut(id).unwrap();
+        child.priority = priority;
+        child.sched_ctx = Some(ctx);
+        drop(global);
+        crate::time::set_budget_deadline(remaining);
+        Ok(())
+    })();
+    sync::restore_interrupts(irq);
+    result
 }
 
 /// Bind before publishing the task. Changing a queued or running thread

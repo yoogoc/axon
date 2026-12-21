@@ -219,6 +219,10 @@ fn sched_affinity_migration() {
     crate::sched::migration_test();
 }
 #[ktest]
+fn sched_budget_partition() {
+    crate::sched::partition_test();
+}
+#[ktest]
 fn sched_chain_donation() {
     crate::sched::donation_test();
 }

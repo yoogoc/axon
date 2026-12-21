@@ -228,3 +228,63 @@ pub fn donation_test() {
     assert!(completed.load(Ordering::Acquire));
     assert!(!is_alive(leaf) && !is_alive(middle));
 }
+
+pub fn partition_test() {
+    let parent = prepare(
+        "partition",
+        12,
+        Entry::Kernel(Box::new(|| {
+            let child =
+                prepare("reserved", 10, Entry::Kernel(Box::new(|| {})), None, None).unwrap();
+            let target = child.id();
+            assert_eq!(
+                split_budget(target, 100_000_000, 10_000_000, 13),
+                Err(Status::ACCESS_DENIED)
+            );
+            assert_eq!(
+                split_budget(target, 100_000_000, 40_000_000, 10),
+                Err(Status::NO_RESOURCES)
+            );
+            split_budget(target, 100_000_000, 10_000_000, 10).unwrap();
+            assert_eq!(
+                split_budget(target, 100_000_000, 10_000_000, 10),
+                Err(Status::BAD_STATE)
+            );
+            {
+                let global = SCHEDULER.lock();
+                let s = global.as_ref().unwrap();
+                let source = s
+                    .get(s.current[this_cpu()])
+                    .unwrap()
+                    .sched_ctx
+                    .as_ref()
+                    .unwrap();
+                let dest = s.get(target).unwrap().sched_ctx.as_ref().unwrap();
+                assert_eq!(source.budget + dest.budget, Duration::from_millis(40));
+                assert_eq!(
+                    source.remaining + dest.remaining + Duration::from_nanos(source.runtime_ns),
+                    Duration::from_millis(40)
+                );
+                assert_eq!(source.next_refill, dest.next_refill);
+            }
+            child.start().unwrap();
+            while is_alive(target) {
+                sleep(Duration::from_millis(1));
+            }
+        })),
+        None,
+        None,
+    )
+    .unwrap();
+    configure_sched_context(
+        parent.id(),
+        Duration::from_millis(100),
+        Duration::from_millis(40),
+        12,
+    )
+    .unwrap();
+    let id = parent.start().unwrap();
+    while is_alive(id) {
+        sleep(Duration::from_millis(5));
+    }
+}
