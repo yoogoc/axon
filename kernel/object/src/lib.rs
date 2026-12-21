@@ -6,6 +6,7 @@ extern crate alloc;
 
 pub mod capability;
 pub mod effect;
+pub mod endpoint;
 pub mod handle_table;
 pub mod handle_value;
 mod identity;
