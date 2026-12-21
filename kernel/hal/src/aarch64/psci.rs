@@ -39,7 +39,12 @@ impl PsciError {
 /// Boot a secondary CPU. `mpidr` is the target's affinity from DTB,
 /// `entry_pa` the physical address of the entry point, and `context` an
 /// opaque value passed through to the entry in x0.
-pub fn cpu_on(method: PsciMethod, mpidr: u64, entry_pa: u64, context: u64) -> Result<(), PsciError> {
+pub fn cpu_on(
+    method: PsciMethod,
+    mpidr: u64,
+    entry_pa: u64,
+    context: u64,
+) -> Result<(), PsciError> {
     let status: i64;
     // SAFETY: PSCI 0.2 CPU_ON. The caller guarantees `entry_pa` is a valid
     // physical address with an executable mapping. SMCCC permits caller-saved

@@ -1,0 +1,228 @@
+//! Secondary CPU bring-up via PSCI CPU_ON. The BSP prepares per-AP boot data
+//! and a temporary identity map, then calls PSCI to wake each AP. The AP runs
+//! the assembly trampoline (smp_trampoline.S) which enables the MMU and jumps
+//! to the Rust `secondary_main`.
+
+use super::cpu_entry;
+use super::mmu;
+use crate::devices::MAX_CPUS;
+use crate::sync::{self, SpinLock};
+use crate::timer::ArchTimer;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// Boot data passed to each secondary CPU's trampoline.
+#[repr(C, align(64))]
+#[allow(dead_code)]
+struct SecondaryData {
+    ttbr1: u64,
+    tcr: u64,
+    mair: u64,
+    sctlr: u64,
+    sp: u64,
+    entry: u64,
+    cpu_entry: u64,
+    vbar: u64,
+    id_ttbr0: u64,
+}
+
+/// Number of APs that have completed their Rust-side initialization.
+static AP_READY: AtomicU32 = AtomicU32::new(0);
+
+/// Per-AP boot data. Only one AP is brought up at a time (sequential boot).
+#[allow(dead_code)]
+static BOOT_DATA: SpinLock<Option<SecondaryData>> = SpinLock::new(None);
+
+/// Secondary CPU stacks, allocated from the frame allocator.
+/// Each entry is a virtual stack-top address.
+#[allow(dead_code)]
+static AP_STACKS: SpinLock<[u64; MAX_CPUS]> = SpinLock::new([0; MAX_CPUS]);
+
+/// Identity-map page table for the trampoline region. A single L1 block entry
+/// covering the 1 GiB range that contains the trampoline's physical address.
+#[repr(C, align(4096))]
+struct IdMapTable([u64; 512]);
+static mut ID_MAP_L0: IdMapTable = IdMapTable([0; 512]);
+static mut ID_MAP_L1: IdMapTable = IdMapTable([0; 512]);
+
+core::arch::global_asm!(include_str!("smp_trampoline.S"));
+unsafe extern "C" {
+    static __smp_trampoline: u8;
+    static __smp_trampoline_end: u8;
+}
+
+/// Called on a secondary AP after the trampoline has enabled the MMU and set
+/// TPIDR_EL1, VBAR_EL1 and the stack pointer. This function completes
+/// per-CPU initialization and then joins the kernel.
+pub extern "C" fn secondary_main() -> ! {
+    // Enable PAN and clear UAO on this CPU
+    mmu::enable_user_access_checks();
+
+    // Disable FP/SIMD initially (lazy context switch)
+    // SAFETY: CPACR_EL1 write at EL1; lazy FP save/restore handles the rest.
+    unsafe {
+        core::arch::asm!("msr cpacr_el1, xzr", "isb", options(nostack));
+    }
+
+    // Signal that this AP is ready
+    AP_READY.fetch_add(1, Ordering::Release);
+
+    // Enter the idle loop — the kernel's scheduler will assign work.
+    // The AP parks here until the scheduler gives it something to run.
+    // For now (initial SMP commit), just loop idle. The scheduler integration
+    // comes in a subsequent commit.
+    loop {
+        sync::enable_interrupts();
+        super::idle();
+    }
+}
+
+/// Boot all secondary CPUs. Called from the BSP after the kernel page tables,
+/// GIC, timer and scheduler are initialized.
+///
+/// Returns the number of APs successfully started.
+pub fn boot_secondary_cpus(devices: &crate::devices::Devices<'_>, bsp_mpidr: u64) -> u32 {
+    let topology = &devices.cpus;
+    if topology.count() <= 1 {
+        return 0;
+    }
+
+    let (ttbr1, tcr, sctlr) = mmu::registers();
+    let mair: u64;
+    // SAFETY: read the BSP's MAIR_EL1 value.
+    unsafe {
+        core::arch::asm!("mrs {}, mair_el1", out(reg) mair, options(nomem, nostack));
+    }
+
+    let vbar: u64;
+    // SAFETY: read the BSP's VBAR_EL1 value.
+    unsafe {
+        core::arch::asm!("mrs {}, vbar_el1", out(reg) vbar, options(nomem, nostack));
+    }
+
+    // Compute the trampoline's physical address
+    let trampoline_va = core::ptr::addr_of!(__smp_trampoline) as u64;
+    let trampoline_pa = mmu::va_to_pa(trampoline_va).expect("SMP trampoline not mapped");
+
+    // Build the identity map for the trampoline: a single 1 GiB block in TTBR0
+    let id_ttbr0 = build_identity_map(trampoline_pa, mair);
+
+    let mut started = 0u32;
+    for (logical_id, &mpidr) in topology.mpidrs().iter().enumerate() {
+        if mpidr == bsp_mpidr {
+            continue; // skip BSP
+        }
+
+        // Allocate a stack for this AP
+        let stack_top = mmu::allocate_ap_stack().expect("failed to allocate AP stack");
+        AP_STACKS.lock()[logical_id] = stack_top;
+
+        // Initialize the per-CPU entry struct for this AP
+        let entry_ptr = cpu_entry::initialize_ap(logical_id, stack_top);
+
+        // Prepare boot data
+        let data = SecondaryData {
+            ttbr1,
+            tcr,
+            mair,
+            sctlr,
+            sp: stack_top,
+            entry: secondary_main as *const () as u64,
+            cpu_entry: entry_ptr as u64,
+            vbar,
+            id_ttbr0,
+        };
+
+        // Store boot data and get its physical address
+        *BOOT_DATA.lock() = Some(data);
+        let data_va = {
+            let guard = BOOT_DATA.lock();
+            let data_ref = guard.as_ref().unwrap();
+            data_ref as *const SecondaryData as u64
+        };
+        let data_pa = mmu::va_to_pa(data_va).expect("SecondaryData not mapped");
+
+        let before = AP_READY.load(Ordering::Acquire);
+
+        // Call PSCI CPU_ON
+        match super::psci::cpu_on(devices.psci, mpidr, trampoline_pa, data_pa) {
+            Ok(()) => {}
+            Err(_e) => {
+                // PSCI CPU_ON failed for this MPIDR; skip this AP.
+                continue;
+            }
+        }
+
+        // Wait for the AP to signal readiness (with timeout)
+        let deadline = super::timer::Timer::now_ticks() + super::timer::Timer::ticks_per_sec(); // 1 second timeout
+        loop {
+            if AP_READY.load(Ordering::Acquire) > before {
+                break;
+            }
+            if super::timer::Timer::now_ticks() > deadline {
+                // AP did not start within 1 second; give up on it.
+                break;
+            }
+            core::hint::spin_loop();
+        }
+
+        if AP_READY.load(Ordering::Acquire) > before {
+            started += 1;
+        }
+    }
+
+    // Clean up the identity map — APs are past the trampoline now
+    cleanup_identity_map();
+
+    started
+}
+
+/// Build a minimal identity map covering the trampoline's physical page.
+/// Returns the physical address of the L0 table (for TTBR0).
+fn build_identity_map(trampoline_pa: u64, _mair: u64) -> u64 {
+    let l1_index = (trampoline_pa >> 30) as usize & 511;
+    let l0_index = (trampoline_pa >> 39) as usize & 511;
+
+    // SAFETY: Static tables, only used during sequential AP boot with IRQs
+    // masked on the BSP. No other CPU accesses them before they're published.
+    unsafe {
+        let l0 = core::ptr::addr_of_mut!(ID_MAP_L0).cast::<u64>();
+        let l1 = core::ptr::addr_of_mut!(ID_MAP_L1).cast::<u64>();
+
+        // Clear tables
+        core::ptr::write_bytes(l0, 0, 512);
+        core::ptr::write_bytes(l1, 0, 512);
+
+        let l1_pa = mmu::va_to_pa(l1 as u64).expect("ID_MAP_L1 not mapped");
+        let l0_pa = mmu::va_to_pa(l0 as u64).expect("ID_MAP_L0 not mapped");
+
+        // L0[index] → L1 table
+        l0.add(l0_index).write_volatile(l1_pa | 3); // table descriptor
+
+        // L1[index] → 1 GiB block covering the trampoline
+        // Attributes: AF, Inner Shareable, Normal WB (MAIR index 0), RX at EL1
+        let block_base = (trampoline_pa >> 30) << 30;
+        l1.add(l1_index).write_volatile(
+            block_base
+                | 1                     // block descriptor
+                | (0 << 2)              // AttrIndx=0 (Normal WB)
+                | (3 << 8)              // Inner Shareable
+                | (1 << 10)             // AF
+                | (0 << 53)             // PXN=0 (allow execute)
+                | (1 << 54), // UXN=1 (no EL0 execute)
+        );
+
+        core::arch::asm!("dsb ishst", options(nostack));
+        l0_pa
+    }
+}
+
+/// Remove the identity map after all APs have booted.
+fn cleanup_identity_map() {
+    // SAFETY: no AP is using the identity map anymore.
+    unsafe {
+        let l0 = core::ptr::addr_of_mut!(ID_MAP_L0).cast::<u64>();
+        core::ptr::write_bytes(l0, 0, 512);
+        // Invalidate any stale TLB entries from the identity map
+        core::arch::asm!("tlbi vmalle1is", "dsb ish", "isb", options(nostack));
+    }
+}

@@ -24,6 +24,7 @@ mod managed_asid_test;
 pub mod mmu;
 pub mod pl011;
 pub mod psci;
+pub mod smp;
 mod syscall_probe;
 pub mod timer;
 pub mod tlb;

@@ -143,6 +143,31 @@ impl TableMemory for PhysicalTables {
 
 /// Establish the per-CPU user-access policy rather than inheriting firmware's
 /// PSTATE. UAO must stay clear so LDTR/STTR retain EL0 permission checks.
+/// Translate a kernel virtual address to its physical address using the
+/// hardware page-table walker. Returns `None` for unmapped addresses.
+pub fn va_to_pa(va: u64) -> Option<u64> {
+    hardware_translate(va)
+}
+
+/// Next slot index for AP boot stacks. Starts at 128 (above the 0-127 range
+/// used by the context switch backend) so the two pools never collide.
+static AP_STACK_SLOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(128);
+
+/// Allocate a kernel stack for a secondary AP. Returns the stack-top virtual
+/// address (the stack grows downward). The caller is responsible for freeing
+/// the stack when the AP is shut down.
+pub fn allocate_ap_stack() -> Option<u64> {
+    let slot = AP_STACK_SLOT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    assert!(slot < 192, "too many AP stacks");
+    let stack = KernelStack::allocate(slot)?;
+    let top = stack.bounds().end as u64;
+    // Leak the stack — it lives for the CPU's entire lifetime. The CPU will
+    // never deallocate its own boot stack. A proper shutdown path can be added
+    // in a future milestone.
+    core::mem::forget(stack);
+    Some(top)
+}
+
 pub(super) fn enable_user_access_checks() {
     let features = features();
     // SAFETY: feature-gated PSTATE writes at EL1. Encodings allow the baseline
@@ -471,7 +496,7 @@ pub(super) struct KernelStack {
 }
 impl KernelStack {
     pub(super) fn allocate(slot: usize) -> Option<Self> {
-        assert!(slot < 128);
+        assert!(slot < 192);
         let bottom = STACK_BASE + slot as u64 * STACK_STRIDE + 4096;
         let mut memory = MEMORY.lock();
         let pt = memory.as_mut()?;

@@ -1,5 +1,7 @@
 //! CPU-local exception entry storage. TPIDR_EL1 always points here, including
-//! throughout exception entry. Only the BSP is initialized until SMP startup.
+//! throughout exception entry. The BSP uses the static BOOT entry; secondary
+//! CPUs are initialized via `initialize_ap` before PSCI CPU_ON.
+use crate::devices::MAX_CPUS;
 use crate::sync;
 use core::{
     cell::UnsafeCell,
@@ -21,7 +23,7 @@ pub(super) struct Entry {
     user_return: UnsafeCell<usize>,
 }
 // SAFETY: scratch and TLS shadow are only accessed by the owning CPU with IRQs
-// masked. Stack bounds are atomic; this first entry is exclusively the BSP's.
+// masked. Stack bounds are atomic; each entry is exclusively one CPU's.
 unsafe impl Sync for Entry {}
 static BOOT: Entry = Entry {
     scratch: UnsafeCell::new([0; 2]),
@@ -32,6 +34,21 @@ static BOOT: Entry = Entry {
     cpu_id: 0,
     user_return: UnsafeCell::new(0),
 };
+
+/// Per-AP entry structs. Index by logical CPU ID (1-based for APs, since
+/// CPU 0 is the BSP using the BOOT entry).
+static AP_ENTRIES: [Entry; MAX_CPUS] = [const {
+    Entry {
+        scratch: UnsafeCell::new([0; 2]),
+        stack_low: AtomicUsize::new(0),
+        stack_high: AtomicUsize::new(0),
+        emergency_top: AtomicUsize::new(0),
+        tpidrro: UnsafeCell::new(0),
+        cpu_id: 0,
+        user_return: UnsafeCell::new(0),
+    }
+}; MAX_CPUS];
+
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub(super) const STACK_LOW: usize = core::mem::offset_of!(Entry, stack_low);
@@ -64,6 +81,42 @@ pub(super) fn initialize() {
             entry=in(reg) &BOOT, options(nostack));
     }
     READY.store(true, Ordering::Release);
+}
+
+/// Initialize the Entry struct for a secondary AP before PSCI CPU_ON.
+/// Returns a pointer to the Entry that the trampoline will install in
+/// TPIDR_EL1. `stack_top` is the virtual address of the AP's stack top.
+pub(super) fn initialize_ap(logical_id: usize, stack_top: u64) -> *const Entry {
+    assert!(
+        logical_id > 0 && logical_id < MAX_CPUS,
+        "invalid AP logical ID"
+    );
+    let entry = &AP_ENTRIES[logical_id];
+
+    // The AP's stack occupies [stack_top - STACK_SIZE, stack_top).
+    let stack_size = super::mmu::STACK_SIZE as u64;
+    let stack_low = stack_top - stack_size;
+    entry.stack_low.store(stack_low as usize, Ordering::Relaxed);
+    entry
+        .stack_high
+        .store(stack_top as usize, Ordering::Relaxed);
+
+    // APs share the emergency stack with the BSP for now. A per-CPU emergency
+    // stack can be added later if needed; overflow is fatal regardless.
+    entry.emergency_top.store(
+        super::diagnostics::emergency_stack_bounds().end,
+        Ordering::Relaxed,
+    );
+
+    // Write the cpu_id field. This is a plain field, not atomic, but we're the
+    // only writer and the AP hasn't started yet.
+    // SAFETY: the AP hasn't started; we have exclusive write access.
+    unsafe {
+        let id_ptr = core::ptr::addr_of!(entry.cpu_id) as *mut usize;
+        id_ptr.write(logical_id);
+    }
+
+    entry as *const Entry
 }
 fn current() -> &'static Entry {
     assert!(READY.load(Ordering::Acquire), "CPU entry unavailable");

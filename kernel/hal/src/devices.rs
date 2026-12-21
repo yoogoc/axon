@@ -124,11 +124,10 @@ pub fn parse<'a>(fdt: &Fdt<'a>) -> Result<Devices<'a>, &'static str> {
         mpidrs: [0; MAX_CPUS],
         count: 0,
     };
-    for node in fdt.all_nodes().filter(|n| {
-        n.property("device_type")
-            .and_then(|p| p.as_str())
-            == Some("cpu")
-    }) {
+    for node in fdt
+        .all_nodes()
+        .filter(|n| n.property("device_type").and_then(|p| p.as_str()) == Some("cpu"))
+    {
         let method = node.property("enable-method").and_then(|p| p.as_str());
         if method != Some("psci") {
             continue;
@@ -147,9 +146,9 @@ pub fn parse<'a>(fdt: &Fdt<'a>) -> Result<Devices<'a>, &'static str> {
         topology.mpidrs[topology.count] = mpidr;
         topology.count += 1;
     }
-    if topology.count == 0 {
-        return Err("no PSCI-enabled CPUs in DTB");
-    }
+    // topology.count == 0 is valid: single-CPU DTBs (e.g. QEMU -smp 1) may
+    // omit `enable-method = "psci"` on the boot CPU since it is already
+    // running. The kernel fills in the BSP's MPIDR at boot time.
 
     Ok(Devices {
         memory_bytes: (memory_bytes != 0).then_some(memory_bytes),
