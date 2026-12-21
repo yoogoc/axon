@@ -99,13 +99,13 @@ impl Request {
             deadline,
         })
     }
-    pub fn execute(
+    fn exchange(
         self,
         runner: &mut Runner,
         state: &mut State,
-        root: &Region,
         slot: &mut Slot,
-    ) -> Result<(), Status> {
+        inline_only: bool,
+    ) -> Result<(Message<SlabAllocator>, u64, Slot), Status> {
         let endpoint = &self.endpoint;
         let deadline = self.deadline;
         let (message, badge, reply) = match self.operation {
@@ -136,19 +136,32 @@ impl Request {
                     runner,
                     state,
                     deadline,
-                    || Ep::receive(endpoint),
+                    || Ep::receive_if(endpoint, inline_only),
                     |w| endpoint.arm_receive(w),
                 )?;
                 (delivery.message, delivery.badge, delivery.reply)
             }
         };
+        Ok((message, badge, reply))
+    }
+    pub fn execute(
+        self,
+        runner: &mut Runner,
+        state: &mut State,
+        root: &Region,
+        slot: &mut Slot,
+    ) -> Result<(), Status> {
+        let output_address = self.output;
+        let (message, badge, reply) = self.exchange(runner, state, slot, false)?;
         let [lo, hi] = message.header().words()?;
         let mut header = [0u8; 24];
         for (bytes, word) in header.chunks_exact_mut(8).zip([badge, lo, hi]) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
-        let payload = self.output.checked_add(24).ok_or(Status::INVALID_ADDRESS)?;
-        for (address, bytes) in [(payload, message.bytes()), (self.output, &header[..])] {
+        let payload = output_address
+            .checked_add(24)
+            .ok_or(Status::INVALID_ADDRESS)?;
+        for (address, bytes) in [(payload, message.bytes()), (output_address, &header[..])] {
             if bytes.is_empty() {
                 continue;
             }
@@ -235,4 +248,68 @@ fn wait<T>(
     }
     *state = runner.resume()?;
     result
+}
+
+/// Register-only transport: no payload pointer or user page walk. The normal
+/// endpoint state machine remains authoritative for cancellation and replies.
+pub(super) fn registers(
+    frame: axon_hal::user::RegisterIpc,
+    table: &HandleTable<SlabAllocator>,
+    runner: &mut Runner,
+    state: &mut State,
+    slot: &mut Slot,
+) -> Result<axon_abi::ipc::RegisterMessage, Status> {
+    use axon_abi::{ipc::RegisterMessage, syscall::number};
+    let rights = match frame.number {
+        number::IPC_CALL | number::IPC_SEND => Rights::WRITE,
+        number::IPC_REPLY_RECV => Rights::READ,
+        _ => return Err(Status::NOT_SUPPORTED),
+    };
+    let handle = Handle::from_raw(
+        frame
+            .endpoint
+            .try_into()
+            .map_err(|_| Status::INVALID_ARGS)?,
+    );
+    let (endpoint, badge) = table.lookup_badged::<Ep>(handle, crate::time::now(), rights)?;
+    let header = MsgHeader::from_words(frame.header)?;
+    if header.handles != 0
+        || header.len > 64
+        || (header.flags & MsgHeader::ONEWAY != 0) != (frame.number == number::IPC_SEND)
+    {
+        return Err(Status::INVALID_ARGS);
+    }
+    let mut bytes = [0; 64];
+    for (chunk, word) in bytes.chunks_exact_mut(8).zip(frame.words) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    let message = Message::new(header, &bytes[..header.len as usize])?;
+    let operation = match frame.number {
+        number::IPC_CALL => Operation::Call(message),
+        number::IPC_SEND => {
+            Ep::submit(&endpoint, badge, message)?;
+            return RegisterMessage::new(MsgHeader::default(), &[]);
+        }
+        _ => Operation::Receive(if slot.is_some() {
+            Some(message)
+        } else if frame.header == [0; 2] {
+            None
+        } else {
+            return Err(Status::BAD_STATE);
+        }),
+    };
+    let request = Request {
+        endpoint,
+        badge,
+        operation,
+        output: 0,
+        deadline: frame.deadline,
+    };
+    let (msg, badge, reply) = request.exchange(runner, state, slot, true)?;
+    let mut out = RegisterMessage::new(msg.header(), msg.bytes())?;
+    out.badge = badge;
+    if reply.is_some() {
+        *slot = reply;
+    }
+    Ok(out)
 }

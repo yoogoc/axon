@@ -78,6 +78,13 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
     words.push(store(0, 1));
     call(&mut words, number::THREAD_EXIT);
     words.push(0x1400_0000);
+    let register_pc = CODE + words.len() as u64 * 4;
+    words.push(0xd400_0001 | (u32::from(axon_abi::ipc::REGISTER_SVC) << 5));
+    for reg in 0..12 {
+        words.push(store(reg, reg));
+    }
+    call(&mut words, number::THREAD_EXIT);
+    words.push(0x1400_0000);
     program(&code, &words)?;
     let report = Vmo::anonymous(&caller.scope, 12288, RamFrames).map_err(|_| "ipc report")?;
     write(&report, 0, &[0xff; 4096])?;
@@ -309,6 +316,44 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
             axon_object::endpoint::Endpoint::receive(&endpoint).map_err(|_| "IPC page receive")?;
         if delivery.message.bytes() != 0x1234_5678u64.to_le_bytes() {
             return Err("IPC buffer contents");
+        }
+        let register_client =
+            crate::user::create(&caller.scope, &caller.process, "ipc-register", 20)
+                .map_err(|_| "register client")?;
+        client.tasks.push(register_client.clone());
+        let mut state = State::new(register_pc, REPORT + 4096, handle.as_raw() as u64, 0);
+        state.x[2..10].copy_from_slice(&[1, 2, 3, 4, 5, 6, u64::MAX, 8]);
+        state.x[10] = 64;
+        state.x[11] = u64::MAX;
+        state.x[12] = number::IPC_CALL;
+        state.x[16] = axon_abi::ipc::REGISTER_TAG;
+        state.x[20] = REPORT + 2600;
+        register_client.start(state).map_err(|_| "register start")?;
+        blocked(&register_client)?;
+        let delivered =
+            axon_object::endpoint::Endpoint::receive(&endpoint).map_err(|_| "register receive")?;
+        let payload = delivered.message.bytes();
+        if payload.len() != 64 || payload[48..56] != u64::MAX.to_le_bytes() {
+            return Err("register x8 payload");
+        }
+        delivered
+            .reply
+            .unwrap()
+            .send(delivered.message)
+            .map_err(|_| "register reply")?;
+        for _ in 0..128 {
+            crate::sched::yield_now();
+            if register_client.thread_info().state == ThreadState::Terminated {
+                break;
+            }
+        }
+        let mut frame = [0; 96];
+        super::read(&report, 2600, &mut frame)?;
+        for (i, word) in frame.chunks_exact(8).enumerate() {
+            let expected = if i == 0 || i == 11 { 0 } else { state.x[i] };
+            if word != expected.to_le_bytes() {
+                return Err("register return payload");
+            }
         }
         let [h0, h1] = axon_abi::MsgHeader {
             flags: axon_abi::MsgHeader::ONEWAY | axon_abi::MsgHeader::HAS_HANDLES,

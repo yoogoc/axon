@@ -254,12 +254,21 @@ impl<A: BlockAllocator> Endpoint<A> {
         WaitQueue::subscribe(&self.receivers, waiter).map(Some)
     }
     pub fn receive(this: &ScopedArc<Self, A>) -> Result<Delivery<A>, Status> {
+        Self::receive_if(this, false)
+    }
+    pub fn receive_if(this: &ScopedArc<Self, A>, inline_only: bool) -> Result<Delivery<A>, Status> {
         let mut state = this.state.lock();
         if state.closed {
             return Err(Status::PEER_CLOSED);
         }
         if !matches!(state.phase, Phase::Queued { .. }) {
             return Err(Status::SHOULD_WAIT);
+        }
+        if inline_only
+            && let Phase::Queued { message, .. } = &state.phase
+            && (message.header.handles != 0 || message.bytes().len() > INLINE_BYTES)
+        {
+            return Err(Status::NOT_SUPPORTED);
         }
         let Phase::Queued { message, badge } = core::mem::replace(&mut state.phase, Phase::Idle)
         else {

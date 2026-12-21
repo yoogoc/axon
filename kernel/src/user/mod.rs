@@ -125,6 +125,20 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
         }
         match trap.event() {
             UserEvent::Syscall => {
+                if let Some(frame) = state.register_ipc(trap) {
+                    let result = ipc::registers(
+                        frame,
+                        &resources.handles,
+                        runner,
+                        &mut state,
+                        &mut reply_slot,
+                    );
+                    if runner.stopping() {
+                        return Err(Status::CANCELED);
+                    }
+                    state.finish_register_ipc(result);
+                    continue;
+                }
                 // Capture this operation once. A debugger can edit the parked
                 // return state during paging; that does not change its already
                 // submitted arguments. Complete only after wait/cancel finishes.
