@@ -16,6 +16,7 @@ struct Backend {
     scopes: Vec<(Handle, [u64; 4])>,
     vmos: Vec<(Handle, u64)>,
     vmo_clone_ios: Vec<(Handle, Handle, u64, u64)>,
+    vmo_supply_ios: Vec<(Handle, u64, u64, u64)>,
     vmo_ios: Vec<(&'static str, Handle, u64, u64, u64)>,
 }
 impl Backend {
@@ -40,6 +41,16 @@ impl Handler for Backend {
         self.vmo_clone_ios.push((vmo, scope, offset, len));
         self.operation("vmo_clone", vmo)
             .map(|_| Handle::from_raw(99))
+    }
+    fn vmo_supply(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        request: u64,
+        buffer: u64,
+    ) -> Result<(), Status> {
+        self.vmo_supply_ios.push((vmo, offset, request, buffer));
+        self.operation("vmo_supply", vmo)
     }
     fn vmo_read(&mut self, vmo: Handle, offset: u64, buffer: u64, size: u64) -> Result<(), Status> {
         self.vmo_ios.push(("read", vmo, offset, buffer, size));
@@ -238,7 +249,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [23, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [24, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -341,12 +352,13 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::VMO_READ,
             number::VMO_WRITE,
             number::VMO_CLONE,
+            number::VMO_SUPPLY,
         ],
         [
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 23);
+    assert_eq!(syscall::CALLS.len(), 24);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -376,6 +388,7 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[21].rights[0].rights, Rights::WRITE);
     assert_eq!(syscall::CALLS[22].rights[0].rights, Rights::DUP);
     assert_eq!(syscall::CALLS[22].rights[1].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[23].rights[0].rights, Rights::WRITE);
     for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([
         (0, Rights::MANAGE),
         (1, Rights::MANAGE),
@@ -529,6 +542,42 @@ fn vmo_clone_preserves_handles_offset_len_and_validates_high_bits() {
         response::vmo_clone(Reply::success([1 << 32, 0, 0, 0, 0, 0, 0])),
         Err(Status::BAD_STATE)
     );
+}
+
+#[test]
+fn vmo_supply_preserves_offset_request_buffer_and_validates_handle_high_bits() {
+    let mut backend = Backend::default();
+    let vmo = Handle::from_raw(0xdead_beef);
+    for (offset, request, buffer) in [(0, 0, 0x1000), (4096, u64::MAX, u64::MAX)] {
+        let call = request::vmo_supply(vmo, offset, request, buffer);
+        assert_eq!(call.number, number::VMO_SUPPLY);
+        assert_eq!(
+            call.args,
+            [vmo.as_raw() as u64, offset, request, buffer, 0, 0, 0, 0]
+        );
+        let reply = dispatch(&mut backend, call);
+        assert_eq!(reply, Reply::success([0; 7]));
+        assert_eq!(response::vmo_supply(reply), Ok(()));
+        // High handle bits rejected before reaching the handler.
+        let mut bad = call;
+        bad.args[0] |= 1 << 32;
+        let count = backend.vmo_supply_ios.len();
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+        assert_eq!(backend.vmo_supply_ios.len(), count);
+    }
+    assert_eq!(backend.vmo_supply_ios.len(), 2);
+    for &(handle, _, _, _) in &backend.vmo_supply_ios {
+        assert_eq!(handle, vmo);
+    }
+    for &error in syscall::CALLS[23].errors {
+        backend.error = Some(error);
+        let reply = dispatch(&mut backend, request::vmo_supply(vmo, 0, 0, 0));
+        assert_eq!(reply, Reply::error(error));
+        assert_eq!(response::vmo_supply(reply), Err(error));
+    }
 }
 
 #[test]

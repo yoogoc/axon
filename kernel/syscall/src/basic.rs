@@ -34,6 +34,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn vmo_clone(&mut self, _: Handle, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
         Err(Status::BAD_STATE)
     }
+    fn vmo_supply(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn vmo_read(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
         // Requires the native user-memory and frame-source adapters.
         Err(Status::BAD_STATE)

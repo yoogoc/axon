@@ -94,6 +94,25 @@ where
             self.table.insert_cap(caller, cap.root(), self.now)
         })
     }
+    /// Supply exactly one page to a pager VMO. The caller provides PAGE_SIZE
+    /// bytes from the user buffer at `buffer`. The `request` token matches the
+    /// outstanding page-in request; stale or duplicate tokens are silently
+    /// ignored. Only the original pager VMO (not a clone) accepts supply.
+    pub fn supply(
+        &self,
+        handle: Handle,
+        offset: u64,
+        request: u64,
+        buffer: u64,
+        memory: &mut impl crate::UserMemory,
+    ) -> Result<(), Status> {
+        let vmo = self
+            .table
+            .lookup_object::<Vmo<A, S>>(handle, self.now, Rights::WRITE)?;
+        let mut tmp = [0u8; PAGE_SIZE];
+        memory.read(buffer, &mut tmp)?;
+        vmo.supply_page(offset, request, &tmp)
+    }
     /// Read bytes from a VMO into the caller's user buffer. The VMO handle
     /// must carry READ. Each page is committed on demand; paged VMOs may
     /// return SHOULD_WAIT. The object lease is released before each user copy
