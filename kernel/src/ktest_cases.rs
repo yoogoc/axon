@@ -115,6 +115,10 @@ fn user_scope_process_tree_reclaims_thousand_objects_mappings_and_handles() {
     crate::user_test::scope_tree_test();
 }
 #[ktest]
+fn user_notification_port_wait_and_close() {
+    crate::user_test::port_test();
+}
+#[ktest]
 fn user_endpoint_authority_and_publication() {
     crate::user_test::ipc_test();
 }

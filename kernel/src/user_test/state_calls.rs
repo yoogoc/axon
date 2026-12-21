@@ -697,6 +697,9 @@ pub fn dispose_test() {
 }
 mod ipc;
 mod scope_tree;
+pub fn port_test() {
+    check(ipc::signals);
+}
 pub fn ipc_test() {
     check(ipc::case);
 }

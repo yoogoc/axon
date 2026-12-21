@@ -11,6 +11,12 @@ fn grant(rights: Rights) -> Grant {
 }
 
 pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
+    fixture(root, false)
+}
+pub(super) fn signals(root: &Scope<SlabAllocator>) -> Result {
+    fixture(root, true)
+}
+fn fixture(root: &Scope<SlabAllocator>, signals: bool) -> Result {
     let caller = process(root, "ipc-caller")?;
     let resources = caller
         .process
@@ -132,6 +138,9 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
             tasks: &mut tasks,
             report: &report,
         };
+        if signals {
+            return port_case(&mut client, target, read_only);
+        }
         client.invoke(calls::endpoint_create(read_only), Status::ACCESS_DENIED)?;
         client.invoke(calls::endpoint_create(Handle::INVALID), Status::BAD_HANDLE)?;
         let before = controller.scope_info().map_err(|_| "endpoint baseline")?;
@@ -539,4 +548,32 @@ fn register_rounds(client: &mut Client<'_>, handle: Handle, ping_pc: u64, pong_p
         return Err("EL0 handoff rate below target");
     }
     Ok(())
+}
+
+fn port_case(client: &mut Client<'_>, target: Handle, read_only: Handle) -> Result {
+    client.invoke(calls::notify_create(read_only), Status::ACCESS_DENIED)?;
+    client.invoke(calls::port_create(target, 0), Status::INVALID_ARGS)?;
+    let p = client.start(calls::notify_create(target))?;
+    let note =
+        response::notify_create(client.reply(p, Status::OK)?).map_err(|_| "note creation")?;
+    let p = client.start(calls::port_create(target, 1))?;
+    let port = response::port_create(client.reply(p, Status::OK)?).map_err(|_| "port creation")?;
+    client.invoke(calls::port_bind(port, note, 1, 99, 2), Status::INVALID_ARGS)?;
+    client.invoke(calls::port_bind(port, note, 0x81, 99, 1), Status::OK)?;
+    client.invoke(calls::port_wait(port, Instant(0)), Status::TIMED_OUT)?;
+    let waiting = client.start(calls::port_wait(port, Instant(u64::MAX)))?;
+    blocked(&waiting.thread)?;
+    client.invoke(calls::notify_signal(note, 0x83), Status::OK)?;
+    let packet =
+        response::port_wait(client.reply(waiting, Status::OK)?).map_err(|_| "port packet")?;
+    if (packet.0, packet.1, packet.2) != (99, axon_abi::PacketKind::Signal as u64, 0x81)
+        || packet.3 == 0
+    {
+        return Err("port routing");
+    }
+    let waiting = client.start(calls::port_wait(port, Instant(u64::MAX)))?;
+    blocked(&waiting.thread)?;
+    client.invoke(calls::handle_close(port), Status::OK)?;
+    client.finish(waiting, Status::PEER_CLOSED)?;
+    client.invoke(calls::handle_close(note), Status::OK)
 }
