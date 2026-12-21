@@ -12,10 +12,11 @@ type Handler = fn();
 static HANDLERS: SpinLock<Vec<Option<Handler>>> = SpinLock::new(Vec::new());
 static CHIP: Once<IrqChip> = Once::new();
 static SGI_COUNT: AtomicUsize = AtomicUsize::new(0);
-static IRQ_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static IRQ_DEPTH: [AtomicUsize; axon_hal::devices::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; axon_hal::devices::MAX_CPUS];
 
 pub fn in_handler() -> bool {
-    IRQ_DEPTH.load(Ordering::Relaxed) != 0
+    IRQ_DEPTH[axon_hal::diagnostics::cpu_id() as usize].load(Ordering::Relaxed) != 0
 }
 
 pub fn init(boot: &<Cpu as Arch>::BootInfo) {
@@ -45,7 +46,7 @@ pub fn register(irq: IrqNum, handler: Handler) -> Result<(), &'static str> {
     Ok(())
 }
 pub fn dispatch() {
-    IRQ_DEPTH.fetch_add(1, Ordering::Relaxed);
+    IRQ_DEPTH[axon_hal::diagnostics::cpu_id() as usize].fetch_add(1, Ordering::Relaxed);
     let chip = chip();
     while let Some(irq) = chip.ack() {
         let handler = HANDLERS.lock().get(irq.0 as usize).copied().flatten();
@@ -57,7 +58,7 @@ pub fn dispatch() {
         }
         chip.eoi(irq);
     }
-    IRQ_DEPTH.fetch_sub(1, Ordering::Relaxed);
+    IRQ_DEPTH[axon_hal::diagnostics::cpu_id() as usize].fetch_sub(1, Ordering::Relaxed);
 }
 fn sgi_probe() {
     SGI_COUNT.fetch_add(1, Ordering::Relaxed);
