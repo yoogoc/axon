@@ -11,12 +11,20 @@ fn grant(rights: Rights) -> Grant {
 }
 
 pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
-    fixture(root, false)
+    fixture(root, Case::Endpoint)
 }
 pub(super) fn signals(root: &Scope<SlabAllocator>) -> Result {
-    fixture(root, true)
+    fixture(root, Case::Port)
 }
-fn fixture(root: &Scope<SlabAllocator>, signals: bool) -> Result {
+pub(super) fn futex(root: &Scope<SlabAllocator>) -> Result {
+    fixture(root, Case::Futex)
+}
+enum Case {
+    Endpoint,
+    Port,
+    Futex,
+}
+fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
     let caller = process(root, "ipc-caller")?;
     let resources = caller
         .process
@@ -138,7 +146,10 @@ fn fixture(root: &Scope<SlabAllocator>, signals: bool) -> Result {
             tasks: &mut tasks,
             report: &report,
         };
-        if signals {
+        if matches!(case, Case::Futex) {
+            return futex_case(&mut client);
+        }
+        if matches!(case, Case::Port) {
             return port_case(&mut client, target, read_only);
         }
         client.invoke(calls::endpoint_create(read_only), Status::ACCESS_DENIED)?;
@@ -576,4 +587,41 @@ fn port_case(client: &mut Client<'_>, target: Handle, read_only: Handle) -> Resu
     client.invoke(calls::handle_close(port), Status::OK)?;
     client.finish(waiting, Status::PEER_CLOSED)?;
     client.invoke(calls::handle_close(note), Status::OK)
+}
+
+fn futex_case(client: &mut Client<'_>) -> Result {
+    let a = REPORT + 8192;
+    let b = a + 4;
+    client.invoke(
+        calls::futex_wait(a + 1, 0, Instant(0)),
+        Status::INVALID_ARGS,
+    )?;
+    client.invoke(calls::futex_wait(a, 1, Instant(0)), Status::BAD_STATE)?;
+    client.invoke(calls::futex_wait(a, 0, Instant(0)), Status::TIMED_OUT)?;
+    let wait = calls::futex_wait(a, 0, Instant(u64::MAX));
+    let first = client.start(wait)?;
+    blocked(&first.thread)?;
+    let second = client.start(wait)?;
+    blocked(&second.thread)?;
+    let p = client.start(calls::futex_requeue(a, 1, b, 1))?;
+    if response::futex_requeue(client.reply(p, Status::OK)?) != Ok(2) {
+        return Err("futex affected count");
+    }
+    client.finish(first, Status::OK)?;
+    for (addr, n) in [(a, 0), (b, 1)] {
+        let p = client.start(calls::futex_wake(addr, 1))?;
+        if response::futex_wake(client.reply(p, Status::OK)?) != Ok(n) {
+            return Err("futex wake count");
+        }
+    }
+    client.finish(second, Status::OK)?;
+    let pending = client.start(wait)?;
+    blocked(&pending.thread)?;
+    pending.thread.kick().map_err(|_| "kick futex")?;
+    client.finish(pending, Status::CANCELED)?;
+    let p = client.start(calls::futex_wake(a, u64::MAX))?;
+    if response::futex_wake(client.reply(p, Status::OK)?) != Ok(0) {
+        return Err("stale futex");
+    }
+    Ok(())
 }

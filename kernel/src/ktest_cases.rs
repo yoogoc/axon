@@ -115,6 +115,10 @@ fn user_scope_process_tree_reclaims_thousand_objects_mappings_and_handles() {
     crate::user_test::scope_tree_test();
 }
 #[ktest]
+fn user_futex_wait_wake_requeue() {
+    crate::user_test::futex_test();
+}
+#[ktest]
 fn user_notification_port_wait_and_close() {
     crate::user_test::port_test();
 }

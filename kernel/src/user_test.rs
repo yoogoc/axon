@@ -413,6 +413,7 @@ pub use fp::run as fp_test;
 mod state_calls;
 pub use state_calls::create_test;
 pub use state_calls::dispose_test;
+pub use state_calls::futex_test;
 pub use state_calls::grace_test;
 pub use state_calls::ipc_test;
 pub use state_calls::port_test;
