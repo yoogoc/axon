@@ -131,6 +131,55 @@ pub fn self_test() {
     );
 }
 
+/// A cumulative CPU mask can be satisfied by migration alone. Require a
+/// single scheduler snapshot with a distinct, started worker on every CPU.
+pub fn balance_test() {
+    let online = SCHEDULER.lock().as_ref().unwrap().online_mask();
+    let count = online.count_ones() as usize;
+    let ids = Arc::new([const { AtomicU64::new(u64::MAX) }; MAX_CPUS]);
+    let full = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = vec![];
+    for index in 0..count {
+        let (ids, full, stop) = (ids.clone(), full.clone(), stop.clone());
+        workers.push(spawn("balance", 10, move || {
+            ids[index].store(current().0.0, Ordering::Release);
+            while !stop.load(Ordering::Acquire) {
+                for _ in 0..4096 {
+                    core::hint::spin_loop();
+                }
+                let global = SCHEDULER.lock();
+                let scheduler = global.as_ref().unwrap();
+                if scheduler.online_mask() == online
+                    && scheduler.outgoing.iter().all(Option::is_none)
+                    && ids[..count].iter().all(|slot| {
+                        let id = ThreadId(slot.load(Ordering::Acquire));
+                        id.0 != u64::MAX && scheduler.current.contains(&id)
+                    })
+                {
+                    full.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }));
+    }
+    let limit = crate::time::now().0 + 1_000_000_000;
+    while !full.load(Ordering::Acquire) && crate::time::now().0 < limit {
+        sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::Release);
+    let limit = crate::time::now().0 + 1_000_000_000;
+    while workers.iter().copied().any(is_alive) {
+        assert!(crate::time::now().0 < limit, "balance worker stalled");
+        sleep(Duration::from_millis(5));
+    }
+    assert!(
+        full.load(Ordering::Acquire),
+        "unfilled CPU mask {online:#x}"
+    );
+    crate::kprintln!("BALANCE PASS: {count} unpinned workers simultaneously on {online:#x}");
+}
+
 /// The same stack must resume on every requested CPU, including the BSP.
 pub fn migration_test() {
     let online = SCHEDULER.lock().as_ref().unwrap().online_mask();

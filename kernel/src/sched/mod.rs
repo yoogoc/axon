@@ -28,8 +28,8 @@ const _: () = assert!(CAPACITY >= 2); // permanent boot/idle tasks; generation i
 mod donation;
 mod tests;
 pub use tests::partition_test;
+pub use tests::{balance_test, donation_test, migration_test};
 pub use tests::{budget_test as budget_self_test, self_test};
-pub use tests::{donation_test, migration_test};
 mod prepared_tests;
 pub use prepared_tests::prepared_self_test;
 mod thread;

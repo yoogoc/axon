@@ -239,6 +239,10 @@ fn preemption_and_sleep() {
     crate::sched::self_test();
 }
 #[ktest]
+fn sched_unpinned_load_balance() {
+    crate::sched::balance_test();
+}
+#[ktest]
 fn sched_affinity_migration() {
     crate::sched::migration_test();
 }
