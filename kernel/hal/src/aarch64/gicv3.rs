@@ -3,6 +3,7 @@ use crate::devices::MAX_CPUS;
 use crate::interrupt::*;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+static LOCAL_GICR: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// GICR virtual address region, saved during BSP init for AP redistributor lookup.
@@ -16,9 +17,7 @@ static CPU_AFFINITY: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }
 #[derive(Clone, Copy)]
 pub struct Gic {
     distributor: usize,
-    redistributor: usize,
     irq_count: u32,
-    affinity: u64,
 }
 
 fn read32(base: usize, offset: usize) -> u32 {
@@ -142,12 +141,11 @@ impl Gic {
                 ctlr=in(reg) ctlr, pmr=in(reg) 0xffu64, enable=in(reg) 1u64, options(nostack));
         }
         // Register BSP affinity (logical CPU 0) for IPI targeting.
+        LOCAL_GICR[0].store(redistributor, Ordering::Release);
         CPU_AFFINITY[0].store(affinity, Ordering::Release);
         Self {
             distributor,
-            redistributor,
             irq_count,
-            affinity,
         }
     }
     pub fn irq_count(&self) -> u32 {
@@ -158,7 +156,9 @@ impl Gic {
             return Err(IrqError::OutOfRange);
         }
         Ok(if irq.0 < 32 {
-            (self.redistributor + 0x10000, offset, 1 << irq.0)
+            let local = LOCAL_GICR[super::cpu_entry::cpu_id()].load(Ordering::Acquire);
+            assert_ne!(local, 0);
+            (local + 0x10000, offset, 1 << irq.0)
         } else {
             (
                 self.distributor,
@@ -257,6 +257,7 @@ pub(super) fn initialize_local() {
 
     // Register this CPU's affinity in the topology table.
     let cpu_id = super::cpu_entry::cpu_id();
+    LOCAL_GICR[cpu_id].store(redistributor, Ordering::Release);
     CPU_AFFINITY[cpu_id].store(affinity, Ordering::Release);
 }
 
@@ -284,7 +285,7 @@ impl IrqController for Gic {
         let (base, offset, bit) = self.register(irq, 0x180)?;
         write32(base, offset, bit);
         if irq.0 < 32 {
-            wait_clear(self.redistributor, 0, 1 << 3);
+            wait_clear(base - 0x10000, 0, 1 << 3);
         } else {
             wait_clear(self.distributor, 0, 1 << 31);
         }
