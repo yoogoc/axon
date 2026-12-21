@@ -38,6 +38,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-boot"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "axon-hal"
 version = "0.1.0"
 dependencies = [
@@ -52,6 +59,7 @@ name = "axon-kernel"
 version = "0.1.0"
 dependencies = [
  "axon-abi",
+ "axon-boot",
  "axon-hal",
  "axon-ktest-macros",
  "axon-object",
@@ -851,6 +859,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "addr2line",
+ "axon-boot",
  "proc-macro2",
  "sha2",
 ]

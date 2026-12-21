@@ -11,6 +11,7 @@ test = false
 bench = false
 
 [dependencies]
+axon-boot = { path = "../libs/axon-boot" }
 axon-abi = { path = "../libs/axon-abi" }
 
 [target.'cfg(target_os = "none")'.dependencies]
