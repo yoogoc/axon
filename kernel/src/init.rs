@@ -224,6 +224,8 @@ pub fn run(
         if crate::time::now().0 - start > 20_000_000_000 + u64::from(fuzz_seconds) * 1_000_000_000 {
             return Err(Status::TIMED_OUT);
         }
-        crate::sched::sleep(core::time::Duration::from_millis(1));
+        // This only observes init exit; checkpoint IPC never needs the boot
+        // thread. Avoid preempting EL0 and allocating a timer every millisecond.
+        crate::sched::sleep(core::time::Duration::from_millis(100));
     }
 }
