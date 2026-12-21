@@ -108,3 +108,32 @@ fn cancel_releases_sender_buffer_without_endpoint_disposal() {
     );
     assert_eq!(sender.info().quota.used, before);
 }
+
+#[test]
+fn slot_retains_only_in_flight_generations() {
+    use axon_abi::signals;
+    use axon_object::{KernelObject, slot::Slot};
+    let scope = owner();
+    let slot = Slot::new_with(&scope, 33, 5, |s| Ok(s.clone())).unwrap();
+    let make = |protocol| Endpoint::with_protocol(&scope, protocol, |e| Ok(e.clone())).unwrap();
+    let a = make(5);
+    let b = make(5);
+    assert_eq!(slot.route(5).err(), Some(Status::SHOULD_WAIT));
+    assert_eq!(slot.rebind(&scope, a.clone()), Ok(1));
+    let route = slot.route(5).unwrap();
+    assert_eq!(slot.rebind(&scope, make(6)), Err(Status::PROTOCOL_MISMATCH));
+    assert_eq!(slot.route(5).unwrap().generation, 1);
+    assert_eq!(slot.rebind(&scope, b.clone()), Ok(2));
+    assert_ne!(slot.base().info().signals & signals::PEER_CHANGED, 0);
+    assert_eq!(route.endpoint().base().info().koid, a.base().info().koid);
+    assert_eq!(
+        slot.route(5).unwrap().endpoint().base().info().koid,
+        b.base().info().koid
+    );
+    assert_eq!(a.base().info().handles, 1);
+    drop(route);
+    assert_eq!(a.base().info().handles, 0);
+    drop((slot, a, b));
+    scope.begin_dispose();
+    scope.try_finish_dispose().unwrap();
+}
