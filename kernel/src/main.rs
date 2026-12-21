@@ -21,6 +21,8 @@ mod handle_table_test;
 #[cfg(target_os = "none")]
 mod handle_test;
 #[cfg(target_os = "none")]
+mod init;
+#[cfg(target_os = "none")]
 mod ipc_test;
 #[cfg(target_os = "none")]
 mod irq;
@@ -223,7 +225,18 @@ fn kernel_main() -> ! {
     {
         panic::probe();
     }
-    sched::exit()
+    kprintln!("Starting init at EL0");
+    init::run(
+        &image,
+        archive,
+        (ap_count + 1) as u64,
+        devices
+            .memory_bytes
+            .map_or(boot.usable_bytes(), |n| n as u64),
+    )
+    .expect("init launch and utest report");
+    kprintln!("UTEST PASS: init launched utest-runner and received success");
+    axon_hal::system_off(devices.psci)
 }
 
 // Keep workspace checks usable on the development host.
