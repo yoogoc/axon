@@ -197,6 +197,18 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             )?
             .detach(id)
     }
+    fn chan_create(&mut self, _: Handle, _: u64, _: u64) -> Result<(Handle, Handle), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn chan_map(&mut self, _: Handle) -> Result<(u64, u64, u64, u64, u64), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn chan_ring(&mut self, _: Handle) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn chan_take(&mut self, _: Handle) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
     fn slot_create(&mut self, scope: Handle, key: u64, protocol_id: u64) -> Result<Handle, Status> {
         let now = (self.clock)();
         let controller = self

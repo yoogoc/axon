@@ -401,3 +401,35 @@ args = [{ name = "slot", type = "handle" }, { name = "interceptor_id", type = "u
 returns = []
 rights = [{ arg = "slot", flags = ["MANAGE"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED"]
+
+[[syscall]]
+number = 45
+name = "chan_create"
+args = [{ name = "scope", type = "handle" }, { name = "entries", type = "u64" }, { name = "entry_size", type = "u64" }]
+returns = [{ name = "chan_a", type = "handle" }, { name = "chan_b", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 46
+name = "chan_map"
+args = [{ name = "channel", type = "handle" }]
+returns = [{ name = "address", type = "u64" }, { name = "length", type = "u64" }, { name = "entries", type = "u64" }, { name = "entry_size", type = "u64" }, { name = "side", type = "u64" }]
+rights = [{ arg = "channel", flags = ["MAP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 47
+name = "chan_ring"
+args = [{ name = "channel", type = "handle" }]
+returns = []
+rights = [{ arg = "channel", flags = ["SIGNAL"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED"]
+
+[[syscall]]
+number = 48
+name = "chan_take"
+args = [{ name = "channel", type = "handle" }]
+returns = [{ name = "signals", type = "u64" }]
+rights = [{ arg = "channel", flags = ["WAIT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "PEER_CLOSED"]

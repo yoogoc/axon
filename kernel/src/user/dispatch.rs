@@ -70,6 +70,30 @@ impl<H: Handler> Handler for Running<'_, H> {
         key: u64,
         mode: u64,
     ) -> Result<(), Status> {
+        let now = crate::time::now();
+        if let Ok(end) = self.table.lookup_object::<super::channel::End>(
+            notification,
+            now,
+            axon_abi::Rights::WAIT,
+        ) {
+            let dest = self
+                .table
+                .lookup_object::<axon_object::port::Port<SlabAllocator>>(
+                    port,
+                    now,
+                    axon_abi::Rights::WRITE,
+                )?;
+            return end.bind(
+                &dest,
+                mask,
+                key,
+                match mode {
+                    0 => true,
+                    1 => false,
+                    _ => return Err(Status::INVALID_ARGS),
+                },
+            );
+        }
         self.basic.port_bind(port, notification, mask, key, mode)
     }
     fn futex_wait(&mut self, address: u64, expected: u64, deadline: Instant) -> Result<(), Status> {
@@ -182,6 +206,35 @@ impl<H: Handler> Handler for Running<'_, H> {
     }
     fn slot_detach(&mut self, slot: Handle, id: u64) -> Result<(), Status> {
         self.basic.slot_detach(slot, id)
+    }
+    fn chan_create(
+        &mut self,
+        scope: Handle,
+        entries: u64,
+        entry_size: u64,
+    ) -> Result<(Handle, Handle), Status> {
+        super::channel::create(self.owner, self.table, scope, entries, entry_size)
+    }
+    fn chan_map(&mut self, channel: Handle) -> Result<(u64, u64, u64, u64, u64), Status> {
+        super::channel::map(self.owner, self.table, self.scope_memory.root, channel)
+    }
+    fn chan_ring(&mut self, channel: Handle) -> Result<(), Status> {
+        self.table
+            .lookup_object::<super::channel::End>(
+                channel,
+                crate::time::now(),
+                axon_abi::Rights::SIGNAL,
+            )?
+            .ring()
+    }
+    fn chan_take(&mut self, channel: Handle) -> Result<u64, Status> {
+        self.table
+            .lookup_object::<super::channel::End>(
+                channel,
+                crate::time::now(),
+                axon_abi::Rights::WAIT,
+            )?
+            .take()
     }
     fn slot_create(&mut self, scope: Handle, key: u64, protocol_id: u64) -> Result<Handle, Status> {
         self.basic.slot_create(scope, key, protocol_id)

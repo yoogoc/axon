@@ -18,6 +18,7 @@ use axon_vm::{
     table_pages::ScopedTablePages,
     vmar::{FaultAccess, FaultArm, Vmar},
 };
+mod channel;
 mod dispatch;
 mod futex;
 mod ipc;
