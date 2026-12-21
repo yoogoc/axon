@@ -263,6 +263,7 @@ pub fn enter_ap(boot: ContextId) -> ! {
         RUN_START[cpu].store(now.0, Ordering::Relaxed);
     }
 
+    IDLE_CPUS.fetch_or(1u64 << cpu, Ordering::Release);
     // Enable interrupts and idle. The timer and IPI will preempt us when
     // there is work to do on this CPU.
     sync::enable_interrupts();
@@ -650,7 +651,17 @@ fn schedule(state: ThreadState) {
             assert!(scheduler.dead.len() < scheduler.dead.capacity());
             scheduler.dead.push(old);
         }
-        let next = scheduler.ready.pop().expect("no idle thread");
+        let slots = &scheduler.slots;
+        let next = scheduler
+            .ready
+            .pop_matching(|id| {
+                let thread = slots[(id.0 % CAPACITY as u64) as usize]
+                    .thread
+                    .as_ref()
+                    .unwrap();
+                thread.affinity & (1u64 << cpu) != 0
+            })
+            .expect("no idle thread");
         let old_context = scheduler.get(old).unwrap().context;
         let next_thread = scheduler.get_mut(next).unwrap();
         assert_eq!(next_thread.state, ThreadState::Ready);

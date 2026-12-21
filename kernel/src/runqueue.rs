@@ -54,22 +54,64 @@ impl<const N: usize> RunQueue<N> {
         Ok(())
     }
     pub fn pop(&mut self) -> Option<ThreadId> {
-        let word = (0..4).rev().find(|&word| self.ready[word] != 0)?;
-        let level = word * 64 + (63 - self.ready[word].leading_zeros() as usize);
-        let slot = usize::from(self.heads[level]);
-        let entry = self.entries[slot].take().unwrap();
-        self.heads[level] = entry.next;
-        if entry.next == NONE {
-            self.tails[level] = NONE;
-            self.ready[word] &= !(1 << (level % 64));
+        self.pop_matching(|_| true)
+    }
+    /// Unlink the first eligible entry without rotating skipped peers.
+    pub fn pop_matching(&mut self, mut eligible: impl FnMut(ThreadId) -> bool) -> Option<ThreadId> {
+        for word in (0..4).rev() {
+            let mut levels = self.ready[word];
+            while levels != 0 {
+                let bit = 63 - levels.leading_zeros() as usize;
+                let level = word * 64 + bit;
+                levels &= !(1 << bit);
+                let mut prev = NONE;
+                let mut slot = self.heads[level];
+                while slot != NONE {
+                    let entry = self.entries[slot as usize].unwrap();
+                    if eligible(entry.id) {
+                        if prev == NONE {
+                            self.heads[level] = entry.next;
+                        } else {
+                            self.entries[prev as usize].as_mut().unwrap().next = entry.next;
+                        }
+                        if entry.next == NONE {
+                            self.tails[level] = prev;
+                        }
+                        if self.heads[level] == NONE {
+                            self.ready[word] &= !(1 << bit);
+                        }
+                        self.entries[slot as usize] = None;
+                        return Some(entry.id);
+                    }
+                    prev = slot;
+                    slot = entry.next;
+                }
+            }
         }
-        Some(entry.id)
+        None
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::collections::VecDeque;
+    #[test]
+    fn eligibility_preserves_skipped_peers_and_tail() {
+        let mut queue = RunQueue::<8>::new();
+        for id in 0..4 {
+            queue.push(255, ThreadId(id)).unwrap();
+        }
+        queue.push(0, ThreadId(4)).unwrap();
+        for n in [2, 3, 4] {
+            assert_eq!(queue.pop_matching(|id| id.0 >= 2), Some(ThreadId(n)));
+        }
+        assert_eq!(queue.pop_matching(|_| false), None);
+        queue.push(255, ThreadId(5)).unwrap();
+        for n in [0, 1, 5] {
+            assert_eq!(queue.pop(), Some(ThreadId(n)));
+        }
+        assert_eq!(queue.pop(), None);
+    }
     #[test]
     fn priority_then_round_robin_and_empty_level_cleanup() {
         let mut queue = RunQueue::<128>::new();
