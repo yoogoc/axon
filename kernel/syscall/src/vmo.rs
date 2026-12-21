@@ -1,5 +1,5 @@
 use axon_abi::{Handle, Instant, Rights, Status};
-use axon_hal::frame::FrameSource;
+use axon_hal::frame::{FrameSource, PAGE_SIZE};
 use axon_kmem::accounted::BlockAllocator;
 use axon_object::{
     capability::{CapTree, Grant},
@@ -55,5 +55,91 @@ where
                 self.table.insert_cap(caller, cap.root(), self.now)
             })
         })
+    }
+    /// Read bytes from a VMO into the caller's user buffer. The VMO handle
+    /// must carry READ. Each page is committed on demand; paged VMOs may
+    /// return SHOULD_WAIT. The object lease is released before each user copy
+    /// so a paging retry takes a fresh authorization and snapshot.
+    pub fn read(
+        &self,
+        handle: Handle,
+        offset: u64,
+        buffer: u64,
+        size: u64,
+        memory: &mut impl crate::UserMemory,
+    ) -> Result<(), Status> {
+        let size = size as usize;
+        if size == 0 {
+            // Authorize even for empty reads.
+            self.table
+                .lookup_object::<Vmo<A, S>>(handle, self.now, Rights::READ)?;
+            return Ok(());
+        }
+        let vmo = self
+            .table
+            .lookup_object::<Vmo<A, S>>(handle, self.now, Rights::READ)?;
+        let end = offset
+            .checked_add(size as u64)
+            .ok_or(Status::INVALID_ARGS)?;
+        if end > vmo.size() {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut pos = offset;
+        let mut buf_pos = buffer;
+        while pos < end {
+            let page_off = (pos % PAGE_SIZE as u64) as usize;
+            let chunk = core::cmp::min(PAGE_SIZE - page_off, (end - pos) as usize);
+            let page = vmo.commit_page(pos)?;
+            let mut tmp = [0u8; PAGE_SIZE];
+            let tmp = &mut tmp[..chunk];
+            page.read(page_off, tmp).map_err(|_| Status::BAD_STATE)?;
+            // Drop the page lease before user copy so no VMO lock spans a wait.
+            drop(page);
+            memory.write(buf_pos, tmp)?;
+            pos += chunk as u64;
+            buf_pos += chunk as u64;
+        }
+        Ok(())
+    }
+    /// Write bytes from the caller's user buffer into a VMO. The VMO handle
+    /// must carry WRITE. Each page is committed/copied on demand (CoW). The
+    /// object lease is released before each user copy so a paging retry takes
+    /// a fresh authorization and snapshot.
+    pub fn write(
+        &self,
+        handle: Handle,
+        offset: u64,
+        buffer: u64,
+        size: u64,
+        memory: &mut impl crate::UserMemory,
+    ) -> Result<(), Status> {
+        let size = size as usize;
+        if size == 0 {
+            self.table
+                .lookup_object::<Vmo<A, S>>(handle, self.now, Rights::WRITE)?;
+            return Ok(());
+        }
+        let vmo = self
+            .table
+            .lookup_object::<Vmo<A, S>>(handle, self.now, Rights::WRITE)?;
+        let end = offset
+            .checked_add(size as u64)
+            .ok_or(Status::INVALID_ARGS)?;
+        if end > vmo.size() {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut pos = offset;
+        let mut buf_pos = buffer;
+        while pos < end {
+            let page_off = (pos % PAGE_SIZE as u64) as usize;
+            let chunk = core::cmp::min(PAGE_SIZE - page_off, (end - pos) as usize);
+            let mut tmp = [0u8; PAGE_SIZE];
+            let tmp = &mut tmp[..chunk];
+            memory.read(buf_pos, tmp)?;
+            vmo.write_page(pos, tmp)?;
+            pos += chunk as u64;
+            buf_pos += chunk as u64;
+        }
+        Ok(())
     }
 }

@@ -171,3 +171,23 @@ args = [{ name = "scope", type = "handle" }, { name = "size", type = "u64" }]
 returns = [{ name = "vmo", type = "handle" }]
 rights = [{ arg = "scope", flags = ["MANAGE"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+# Read bytes from a VMO into the caller's buffer. Empty reads succeed without
+# committing pages. Paged VMOs may return SHOULD_WAIT while the pager supplies.
+[[syscall]]
+number = 20
+name = "vmo_read"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "vmo", flags = ["READ"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+# Write bytes from the caller's buffer into a VMO. Empty writes succeed without
+# committing pages. CoW pages are copied on first write; physical VMOs reject.
+[[syscall]]
+number = 21
+name = "vmo_write"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "vmo", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]

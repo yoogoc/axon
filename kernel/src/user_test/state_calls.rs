@@ -676,6 +676,10 @@ mod vmo_create;
 pub fn vmo_create_test() {
     check(vmo_create::case);
 }
+mod vmo_read_write;
+pub fn vmo_read_write_test() {
+    check(vmo_read_write::case);
+}
 pub fn scope_tree_test() {
     scope_tree::run();
 }

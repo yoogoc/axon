@@ -119,6 +119,10 @@ fn user_vmo_create_scope_authority_lazy_pages_and_atomic_publication() {
     crate::user_test::vmo_create_test();
 }
 #[ktest]
+fn user_vmo_read_write_round_trip_rights_bounds_and_error_cases() {
+    crate::user_test::vmo_read_write_test();
+}
+#[ktest]
 fn fault_wait_supply_mapping_revoke_and_scope_reaping() {
     crate::paged_vmo_test::fault_wait_test();
 }
