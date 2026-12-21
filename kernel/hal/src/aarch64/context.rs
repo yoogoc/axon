@@ -247,10 +247,10 @@ fn switch(next: ContextId, finish: bool) {
 pub fn destroy(id: ContextId) {
     let mut bank = META.lock();
     // Check that no CPU is currently running this context.
-    for cpu in 0..MAX_CPUS {
+    for (cpu, current) in CURRENT.iter().enumerate() {
         assert_ne!(
             id.slot,
-            CURRENT[cpu].load(Ordering::Relaxed),
+            current.load(Ordering::Relaxed),
             "cannot free a context running on CPU {cpu}"
         );
     }

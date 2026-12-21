@@ -261,11 +261,9 @@ fn build_identity_map(trampoline_pa: u64, _mair: u64) -> u64 {
         l1.add(l1_index).write_volatile(
             block_base
                 | 1                     // block descriptor
-                | (0 << 2)              // AttrIndx=0 (Normal WB)
                 | (1 << 7)              // AP[2]=1 (read-only at EL1; WXN-safe)
                 | (3 << 8)              // Inner Shareable
                 | (1 << 10)             // AF
-                | (0 << 53)             // PXN=0 (allow execute)
                 | (1 << 54), // UXN=1 (no EL0 execute)
         );
 
