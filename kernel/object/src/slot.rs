@@ -60,6 +60,22 @@ impl<A: BlockAllocator> Route<A> {
     pub fn protocol(&self) -> u32 {
         self.protocol
     }
+    pub(crate) fn continuation(&self) -> Option<Self> {
+        self.chain.get(self.position)?.as_ref()?;
+        Some(Self {
+            generation: self.generation,
+            provider: self.provider.clone(),
+            chain: core::array::from_fn(|i| {
+                if i > self.position {
+                    self.chain[i].clone()
+                } else {
+                    None
+                }
+            }),
+            position: self.position + 1,
+            protocol: self.protocol,
+        })
+    }
     pub fn advance(mut self) -> Option<Self> {
         self.chain.get_mut(self.position)?.take()?;
         self.position += 1;

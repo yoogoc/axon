@@ -4,6 +4,7 @@ use crate::{
     KernelObject, ObjectBase, ObjectHeader,
     handle_table::HandleTable,
     scope::{Scope, ScopeAllocator, ScopedArc, ScopedWeak},
+    slot::Route,
     wait::{WaitQueue, WaitRegistration, Waiter},
 };
 use axon_abi::{MsgHeader, ObjKind, Status, signals};
@@ -155,7 +156,11 @@ impl<A: BlockAllocator> core::fmt::Debug for Message<A> {
 
 enum Phase<A: BlockAllocator> {
     Idle,
-    Queued { message: Message<A>, badge: u64 },
+    Queued {
+        message: Message<A>,
+        badge: u64,
+        next: Option<Route<A>>,
+    },
     Delivered,
     Replied(Message<A>),
 }
@@ -177,6 +182,8 @@ pub struct Call<A: BlockAllocator> {
     sequence: u64,
 }
 pub struct Reply<A: BlockAllocator> {
+    next: Option<Route<A>>,
+    badge: u64,
     endpoint: ScopedArc<Endpoint<A>, A>,
     sequence: u64,
 }
@@ -237,6 +244,27 @@ impl<A: BlockAllocator> Endpoint<A> {
         badge: u64,
         message: Message<A>,
     ) -> Result<(Option<Call<A>>, Option<u64>), Status> {
+        Self::enqueue(this, badge, message, None)
+    }
+    pub fn submit_route(
+        route: &Route<A>,
+        badge: u64,
+        message: Message<A>,
+    ) -> Result<(Option<Call<A>>, Option<u64>), Status> {
+        if message.header.protocol != route.protocol() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        if message.header.flags & MsgHeader::ONEWAY != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        Self::enqueue(route.endpoint(), badge, message, route.continuation())
+    }
+    fn enqueue(
+        this: &ScopedArc<Self, A>,
+        badge: u64,
+        message: Message<A>,
+        next: Option<Route<A>>,
+    ) -> Result<(Option<Call<A>>, Option<u64>), Status> {
         let mut state = this.state.lock();
         if state.closed {
             return Err(Status::PEER_CLOSED);
@@ -249,7 +277,11 @@ impl<A: BlockAllocator> Endpoint<A> {
             endpoint: this.clone(),
             sequence: state.sequence,
         });
-        state.phase = Phase::Queued { message, badge };
+        state.phase = Phase::Queued {
+            message,
+            badge,
+            next,
+        };
         this.header
             .base()
             .signal_state()
@@ -288,7 +320,11 @@ impl<A: BlockAllocator> Endpoint<A> {
         {
             return Err(Status::NOT_SUPPORTED);
         }
-        let Phase::Queued { message, badge } = core::mem::replace(&mut state.phase, Phase::Idle)
+        let Phase::Queued {
+            message,
+            badge,
+            next,
+        } = core::mem::replace(&mut state.phase, Phase::Idle)
         else {
             unreachable!()
         };
@@ -302,6 +338,8 @@ impl<A: BlockAllocator> Endpoint<A> {
         } else {
             state.phase = Phase::Delivered;
             Some(Reply {
+                next,
+                badge,
                 endpoint: this.clone(),
                 sequence: state.sequence,
             })
@@ -383,6 +421,17 @@ impl<A: BlockAllocator> Drop for Call<A> {
     }
 }
 impl<A: BlockAllocator> Reply<A> {
+    pub fn take_next(&mut self, protocol: u32) -> Result<(Route<A>, u64), Status> {
+        let state = self.endpoint.state.lock();
+        if state.sequence != self.sequence || !matches!(state.phase, Phase::Delivered) {
+            return Err(Status::CANCELED);
+        }
+        let route = self.next.as_ref().ok_or(Status::BAD_HANDLE)?;
+        if route.protocol() != protocol {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        Ok((self.next.take().unwrap(), self.badge))
+    }
     pub fn belongs_to(&self, endpoint: &Endpoint<A>) -> bool {
         core::ptr::eq(&*self.endpoint, endpoint)
     }

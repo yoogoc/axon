@@ -178,3 +178,37 @@ fn interceptor_scope_detaches_without_rewriting_inflight_routes() {
     root.begin_dispose();
     root.try_finish_dispose().unwrap();
 }
+
+#[test]
+fn forwarding_is_one_shot_and_preserves_badge() {
+    use axon_object::slot::Slot;
+    let root = owner();
+    let slot = Slot::new_with(&root, 1, 0, |s| Ok(s.clone())).unwrap();
+    let provider = Endpoint::new(&root).unwrap();
+    let filter = Endpoint::new(&root).unwrap();
+    Slot::rebind(&slot, &root, provider.clone()).unwrap();
+    Slot::intercept(&slot, &root, filter.clone(), 0).unwrap();
+    let route = slot.route(0).unwrap();
+    let call = Endpoint::submit_route(&route, 77, message(0))
+        .unwrap()
+        .0
+        .unwrap();
+    let mut reply = Endpoint::receive(&filter).unwrap().reply.unwrap();
+    assert_eq!(reply.take_next(1).err(), Some(Status::PROTOCOL_MISMATCH));
+    let (next, badge) = reply.take_next(0).unwrap();
+    assert_eq!(reply.take_next(0).err(), Some(Status::BAD_HANDLE));
+    let downstream = Endpoint::submit_route(&next, badge, message(0))
+        .unwrap()
+        .0
+        .unwrap();
+    let mut delivery = Endpoint::receive(&provider).unwrap();
+    assert_eq!(delivery.badge, 77);
+    let mut last = delivery.reply.take().unwrap();
+    assert_eq!(last.take_next(0).err(), Some(Status::BAD_HANDLE));
+    last.send(delivery.message).unwrap();
+    reply.send(downstream.try_reply().unwrap()).unwrap();
+    assert_eq!(call.try_reply().unwrap().bytes(), b"ping");
+    drop((downstream, call, next, route, provider, filter, slot));
+    root.begin_dispose();
+    root.try_finish_dispose().unwrap();
+}
