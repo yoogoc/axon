@@ -22,7 +22,11 @@ pub(super) fn futex(root: &Scope<SlabAllocator>) -> Result {
 pub(super) fn slots(root: &Scope<SlabAllocator>) -> Result {
     fixture(root, Case::Slot)
 }
+pub(super) fn channel(root: &Scope<SlabAllocator>) -> Result {
+    fixture(root, Case::Channel)
+}
 enum Case {
+    Channel,
     Slot,
     Endpoint,
     Port,
@@ -103,6 +107,11 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
     words.push(store(0, 3));
     call(&mut words, number::THREAD_EXIT);
     words.push(0x1400_0000);
+    let channel_pc = CODE + words.len() as u64 * 4;
+    // STR x2,[x0]; LDR x3,[x1] through independently mapped aliases.
+    words.extend([0xf9000002, 0xf9400023, store(3, 0)]);
+    call(&mut words, number::THREAD_EXIT);
+    words.push(0x1400_0000);
     let buffer_pc = CODE + words.len() as u64 * 4;
     call(&mut words, number::IPC_BUFFER);
     words.push(store(1, 0)); // publish address to the test
@@ -169,6 +178,9 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
             tasks: &mut tasks,
             report: &report,
         };
+        if matches!(case, Case::Channel) {
+            return channel_case(&mut client, target, read_only, channel_pc);
+        }
         if matches!(case, Case::Slot) {
             return slot_case(&mut client, target, ping_pc, pong_pc, server_pc, filter_pc);
         }
@@ -849,4 +861,74 @@ fn slot_case(
     }
     client.invoke(calls::slot_detach(slot, id), Status::OK)?;
     register_rounds(client, slot, b, ping, pong)
+}
+
+#[inline(never)]
+fn channel_case(client: &mut Client<'_>, target: Handle, read_only: Handle, pc: u64) -> Result {
+    use axon_abi::signals;
+    client.invoke(calls::chan_create(read_only, 8, 8), Status::ACCESS_DENIED)?;
+    client.invoke(calls::chan_create(target, 3, 8), Status::INVALID_ARGS)?;
+    let p = client.start(calls::chan_create(target, 8, 8))?;
+    let (a, b) =
+        response::chan_create(client.reply(p, Status::OK)?).map_err(|_| "channel create")?;
+    let mut addresses = [0; 2];
+    for (i, end) in [a, b].into_iter().enumerate() {
+        let p = client.start(calls::chan_map(end))?;
+        let (addr, len, n, size, side) =
+            response::chan_map(client.reply(p, Status::OK)?).map_err(|_| "channel map")?;
+        if (len, n, size, side) != (4096, 8, 8, i as u64) {
+            return Err("channel layout");
+        }
+        addresses[i] = addr;
+    }
+    if addresses[0] == addresses[1] {
+        return Err("channel alias");
+    }
+    let task = crate::user::create(
+        &client.created.scope,
+        &client.created.process,
+        "channel-alias",
+        20,
+    )
+    .map_err(|_| "channel thread")?;
+    client.tasks.push(task.clone());
+    let mut state = State::new(pc, REPORT + 4096, addresses[0] + 256, addresses[1] + 256);
+    state.x[2] = 0xfeed_beef;
+    state.x[20] = REPORT + 3300;
+    task.start(state).map_err(|_| "channel start")?;
+    for _ in 0..128 {
+        if task.thread_info().state == ThreadState::Terminated {
+            break;
+        }
+        crate::sched::yield_now();
+    }
+    let mut bytes = [0; 8];
+    read(client.report, 3300, &mut bytes)?;
+    if task.thread_info().exit_code != Some(0) || u64::from_le_bytes(bytes) != 0xfeed_beef {
+        return Err("channel shared memory");
+    }
+    let p = client.start(calls::port_create(target, 2))?;
+    let port = response::port_create(client.reply(p, Status::OK)?).map_err(|_| "channel port")?;
+    client.invoke(
+        calls::port_bind(port, b, signals::READABLE | signals::PEER_CLOSED, 55, 1),
+        Status::OK,
+    )?;
+    client.invoke(calls::chan_take(b), Status::SHOULD_WAIT)?;
+    for (action, expected) in [
+        (calls::chan_ring(a), signals::READABLE),
+        (calls::handle_close(a), signals::PEER_CLOSED),
+    ] {
+        client.invoke(action, Status::OK)?;
+        let p = client.start(calls::port_wait(port, Instant(0)))?;
+        let packet =
+            response::port_wait(client.reply(p, Status::OK)?).map_err(|_| "channel packet")?;
+        if packet.0 != 55 || packet.2 != expected {
+            return Err("channel event");
+        }
+        let p = client.start(calls::chan_take(b))?;
+        if response::chan_take(client.reply(p, Status::OK)?) != Ok(expected) {
+            return Err("channel bits");
+        }
+    }
+    client.invoke(calls::chan_ring(b), Status::PEER_CLOSED)
 }

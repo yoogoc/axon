@@ -703,6 +703,9 @@ pub fn futex_test() {
 pub fn slot_test() {
     check(ipc::slots);
 }
+pub fn channel_test() {
+    check(ipc::channel);
+}
 pub fn port_test() {
     check(ipc::signals);
 }

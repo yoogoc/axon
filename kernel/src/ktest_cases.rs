@@ -123,6 +123,10 @@ fn user_slot_rebind_during_call() {
     crate::user_test::slot_test();
 }
 #[ktest]
+fn user_channel_mapping_doorbell_and_close() {
+    crate::user_test::channel_test();
+}
+#[ktest]
 fn user_notification_port_wait_and_close() {
     crate::user_test::port_test();
 }
