@@ -65,12 +65,13 @@ pub struct SchedContext {
 }
 impl SchedContext {
     /// Unlimited budget for kernel-internal threads that should never throttle.
+    /// Uses `Duration::MAX` so the budget never practically exhausts.
     pub fn unlimited(priority: u8) -> Self {
         Self {
-            period: Duration::from_secs(1),
-            budget: Duration::from_secs(1),
-            remaining: Duration::from_secs(1),
-            next_refill: Instant(0),
+            period: Duration::MAX,
+            budget: Duration::MAX,
+            remaining: Duration::MAX,
+            next_refill: Instant(u64::MAX),
             priority,
         }
     }
@@ -190,6 +191,9 @@ static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) };
 /// Bitmask of CPUs currently idle. Bit N set = CPU N is in its idle loop.
 /// Used to target Reschedule IPIs at idle cores on thread wake.
 static IDLE_CPUS: AtomicU64 = AtomicU64::new(0);
+/// Per-CPU timestamp (ns since boot) when the current thread started running.
+/// Used to deduct elapsed time from the thread's SchedContext budget.
+static RUN_START: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// AP scheduler entry point. Called on each secondary CPU after its context
 /// and GIC are initialized. Creates an idle thread for this CPU and enters
@@ -223,6 +227,11 @@ pub fn enter_ap(boot: ContextId) -> ! {
         id
     };
     log::info!("CPU {cpu}: scheduler joined, idle={idle_id:?}");
+
+    // Record run_start for budget tracking on this CPU.
+    if let Some(now) = crate::time::try_now() {
+        RUN_START[cpu].store(now.0, Ordering::Relaxed);
+    }
 
     // Enable interrupts and idle. The timer and IPI will preempt us when
     // there is work to do on this CPU.
@@ -520,6 +529,42 @@ impl Wake for ThreadWake {
         wake(self.0);
     }
 }
+/// Waker for SchedContext refill timers. Fires when a throttled thread's
+/// budget period elapses, restoring its budget and re-enqueuing it.
+struct ThrottleWake(ThreadId);
+impl Wake for ThrottleWake {
+    fn wake(self: Arc<Self>) {
+        unthrottle(self.0);
+    }
+}
+/// Called by the refill timer: restore the thread's budget and re-enqueue it.
+fn unthrottle(id: ThreadId) {
+    let affinity = {
+        let mut global = SCHEDULER.lock();
+        let scheduler = global.as_mut().unwrap();
+        if let Some(thread) = scheduler.get_mut(id)
+            && thread.state == ThreadState::Throttled
+        {
+            // Refill the budget for the new period.
+            if let Some(ref mut ctx) = thread.sched_ctx {
+                let now = crate::time::try_now().unwrap_or(Instant(0));
+                ctx.refill(now);
+            }
+            thread.state = ThreadState::Ready;
+            let priority = thread.priority;
+            let aff = thread.affinity;
+            scheduler
+                .ready
+                .push(priority, id)
+                .expect("ready slot occupied");
+            NEED_RESCHED[this_cpu()].store(true, Ordering::Relaxed);
+            aff
+        } else {
+            return;
+        }
+    };
+    poke_idle_cpu(affinity);
+}
 pub fn exit() -> ! {
     assert_eq!(sync::preempt_count(), 0, "exit while holding a spin lock");
     let _irq = sync::disable_interrupts();
@@ -529,19 +574,45 @@ pub fn exit() -> ! {
 fn schedule(state: ThreadState) {
     assert!(!sync::interrupts_enabled());
     let cpu = this_cpu();
+    let mut throttle_info: Option<(ThreadId, Instant)> = None;
     let (old, next) = {
         let mut global = SCHEDULER.lock();
         let scheduler = global.as_mut().expect("scheduler not initialized");
+        let now = crate::time::try_now();
         let old = scheduler.current[cpu];
         let thread = scheduler.get_mut(old).unwrap();
         assert_eq!(thread.state, ThreadState::Running);
+
+        // Deduct elapsed CPU time from outgoing thread's budget.
+        if let (Some(now), Some(ctx)) = (now, &mut thread.sched_ctx) {
+            let start_ns = RUN_START[cpu].load(Ordering::Relaxed);
+            let elapsed_ns = now.0.saturating_sub(start_ns);
+            ctx.remaining = ctx
+                .remaining
+                .saturating_sub(Duration::from_nanos(elapsed_ns));
+        }
+
         thread.state = state;
         if state == ThreadState::Ready {
-            let priority = thread.priority;
-            scheduler
-                .ready
-                .push(priority, old)
-                .expect("ready slot occupied");
+            // If budget exhausted, throttle instead of re-enqueuing.
+            let exhausted = thread.sched_ctx.as_ref().is_some_and(|ctx| ctx.exhausted());
+            if exhausted {
+                thread.state = ThreadState::Throttled;
+                let ctx = thread.sched_ctx.as_mut().unwrap();
+                let now_val = now.unwrap_or(Instant(0));
+                ctx.next_refill = Instant(
+                    now_val
+                        .0
+                        .saturating_add(ctx.period.as_nanos().min(u128::from(u64::MAX)) as u64),
+                );
+                throttle_info = Some((old, ctx.next_refill));
+            } else {
+                let priority = thread.priority;
+                scheduler
+                    .ready
+                    .push(priority, old)
+                    .expect("ready slot occupied");
+            }
         }
         if state == ThreadState::Dead {
             assert!(scheduler.dead.len() < scheduler.dead.capacity());
@@ -564,8 +635,16 @@ fn schedule(state: ThreadState) {
                 IDLE_CPUS.fetch_and(!(1u64 << cpu), Ordering::Release);
             }
         }
+        // Record when the next thread starts running for budget tracking.
+        if let Some(now) = now {
+            RUN_START[cpu].store(now.0, Ordering::Relaxed);
+        }
         (old_context, next_context)
     };
+    // Enqueue refill timer for throttled thread (outside scheduler lock).
+    if let Some((id, refill_at)) = throttle_info {
+        crate::time::enqueue(refill_at, Arc::new(ThrottleWake(id)).into());
+    }
     if old != next {
         if state == ThreadState::Dead {
             next.finish_and_switch_to();

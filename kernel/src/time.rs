@@ -41,6 +41,12 @@ pub fn now() -> Instant {
     let &(scale, epoch) = CLOCK.get().expect("clock not initialized");
     Instant(scale.to_ns(Timer::now_ticks().wrapping_sub(epoch)))
 }
+/// Like `now()` but returns `None` before the clock is initialized.
+/// Used by the scheduler for budget tracking during early boot.
+pub fn try_now() -> Option<Instant> {
+    let &(scale, epoch) = CLOCK.get()?;
+    Some(Instant(scale.to_ns(Timer::now_ticks().wrapping_sub(epoch))))
+}
 pub fn enqueue(deadline: Instant, waker: Waker) -> TimerId {
     let irq = axon_hal::sync::disable_interrupts();
     let id = QUEUE.lock().insert(deadline, waker);
