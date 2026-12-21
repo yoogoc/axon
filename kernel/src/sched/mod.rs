@@ -3,6 +3,7 @@ use axon_abi::Status;
 use axon_hal::{
     Arch, Cpu, ThreadContext,
     arch::PreparedContext,
+    devices::MAX_CPUS,
     slab::SlabAllocator,
     sync::{self, SpinLock},
 };
@@ -69,8 +70,16 @@ struct Slot {
 struct Scheduler {
     slots: Vec<Slot>,
     ready: RunQueue<CAPACITY>,
-    current: ThreadId,
+    /// Per-CPU current thread. Indexed by logical CPU ID.
+    /// Only CPU 0 participates in scheduling initially; other slots
+    /// are set when APs join the scheduler.
+    current: [ThreadId; MAX_CPUS],
     dead: Vec<ThreadId>,
+}
+
+/// Return the calling CPU's logical ID for per-CPU state indexing.
+fn this_cpu() -> usize {
+    axon_hal::diagnostics::cpu_id() as usize
 }
 impl Scheduler {
     fn get(&self, id: ThreadId) -> Option<&Thread> {
@@ -107,7 +116,8 @@ impl Scheduler {
 }
 static SCHEDULER: SpinLock<Option<Scheduler>> = SpinLock::new(None);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
-static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
+/// Per-CPU reschedule flag. Indexed by logical CPU ID.
+static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 pub fn init(boot: ContextId) {
     let mut slots: Vec<_> = (0..CAPACITY)
@@ -129,10 +139,12 @@ pub fn init(boot: ContextId) {
             _charge: None,
         }),
     };
+    let mut current = [ThreadId(0); MAX_CPUS];
+    current[0] = ThreadId(0); // BSP boot thread
     *SCHEDULER.lock() = Some(Scheduler {
         slots,
         ready: RunQueue::new(),
-        current: ThreadId(0),
+        current,
         dead: Vec::with_capacity(CAPACITY),
     });
     spawn("idle", 0, || {
@@ -183,7 +195,7 @@ impl PreparedTask {
             .push(priority, self.id)
             .expect("admitted ready slot occupied");
         self.armed = false;
-        NEED_RESCHED.store(true, Ordering::Relaxed);
+        NEED_RESCHED[this_cpu()].store(true, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -272,7 +284,7 @@ extern "C" fn trampoline() -> ! {
     let entry = {
         let mut global = SCHEDULER.lock();
         let scheduler = global.as_mut().unwrap();
-        let current = scheduler.current;
+        let current = scheduler.current[this_cpu()];
         scheduler.get_mut(current).unwrap().entry.take().unwrap()
     };
     sync::enable_interrupts();
@@ -282,10 +294,8 @@ extern "C" fn trampoline() -> ! {
 pub fn current() -> (ThreadId, &'static str) {
     let global = SCHEDULER.lock();
     let scheduler = global.as_ref().unwrap();
-    (
-        scheduler.current,
-        scheduler.get(scheduler.current).unwrap().name,
-    )
+    let id = scheduler.current[this_cpu()];
+    (id, scheduler.get(id).unwrap().name)
 }
 pub fn is_alive(id: ThreadId) -> bool {
     SCHEDULER
@@ -297,7 +307,7 @@ pub fn is_alive(id: ThreadId) -> bool {
 }
 pub fn request_reschedule() {
     if INITIALIZED.load(Ordering::Acquire) {
-        NEED_RESCHED.store(true, Ordering::Relaxed);
+        NEED_RESCHED[this_cpu()].store(true, Ordering::Relaxed);
     }
 }
 /// Invoked after IRQ acknowledgment/EOI, before restoring the interrupted frame.
@@ -305,7 +315,7 @@ pub fn request_reschedule() {
 pub fn preempt() {
     if INITIALIZED.load(Ordering::Acquire)
         && sync::preempt_count() == 0
-        && NEED_RESCHED.swap(false, Ordering::Relaxed)
+        && NEED_RESCHED[this_cpu()].swap(false, Ordering::Relaxed)
     {
         schedule(ThreadState::Ready);
     }
@@ -358,7 +368,9 @@ pub fn wake(id: ThreadId) {
             .ready
             .push(priority, id)
             .expect("ready slot occupied");
-        NEED_RESCHED.store(true, Ordering::Relaxed);
+        // Set the current CPU's reschedule flag. Full SMP load balancing
+        // (cross-CPU IPI on wake) comes in a follow-up commit.
+        NEED_RESCHED[this_cpu()].store(true, Ordering::Relaxed);
     }
 }
 struct ThreadWake(ThreadId);
@@ -375,10 +387,11 @@ pub fn exit() -> ! {
 }
 fn schedule(state: ThreadState) {
     assert!(!sync::interrupts_enabled());
+    let cpu = this_cpu();
     let (old, next) = {
         let mut global = SCHEDULER.lock();
         let scheduler = global.as_mut().expect("scheduler not initialized");
-        let old = scheduler.current;
+        let old = scheduler.current[cpu];
         let thread = scheduler.get_mut(old).unwrap();
         assert_eq!(thread.state, ThreadState::Running);
         thread.state = state;
@@ -399,8 +412,8 @@ fn schedule(state: ThreadState) {
         assert_eq!(next_thread.state, ThreadState::Ready);
         next_thread.state = ThreadState::Running;
         let next_context = next_thread.context;
-        scheduler.current = next;
-        NEED_RESCHED.store(false, Ordering::Relaxed);
+        scheduler.current[cpu] = next;
+        NEED_RESCHED[cpu].store(false, Ordering::Relaxed);
         (old_context, next_context)
     };
     if old != next {
@@ -417,7 +430,7 @@ fn reap() {
             let mut global = SCHEDULER.lock();
             let scheduler = global.as_mut().unwrap();
             scheduler.dead.pop().map(|id| {
-                assert_ne!(id, scheduler.current);
+                assert!(!scheduler.current.contains(&id), "reaping a running thread");
                 scheduler.remove(id)
             })
         };
