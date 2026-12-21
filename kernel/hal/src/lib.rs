@@ -1,5 +1,7 @@
 #![no_std]
-#![feature(allocator_ext)]
+// Kani 0.68 pins a nightly preceding the allocator feature rename.
+#![cfg_attr(kani, feature(allocator_api))]
+#![cfg_attr(not(kani), feature(allocator_ext))]
 
 extern crate alloc;
 
