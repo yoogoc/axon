@@ -39,8 +39,48 @@ pub fn create(
     priority: u8,
 ) -> Result<ScopedArc<UserThread, SlabAllocator>, Status> {
     UserThread::create(owner, process, name, |runner| {
-        crate::sched::Task::prepare(owner, priority, move || run(runner))
+        prepare_task(owner, priority, runner)
     })
+}
+
+fn prepare_task(
+    owner: &Scope<SlabAllocator>,
+    priority: u8,
+    runner: Runner,
+) -> Result<crate::sched::Task<State>, Status> {
+    use axon_abi::ipc::{IPC_BUFFER_BYTES, IPC_WINDOW_END};
+    use axon_hal::paging::MapFlags;
+    use axon_process::ThreadRuntime;
+    use axon_vm::{
+        vmar::{MapRequest, Placement},
+        vmo::Vmo,
+    };
+    let root = runner.process().resources()?.root_vmar;
+    let len = IPC_BUFFER_BYTES as u64;
+    let lease = Vmo::anonymous_lease(owner, len, RamFrames)?;
+    let page = lease.object().clone();
+    // The prepared entry owns the lease, including cancellation before start.
+    // VMO close revokes only its own mappings, never a replacement at this VA.
+    let task = crate::sched::Task::prepare(owner, priority, move || {
+        run(runner);
+        drop(lease);
+    })?;
+    let address = IPC_WINDOW_END - (crate::sched::slot_index(task.id()) + 1) * len;
+    let offset = address
+        .checked_sub(root.vmar_info().range.start)
+        .ok_or(Status::INVALID_ADDRESS)?;
+    root.map(
+        owner,
+        &page,
+        MapRequest {
+            placement: Placement::At(offset),
+            len,
+            vmo_offset: 0,
+            flags: MapFlags::USER_RW,
+        },
+        || Err(Status::BAD_STATE),
+    )?;
+    Ok(task)
 }
 
 fn run(mut runner: Runner) {

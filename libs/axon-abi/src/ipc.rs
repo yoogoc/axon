@@ -3,6 +3,8 @@ use crate::Status;
 
 pub const INLINE_BYTES: usize = 64;
 pub const IPC_BUFFER_BYTES: usize = 4096;
+/// One page per live scheduler slot below the user address-space ceiling.
+pub const IPC_WINDOW_END: u64 = 1 << 47;
 pub const MAX_HANDLES: usize = 64;
 
 #[repr(C)]

@@ -291,7 +291,7 @@ impl<H: Handler> Handler for Running<'_, H> {
     ) -> Result<Handle, Status> {
         self.threads
             .create(self.owner, process, name, name_len, |owner, runner| {
-                crate::sched::Task::prepare(owner, 20, move || super::run(runner))
+                super::prepare_task(owner, 20, runner)
             })
     }
     fn thread_start(

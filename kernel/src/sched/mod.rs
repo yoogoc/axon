@@ -504,6 +504,9 @@ extern "C" fn trampoline() -> ! {
     entry.run();
     exit()
 }
+pub fn slot_index(id: ThreadId) -> u64 {
+    id.0 % CAPACITY as u64
+}
 pub fn current() -> (ThreadId, &'static str) {
     let global = SCHEDULER.lock();
     let scheduler = global.as_ref().unwrap();

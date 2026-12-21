@@ -126,7 +126,8 @@ fn load(
         || owner.info().quota.used.objects < count
         || owner.info().quota.used.phys_pages < count
         || created.root_vmar.vmar_info().entries
-            != count as usize + 1 + usize::from(pager.is_some())
+            != count as usize + 2 + usize::from(pager.is_some())
+    // code + thread IPC page
     {
         return Err("tree constructed load counts");
     }
