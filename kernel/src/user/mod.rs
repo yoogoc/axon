@@ -25,6 +25,18 @@ mod ipc;
 mod memory;
 mod supervision;
 
+// RegionMap uses rejection sampling over the entire u64 domain. Small
+// uptime values can all fall below its threshold at early boot. Mix a fresh
+// sequence value on every retry, even if the clock has not advanced. This
+// spreads placements; it is not a source of cryptographic entropy.
+fn placement_sample() -> Result<u64, Status> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    let mut x = SEQUENCE.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed) ^ crate::time::now().0;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    Ok(x ^ (x >> 31))
+}
 pub type Table =
     UserPageTable<ScopedTablePages<SlabAllocator, RamTablePages>, ScopeAllocator<SlabAllocator>>;
 pub type Proc = Process<SlabAllocator, RamFrames, Table>;

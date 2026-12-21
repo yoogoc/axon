@@ -284,7 +284,7 @@ impl<H: Handler> Handler for Running<'_, H> {
             vmo_offset,
             len,
             flags,
-            || Ok(crate::time::now().0),
+            super::placement_sample,
         )
     }
     fn vmar_unmap(&mut self, vmar: Handle, address: u64, len: u64) -> Result<(), Status> {

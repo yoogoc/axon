@@ -69,7 +69,7 @@ pub(super) fn map(
             vmo_offset: 0,
             flags: MapFlags::USER_RW,
         },
-        || Ok(crate::time::now().0),
+        super::placement_sample,
     )?;
     Ok((
         info.range.start,
