@@ -62,8 +62,7 @@ fn prepare_task(
     // The prepared entry owns the lease, including cancellation before start.
     // VMO close revokes only its own mappings, never a replacement at this VA.
     let task = crate::sched::Task::prepare(owner, priority, move || {
-        run(runner);
-        drop(lease);
+        run(runner, lease);
     })?;
     let address =
         buffer_address(crate::sched::slot_index(task.id())).ok_or(Status::NO_RESOURCES)?;
@@ -84,7 +83,10 @@ fn prepare_task(
     Ok(task)
 }
 
-fn run(mut runner: Runner) {
+fn run(
+    mut runner: Runner,
+    lease: axon_object::ObjectLease<axon_vm::vmo::Vmo<SlabAllocator, RamFrames>, SlabAllocator>,
+) {
     // EL0 return policy enables its IRQs. Kernel dispatch and the BSP
     // check-to-block handoff stay masked, with no resource lock across a switch.
     let irq = sync::disable_interrupts();
@@ -101,6 +103,8 @@ fn run(mut runner: Runner) {
     };
     // Normal return lets the trampoline retire its context/stack after this
     // execution acknowledgement. Calling sched::exit with Runner live leaks it.
+    // Revoke the page before publishing termination, even if preempted on IRQ restore.
+    drop(lease);
     runner.finish(code);
     sync::restore_interrupts(irq);
 }
