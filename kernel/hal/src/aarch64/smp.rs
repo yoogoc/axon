@@ -128,7 +128,13 @@ pub fn boot_secondary_cpus(devices: &crate::devices::Devices<'_>) -> u32 {
     }
     let bsp_mpidr = bsp_mpidr & 0xff00_ffffff;
     let topology = &devices.cpus;
-    if topology.count() <= 1 {
+    // DT order need not put the BSP first, and it may omit the BSP entirely.
+    let aps = topology
+        .mpidrs()
+        .iter()
+        .copied()
+        .filter(|&id| id != bsp_mpidr);
+    if aps.clone().next().is_none() {
         return 0;
     }
 
@@ -153,10 +159,8 @@ pub fn boot_secondary_cpus(devices: &crate::devices::Devices<'_>) -> u32 {
     let id_ttbr0 = build_identity_map(trampoline_pa, mair);
 
     let mut started = 0u32;
-    for (logical_id, &mpidr) in topology.mpidrs().iter().enumerate() {
-        if mpidr == bsp_mpidr {
-            continue; // skip BSP
-        }
+    for (index, mpidr) in aps.take(MAX_CPUS - 1).enumerate() {
+        let logical_id = index + 1;
 
         // Allocate a stack for this AP
         let stack_top = mmu::allocate_ap_stack().expect("failed to allocate AP stack");
@@ -208,8 +212,9 @@ pub fn boot_secondary_cpus(devices: &crate::devices::Devices<'_>) -> u32 {
                 break;
             }
             if super::timer::Timer::now_ticks() > deadline {
-                // AP did not start within 1 second; give up on it.
-                break;
+                // CPU_ON succeeded: a late AP can still consume BOOT_DATA and
+                // the identity map. Do not overwrite or retire either one.
+                return started;
             }
             core::hint::spin_loop();
         }
