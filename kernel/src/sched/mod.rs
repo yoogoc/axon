@@ -26,7 +26,7 @@ const CAPACITY: usize = ContextId::CAPACITY;
 const _: () = assert!(CAPACITY >= 2); // permanent boot/idle tasks; generation increment cannot wrap
 
 mod tests;
-pub use tests::self_test;
+pub use tests::{budget_test as budget_self_test, self_test};
 mod prepared_tests;
 pub use prepared_tests::prepared_self_test;
 mod thread;
@@ -60,6 +60,8 @@ pub struct SchedContext {
     pub remaining: Duration,
     /// Absolute time when the next refill occurs.
     pub next_refill: Instant,
+    pub runtime_ns: u64,
+    pub throttles: u64,
     /// Scheduling priority (0 = idle, higher = more important).
     pub priority: u8,
 }
@@ -71,6 +73,8 @@ impl SchedContext {
             period: Duration::MAX,
             budget: Duration::MAX,
             remaining: Duration::MAX,
+            runtime_ns: 0,
+            throttles: 0,
             next_refill: Instant(u64::MAX),
             priority,
         }
@@ -79,11 +83,13 @@ impl SchedContext {
     /// `budget` must be <= `period`.
     pub fn new(period: Duration, budget: Duration, priority: u8) -> Self {
         assert!(budget <= period, "budget exceeds period");
-        assert!(!period.is_zero(), "zero period");
+        assert!(!budget.is_zero(), "zero budget");
         Self {
             period,
             budget,
             remaining: budget,
+            runtime_ns: 0,
+            throttles: 0,
             next_refill: Instant(0), // set when first scheduled
             priority,
         }
@@ -92,13 +98,37 @@ impl SchedContext {
     pub fn exhausted(&self) -> bool {
         self.remaining.is_zero()
     }
-    /// Refill budget for a new period.
-    pub fn refill(&mut self, now: Instant) {
+    // Skip missed windows without accumulating unused CPU time or drifting.
+    fn refresh(&mut self, now: Instant) {
+        if now < self.next_refill || self.budget == Duration::MAX {
+            return;
+        }
+        let period = self.period.as_nanos().min(u64::MAX as u128) as u64;
+        let late = if self.next_refill.0 == 0 {
+            0
+        } else {
+            (now.0 - self.next_refill.0) % period
+        };
+        self.next_refill = Instant(now.0.saturating_add(period - late));
         self.remaining = self.budget;
-        self.next_refill = Instant(
-            now.0
-                .saturating_add(self.period.as_nanos().min(u128::from(u64::MAX)) as u64),
-        );
+    }
+
+    fn account(&mut self, start: u64, now: Instant) {
+        if self.budget == Duration::MAX {
+            return;
+        }
+        let elapsed = now.0.saturating_sub(start);
+        self.runtime_ns = self.runtime_ns.saturating_add(elapsed);
+        self.refresh(Instant(start));
+        let charge = if now >= self.next_refill {
+            let period = self.period.as_nanos().min(u64::MAX as u128) as u64;
+            let tail = (now.0 - self.next_refill.0) % period;
+            self.refresh(now);
+            tail
+        } else {
+            elapsed
+        };
+        self.remaining = self.remaining.saturating_sub(Duration::from_nanos(charge));
     }
 }
 enum Entry {
@@ -507,6 +537,17 @@ pub fn wake(id: ThreadId) {
         if let Some(thread) = scheduler.get_mut(id)
             && matches!(thread.state, ThreadState::Sleeping | ThreadState::Blocked)
         {
+            if let Some(ctx) = &mut thread.sched_ctx {
+                ctx.refresh(crate::time::now());
+                if ctx.exhausted() {
+                    ctx.throttles = ctx.throttles.saturating_add(1);
+                    let deadline = ctx.next_refill;
+                    thread.state = ThreadState::Throttled;
+                    drop(global);
+                    crate::time::enqueue(deadline, Arc::new(ThrottleWake(id)).into());
+                    return;
+                }
+            }
             thread.state = ThreadState::Ready;
             let priority = thread.priority;
             let aff = thread.affinity;
@@ -547,8 +588,7 @@ fn unthrottle(id: ThreadId) {
         {
             // Refill the budget for the new period.
             if let Some(ref mut ctx) = thread.sched_ctx {
-                let now = crate::time::try_now().unwrap_or(Instant(0));
-                ctx.refill(now);
+                ctx.refresh(crate::time::now());
             }
             thread.state = ThreadState::Ready;
             let priority = thread.priority;
@@ -586,10 +626,7 @@ fn schedule(state: ThreadState) {
         // Deduct elapsed CPU time from outgoing thread's budget.
         if let (Some(now), Some(ctx)) = (now, &mut thread.sched_ctx) {
             let start_ns = RUN_START[cpu].load(Ordering::Relaxed);
-            let elapsed_ns = now.0.saturating_sub(start_ns);
-            ctx.remaining = ctx
-                .remaining
-                .saturating_sub(Duration::from_nanos(elapsed_ns));
+            ctx.account(start_ns, now);
         }
 
         thread.state = state;
@@ -599,12 +636,7 @@ fn schedule(state: ThreadState) {
             if exhausted {
                 thread.state = ThreadState::Throttled;
                 let ctx = thread.sched_ctx.as_mut().unwrap();
-                let now_val = now.unwrap_or(Instant(0));
-                ctx.next_refill = Instant(
-                    now_val
-                        .0
-                        .saturating_add(ctx.period.as_nanos().min(u128::from(u64::MAX)) as u64),
-                );
+                ctx.throttles = ctx.throttles.saturating_add(1);
                 throttle_info = Some((old, ctx.next_refill));
             } else {
                 let priority = thread.priority;
@@ -622,6 +654,9 @@ fn schedule(state: ThreadState) {
         let old_context = scheduler.get(old).unwrap().context;
         let next_thread = scheduler.get_mut(next).unwrap();
         assert_eq!(next_thread.state, ThreadState::Ready);
+        if let (Some(now), Some(ctx)) = (now, &mut next_thread.sched_ctx) {
+            ctx.refresh(now);
+        }
         next_thread.state = ThreadState::Running;
         let next_context = next_thread.context;
         let next_idle = next_thread.idle;
@@ -676,15 +711,28 @@ fn poke_idle_cpu(affinity: u64) {
     }
 }
 
-/// Configure a thread's MCS scheduling context (period, budget, priority).
-/// The thread must exist and not be Dead. `budget` must be <= `period`.
-pub fn configure_sched_context(id: ThreadId, period: Duration, budget: Duration, priority: u8) {
-    let mut global = SCHEDULER.lock();
-    let scheduler = global.as_mut().unwrap();
-    if let Some(thread) = scheduler.get_mut(id) {
-        thread.sched_ctx = Some(SchedContext::new(period, budget, priority));
-        thread.priority = priority;
+/// Bind before publishing the task. Changing a queued or running thread
+/// would also require migrating its priority and reprogramming its timer.
+pub fn configure_sched_context(
+    id: ThreadId,
+    period: Duration,
+    budget: Duration,
+    priority: u8,
+) -> Result<(), Status> {
+    if budget.is_zero() || budget > period || period.as_nanos() > u64::MAX as u128 {
+        return Err(Status::INVALID_ARGS);
     }
+    let mut global = SCHEDULER.lock();
+    let thread = global
+        .as_mut()
+        .and_then(|scheduler| scheduler.get_mut(id))
+        .ok_or(Status::BAD_STATE)?;
+    if thread.state != ThreadState::Created {
+        return Err(Status::BAD_STATE);
+    }
+    thread.sched_ctx = Some(SchedContext::new(period, budget, priority));
+    thread.priority = priority;
+    Ok(())
 }
 
 /// Set a thread's CPU affinity mask. Bit N set = thread may run on CPU N.
