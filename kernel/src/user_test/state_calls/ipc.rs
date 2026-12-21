@@ -55,6 +55,17 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
     }
     call(&mut words, number::THREAD_EXIT);
     words.push(0x1400_0000);
+    // A single EL0 server thread receives then replies using its implicit slot.
+    let server_pc = CODE + words.len() as u64 * 4;
+    call(&mut words, number::IPC_REPLY_RECV);
+    words.push(store(0, 0));
+    for reg in 0..6 {
+        words.push(mov(reg, 21 + reg));
+    }
+    call(&mut words, number::IPC_REPLY_RECV);
+    words.push(store(0, 1));
+    call(&mut words, number::THREAD_EXIT);
+    words.push(0x1400_0000);
     program(&code, &words)?;
     let report = Vmo::anonymous(&caller.scope, 4096, RamFrames).map_err(|_| "ipc report")?;
     write(&report, 0, &[0xff; 4096])?;
@@ -190,6 +201,35 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
         super::read(&report, 3624, &mut bytes)?;
         if bytes != *b"hello" {
             return Err("receive payload");
+        }
+        let server = crate::user::create(&caller.scope, &caller.process, "ipc-server", 20)
+            .map_err(|_| "server create")?;
+        client.tasks.push(server.clone());
+        let mut state = State::new(server_pc, REPORT + 4096, 0, 0);
+        state.x[..6].copy_from_slice(
+            &calls::ipc_reply_recv(read, 0, 0, 0, REPORT + 3200, deadline).args[..6],
+        );
+        state.x[20] = REPORT + 3000;
+        write(&report, 3900, b"reply")?;
+        // A zero receive deadline makes the second operation reply, then poll.
+        state.x[21..27].copy_from_slice(
+            &calls::ipc_reply_recv(read, 0, hi, REPORT + 3900, REPORT + 3200, Instant(0)).args[..6],
+        );
+        server.start(state).map_err(|_| "server start")?;
+        blocked(&server)?;
+        client.invoke(request, Status::OK)?;
+        super::read(&report, 3624, &mut bytes)?;
+        if bytes != *b"reply" {
+            return Err("EL0 reply mismatch");
+        }
+        super::read(&report, 3224, &mut bytes)?;
+        if bytes != *b"hello" {
+            return Err("EL0 request mismatch");
+        }
+        let mut results = [0; 16];
+        super::read(&report, 3000, &mut results)?;
+        if results[..8] != [0; 8] || results[8..] != Status::TIMED_OUT.as_raw().to_le_bytes() {
+            return Err("reply-receive status");
         }
         client.invoke(calls::handle_close(read), Status::OK)?;
         client.invoke(calls::handle_close(handle), Status::OK)?;
