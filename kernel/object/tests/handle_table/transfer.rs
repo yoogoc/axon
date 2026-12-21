@@ -305,3 +305,55 @@ fn opposite_transfers_use_one_table_lock_order() {
     drop((first, second, tree_a, tree_b));
     reclaimed(&backend, owner);
 }
+
+#[test]
+fn ipc_batch_is_atomic_on_quota_failure_duplicate_and_racing_close() {
+    let backend = TestAllocator::new();
+    let owner = scope(&backend, 4);
+    let events = Arc::new(Events::default());
+    let tree = all(&owner, &events);
+    let from = Table::new(&owner, 1).unwrap();
+    let to = Table::new(&owner, 2).unwrap();
+    let insert = || from.insert_cap(&owner, tree.root(), NOW).unwrap();
+    let a = insert();
+    let b = insert();
+    let held = owner
+        .reserve(Quota {
+            handles: 1,
+            ..Quota::ZERO
+        })
+        .unwrap();
+    assert_eq!(
+        from.prepare_batch(&[a, b], &to, &owner, NOW).err(),
+        Some(Status::NO_MEMORY)
+    );
+    drop(held);
+    assert_eq!(
+        from.prepare_batch(&[a, a], &to, &owner, NOW).err(),
+        Some(Status::INVALID_ARGS)
+    );
+    let mut batch = from.prepare_batch(&[a, b], &to, &owner, NOW).unwrap();
+    from.close(b).unwrap();
+    assert_eq!(batch.commit(NOW), Err(Status::BAD_HANDLE));
+    for h in batch.handles() {
+        assert!(to.lookup(h, NOW, Rights::READ).is_err());
+    }
+    drop(batch);
+    assert!(from.lookup(a, NOW, Rights::READ).is_ok());
+    let c = insert();
+    let mut batch = from.prepare_batch(&[a, c], &to, &owner, NOW).unwrap();
+    for h in batch.handles() {
+        assert!(to.lookup(h, NOW, Rights::READ).is_err());
+    }
+    batch.commit(NOW).unwrap();
+    assert_eq!(batch.commit(NOW), Err(Status::BAD_STATE));
+    for h in [a, c] {
+        assert!(from.lookup(h, NOW, Rights::READ).is_err());
+    }
+    for h in batch.handles() {
+        assert!(to.lookup(h, NOW, Rights::ALL).is_ok());
+    }
+    drop(batch);
+    drop((from, to, tree));
+    reclaimed(&backend, owner);
+}

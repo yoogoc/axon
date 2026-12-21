@@ -31,7 +31,7 @@ type Snapshot<A> = Arc<EntryRef<A>, ScopeAllocator<A>>;
 type Cell<A> = RcuCell<EntryRef<A>, ScopeAllocator<A>>;
 type MetaPage<A> = Vec<SlotMeta, ScopeAllocator<A>>;
 mod transfer;
-pub use transfer::HandleTransfer;
+pub use transfer::{HandleTransfer, TransferBatch};
 
 struct Page<A: BlockAllocator> {
     cells: Vec<Cell<A>, ScopeAllocator<A>>,
