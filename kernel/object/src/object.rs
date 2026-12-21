@@ -176,17 +176,23 @@ impl<A: BlockAllocator + Send + Sync + 'static> Scope<A> {
         build: impl FnOnce(ObjectHeader<A>) -> Result<T, Status>,
         publish: impl FnOnce(&ScopedArc<T, A>) -> Result<U, Status>,
     ) -> Result<U, Status> {
-        let object = self.prepare_object(kind, build)?;
-        let registration = self.register_effect(EffectEntry::Object(object.clone()))?;
-        let mut pending = PendingObject {
-            object,
-            registration: Some(registration),
-        };
-        let result = publish(&pending.object)?;
-        pending.registration.take().unwrap().persist();
-        Ok(result)
+        self.lease_object(kind, build)?.publish(publish)
     }
 
+    /// A subordinate resource may end before its Scope (e.g. thread IPC page).
+    /// Either the Scope journal or the returned lease stops it exactly once.
+    pub fn lease_object<T: KernelObject>(
+        &self,
+        kind: ObjKind,
+        build: impl FnOnce(ObjectHeader<A>) -> Result<T, Status>,
+    ) -> Result<ObjectLease<T, A>, Status> {
+        let object = self.prepare_object(kind, build)?;
+        let registration = self.register_effect(EffectEntry::Object(object.clone()))?;
+        Ok(ObjectLease {
+            object,
+            registration: Some(registration),
+        })
+    }
     pub(crate) fn prepare_object<T: KernelObject>(
         &self,
         kind: ObjKind,
@@ -209,17 +215,28 @@ impl<A: BlockAllocator + Send + Sync + 'static> Scope<A> {
     }
 }
 
-struct PendingObject<T: KernelObject, A: BlockAllocator> {
+#[must_use]
+pub struct ObjectLease<T: KernelObject, A: BlockAllocator> {
     object: ScopedArc<T, A>,
     registration: Option<EffectRegistration<A>>,
 }
-impl<T: KernelObject, A: BlockAllocator> Drop for PendingObject<T, A> {
+impl<T: KernelObject, A: BlockAllocator> ObjectLease<T, A> {
+    pub fn object(&self) -> &ScopedArc<T, A> {
+        &self.object
+    }
+    pub fn publish<U>(
+        mut self,
+        publish: impl FnOnce(&ScopedArc<T, A>) -> Result<U, Status>,
+    ) -> Result<U, Status> {
+        let result = publish(&self.object)?;
+        self.registration.take().unwrap().persist();
+        Ok(result)
+    }
+}
+impl<T: KernelObject, A: BlockAllocator> Drop for ObjectLease<T, A> {
     fn drop(&mut self) {
         if self.registration.is_some() {
             dispose_in_scope(self.object.as_ref());
-            // Cancellation releases the journal's strong object reference only
-            // after stop, and invokes no callback under the journal lock.
-            drop(self.registration.take());
         }
     }
 }

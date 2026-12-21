@@ -20,4 +20,4 @@ pub mod scope;
 pub mod scope_object;
 pub mod signal;
 pub mod wait;
-pub use object::{KernelObject, ObjectBase, ObjectHandle, ObjectHeader, ObjectRef};
+pub use object::{KernelObject, ObjectBase, ObjectHandle, ObjectHeader, ObjectLease, ObjectRef};
