@@ -134,7 +134,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Message<A> {
         let source = attachments.source.upgrade().ok_or(Status::PEER_CLOSED)?;
         let mut batch = source.prepare_batch(&attachments.handles, destination, owner, clock())?;
         let mut bytes = [0; axon_abi::ipc::MAX_HANDLES * 4];
-        for (chunk, handle) in bytes.chunks_exact_mut(4).zip(batch.handles()) {
+        for (chunk, handle) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(batch.handles()) {
             chunk.copy_from_slice(&handle.as_raw().to_le_bytes());
         }
         copy(&bytes[..attachments.handles.len() * 4])?;

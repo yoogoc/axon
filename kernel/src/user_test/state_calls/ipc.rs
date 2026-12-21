@@ -442,9 +442,9 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
         }
         let mut frame = [0; 96];
         super::read(&report, 2600, &mut frame)?;
-        for (i, word) in frame.chunks_exact(8).enumerate() {
+        for (i, word) in frame.as_chunks::<8>().0.iter().enumerate() {
             let expected = if i == 0 || i == 11 { 0 } else { state.x[i] };
-            if word != expected.to_le_bytes() {
+            if *word != expected.to_le_bytes() {
                 return Err("register return payload");
             }
         }

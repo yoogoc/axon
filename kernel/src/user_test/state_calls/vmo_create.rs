@@ -191,12 +191,7 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
                 })
             })
             .map_err(|_| "vmo create physical reservation")?;
-        for (size, rounded) in [
-            (0, 0),
-            (1, 4096),
-            (4097, 8192),
-            (u64::MAX & !4095, u64::MAX & !4095),
-        ] {
+        for (size, rounded) in [(0, 0), (1, 4096), (4097, 8192), (!4095u64, !4095u64)] {
             let pending = client.start(calls::vmo_create(target, size))?;
             let reply = client.reply(pending, Status::OK)?;
             let handle = response::vmo_create(reply).map_err(|_| "vmo create returned handle")?;

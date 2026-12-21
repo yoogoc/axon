@@ -27,6 +27,10 @@ type Threads<'a> =
     ThreadCalls<'a, SlabAllocator, RamFrames, Table, crate::sched::Task<State>, Memory<'a>>;
 type Processes<'a> = ProcessCalls<'a, SlabAllocator, RamFrames, Table, Memory<'a>>;
 type PortRef = super::ScopedArc<axon_object::port::Port<SlabAllocator>, SlabAllocator>;
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline IPC must not allocate a box on each syscall"
+)]
 pub(super) enum Outcome {
     Futex(super::futex::Ticket, Instant),
     Port(PortRef, Instant),

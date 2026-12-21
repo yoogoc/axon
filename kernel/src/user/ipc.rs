@@ -92,8 +92,8 @@ pub(super) fn snapshot(
         &mut bytes[..count * 4],
     )?;
     let mut handles = [Handle::INVALID; axon_abi::ipc::MAX_HANDLES];
-    for (slot, raw) in handles.iter_mut().zip(bytes.chunks_exact(4)).take(count) {
-        *slot = Handle::from_raw(u32::from_le_bytes(raw.try_into().unwrap()));
+    for (slot, raw) in handles.iter_mut().zip(bytes.as_chunks::<4>().0).take(count) {
+        *slot = Handle::from_raw(u32::from_le_bytes(*raw));
     }
     message.attach(owner, table, &handles[..count], crate::time::now())
 }
@@ -212,7 +212,12 @@ impl Request {
         let (message, badge, reply) = self.exchange(runner, state, slot, false)?;
         let [lo, hi] = message.header().words()?;
         let mut header = [0u8; 24];
-        for (bytes, word) in header.chunks_exact_mut(8).zip([badge, lo, hi]) {
+        for (bytes, word) in header
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip([badge, lo, hi])
+        {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
         let payload = output_address
@@ -348,7 +353,7 @@ pub(super) fn registers(
         return Err(Status::INVALID_ARGS);
     }
     let mut bytes = [0; 64];
-    for (chunk, word) in bytes.chunks_exact_mut(8).zip(frame.words) {
+    for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(frame.words) {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
     let message = Message::new(header, &bytes[..header.len as usize])?;

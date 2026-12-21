@@ -1,4 +1,8 @@
 #![feature(allocator_ext)]
+#[allow(
+    dead_code,
+    reason = "shared allocator also supports fault injection in other test binaries"
+)]
 mod support;
 use axon_abi::{
     Status,
