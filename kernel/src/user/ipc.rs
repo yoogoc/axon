@@ -206,7 +206,7 @@ impl Request {
         Ok(())
     }
 }
-fn wait<T>(
+pub(super) fn wait<T>(
     runner: &mut Runner,
     state: &mut State,
     deadline: Instant,

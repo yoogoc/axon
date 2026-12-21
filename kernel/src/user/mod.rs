@@ -178,6 +178,34 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
                                 break axon_abi::syscall::Reply::error(error);
                             }
                         }
+                        dispatch::Outcome::Port(port, deadline) => {
+                            use axon_object::port::{ArmResult, Interest, Port};
+                            let result = ipc::wait(
+                                runner,
+                                &mut state,
+                                deadline,
+                                None,
+                                || port.try_recv(),
+                                |waiter| {
+                                    Ok(match Port::arm_waiter(&port, Interest::Readable, waiter)? {
+                                        ArmResult::Ready => None,
+                                        ArmResult::Pending(r) => Some(r),
+                                    })
+                                },
+                            );
+                            break match result {
+                                Ok(p) => axon_abi::syscall::Reply::success([
+                                    p.key,
+                                    p.kind as u64,
+                                    p.signals,
+                                    p.data[0],
+                                    p.data[1],
+                                    p.data[2],
+                                    p.data[3],
+                                ]),
+                                Err(error) => axon_abi::syscall::Reply::error(error),
+                            };
+                        }
                         dispatch::Outcome::Ipc(request) => {
                             let result = request.execute(
                                 runner,

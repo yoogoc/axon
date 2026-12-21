@@ -26,7 +26,9 @@ use axon_vm::table_pages::ScopedTablePages;
 type Threads<'a> =
     ThreadCalls<'a, SlabAllocator, RamFrames, Table, crate::sched::Task<State>, Memory<'a>>;
 type Processes<'a> = ProcessCalls<'a, SlabAllocator, RamFrames, Table, Memory<'a>>;
+type PortRef = super::ScopedArc<axon_object::port::Port<SlabAllocator>, SlabAllocator>;
 pub(super) enum Outcome {
+    Port(PortRef, Instant),
     Complete { reply: Reply, exit: bool },
     Pending(Missing),
     Ipc(super::ipc::Request),
@@ -44,10 +46,45 @@ struct Running<'a, H> {
     vmars: Vmars<'a>,
     scope_memory: Memory<'a>,
     exit: bool,
+    port_wait: Option<(PortRef, Instant)>,
     ipc: Option<super::ipc::Request>,
     disposal: Option<DisposalWait<SlabAllocator>>,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn notify_create(&mut self, scope: Handle) -> Result<Handle, Status> {
+        self.basic.notify_create(scope)
+    }
+    fn port_create(&mut self, scope: Handle, capacity: u64) -> Result<Handle, Status> {
+        self.basic.port_create(scope, capacity)
+    }
+    fn notify_signal(&mut self, notification: Handle, bits: u64) -> Result<(), Status> {
+        self.basic.notify_signal(notification, bits)
+    }
+    fn port_bind(
+        &mut self,
+        port: Handle,
+        notification: Handle,
+        mask: u64,
+        key: u64,
+        mode: u64,
+    ) -> Result<(), Status> {
+        self.basic.port_bind(port, notification, mask, key, mode)
+    }
+    fn port_wait(
+        &mut self,
+        port: Handle,
+        deadline: Instant,
+    ) -> Result<(u64, u64, u64, u64, u64, u64, u64), Status> {
+        let port = self
+            .table
+            .lookup_object::<axon_object::port::Port<SlabAllocator>>(
+                port,
+                crate::time::now(),
+                axon_abi::Rights::WAIT,
+            )?;
+        self.port_wait = Some((port, deadline));
+        Err(Status::SHOULD_WAIT)
+    }
     fn ipc_call(
         &mut self,
         endpoint: Handle,
@@ -381,10 +418,14 @@ pub(super) fn call(
         vmars: Vmars::new(table, now),
         scope_memory: Memory::new(root),
         exit: false,
+        port_wait: None,
         ipc: None,
         disposal: None,
     };
     let reply = dispatch(&mut handler, call);
+    if let Some((port, deadline)) = handler.port_wait {
+        return Ok(Outcome::Port(port, deadline));
+    }
     if let Some(request) = handler.ipc {
         return Ok(Outcome::Ipc(request));
     }

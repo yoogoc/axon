@@ -29,6 +29,25 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn notify_create(&mut self, _: Handle) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn port_create(&mut self, _: Handle, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn notify_signal(&mut self, _: Handle, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn port_bind(&mut self, _: Handle, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn port_wait(
+        &mut self,
+        _: Handle,
+        _: Instant,
+    ) -> Result<(u64, u64, u64, u64, u64, u64, u64), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn ipc_call(
         &mut self,
         endpoint: Handle,
@@ -315,7 +334,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [33, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [38, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -428,13 +447,18 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::IPC_CALL,
             number::IPC_REPLY_RECV,
             number::IPC_BUFFER,
+            number::NOTIFY_CREATE,
+            number::PORT_CREATE,
+            number::NOTIFY_SIGNAL,
+            number::PORT_BIND,
+            number::PORT_WAIT,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26, 27, 28, 29, 30, 31, 32
+            24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 33);
+    assert_eq!(syscall::CALLS.len(), 38);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));

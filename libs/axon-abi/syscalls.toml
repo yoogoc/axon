@@ -305,3 +305,43 @@ args = []
 returns = [{ name = "address", type = "u64" }]
 rights = []
 errors = []
+
+[[syscall]]
+number = 33
+name = "notify_create"
+args = [{ name = "scope", type = "handle" }]
+returns = [{ name = "notification", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 34
+name = "port_create"
+args = [{ name = "scope", type = "handle" }, { name = "capacity", type = "u64" }]
+returns = [{ name = "port", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 35
+name = "notify_signal"
+args = [{ name = "notification", type = "handle" }, { name = "bits", type = "u64" }]
+returns = []
+rights = [{ arg = "notification", flags = ["SIGNAL"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PEER_CLOSED"]
+
+[[syscall]]
+number = 36
+name = "port_bind"
+args = [{ name = "port", type = "handle" }, { name = "notification", type = "handle" }, { name = "mask", type = "u64" }, { name = "key", type = "u64" }, { name = "mode", type = "u64" }]
+returns = []
+rights = [{ arg = "port", flags = ["WRITE"] }, { arg = "notification", flags = ["WAIT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PEER_CLOSED", "ALREADY_EXISTS", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 37
+name = "port_wait"
+args = [{ name = "port", type = "handle" }, { name = "deadline", type = "instant" }]
+returns = [{ name = "key", type = "u64" }, { name = "kind", type = "u64" }, { name = "signals", type = "u64" }, { name = "data0", type = "u64" }, { name = "data1", type = "u64" }, { name = "data2", type = "u64" }, { name = "data3", type = "u64" }]
+rights = [{ arg = "port", flags = ["WAIT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PEER_CLOSED", "TIMED_OUT", "CANCELED", "NO_MEMORY", "NO_RESOURCES"]

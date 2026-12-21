@@ -26,7 +26,108 @@ impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
         })
     }
 }
+impl<A: BlockAllocator + Send + Sync + 'static, C> Basic<'_, A, C> {
+    fn publish(
+        &self,
+        owner: &Scope<A>,
+        object: axon_object::ObjectRef<A>,
+        now: Instant,
+    ) -> Result<Handle, Status> {
+        use axon_object::capability::{CapTree, Grant};
+        let cap = CapTree::new(
+            owner,
+            object,
+            Grant {
+                rights: axon_abi::Rights::ALL,
+                badge: 0,
+                expiry: None,
+            },
+            now,
+        )?;
+        self.table.insert_cap(self.owner, cap.root(), now)
+    }
+}
 impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler for Basic<'_, A, C> {
+    fn notify_create(&mut self, scope: Handle) -> Result<Handle, Status> {
+        let now = (self.clock)();
+        let controller = self
+            .table
+            .lookup_object::<axon_object::scope_object::ScopeObject<A>>(
+                scope,
+                now,
+                axon_abi::Rights::MANAGE,
+            )?;
+        controller.with_scope(|owner| {
+            axon_object::notification::Notification::new_with(owner, |object| {
+                self.publish(owner, object.clone(), now)
+            })
+        })
+    }
+    fn port_create(&mut self, scope: Handle, capacity: u64) -> Result<Handle, Status> {
+        let now = (self.clock)();
+        let controller = self
+            .table
+            .lookup_object::<axon_object::scope_object::ScopeObject<A>>(
+                scope,
+                now,
+                axon_abi::Rights::MANAGE,
+            )?;
+        controller.with_scope(|owner| {
+            axon_object::port::Port::new_with(
+                owner,
+                capacity.try_into().map_err(|_| Status::INVALID_ARGS)?,
+                |object| self.publish(owner, object.clone(), now),
+            )
+        })
+    }
+    fn notify_signal(&mut self, notification: Handle, bits: u64) -> Result<(), Status> {
+        self.table
+            .lookup_object::<axon_object::notification::Notification<A>>(
+                notification,
+                (self.clock)(),
+                axon_abi::Rights::SIGNAL,
+            )?
+            .signal(bits)
+    }
+    fn port_bind(
+        &mut self,
+        port: Handle,
+        notification: Handle,
+        mask: u64,
+        key: u64,
+        mode: u64,
+    ) -> Result<(), Status> {
+        let now = (self.clock)();
+        let dest = self.table.lookup_object::<axon_object::port::Port<A>>(
+            port,
+            now,
+            axon_abi::Rights::WRITE,
+        )?;
+        let source = self
+            .table
+            .lookup_object::<axon_object::notification::Notification<A>>(
+                notification,
+                now,
+                axon_abi::Rights::WAIT,
+            )?;
+        source.bind(
+            &dest,
+            mask,
+            key,
+            match mode {
+                0 => true,
+                1 => false,
+                _ => return Err(Status::INVALID_ARGS),
+            },
+        )
+    }
+    fn port_wait(
+        &mut self,
+        _: Handle,
+        _: Instant,
+    ) -> Result<(u64, u64, u64, u64, u64, u64, u64), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn ipc_call(
         &mut self,
         _: Handle,
@@ -53,29 +154,17 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         Err(Status::BAD_STATE)
     }
     fn endpoint_create(&mut self, scope: Handle) -> Result<Handle, Status> {
-        use axon_abi::Rights;
-        use axon_object::{
-            capability::{CapTree, Grant},
-            endpoint::Endpoint,
-            scope_object::ScopeObject,
-        };
         let now = (self.clock)();
         let controller = self
             .table
-            .lookup_object::<ScopeObject<A>>(scope, now, Rights::MANAGE)?;
+            .lookup_object::<axon_object::scope_object::ScopeObject<A>>(
+                scope,
+                now,
+                axon_abi::Rights::MANAGE,
+            )?;
         controller.with_scope(|owner| {
-            Endpoint::new_with(owner, |ep| {
-                let cap = CapTree::new(
-                    owner,
-                    ep.clone(),
-                    Grant {
-                        rights: Rights::ALL,
-                        badge: 0,
-                        expiry: None,
-                    },
-                    now,
-                )?;
-                self.table.insert_cap(self.owner, cap.root(), now)
+            axon_object::endpoint::Endpoint::new_with(owner, |object| {
+                self.publish(owner, object.clone(), now)
             })
         })
     }
