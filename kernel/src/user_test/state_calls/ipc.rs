@@ -731,7 +731,18 @@ fn slot_case(
     let wrong = make(1)?;
     let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     client.invoke(call, Status::SHOULD_WAIT)?;
+    let p = client.start(calls::port_create(target, 1))?;
+    let port = response::port_create(client.reply(p, Status::OK)?).map_err(|_| "slot port")?;
+    client.invoke(
+        calls::port_bind(port, slot, axon_abi::signals::PEER_CHANGED, 42, 0),
+        Status::OK,
+    )?;
     client.invoke(calls::slot_rebind(slot, a), Status::OK)?;
+    let p = client.start(calls::port_wait(port, Instant(0)))?;
+    let packet = response::port_wait(client.reply(p, Status::OK)?).map_err(|_| "slot packet")?;
+    if packet.0 != 42 || packet.2 != axon_abi::signals::PEER_CHANGED {
+        return Err("slot peer change");
+    }
     client.invoke(calls::slot_rebind(slot, wrong), Status::PROTOCOL_MISMATCH)?;
     let resources = client
         .created

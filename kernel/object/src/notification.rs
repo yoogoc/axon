@@ -33,10 +33,26 @@ struct State<A: BlockAllocator> {
 /// Payload publication is serialized with binding and terminal close.
 pub struct Notification<A: BlockAllocator> {
     header: ObjectHeader<A>,
+    source: Koid,
     bits: SignalState,
     state: SpinLock<State<A>>,
 }
 impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
+    // Private companion: lifetime and closure are controlled by the parent,
+    // and Port packets identify the public object rather than this helper.
+    pub(crate) fn companion(owner: &Scope<A>, source: Koid) -> Result<ScopedArc<Self, A>, Status> {
+        owner.prepare_object(ObjKind::Notification, |header| {
+            Ok(Self {
+                source,
+                header,
+                bits: SignalState::new(0),
+                state: SpinLock::new(State {
+                    closed: false,
+                    bindings: Vec::new_in(owner.allocator()),
+                }),
+            })
+        })
+    }
     pub fn new(owner: &Scope<A>) -> Result<ScopedArc<Self, A>, Status> {
         Self::new_with(owner, |object| Ok(object.clone()))
     }
@@ -48,6 +64,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
             ObjKind::Notification,
             |header| {
                 Ok(Self {
+                    source: header.base().info().koid,
                     header,
                     bits: SignalState::new(0),
                     state: SpinLock::new(State {
@@ -62,7 +79,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
 }
 impl<A: BlockAllocator> Notification<A> {
     pub(crate) fn id(&self) -> Koid {
-        self.header.base().info().koid
+        self.source
     }
     fn readiness(&self) -> &SignalState {
         self.header.base().signal_state()
@@ -197,7 +214,7 @@ impl<A: BlockAllocator> Notification<A> {
     pub fn is_closed(&self) -> bool {
         self.state.lock().closed
     }
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
         state.bindings.clear();

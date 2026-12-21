@@ -103,23 +103,23 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             now,
             axon_abi::Rights::WRITE,
         )?;
-        let source = self
+        let once = match mode {
+            0 => true,
+            1 => false,
+            _ => return Err(Status::INVALID_ARGS),
+        };
+        let cap = self
             .table
-            .lookup_object::<axon_object::notification::Notification<A>>(
-                notification,
-                now,
-                axon_abi::Rights::WAIT,
-            )?;
-        source.bind(
-            &dest,
-            mask,
-            key,
-            match mode {
-                0 => true,
-                1 => false,
-                _ => return Err(Status::INVALID_ARGS),
-            },
-        )
+            .lookup(notification, now, axon_abi::Rights::WAIT)?;
+        let object: axon_object::scope::ScopedArc<dyn core::any::Any + Send + Sync, A> =
+            cap.object().clone();
+        match object.downcast::<axon_object::notification::Notification<A>>() {
+            Ok(source) => source.bind(&dest, mask, key, once),
+            Err(other) => other
+                .downcast::<axon_object::slot::Slot<A>>()
+                .map_err(|_| Status::BAD_HANDLE)?
+                .bind_port(&dest, mask, key, once),
+        }
     }
     fn futex_wait(&mut self, _: u64, _: u64, _: Instant) -> Result<(), Status> {
         Err(Status::BAD_STATE)

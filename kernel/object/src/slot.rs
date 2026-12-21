@@ -91,6 +91,7 @@ struct State<A: BlockAllocator> {
 }
 pub struct Slot<A: BlockAllocator> {
     header: ObjectHeader<A>,
+    changes: ScopedArc<crate::notification::Notification<A>, A>,
     key: u64,
     protocol: u32,
     state: SpinLock<State<A>>,
@@ -106,6 +107,10 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             ObjKind::Slot,
             |header| {
                 Ok(Self {
+                    changes: crate::notification::Notification::companion(
+                        owner,
+                        header.base().info().koid,
+                    )?,
                     header,
                     key,
                     protocol,
@@ -120,6 +125,18 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             },
             publish,
         )
+    }
+    pub fn bind_port(
+        &self,
+        port: &ScopedArc<crate::port::Port<A>, A>,
+        mask: u64,
+        key: u64,
+        once: bool,
+    ) -> Result<(), Status> {
+        if mask & !(signals::PEER_CHANGED | signals::PEER_CLOSED) != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.changes.bind(port, mask, key, once)
     }
     pub fn key(&self) -> u64 {
         self.key
@@ -201,6 +218,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
         this.base().signal_state().update(0, signals::PEER_CHANGED);
         drop(state);
         drop(old);
+        let _ = this.changes.signal(signals::PEER_CHANGED);
         Ok(if position.is_some() { id } else { generation })
     }
     pub fn detach(&self, id: u64) -> Result<(), Status> {
@@ -229,6 +247,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
         self.base().signal_state().update(0, signals::PEER_CHANGED);
         drop(state);
         drop(old);
+        let _ = self.changes.signal(signals::PEER_CHANGED);
         true
     }
     pub fn route(&self, protocol: u32) -> Result<Route<A>, Status> {
@@ -264,6 +283,8 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             .update(signals::PEER_CHANGED, signals::PEER_CLOSED);
         drop(state);
         drop(old);
+        let _ = self.changes.signal(signals::PEER_CLOSED);
+        self.changes.close();
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for Slot<A> {
