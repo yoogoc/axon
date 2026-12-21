@@ -9,7 +9,11 @@ pub use axon_abi::{Handle, Instant, Rights, Status};
 pub use owned::OwnedHandle;
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "none", target_os = "axon")))]
-unsafe fn invoke(call: Call) -> Reply {
+/// Issue an untyped native system call.
+/// # Safety
+/// The caller must satisfy all memory and lifetime requirements of the chosen
+/// operation, including handle ownership and any resulting mapping changes.
+pub unsafe fn invoke(call: Call) -> Reply {
     let mut words = call.args;
     // SAFETY: the native ABI preserves x8-x30 and SIMD state, returns x0-x7,
     // and may read/write user memory. Do not mark this asm nomem or readonly.
@@ -25,7 +29,11 @@ unsafe fn invoke(call: Call) -> Reply {
     Reply { registers: words }
 }
 #[cfg(not(all(target_arch = "aarch64", any(target_os = "none", target_os = "axon"))))]
-unsafe fn invoke(_: Call) -> Reply {
+/// Issue an untyped native system call.
+/// # Safety
+/// The caller must satisfy all memory and lifetime requirements of the chosen
+/// operation, including handle ownership and any resulting mapping changes.
+pub unsafe fn invoke(_: Call) -> Reply {
     Reply::error(Status::NOT_SUPPORTED)
 }
 
