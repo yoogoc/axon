@@ -11,6 +11,8 @@ mod process;
 pub use process::ProcessCalls;
 mod scope;
 pub use scope::ScopeCalls;
+mod vmo;
+pub use vmo::VmoCalls;
 include!(concat!(env!("OUT_DIR"), "/syscalls.rs"));
 
 /// Dispatch an already-classified native syscall exit. The process loop owns

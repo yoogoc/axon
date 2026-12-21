@@ -129,6 +129,41 @@ fn recovered(backend: TestAllocator, owner: Arc<Owner>, source: Source) {
 }
 
 #[test]
+fn failed_publication_stops_retained_vmo_and_waits_for_final_page_and_weak_receipts() {
+    let (backend, owner, source) = fixture(2);
+    let before = owner.info();
+    let mut retained = None;
+    let result: Result<(), Status> = Vmo::anonymous_with(&owner, 4096, source.clone(), |vmo| {
+        vmo.write_page(0, &[31]).unwrap();
+        let page = vmo.commit_page(0).unwrap();
+        retained = Some((vmo.clone(), page, Arc::downgrade(vmo)));
+        backend.fail(true);
+        Err(Status::NO_MEMORY)
+    });
+    backend.fail(false);
+    assert_eq!(result, Err(Status::NO_MEMORY));
+    assert_eq!(owner.info().effects, before.effects);
+    let (vmo, page, weak) = retained.unwrap();
+    assert!(vmo.base().scope_closed());
+    assert_eq!(vmo.commit_page(0).err(), Some(Status::BAD_STATE));
+    assert_eq!(vmo.write_page(0, &[99]), Err(Status::BAD_STATE));
+    assert_eq!(vmo.vmo_info().committed_pages, 0);
+    drop(vmo);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(owner.info().quota.used.phys_pages, 1);
+    let mut bytes = [0];
+    page.read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [31]);
+    drop(page);
+    assert_eq!(source.0.live.load(Ordering::Relaxed), 0);
+    assert_eq!(owner.info().quota.used.phys_pages, 0);
+    assert_eq!(owner.info().pending_charges, before.pending_charges + 1);
+    drop(weak);
+    assert_eq!(owner.info(), before);
+    recovered(backend, owner, source);
+}
+
+#[test]
 fn zero_pages_commit_lazily_and_byte_access_is_bounded() {
     let (backend, owner, source) = fixture(4);
     let vmo = Vmo::anonymous(&owner, 4097, source.clone()).unwrap();

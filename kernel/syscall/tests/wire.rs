@@ -14,6 +14,7 @@ struct Backend {
     process_starts: Vec<[u64; 6]>,
     exception_calls: Vec<(&'static str, Handle, u64)>,
     scopes: Vec<(Handle, [u64; 4])>,
+    vmos: Vec<(Handle, u64)>,
 }
 impl Backend {
     fn operation(&mut self, name: &'static str, handle: Handle) -> Result<(), Status> {
@@ -22,6 +23,11 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos.push((scope, size));
+        self.operation("vmo_create", scope)?;
+        Ok(Handle::from_raw(u32::MAX))
+    }
     fn scope_dispose(&mut self, scope: Handle, deadline: Instant) -> Result<(), Status> {
         self.exception_calls.push(("dispose", scope, deadline.0));
         self.operation("dispose", scope)
@@ -205,7 +211,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [19, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [20, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -304,12 +310,13 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::SCOPE_SET_DISPOSER,
             number::SCOPE_DISPOSE_ACK,
             number::SCOPE_DISPOSE,
+            number::VMO_CREATE,
         ],
         [
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 19);
+    assert_eq!(syscall::CALLS.len(), 20);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -334,6 +341,7 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[16].rights[1].rights, Rights::SIGNAL);
     assert_eq!(syscall::CALLS[17].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[18].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[19].rights[0].rights, Rights::MANAGE);
     for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([
         (0, Rights::MANAGE),
         (1, Rights::MANAGE),
@@ -342,6 +350,42 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
         assert_eq!(requirement.argument, argument);
         assert_eq!(requirement.rights, rights);
     }
+}
+
+#[test]
+fn vmo_creation_preserves_full_size_and_zeroes_unused_results() {
+    let mut backend = Backend::default();
+    let scope = Handle::from_raw(0xfedc_ba98);
+    for size in [0, 4097, 1 << 63, u64::MAX] {
+        let call = request::vmo_create(scope, size);
+        assert_eq!(call.number, number::VMO_CREATE);
+        assert_eq!(call.args, [scope.as_raw() as u64, size, 0, 0, 0, 0, 0, 0]);
+        let reply = dispatch(&mut backend, call);
+        assert_eq!(reply, Reply::success([u32::MAX as u64, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(response::vmo_create(reply), Ok(Handle::from_raw(u32::MAX)));
+        let mut bad = call;
+        bad.args[0] |= 1 << 32;
+        let count = backend.vmos.len();
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+        assert_eq!(backend.vmos.len(), count);
+    }
+    assert_eq!(
+        backend.vmos,
+        [0, 4097, 1 << 63, u64::MAX].map(|size| (scope, size))
+    );
+    for &error in syscall::CALLS[19].errors {
+        backend.error = Some(error);
+        let reply = dispatch(&mut backend, request::vmo_create(scope, 1));
+        assert_eq!(reply, Reply::error(error));
+        assert_eq!(response::vmo_create(reply), Err(error));
+    }
+    assert_eq!(
+        response::vmo_create(Reply::success([1 << 32, 0, 0, 0, 0, 0, 0])),
+        Err(Status::BAD_STATE)
+    );
 }
 
 #[test]

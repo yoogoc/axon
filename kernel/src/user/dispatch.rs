@@ -18,7 +18,7 @@ use axon_object::{
     quota::Quota,
     scope::{DisposalArm, DisposalWait, Scope},
 };
-use axon_syscall::{Basic, Handler, ProcessCalls, ScopeCalls, ThreadCalls, dispatch};
+use axon_syscall::{Basic, Handler, ProcessCalls, ScopeCalls, ThreadCalls, VmoCalls, dispatch};
 use axon_vm::table_pages::ScopedTablePages;
 
 type Threads<'a> =
@@ -35,11 +35,15 @@ struct Running<'a, H> {
     threads: Threads<'a>,
     processes: Processes<'a>,
     scopes: ScopeCalls<'a, SlabAllocator>,
+    vmos: VmoCalls<'a, SlabAllocator, RamFrames>,
     scope_memory: Memory<'a>,
     exit: bool,
     disposal: Option<DisposalWait<SlabAllocator>>,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos.create(self.owner, scope, size, RamFrames)
+    }
     fn scope_dispose(&mut self, scope: Handle, deadline: Instant) -> Result<(), Status> {
         match self.scopes.dispose(
             self.owner,
@@ -211,6 +215,7 @@ pub(super) fn call(
         threads: Threads::new(table, now, Memory::new(root)),
         processes: Processes::new(table, now, now.0 as u8, Memory::new(root)),
         scopes: ScopeCalls::new(table, now),
+        vmos: VmoCalls::new(table, now),
         scope_memory: Memory::new(root),
         exit: false,
         disposal: None,

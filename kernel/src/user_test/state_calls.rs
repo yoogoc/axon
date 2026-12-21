@@ -672,6 +672,10 @@ pub fn dispose_test() {
     check(dispose::case);
 }
 mod scope_tree;
+mod vmo_create;
+pub fn vmo_create_test() {
+    check(vmo_create::case);
+}
 pub fn scope_tree_test() {
     scope_tree::run();
 }

@@ -179,34 +179,50 @@ fn frame_error(error: FrameError) -> Status {
 impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
     /// Round byte size up to a page; zero-sized VMOs are valid empty objects.
     pub fn anonymous(owner: &Scope<A>, size: u64, source: S) -> Result<ScopedArc<Self, A>, Status> {
+        Self::anonymous_with(owner, size, source, |vmo| Ok(vmo.clone()))
+    }
+    /// Publish external authority only after Scope registration. Failure stops
+    /// the provisional VMO and removes its journal entry, including any pages
+    /// or mappings prepared by the publisher. Publication must be the final
+    /// fallible step, as required by Scope::create_object_with.
+    pub fn anonymous_with<U>(
+        owner: &Scope<A>,
+        size: u64,
+        source: S,
+        publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<U, Status>,
+    ) -> Result<U, Status> {
         let size = size
             .checked_add(PAGE_SIZE as u64 - 1)
             .ok_or(Status::INVALID_ARGS)?
             & !(PAGE_SIZE as u64 - 1);
-        owner.create_object(ObjKind::Vmo, |header| {
-            let head = Layer::new(size / PAGE_SIZE as u64, None, &owner.allocator())
-                .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
-            Ok(Self {
-                state: SpinLock::new(State {
-                    head: Some(head),
-                    pager: None,
-                    cow_copies: 0,
-                    mappings: Radix::new(owner.allocator()),
-                    next_mapping: 1,
-                    changing: false,
-                    close_requested: false,
-                    closed: false,
-                }),
-                source: Some(source),
-                waiters: Some(WaitQueue::new(owner)?),
-                physical: None,
-                budget: owner.budget(),
-                allocator: owner.allocator(),
-                size,
-                kind: VmoKind::Anonymous,
-                header,
-            })
-        })
+        owner.create_object_with(
+            ObjKind::Vmo,
+            |header| {
+                let head = Layer::new(size / PAGE_SIZE as u64, None, &owner.allocator())
+                    .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
+                Ok(Self {
+                    state: SpinLock::new(State {
+                        head: Some(head),
+                        pager: None,
+                        cow_copies: 0,
+                        mappings: Radix::new(owner.allocator()),
+                        next_mapping: 1,
+                        changing: false,
+                        close_requested: false,
+                        closed: false,
+                    }),
+                    source: Some(source),
+                    waiters: Some(WaitQueue::new(owner)?),
+                    physical: None,
+                    budget: owner.budget(),
+                    allocator: owner.allocator(),
+                    size,
+                    kind: VmoKind::Anonymous,
+                    header,
+                })
+            },
+            publish,
+        )
     }
     /// Bind a new pager source. Missing pages publish PageRequest packets with
     /// data [original VMO koid, byte offset, PAGE_SIZE, request id]. The supplied

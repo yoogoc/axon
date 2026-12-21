@@ -27,6 +27,10 @@ impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler for Basic<'_, A, C> {
+    fn vmo_create(&mut self, _: Handle, _: u64) -> Result<Handle, Status> {
+        // The native adapter supplies its owned-RAM frame source.
+        Err(Status::BAD_STATE)
+    }
     fn scope_dispose(&mut self, _: Handle, _: Instant) -> Result<(), Status> {
         // Completion requires a running-thread wait adapter.
         Err(Status::BAD_STATE)
