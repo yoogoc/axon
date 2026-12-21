@@ -84,6 +84,25 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
     words.push(store(0, 1));
     call(&mut words, number::THREAD_EXIT);
     words.push(0x1400_0000);
+    // Interceptor: receive, forward a modified word via NEXT, verify that a
+    // second forward is rejected, and reply with the downstream payload.
+    let filter_pc = CODE + words.len() as u64 * 4;
+    call(&mut words, number::IPC_REPLY_RECV);
+    words.push(store(0, 0));
+    for index in 1..=2 {
+        for reg in 0..6 {
+            words.push(mov(reg, 9 + reg));
+        }
+        call(&mut words, number::IPC_CALL);
+        words.push(store(0, index));
+    }
+    for reg in 0..6 {
+        words.push(mov(reg, 21 + reg));
+    }
+    call(&mut words, number::IPC_REPLY_RECV);
+    words.push(store(0, 3));
+    call(&mut words, number::THREAD_EXIT);
+    words.push(0x1400_0000);
     let buffer_pc = CODE + words.len() as u64 * 4;
     call(&mut words, number::IPC_BUFFER);
     words.push(store(1, 0)); // publish address to the test
@@ -151,7 +170,7 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
             report: &report,
         };
         if matches!(case, Case::Slot) {
-            return slot_case(&mut client, target, ping_pc, pong_pc);
+            return slot_case(&mut client, target, ping_pc, pong_pc, server_pc, filter_pc);
         }
         if matches!(case, Case::Futex) {
             futex_case(&mut client)?;
@@ -692,7 +711,14 @@ fn shared_futex(
 }
 
 #[inline(never)]
-fn slot_case(client: &mut Client<'_>, target: Handle, ping: u64, pong: u64) -> Result {
+fn slot_case(
+    client: &mut Client<'_>,
+    target: Handle,
+    ping: u64,
+    pong: u64,
+    server_pc: u64,
+    filter_pc: u64,
+) -> Result {
     use axon_object::endpoint::Endpoint;
     let p = client.start(calls::slot_create(target, 42, 0))?;
     let slot = response::slot_create(client.reply(p, Status::OK)?).map_err(|_| "slot creation")?;
@@ -727,5 +753,89 @@ fn slot_case(client: &mut Client<'_>, target: Handle, ping: u64, pong: u64) -> R
             .map_err(|_| "old reply")?;
         client.finish(pending, Status::OK)?;
     }
+    let p = client.start(calls::slot_intercept(slot, a, 0))?;
+    let id = response::slot_intercept(client.reply(p, Status::OK)?).map_err(|_| "intercept")?;
+    let provider = resources
+        .handles
+        .lookup_object::<Endpoint<SlabAllocator>>(b, crate::time::now(), Rights::READ)
+        .map_err(|_| "provider")?;
+    for (pc, forward) in [(server_pc, false), (filter_pc, true)] {
+        let task = crate::user::create(
+            &client.created.scope,
+            &client.created.process,
+            "interceptor",
+            20,
+        )
+        .map_err(|_| "interceptor create")?;
+        client.tasks.push(task.clone());
+        let mut state = State::new(pc, REPORT + 4096, 0, 0);
+        state.x[..6].copy_from_slice(
+            &calls::ipc_reply_recv(a, 0, 0, 0, REPORT + 3200, Instant(u64::MAX)).args[..6],
+        );
+        state.x[20] = REPORT + 3000;
+        write(client.report, 3900, b"edit")?;
+        state.x[9..15].copy_from_slice(
+            &calls::ipc_call(
+                axon_abi::ipc::NEXT,
+                0,
+                4,
+                REPORT + 3900,
+                REPORT + 3400,
+                Instant(u64::MAX),
+            )
+            .args[..6],
+        );
+        let result = if forward { 3424 } else { 3900 };
+        state.x[21..27].copy_from_slice(
+            &calls::ipc_reply_recv(a, 0, 4, REPORT + result, REPORT + 3200, Instant(0)).args[..6],
+        );
+        task.start(state).map_err(|_| "interceptor start")?;
+        blocked(&task)?;
+        let pending = client.start(call)?;
+        if forward {
+            let mut d = None;
+            for _ in 0..128 {
+                crate::sched::yield_now();
+                if let Ok(v) = Endpoint::receive(&provider) {
+                    d = Some(v);
+                    break;
+                }
+            }
+            let d = d.ok_or("forward missing")?;
+            if d.message.bytes() != b"edit" {
+                return Err("forward modification");
+            }
+            let msg = axon_object::endpoint::Message::new(d.message.header(), b"done").unwrap();
+            d.reply
+                .ok_or("forward reply")?
+                .send(msg)
+                .map_err(|_| "provider reply")?;
+        }
+        client.finish(pending, Status::OK)?;
+        for _ in 0..128 {
+            if task.thread_info().state == ThreadState::Terminated {
+                break;
+            }
+            crate::sched::yield_now();
+        }
+        if task.thread_info().exit_code != Some(0)
+            || Endpoint::receive(&provider).err() != Some(Status::SHOULD_WAIT)
+        {
+            return Err("unexpected provider delivery");
+        }
+        let mut bytes = [0; 4];
+        read(client.report, 3624, &mut bytes)?;
+        if bytes != if forward { *b"done" } else { *b"edit" } {
+            return Err("interceptor result");
+        }
+        if forward {
+            let mut status = [0; 8];
+            read(client.report, 3016, &mut status)?;
+            if status != Status::BAD_HANDLE.as_raw().to_le_bytes() {
+                return Err("NEXT reuse");
+            }
+        }
+    }
+    client.invoke(calls::slot_detach(slot, id), Status::OK)?;
     register_rounds(client, slot, b, ping, pong)
 }
