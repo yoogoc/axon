@@ -1444,7 +1444,9 @@
 - **T1.10**：`77ebd4b` 的 `AXON_IPC_BENCH=1 cargo xtask test --release` 同进程 EL0 寄存器 IPC 基线为 100,000 次往返，199,990 / 200,000 次定向交接，均值 3,734,272 guest ns/RTT。TCG 指令计时不是硬件延迟；交接次数不是跨地址空间汇编快速路径命中数。
 - **T1.11–13**：`f85089a` 验证跨进程共享 VMO 的 futex 唤醒；`6ee943b`、`55152de`、`f68b946` 覆盖在途换绑、NEXT 改写、重放拒绝、短路和 Port 事件。`6c35fd0` 后四核 ktest 71/71，含 Channel 共享别名、门铃和关闭。10 万次 SPSC 往返仅在宿主测试验证。
 - **T1.14–15**：`c89d366`、`fc030bc` 引入独立硬浮点目标和 VMO 堆。普通四核 release 启动观察到 `init stage=9 status=0 exit=0`、`UTEST PASS` 和 QEMU 正常退出。utest-runner 覆盖 handle、时钟、IPC 页和 futex，尚非全套；引导握手仍缺完整资源和调度授权。
-- **T1.16**：`ec7876a` 的 Kani 0.68.0 检查通过权限衰减、旧代数隔离、配额守恒。撤销与 Scope 清理尚无通过记录。`87bf1c3` 的 18 秒 EL0 冒烟运行完成两个万次检查点，比较首批之后的 Scope 统计，不能排除首批泄漏。`0be85b9` 配置常规 600 秒、夜间 3600 秒检查，尚未取得一小时验收结果。
+- **T1.16**：`ec7876a` 的 Kani 0.68.0 检查通过权限衰减、旧代数隔离、配额守恒。撤销与 Scope 清理尚无通过记录。`87bf1c3` 的 18 秒 EL0 冒烟运行完成两个万次检查点，比较首批之后的 Scope 统计，不能排除首批泄漏。`0be85b9` 配置常规 600 秒、夜间 3600 秒检查。
+- **一小时实测**：前两次在检查点等待超时，第二次完成 66 批后等待 30,092 ms。`7a42ce0` 将 boot 线程退出轮询从 1 ms 调至 100 ms，保留 30 秒检查点超时。`cargo xtask run --release --accel tcg --cmdline 'log=debug fuzz-seconds=3600'`（种子 `4d595df4d0f33173`）完成 447 批 × 10,000 次分派，未报告 Scope 统计漂移或 panic，`init stage=10 status=0 exit=0`、`UTEST PASS`、QEMU 退出码 0。该结果仅覆盖此种子和首批之后的检查点，不证明所有授权路径无泄漏。
+- **四核实测**：`81dfffe` 的 `cargo xtask test --smp 4` 通过 72/72，独立验证迁移掩码 `0xf` 和 4 个未绑核线程同时占满在线核。`f94822a` 四核 release 普通启动通过，包括共享启动记录、运行时初始化和定时 futex 等待前后的 SIMD 寄存器比对。
 - 当前工作树 `cargo test --workspace`（nightly-2026-10-01）合计 459 通过；`cargo xtask check-arch` 通过 61 个核心源文件。
 
 ## 后续阶段
