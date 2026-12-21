@@ -196,6 +196,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         // Only a running-thread adapter may acknowledge an exit request.
         Err(Status::BAD_STATE)
     }
+    fn ipc_buffer(&mut self) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
     fn clock_get(&mut self) -> Result<Instant, Status> {
         Ok((self.clock)())
     }

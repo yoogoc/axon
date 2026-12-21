@@ -66,6 +66,18 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
     words.push(store(0, 1));
     call(&mut words, number::THREAD_EXIT);
     words.push(0x1400_0000);
+    let buffer_pc = CODE + words.len() as u64 * 4;
+    call(&mut words, number::IPC_BUFFER);
+    words.push(store(1, 0)); // publish address to the test
+    words.push(0xf900_0035); // str x21, [x1]
+    words.push(mov(3, 1));
+    words.push(mov(0, 22));
+    words.push(mov(1, 23));
+    words.push(immediate(2, 8));
+    call(&mut words, number::IPC_SEND);
+    words.push(store(0, 1));
+    call(&mut words, number::THREAD_EXIT);
+    words.push(0x1400_0000);
     program(&code, &words)?;
     let report = Vmo::anonymous(&caller.scope, 12288, RamFrames).map_err(|_| "ipc report")?;
     write(&report, 0, &[0xff; 4096])?;
@@ -265,6 +277,38 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
             if out != chunk {
                 return Err("buffered snapshot changed");
             }
+        }
+        let worker = crate::user::create(&caller.scope, &caller.process, "ipc-page", 20)
+            .map_err(|_| "buffer worker")?;
+        client.tasks.push(worker.clone());
+        let mut state = State::new(buffer_pc, REPORT + 4096, 0, 0);
+        state.x[20] = REPORT + 2904;
+        state.x[21] = 0x1234_5678;
+        state.x[22] = handle.as_raw() as u64;
+        state.x[23] = lo;
+        worker.start(state).map_err(|_| "buffer start")?;
+        for _ in 0..128 {
+            crate::sched::yield_now();
+            if worker.thread_info().state == ThreadState::Terminated {
+                break;
+            }
+        }
+        if worker.thread_info().exit_code != Some(0) {
+            return Err("IPC buffer worker exit");
+        }
+        super::read(&report, 2904, &mut results)?;
+        let address = u64::from_le_bytes(results[..8].try_into().unwrap());
+        if address == 0
+            || address % 4096 != 0
+            || results[8..] != [0; 8]
+            || caller.root_vmar.lookup(address).is_ok()
+        {
+            return Err("buffer lifetime");
+        }
+        let delivery =
+            axon_object::endpoint::Endpoint::receive(&endpoint).map_err(|_| "IPC page receive")?;
+        if delivery.message.bytes() != 0x1234_5678u64.to_le_bytes() {
+            return Err("IPC buffer contents");
         }
         let [h0, h1] = axon_abi::MsgHeader {
             flags: axon_abi::MsgHeader::ONEWAY | axon_abi::MsgHeader::HAS_HANDLES,

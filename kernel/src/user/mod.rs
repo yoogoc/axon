@@ -48,7 +48,7 @@ fn prepare_task(
     priority: u8,
     runner: Runner,
 ) -> Result<crate::sched::Task<State>, Status> {
-    use axon_abi::ipc::{IPC_BUFFER_BYTES, IPC_WINDOW_END};
+    use axon_abi::ipc::{IPC_BUFFER_BYTES, buffer_address};
     use axon_hal::paging::MapFlags;
     use axon_process::ThreadRuntime;
     use axon_vm::{
@@ -65,7 +65,8 @@ fn prepare_task(
         run(runner);
         drop(lease);
     })?;
-    let address = IPC_WINDOW_END - (crate::sched::slot_index(task.id()) + 1) * len;
+    let address =
+        buffer_address(crate::sched::slot_index(task.id())).ok_or(Status::NO_RESOURCES)?;
     let offset = address
         .checked_sub(root.vmar_info().range.start)
         .ok_or(Status::INVALID_ADDRESS)?;

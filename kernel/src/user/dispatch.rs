@@ -342,6 +342,10 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn thread_kick(&mut self, thread: Handle) -> Result<(), Status> {
         self.threads.kick(thread)
     }
+    fn ipc_buffer(&mut self) -> Result<u64, Status> {
+        axon_abi::ipc::buffer_address(crate::sched::slot_index(crate::sched::current().0))
+            .ok_or(Status::BAD_STATE)
+    }
     fn clock_get(&mut self) -> Result<Instant, Status> {
         self.basic.clock_get()
     }

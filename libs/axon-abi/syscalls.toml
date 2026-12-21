@@ -296,3 +296,12 @@ args = [{ name = "endpoint", type = "handle" }, { name = "header_lo", type = "u6
 returns = []
 rights = [{ arg = "endpoint", flags = ["READ"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED", "SHOULD_WAIT", "CANCELED", "TIMED_OUT"]
+
+# Current thread's fixed page. The address is valid for this thread's lifetime.
+[[syscall]]
+number = 32
+name = "ipc_buffer"
+args = []
+returns = [{ name = "address", type = "u64" }]
+rights = []
+errors = []
