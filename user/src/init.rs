@@ -10,7 +10,9 @@ use axon_boot::{BootFs, elf::Elf};
 pub extern "C" fn _start(raw: u64, completion: u64) -> ! {
     let boot = Handle::from_raw(raw as u32);
     let mut stage = 0u64;
-    let result = launch(boot, &mut stage);
+    // SAFETY: entry registers come from the kernel. Init retains its log and heap.
+    let result = unsafe { axon_rt::start_init(boot, Handle::from_raw(completion as u32), &HEAP) }
+        .and_then(|record| launch(record, &mut stage));
     // Consume the kernel's completion request only after all child IPC: each
     // thread has exactly one implicit reply slot.
     let completion = Handle::from_raw(completion as u32);
@@ -38,27 +40,22 @@ pub extern "C" fn _start(raw: u64, completion: u64) -> ! {
     }
     fail()
 }
-fn launch(boot: Handle, stage: &mut u64) -> Result<(), Status> {
+fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(), Status> {
     let empty = RegisterMessage::new(Default::default(), &[])?;
-    let msg = axon_sys::ipc_registers(number::IPC_REPLY_RECV, boot, empty, Instant(u64::MAX))?;
-    if msg.header.len != 64 {
-        return Err(Status::INVALID_ARGS);
-    }
-    let [root, base, len, cpus, memory, files, objects, _] = msg.words;
-    // SAFETY: kernel-provided process-lifetime log capability.
-    unsafe {
-        axon_rt::console::install(Handle::from_raw((files >> 32) as u32))?;
-    }
+    let axon_abi::bootstrap::Bootstrap {
+        scope,
+        base,
+        len,
+        cpus,
+        memory,
+        fuzz_seconds,
+        ..
+    } = record;
     axon_rt::println!(
         "init: {cpus} CPUs, {} MiB, bootfs {len} bytes",
         memory >> 20
     );
-    let seconds = root >> 32;
-    let scope = Handle::from_raw(root as u32);
-    // SAFETY: init owns this root VMAR and never unmaps the runtime heap.
-    unsafe {
-        HEAP.init(scope, Handle::from_raw((objects >> 32) as u32))?;
-    }
+    let seconds = u64::from(fuzz_seconds);
     let name = alloc::string::String::from("utest-runner");
     // SAFETY: bootstrap pins an immutable read-only mapping until init exits.
     let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, len as usize) };
