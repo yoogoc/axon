@@ -101,6 +101,44 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
                 Rights::READ | Rights::WRITE,
             )
             .map_err(|_| "endpoint lookup")?;
+        let read = resources
+            .handles
+            .attenuate(
+                &caller.scope,
+                handle,
+                grant(Rights::READ),
+                crate::time::now(),
+            )
+            .map_err(|_| "read only endpoint")?;
+        let [lo, hi] = axon_abi::MsgHeader {
+            flags: axon_abi::MsgHeader::ONEWAY,
+            len: 5,
+            ..Default::default()
+        }
+        .words()
+        .unwrap();
+        client.invoke(
+            calls::ipc_send(read, lo, hi, u64::MAX),
+            Status::ACCESS_DENIED,
+        )?;
+        client.invoke(calls::ipc_send(handle, 0, hi, 0), Status::INVALID_ARGS)?;
+        client.invoke(
+            calls::ipc_send(handle, lo, hi, u64::MAX),
+            Status::INVALID_ADDRESS,
+        )?;
+        write(&report, 4000, b"hello")?;
+        client.invoke(calls::ipc_send(handle, lo, hi, REPORT + 4000), Status::OK)?;
+        client.invoke(
+            calls::ipc_send(handle, lo, hi, REPORT + 4000),
+            Status::SHOULD_WAIT,
+        )?;
+        let delivery =
+            axon_object::endpoint::Endpoint::receive(&endpoint).map_err(|_| "oneway receive")?;
+        if delivery.reply.is_some() || delivery.message.words()[0].to_le_bytes() != *b"hello\0\0\0"
+        {
+            return Err("oneway payload");
+        }
+        client.invoke(calls::handle_close(read), Status::OK)?;
         client.invoke(calls::handle_close(handle), Status::OK)?;
         if axon_object::endpoint::Endpoint::receive(&endpoint).err() != Some(Status::PEER_CLOSED) {
             return Err("endpoint close");

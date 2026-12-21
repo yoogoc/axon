@@ -29,6 +29,9 @@ impl Backend {
     }
 }
 impl Handler for Backend {
+    fn ipc_send(&mut self, endpoint: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        self.operation("ipc_send", endpoint)
+    }
     fn endpoint_create(&mut self, scope: Handle) -> Result<Handle, Status> {
         self.operation("endpoint_create", scope)?;
         Ok(Handle::from_raw(42))
@@ -287,7 +290,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [29, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [30, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -396,13 +399,14 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::VMAR_PROTECT,
             number::SCHED_CONFIGURE,
             number::ENDPOINT_CREATE,
+            number::IPC_SEND,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26, 27, 28
+            24, 25, 26, 27, 28, 29
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 29);
+    assert_eq!(syscall::CALLS.len(), 30);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));

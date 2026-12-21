@@ -34,6 +34,7 @@ pub(super) enum Outcome {
 type Vmars<'a> = VmarCalls<'a, SlabAllocator, RamFrames, Table>;
 struct Running<'a, H> {
     owner: &'a Scope<SlabAllocator>,
+    table: &'a HandleTable<SlabAllocator>,
     basic: H,
     threads: Threads<'a>,
     processes: Processes<'a>,
@@ -45,6 +46,31 @@ struct Running<'a, H> {
     disposal: Option<DisposalWait<SlabAllocator>>,
 }
 impl<H: Handler> Handler for Running<'_, H> {
+    fn ipc_send(&mut self, handle: Handle, lo: u64, hi: u64, payload: u64) -> Result<(), Status> {
+        use axon_abi::{MsgHeader, Rights, ipc::INLINE_BYTES};
+        use axon_object::endpoint::{Endpoint, InlineMessage};
+        use axon_syscall::UserMemory;
+        let (ep, badge) = self.table.lookup_badged::<Endpoint<SlabAllocator>>(
+            handle,
+            crate::time::now(),
+            Rights::WRITE,
+        )?;
+        let header = MsgHeader::from_words([lo, hi])?;
+        if header.flags & MsgHeader::ONEWAY == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        if header.handles != 0 || header.len as usize > INLINE_BYTES {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let mut bytes = [0; INLINE_BYTES];
+        let data = &mut bytes[..header.len as usize];
+        if !data.is_empty() {
+            self.scope_memory.read(payload, data)?;
+        }
+        let message = InlineMessage::new(header, data)?;
+        Endpoint::submit(&ep, badge, message)?;
+        Ok(())
+    }
     fn endpoint_create(&mut self, scope: Handle) -> Result<Handle, Status> {
         self.basic.endpoint_create(scope)
     }
@@ -299,6 +325,7 @@ pub(super) fn call(
     let now = crate::time::now();
     let mut handler = Running {
         owner,
+        table,
         basic: Basic::new(owner, table, crate::time::now)?,
         threads: Threads::new(table, now, Memory::new(root)),
         processes: Processes::new(table, now, now.0 as u8, Memory::new(root)),

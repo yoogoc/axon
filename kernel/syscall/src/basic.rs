@@ -27,6 +27,9 @@ impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler for Basic<'_, A, C> {
+    fn ipc_send(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn endpoint_create(&mut self, scope: Handle) -> Result<Handle, Status> {
         use axon_abi::Rights;
         use axon_object::{

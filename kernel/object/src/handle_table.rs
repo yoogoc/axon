@@ -382,9 +382,22 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
         now: Instant,
         required: Rights,
     ) -> Result<ScopedArc<T, A>, Status> {
+        self.lookup_badged(handle, now, required)
+            .map(|(object, _)| object)
+    }
+    /// Derive identity and badge from one immutable authorization snapshot.
+    pub fn lookup_badged<T: KernelObject>(
+        &self,
+        handle: Handle,
+        now: Instant,
+        required: Rights,
+    ) -> Result<(ScopedArc<T, A>, u64), Status> {
         let cap = self.lookup(handle, now, required)?;
         let object: ScopedArc<dyn core::any::Any + Send + Sync, A> = cap.object().clone();
-        Arc::downcast(object).map_err(|_| Status::BAD_HANDLE)
+        Ok((
+            Arc::downcast(object).map_err(|_| Status::BAD_HANDLE)?,
+            cap.grant().badge,
+        ))
     }
 
     pub fn duplicate(
