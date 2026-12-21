@@ -38,7 +38,13 @@ fn message(value: u64) -> Message<SlabAllocator> {
     .unwrap()
 }
 pub fn ping_pong() {
-    const ROUNDS: u64 = 128;
+    // Explicit opt-in keeps routine correctness runs short. TCG icount
+    // reports guest time only; it is not a physical latency measurement.
+    const ROUNDS: u64 = if option_env!("AXON_IPC_BENCH").is_some() {
+        100_000
+    } else {
+        128
+    };
     let scope = Scope::root(
         Quota {
             objects: 4,
@@ -97,5 +103,8 @@ pub fn ping_pong() {
     scope.begin_dispose();
     scope.try_finish_dispose().unwrap();
     assert_eq!(scope.info().quota.used, Quota::ZERO);
-    crate::kprintln!("IPC PASS: {ROUNDS} inline kernel round trips in {elapsed} guest ns");
+    crate::kprintln!(
+        "IPC PASS: {ROUNDS} inline kernel round trips in {elapsed} guest ns, mean={} ns/RTT (wait queue)",
+        elapsed / ROUNDS
+    );
 }
