@@ -3,6 +3,8 @@
 
 //! Raw native syscall wrappers. Host builds deliberately return NOT_SUPPORTED;
 //! they never issue an Axon call against a host operating system.
+mod owned;
+pub use owned::OwnedHandle;
 use axon_abi::syscall::{Call, Reply};
 pub use axon_abi::{Handle, Instant, Rights, Status};
 

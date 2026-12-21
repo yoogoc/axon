@@ -25,8 +25,10 @@ fn run(endpoint: Handle) -> Result<(), Status> {
     // is closed before testing rejection of its stale handle value.
     unsafe {
         let start = axon_sys::clock_get()?;
-        let duplicate = axon_sys::handle_dup(endpoint)?;
-        axon_sys::handle_close(duplicate)?;
+        let owner = axon_sys::OwnedHandle::from_raw(axon_sys::handle_dup(endpoint)?);
+        let duplicate = owner.as_handle();
+        owner.try_clone()?.close()?;
+        drop(owner);
         if axon_sys::handle_close(duplicate) != Err(Status::BAD_HANDLE)
             || axon_sys::clock_get()? < start
         {
