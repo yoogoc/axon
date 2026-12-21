@@ -433,3 +433,11 @@ args = [{ name = "channel", type = "handle" }]
 returns = [{ name = "signals", type = "u64" }]
 rights = [{ arg = "channel", flags = ["WAIT"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "PEER_CLOSED"]
+
+[[syscall]]
+number = 49
+name = "debuglog_write"
+args = [{ name = "log", type = "handle" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "log", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY"]

@@ -474,6 +474,25 @@ impl<H: Handler> Handler for Running<'_, H> {
         axon_abi::ipc::buffer_address(crate::sched::slot_index(crate::sched::current().0))
             .ok_or(Status::BAD_STATE)
     }
+    fn debuglog_write(&mut self, log: Handle, buffer: u64, size: u64) -> Result<(), Status> {
+        use axon_syscall::UserMemory;
+        self.table.lookup_object::<crate::init::DebugLog>(
+            log,
+            crate::time::now(),
+            axon_abi::Rights::WRITE,
+        )?;
+        let mut bytes = [0; 256];
+        let dst = bytes
+            .get_mut(..usize::try_from(size).map_err(|_| Status::INVALID_ARGS)?)
+            .ok_or(Status::INVALID_ARGS)?;
+        self.scope_memory.read(buffer, dst)?;
+        let text = core::str::from_utf8(dst).map_err(|_| Status::INVALID_ARGS)?;
+        if text.chars().any(char::is_control) {
+            return Err(Status::INVALID_ARGS);
+        }
+        crate::kprintln!("[user] {text}");
+        Ok(())
+    }
     fn clock_get(&mut self) -> Result<Instant, Status> {
         self.basic.clock_get()
     }

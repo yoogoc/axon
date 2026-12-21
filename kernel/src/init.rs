@@ -25,6 +25,12 @@ use axon_vm::{
     vmo::Vmo,
 };
 type A = SlabAllocator;
+pub(crate) struct DebugLog(axon_object::ObjectHeader<A>);
+impl axon_object::KernelObject for DebugLog {
+    fn base(&self) -> &axon_object::ObjectBase {
+        self.0.base()
+    }
+}
 type Created = axon_process::CreatedProcess<A, RamFrames, Table>;
 fn map(
     child: &Created,
@@ -154,13 +160,15 @@ pub fn run(image: &Elf<'_>, archive: &[u8], cpus: u64, memory: u64) -> Result<()
         thread.clone(),
         Rights::MANAGE | Rights::INSPECT,
     )?;
+    let logger = root.create_object(axon_abi::ObjKind::DebugLog, |header| Ok(DebugLog(header)))?;
+    let log = export(&child, &root, logger, Rights::WRITE)?;
     let words = [
         scope.as_raw() as u64,
         FS,
         archive.len() as u64,
         cpus,
         memory,
-        fs_handle.as_raw() as u64,
+        fs_handle.as_raw() as u64 | ((log.as_raw() as u64) << 32),
         process.as_raw() as u64 | ((region.as_raw() as u64) << 32),
         own.as_raw() as u64 | ((report_handle.as_raw() as u64) << 32),
     ];
