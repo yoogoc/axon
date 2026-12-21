@@ -2,50 +2,102 @@
 //! callbacks and payload destructors always run outside the state lock.
 use crate::{
     KernelObject, ObjectBase, ObjectHeader,
-    scope::{Scope, ScopedArc},
+    scope::{Scope, ScopeAllocator, ScopedArc},
     wait::{WaitQueue, WaitRegistration, Waiter},
 };
 use axon_abi::{MsgHeader, ObjKind, Status, signals};
 use axon_hal::sync::SpinLock;
 use axon_kmem::accounted::BlockAllocator;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InlineMessage {
-    header: MsgHeader,
-    words: [u64; 8],
+use alloc::vec::Vec;
+use axon_abi::ipc::INLINE_BYTES;
+
+enum Payload<A: BlockAllocator> {
+    Inline([u8; INLINE_BYTES]),
+    Buffered(Vec<u8, ScopeAllocator<A>>),
 }
-impl InlineMessage {
+pub struct Message<A: BlockAllocator> {
+    header: MsgHeader,
+    data: Payload<A>,
+}
+impl<A: BlockAllocator> Message<A> {
     pub fn new(header: MsgHeader, bytes: &[u8]) -> Result<Self, Status> {
-        if header.handles != 0 {
+        header.validate()?;
+        if header.handles != 0 || bytes.len() != header.len as usize || bytes.len() > INLINE_BYTES {
             return Err(Status::INVALID_ARGS);
         }
+        let mut data = [0; INLINE_BYTES];
+        data[..bytes.len()].copy_from_slice(bytes);
         Ok(Self {
             header,
-            words: header.inline_words(bytes)?,
+            data: Payload::Inline(data),
         })
+    }
+    /// Copy once into sender-accounted storage before queue publication.
+    pub fn snapshot(
+        owner: &Scope<A>,
+        header: MsgHeader,
+        read: impl FnOnce(&mut [u8]) -> Result<(), Status>,
+    ) -> Result<Self, Status> {
+        header.validate()?;
+        if header.handles != 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let len = header.len as usize;
+        let data = if len <= INLINE_BYTES {
+            let mut bytes = [0; INLINE_BYTES];
+            if len != 0 {
+                read(&mut bytes[..len])?;
+            }
+            Payload::Inline(bytes)
+        } else {
+            let mut bytes = Vec::new_in(owner.allocator());
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|_| Status::NO_MEMORY)?;
+            bytes.resize(len, 0);
+            read(&mut bytes)?;
+            Payload::Buffered(bytes)
+        };
+        Ok(Self { header, data })
     }
     pub fn header(&self) -> MsgHeader {
         self.header
     }
-    pub fn words(&self) -> &[u64; 8] {
-        &self.words
+    pub fn bytes(&self) -> &[u8] {
+        match &self.data {
+            Payload::Inline(bytes) => &bytes[..self.header.len as usize],
+            Payload::Buffered(bytes) => bytes,
+        }
+    }
+}
+impl<A: BlockAllocator> PartialEq for Message<A> {
+    fn eq(&self, rhs: &Self) -> bool {
+        self.header == rhs.header && self.bytes() == rhs.bytes()
+    }
+}
+impl<A: BlockAllocator> core::fmt::Debug for Message<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Message")
+            .field("header", &self.header)
+            .finish_non_exhaustive()
     }
 }
 
-enum Phase {
+enum Phase<A: BlockAllocator> {
     Idle,
-    Queued { message: InlineMessage, badge: u64 },
+    Queued { message: Message<A>, badge: u64 },
     Delivered,
-    Replied(InlineMessage),
+    Replied(Message<A>),
 }
-struct State {
+struct State<A: BlockAllocator> {
     sequence: u64,
-    phase: Phase,
+    phase: Phase<A>,
     closed: bool,
 }
 pub struct Endpoint<A: BlockAllocator> {
     header: ObjectHeader<A>,
-    state: SpinLock<State>,
+    state: SpinLock<State<A>>,
     receivers: ScopedArc<WaitQueue<A>, A>,
     callers: ScopedArc<WaitQueue<A>, A>,
 }
@@ -60,7 +112,7 @@ pub struct Reply<A: BlockAllocator> {
 }
 pub struct Delivery<A: BlockAllocator> {
     pub badge: u64,
-    pub message: InlineMessage,
+    pub message: Message<A>,
     pub reply: Option<Reply<A>>,
 }
 
@@ -95,7 +147,7 @@ impl<A: BlockAllocator> Endpoint<A> {
     pub fn submit(
         this: &ScopedArc<Self, A>,
         badge: u64,
-        message: InlineMessage,
+        message: Message<A>,
     ) -> Result<Option<Call<A>>, Status> {
         let mut state = this.state.lock();
         if state.closed {
@@ -137,8 +189,12 @@ impl<A: BlockAllocator> Endpoint<A> {
         if state.closed {
             return Err(Status::PEER_CLOSED);
         }
-        let Phase::Queued { message, badge } = state.phase else {
+        if !matches!(state.phase, Phase::Queued { .. }) {
             return Err(Status::SHOULD_WAIT);
+        }
+        let Phase::Queued { message, badge } = core::mem::replace(&mut state.phase, Phase::Idle)
+        else {
+            unreachable!()
         };
         this.header
             .base()
@@ -163,9 +219,11 @@ impl<A: BlockAllocator> Endpoint<A> {
     fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
-        if !matches!(state.phase, Phase::Replied(_)) {
-            state.phase = Phase::Idle;
-        }
+        let discarded = if !matches!(state.phase, Phase::Replied(_)) {
+            Some(core::mem::replace(&mut state.phase, Phase::Idle))
+        } else {
+            None
+        };
         self.header
             .base()
             .signal_state()
@@ -173,6 +231,7 @@ impl<A: BlockAllocator> Endpoint<A> {
         let rx = self.receivers.close();
         let tx = self.callers.close();
         drop(state);
+        drop(discarded);
         rx.wake();
         tx.wake();
     }
@@ -190,14 +249,17 @@ impl<A: BlockAllocator> Call<A> {
         }
         WaitQueue::subscribe(&self.endpoint.callers, waiter).map(Some)
     }
-    pub fn try_reply(&self) -> Result<InlineMessage, Status> {
+    pub fn try_reply(&self) -> Result<Message<A>, Status> {
         let mut state = self.endpoint.state.lock();
         if state.sequence != self.sequence {
             return Err(Status::CANCELED);
         }
         match state.phase {
-            Phase::Replied(message) => {
-                state.phase = Phase::Idle;
+            Phase::Replied(_) => {
+                let Phase::Replied(message) = core::mem::replace(&mut state.phase, Phase::Idle)
+                else {
+                    unreachable!()
+                };
                 Ok(message)
             }
             Phase::Idle if state.closed => Err(Status::PEER_CLOSED),
@@ -212,7 +274,7 @@ impl<A: BlockAllocator> Drop for Call<A> {
         if state.sequence != self.sequence {
             return;
         }
-        state.phase = Phase::Idle;
+        let discarded = core::mem::replace(&mut state.phase, Phase::Idle);
         self.endpoint
             .header
             .base()
@@ -220,6 +282,7 @@ impl<A: BlockAllocator> Drop for Call<A> {
             .update(signals::READABLE, 0);
         let wake = self.endpoint.callers.take_all();
         drop(state);
+        drop(discarded);
         wake.wake();
     }
 }
@@ -227,7 +290,7 @@ impl<A: BlockAllocator> Reply<A> {
     pub fn belongs_to(&self, endpoint: &Endpoint<A>) -> bool {
         core::ptr::eq(&*self.endpoint, endpoint)
     }
-    pub fn send(self, message: InlineMessage) -> Result<(), Status> {
+    pub fn send(self, message: Message<A>) -> Result<(), Status> {
         let mut state = self.endpoint.state.lock();
         if state.sequence != self.sequence || !matches!(state.phase, Phase::Delivered) {
             return Err(Status::CANCELED);

@@ -3,7 +3,7 @@ use axon_abi::{MsgHeader, Status};
 use axon_hal::slab::SlabAllocator;
 use axon_kernel::runqueue::ThreadId;
 use axon_object::{
-    endpoint::{Endpoint, InlineMessage},
+    endpoint::{Endpoint, Message},
     quota::Quota,
     scope::Scope,
     wait::{WaitRegistration, Waiter, WakeTarget},
@@ -27,8 +27,8 @@ fn park(registration: Option<WaitRegistration<SlabAllocator>>) {
         }
     }
 }
-fn message(value: u64) -> InlineMessage {
-    InlineMessage::new(
+fn message(value: u64) -> Message<SlabAllocator> {
+    Message::new(
         MsgHeader {
             len: 8,
             ..Default::default()

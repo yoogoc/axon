@@ -58,6 +58,7 @@ impl<H: Handler> Handler for Running<'_, H> {
         deadline: Instant,
     ) -> Result<(), Status> {
         self.ipc = Some(super::ipc::Request::prepare(
+            self.owner,
             self.table,
             &mut self.scope_memory,
             endpoint,
@@ -79,6 +80,7 @@ impl<H: Handler> Handler for Running<'_, H> {
         deadline: Instant,
     ) -> Result<(), Status> {
         self.ipc = Some(super::ipc::Request::prepare(
+            self.owner,
             self.table,
             &mut self.scope_memory,
             endpoint,
@@ -91,8 +93,8 @@ impl<H: Handler> Handler for Running<'_, H> {
         Ok(())
     }
     fn ipc_send(&mut self, handle: Handle, lo: u64, hi: u64, payload: u64) -> Result<(), Status> {
-        use axon_abi::{MsgHeader, Rights, ipc::INLINE_BYTES};
-        use axon_object::endpoint::{Endpoint, InlineMessage};
+        use axon_abi::{MsgHeader, Rights};
+        use axon_object::endpoint::{Endpoint, Message};
         use axon_syscall::UserMemory;
         let (ep, badge) = self.table.lookup_badged::<Endpoint<SlabAllocator>>(
             handle,
@@ -103,15 +105,9 @@ impl<H: Handler> Handler for Running<'_, H> {
         if header.flags & MsgHeader::ONEWAY == 0 {
             return Err(Status::INVALID_ARGS);
         }
-        if header.handles != 0 || header.len as usize > INLINE_BYTES {
-            return Err(Status::NOT_SUPPORTED);
-        }
-        let mut bytes = [0; INLINE_BYTES];
-        let data = &mut bytes[..header.len as usize];
-        if !data.is_empty() {
-            self.scope_memory.read(payload, data)?;
-        }
-        let message = InlineMessage::new(header, data)?;
+        let message = Message::snapshot(self.owner, header, |data| {
+            self.scope_memory.read(payload, data)
+        })?;
         Endpoint::submit(&ep, badge, message)?;
         Ok(())
     }

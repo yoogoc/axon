@@ -2,10 +2,10 @@
 //! to this execution, not a handle number that could be recycled by another task.
 use super::{Region, Runner, State, ThreadWake, memory::Memory};
 use alloc::{sync::Arc, task::Wake};
-use axon_abi::{Handle, Instant, MsgHeader, Rights, Status, ipc::INLINE_BYTES};
+use axon_abi::{Handle, Instant, MsgHeader, Rights, Status};
 use axon_hal::slab::SlabAllocator;
 use axon_object::{
-    endpoint::{Endpoint, InlineMessage, Reply},
+    endpoint::{Endpoint, Message, Reply},
     handle_table::HandleTable,
     scope::ScopedArc,
     wait::{WaitRegistration, Waiter},
@@ -15,8 +15,8 @@ use axon_syscall::UserMemory;
 type Ep = Endpoint<SlabAllocator>;
 type Slot = Option<Reply<SlabAllocator>>;
 enum Operation {
-    Call(InlineMessage),
-    Receive(Option<InlineMessage>),
+    Call(Message<SlabAllocator>),
+    Receive(Option<Message<SlabAllocator>>),
 }
 pub(super) struct Request {
     endpoint: ScopedArc<Ep, SlabAllocator>,
@@ -33,6 +33,7 @@ impl Wake for ThreadWake {
 impl Request {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
+        owner: &super::Scope<SlabAllocator>,
         table: &HandleTable<SlabAllocator>,
         memory: &mut Memory<'_>,
         handle: Handle,
@@ -54,15 +55,7 @@ impl Request {
             if header.flags & MsgHeader::ONEWAY != 0 {
                 return Err(Status::INVALID_ARGS);
             }
-            if header.handles != 0 || header.len as usize > INLINE_BYTES {
-                return Err(Status::NOT_SUPPORTED);
-            }
-            let mut bytes = [0; INLINE_BYTES];
-            let data = &mut bytes[..header.len as usize];
-            if !data.is_empty() {
-                memory.read(payload, data)?;
-            }
-            let msg = InlineMessage::new(header, data)?;
+            let msg = Message::snapshot(owner, header, |data| memory.read(payload, data))?;
             if call {
                 Operation::Call(msg)
             } else {
@@ -121,23 +114,24 @@ impl Request {
             }
         };
         let [lo, hi] = message.header().words()?;
-        let mut output = [0u8; 24 + INLINE_BYTES];
-        for (bytes, word) in output.chunks_exact_mut(8).zip(
-            [badge, lo, hi]
-                .into_iter()
-                .chain(message.words().iter().copied()),
-        ) {
+        let mut header = [0u8; 24];
+        for (bytes, word) in header.chunks_exact_mut(8).zip([badge, lo, hi]) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
-        // Retry only the copy on pager faults: never submit or reply twice.
-        loop {
-            let mut memory = Memory::new(root);
-            let write = memory.write(self.output, &output[..24 + message.header().len as usize]);
-            if let Some(missing) = memory.pending {
-                super::wait_memory(runner, root, state, missing.address, missing.access, true)?;
-            } else {
-                write?;
-                break;
+        let payload = self.output.checked_add(24).ok_or(Status::INVALID_ADDRESS)?;
+        for (address, bytes) in [(payload, message.bytes()), (self.output, &header[..])] {
+            if bytes.is_empty() {
+                continue;
+            }
+            loop {
+                let mut memory = Memory::new(root);
+                let write = memory.write(address, bytes);
+                if let Some(missing) = memory.pending {
+                    super::wait_memory(runner, root, state, missing.address, missing.access, true)?;
+                } else {
+                    write?;
+                    break;
+                }
             }
         }
         if reply.is_some() {

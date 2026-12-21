@@ -67,10 +67,10 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
     call(&mut words, number::THREAD_EXIT);
     words.push(0x1400_0000);
     program(&code, &words)?;
-    let report = Vmo::anonymous(&caller.scope, 4096, RamFrames).map_err(|_| "ipc report")?;
+    let report = Vmo::anonymous(&caller.scope, 12288, RamFrames).map_err(|_| "ipc report")?;
     write(&report, 0, &[0xff; 4096])?;
     map(&caller, &code, CODE, 4096, MapFlags::USER_RX)?;
-    map(&caller, &report, REPORT, 4096, MapFlags::USER_RW)?;
+    map(&caller, &report, REPORT, 12288, MapFlags::USER_RW)?;
     let mut tasks = Vec::new_in(root.allocator());
     tasks
         .try_reserve_exact(32)
@@ -145,8 +145,7 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
         )?;
         let delivery =
             axon_object::endpoint::Endpoint::receive(&endpoint).map_err(|_| "oneway receive")?;
-        if delivery.reply.is_some() || delivery.message.words()[0].to_le_bytes() != *b"hello\0\0\0"
-        {
+        if delivery.reply.is_some() || delivery.message.bytes() != b"hello" {
             return Err("oneway payload");
         }
         let deadline = Instant(u64::MAX);
@@ -164,7 +163,8 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
         let received =
             axon_object::endpoint::Endpoint::receive(&endpoint).map_err(|_| "call not queued")?;
         let response =
-            axon_object::endpoint::InlineMessage::new(received.message.header(), b"world").unwrap();
+            axon_object::endpoint::Message::new(received.message.header(), b"world").unwrap();
+        let response_header = response.header();
         received
             .reply
             .unwrap()
@@ -184,7 +184,9 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
             .unwrap();
         pending.thread.kick().map_err(|_| "kick caller")?;
         client.finish(pending, Status::CANCELED)?;
-        if canceled.send(response) != Err(Status::CANCELED) {
+        if canceled.send(axon_object::endpoint::Message::new(response_header, b"world").unwrap())
+            != Err(Status::CANCELED)
+        {
             return Err("stale reply");
         }
         let pending = client.start(calls::ipc_reply_recv(
@@ -230,6 +232,28 @@ pub(super) fn case(root: &Scope<SlabAllocator>) -> Result {
         super::read(&report, 3000, &mut results)?;
         if results[..8] != [0; 8] || results[8..] != Status::TIMED_OUT.as_raw().to_le_bytes() {
             return Err("reply-receive status");
+        }
+        // Both source and destination straddle page boundaries.
+        let chunk = [0x5a; 256];
+        for i in 0..16 {
+            write(&report, 4104 + i * 256, &chunk)?;
+        }
+        client.invoke(
+            calls::ipc_send(handle, lo, 4097, REPORT + 4104),
+            Status::INVALID_ARGS,
+        )?;
+        client.invoke(calls::ipc_send(handle, lo, 4096, REPORT + 4104), Status::OK)?;
+        write(&report, 4104, &[0; 256])?;
+        client.invoke(
+            calls::ipc_reply_recv(read, 0, 0, 0, REPORT + 8100, deadline),
+            Status::OK,
+        )?;
+        for i in 0..16 {
+            let mut out = [0; 256];
+            super::read(&report, 8124 + i * 256, &mut out)?;
+            if out != chunk {
+                return Err("buffered snapshot changed");
+            }
         }
         client.invoke(calls::handle_close(read), Status::OK)?;
         client.invoke(calls::handle_close(handle), Status::OK)?;

@@ -3,14 +3,14 @@ mod support;
 use axon_abi::{MsgHeader, Status};
 use axon_object::{
     ObjectHandle,
-    endpoint::{Endpoint, InlineMessage},
+    endpoint::{Endpoint, Message},
     quota::Quota,
     scope::Scope,
 };
 use support::TestAllocator;
 
-fn message(flags: u16) -> InlineMessage {
-    InlineMessage::new(
+fn message(flags: u16) -> Message<TestAllocator> {
+    Message::new(
         MsgHeader {
             flags,
             len: 4,
@@ -80,4 +80,31 @@ fn one_way_abandoned_reply_and_peer_close() {
     assert_eq!(pending.try_reply(), Err(Status::PEER_CLOSED));
     assert_eq!(response.send(message(0)), Err(Status::CANCELED));
     assert_eq!(Endpoint::receive(&ep).err(), Some(Status::PEER_CLOSED));
+}
+
+#[test]
+fn cancel_releases_sender_buffer_without_endpoint_disposal() {
+    let sender = owner();
+    let receiver = owner();
+    let ep = Endpoint::new(&receiver).unwrap();
+    let before = sender.info().quota.used;
+    let header = MsgHeader {
+        len: 4096,
+        ..Default::default()
+    };
+    let msg = Message::snapshot(&sender, header, |bytes| {
+        bytes.fill(9);
+        Ok(())
+    })
+    .unwrap();
+    let call = Endpoint::submit(&ep, 0, msg).unwrap().unwrap();
+    assert!(sender.info().quota.used.kernel_bytes >= before.kernel_bytes + 4096);
+    drop(call);
+    assert_eq!(sender.info().quota.used, before);
+    assert_eq!(Endpoint::receive(&ep).err(), Some(Status::SHOULD_WAIT));
+    assert_eq!(
+        Message::snapshot(&sender, header, |_| Err(Status::INVALID_ADDRESS)).err(),
+        Some(Status::INVALID_ADDRESS)
+    );
+    assert_eq!(sender.info().quota.used, before);
 }
