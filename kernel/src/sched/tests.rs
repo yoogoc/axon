@@ -77,7 +77,8 @@ pub fn self_test() {
     for (i, name) in ["worker-a", "worker-b", "worker-c"].into_iter().enumerate() {
         let stop = stop.clone();
         let counters = counters.clone();
-        threads.push(spawn(name, 10, move || {
+        // Preemption exclusion is CPU-local, not a barrier across cores.
+        threads.push(spawn_on_bsp(name, 10, move || {
             let (id, name) = current();
             crate::kprintln!("thread {} ({name}) running", id.0);
             let lock = SpinLock::new(());
@@ -115,7 +116,7 @@ pub fn self_test() {
     assert!(threads.into_iter().all(|thread| !is_alive(thread)));
 
     let boot = current().0;
-    let waker = spawn("block-waker", 10, move || wake(boot));
+    let waker = spawn_on_bsp("block-waker", 10, move || wake(boot));
     let irq = sync::disable_interrupts();
     block();
     sync::restore_interrupts(irq);
