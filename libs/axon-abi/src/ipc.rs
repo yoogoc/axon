@@ -123,3 +123,26 @@ mod tests {
         assert_eq!(h.inline_words(&[]), Err(Status::INVALID_ARGS));
     }
 }
+
+/// Explicit register IPC extension. The dual marker leaves ordinary native
+/// calls (including nonzero SVC immediates) on their existing ABI.
+pub const REGISTER_TAG: u64 = 0x4158_4f4e_4950_4301;
+pub const REGISTER_SVC: u16 = 0x4158;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisterMessage {
+    pub header: MsgHeader,
+    pub words: [u64; 8],
+    pub badge: u64,
+}
+impl RegisterMessage {
+    pub fn new(header: MsgHeader, payload: &[u8]) -> Result<Self, Status> {
+        if header.handles != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        Ok(Self {
+            header,
+            words: header.inline_words(payload)?,
+            badge: 0,
+        })
+    }
+}

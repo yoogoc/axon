@@ -127,6 +127,39 @@ impl State {
             pc: self.pc,
         })
     }
+    /// Separate ABI: x16 marks the frame, x12 selects the operation, x2-x9
+    /// are payload (including x8). Never interpret an ordinary call as IPC.
+    pub fn register_ipc(&self, trap: Trap) -> Option<crate::user::RegisterIpc> {
+        if trap.event() != crate::user::UserEvent::Syscall
+            || trap.syndrome as u16 != axon_abi::ipc::REGISTER_SVC
+            || self.x[16] != axon_abi::ipc::REGISTER_TAG
+        {
+            return None;
+        }
+        Some(crate::user::RegisterIpc {
+            endpoint: self.x[0],
+            header: [self.x[1], self.x[10]],
+            words: self.x[2..10].try_into().unwrap(),
+            deadline: axon_abi::Instant(self.x[11]),
+            number: self.x[12],
+        })
+    }
+    pub fn finish_register_ipc(
+        &mut self,
+        result: Result<axon_abi::ipc::RegisterMessage, axon_abi::Status>,
+    ) {
+        self.x[..12].fill(0);
+        match result {
+            Err(status) => self.x[0] = status.as_raw() as u64,
+            Ok(message) => {
+                let [lo, hi] = message.header.words().expect("validated reply");
+                self.x[1] = lo;
+                self.x[2..10].copy_from_slice(&message.words);
+                self.x[10] = hi;
+                self.x[11] = message.badge;
+            }
+        }
+    }
     /// An AArch64 SVC creates this view. The instruction's immediate is ignored:
     /// the call number always comes from x8, never from the syndrome.
     /// The execution loop must separately exclude Linux restricted-mode exits.

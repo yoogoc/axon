@@ -73,3 +73,12 @@ pub struct UserException {
     pub address: u64,
     pub pc: u64,
 }
+
+/// Architecture-neutral snapshot, captured once across blocking waits.
+pub struct RegisterIpc {
+    pub endpoint: u64,
+    pub header: [u64; 2],
+    pub words: [u64; 8],
+    pub deadline: axon_abi::Instant,
+    pub number: u64,
+}

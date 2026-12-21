@@ -233,3 +233,30 @@ fn exception_reports_preserve_fault_pc_and_syndrome_but_hide_invalid_far() {
         );
     }
 }
+
+#[test]
+fn register_ipc_preserves_payload_over_native_number_register() {
+    use axon_abi::ipc::{REGISTER_SVC, REGISTER_TAG, RegisterMessage};
+    let mut state = State::new(0x1004, 0x2000, 1, 2);
+    let trap = Trap::from_el0(8, 0, (0x15 << 26) | (1 << 25) | u64::from(REGISTER_SVC), 0).unwrap();
+    assert!(state.register_ipc(trap).is_none());
+    state.x[16] = REGISTER_TAG;
+    state.x[8] = u64::MAX;
+    state.x[12] = 30;
+    let frame = state.register_ipc(trap).unwrap();
+    assert_eq!(frame.words[6], u64::MAX);
+    assert_eq!(frame.number, 30);
+    let msg = RegisterMessage::new(
+        axon_abi::MsgHeader {
+            len: 64,
+            ..Default::default()
+        },
+        &[0xab; 64],
+    )
+    .unwrap();
+    state.finish_register_ipc(Ok(msg));
+    assert_eq!(state.x[2..10], msg.words);
+    state.finish_register_ipc(Err(axon_abi::Status::CANCELED));
+    assert_eq!(state.x[1..12], [0; 11]);
+    assert_eq!(state.x[16], REGISTER_TAG);
+}
