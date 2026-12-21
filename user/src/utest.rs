@@ -45,6 +45,37 @@ fn run(endpoint: Handle) -> Result<(), Status> {
         {
             return Err(Status::BAD_STATE);
         }
+        check_simd_wait(page)?;
+    }
+    Ok(())
+}
+
+/// Keep distinct SIMD values live across a blocking SVC, not just a function
+/// call where the compiler could spill and reload them around the syscall.
+fn check_simd_wait(page: u64) -> Result<(), Status> {
+    let before = [
+        0x112233445566778899aabbccddeeff00u128,
+        0xfedcba98765432100123456789abcdef,
+    ];
+    let mut after = [0u128; 2];
+    // SAFETY: this thread owns the aligned IPC word (123); both arrays are
+    // live for the complete asm block. Declare every syscall output and SIMD
+    // scratch register and let the compiler assume arbitrary memory effects.
+    let deadline = unsafe { axon_sys::clock_get()? }.0 + 10_000_000;
+    let status: i64;
+    unsafe {
+        core::arch::asm!(
+            "ldp q0, q31, [{src}]",
+            "svc #0",
+            "stp q0, q31, [{dst}]",
+            src = in(reg) before.as_ptr(), dst = in(reg) after.as_mut_ptr(),
+            inout("x0") page => status, inout("x1") 123u64 => _, inout("x2") deadline => _,
+            out("x3") _, out("x4") _, out("x5") _, out("x6") _, out("x7") _,
+            in("x8") number::FUTEX_WAIT, out("v0") _, out("v31") _, options(nostack),
+        );
+    }
+    if status != Status::TIMED_OUT.as_raw() || after != before {
+        return Err(Status::BAD_STATE);
     }
     Ok(())
 }

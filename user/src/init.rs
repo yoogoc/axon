@@ -93,7 +93,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         if report.header.len != 8 || report.words[0] != 1 {
             return Err(Status::BAD_STATE);
         }
-        axon_rt::println!("utest-runner: handles, clock, IPC page and futex passed");
+        axon_rt::println!("utest-runner: handles, clock, IPC page, futex and SIMD passed");
         *stage = 9;
         axon_sys::scope_dispose(child, Instant(0))?;
         if seconds != 0 {
