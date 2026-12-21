@@ -138,8 +138,22 @@ fn fuzz(fs: &BootFs<'_>, scope: Handle, seconds: u64) -> Result<(), Status> {
         let mut batches = 0u64;
         axon_rt::println!("fuzz: start {seconds}s seed=4d595df4d0f33173");
         loop {
-            let deadline = Instant(axon_sys::clock_get()?.0 + 30_000_000_000);
-            let report = axon_sys::ipc_registers(number::IPC_REPLY_RECV, result, empty, deadline)?;
+            let started = axon_sys::clock_get()?.0;
+            let deadline = Instant(started.saturating_add(30_000_000_000));
+            let received = axon_sys::ipc_registers(number::IPC_REPLY_RECV, result, empty, deadline);
+            let elapsed_ms = axon_sys::clock_get()?.0.saturating_sub(started) / 1_000_000;
+            if let Err(error) = received {
+                axon_rt::println!(
+                    "checkpoint wait failed after {batches} batches: {} ms, status {}",
+                    elapsed_ms,
+                    error.as_raw()
+                );
+                return Err(error);
+            }
+            if elapsed_ms >= 15_000 {
+                axon_rt::println!("slow checkpoint after {batches} batches: {elapsed_ms} ms");
+            }
+            let report = received?;
             if report.header.len != 8 {
                 return Err(Status::BAD_STATE);
             }
