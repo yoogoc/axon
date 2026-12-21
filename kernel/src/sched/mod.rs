@@ -174,6 +174,7 @@ struct Scheduler {
     /// Only CPU 0 participates in scheduling initially; other slots
     /// are set when APs join the scheduler.
     current: [ThreadId; MAX_CPUS],
+    outgoing: [Option<ThreadId>; MAX_CPUS],
     dead: Vec<ThreadId>,
 }
 
@@ -304,6 +305,7 @@ pub fn init(boot: ContextId) {
         slots,
         ready: RunQueue::new(),
         current,
+        outgoing: [None; MAX_CPUS],
         dead: Vec::with_capacity(CAPACITY),
     });
     let idle_id = spawn("idle", 0, || {
@@ -455,6 +457,7 @@ pub fn spawn(name: &'static str, priority: u8, f: impl FnOnce() + Send + 'static
         .expect("kernel task start")
 }
 extern "C" fn trampoline() -> ! {
+    complete_switch();
     reap();
     let entry = {
         let mut global = SCHEDULER.lock();
@@ -647,10 +650,6 @@ fn schedule(state: ThreadState) {
                     .expect("ready slot occupied");
             }
         }
-        if state == ThreadState::Dead {
-            assert!(scheduler.dead.len() < scheduler.dead.capacity());
-            scheduler.dead.push(old);
-        }
         let slots = &scheduler.slots;
         let next = scheduler
             .ready
@@ -659,7 +658,7 @@ fn schedule(state: ThreadState) {
                     .thread
                     .as_ref()
                     .unwrap();
-                thread.affinity & (1u64 << cpu) != 0
+                thread.affinity & (1u64 << cpu) != 0 && !scheduler.outgoing.contains(&Some(id))
             })
             .expect("no idle thread");
         let old_context = scheduler.get(old).unwrap().context;
@@ -677,6 +676,9 @@ fn schedule(state: ThreadState) {
             .as_ref()
             .map(|ctx| ctx.remaining.as_nanos().min(u128::from(u64::MAX)) as u64)
             .unwrap_or(u64::MAX);
+        if old != next {
+            scheduler.outgoing[cpu] = Some(old);
+        }
         scheduler.current[cpu] = next;
         NEED_RESCHED[cpu].store(false, Ordering::Relaxed);
         // Update idle CPU bitmap: set bit when entering idle, clear otherwise.
@@ -704,8 +706,32 @@ fn schedule(state: ThreadState) {
             next.finish_and_switch_to();
         }
         next.switch_to();
+        complete_switch();
     }
     reap();
+}
+
+/// Called on the incoming stack, after HAL saved the outgoing registers.
+/// A resumed task may have migrated: consume the handoff of the *new* CPU.
+fn complete_switch() {
+    let mut global = SCHEDULER.lock();
+    let scheduler = global.as_mut().unwrap();
+    let old = scheduler.outgoing[this_cpu()]
+        .take()
+        .expect("missing context handoff");
+    let thread = scheduler.get(old).unwrap();
+    match thread.state {
+        ThreadState::Dead => {
+            assert!(scheduler.dead.len() < scheduler.dead.capacity());
+            scheduler.dead.push(old);
+        }
+        ThreadState::Ready if !thread.idle => {
+            let affinity = thread.affinity;
+            drop(global);
+            poke_idle_cpu(affinity);
+        }
+        _ => {}
+    }
 }
 /// Send a Reschedule IPI to one idle CPU whose bit is set in `affinity`.
 /// Skips the calling CPU. If no idle CPU matches, no IPI is sent — the thread
