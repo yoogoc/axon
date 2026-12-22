@@ -101,6 +101,16 @@ fn text(s: &str, limit: usize) -> bool {
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
+/// Disk recovery must enforce the same content rules as a live submission.
+/// Reject alternate encodings (e.g. reordered fields) rather than rewriting history.
+pub fn decode_payload(bytes: &[u8]) -> Option<wire::Record> {
+    if bytes.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let record = wire::Record::decode_with_handles(bytes, 0).ok()?;
+    (validated_payload(&record)? == bytes).then_some(record)
+}
+
 fn validated_payload(record: &wire::Record) -> Option<Vec<u8>> {
     if !name(&record.target, MAX_TARGET_BYTES)
         || !text(&record.message, MAX_MESSAGE_BYTES)

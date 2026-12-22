@@ -108,6 +108,21 @@ fn generated_dispatch_shares_history_and_fans_out_the_same_record() {
 }
 
 #[test]
+fn recovery_revalidates_log_payload_even_with_well_formed_wire_bytes() {
+    use axon_logd::sink::decode_payload;
+    let original = sample();
+    let bytes = original.encode().unwrap();
+    assert_eq!(decode_payload(&bytes), Some(original));
+    assert_eq!(decode_payload(&bytes[..bytes.len() - 1]), None);
+    let forged = wire::Record {
+        message: "\n[Info] forged".into(),
+        ..sample()
+    };
+    assert_eq!(decode_payload(&forged.encode().unwrap()), None);
+    assert_eq!(decode_payload(&[0; MAX_PAYLOAD + 1]), None);
+}
+
+#[test]
 fn invalid_records_do_not_sample_time_evict_or_route() {
     let mut logger = Logger::new(1);
     logger.append(1, Level::Info, "boot", "start");
