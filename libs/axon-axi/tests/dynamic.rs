@@ -19,6 +19,120 @@ fn schema(source: &str) -> Document {
 }
 
 #[test]
+fn all_checked_in_method_signatures_resolve_in_both_directions() {
+    let realm = schema(include_str!("../../../axi/axon.realm.axi"));
+    for source in [
+        include_str!("../../../axi/axon.dev.axi"),
+        include_str!("../../../axi/axon.events.axi"),
+        include_str!("../../../axi/axon.fs.axi"),
+        include_str!("../../../axi/axon.journal.axi"),
+        include_str!("../../../axi/axon.lifecycle.axi"),
+        include_str!("../../../axi/axon.log.axi"),
+        include_str!("../../../axi/axon.net.axi"),
+        include_str!("../../../axi/axon.realm.axi"),
+        include_str!("../../../axi/axon.sysgraph.axi"),
+    ] {
+        let doc = schema(source);
+        for protocol in &doc.protocols {
+            for method in &protocol.methods {
+                for part in [Arguments, Return] {
+                    Codec::new(&doc, &[&realm], &protocol.name, &method.name, part).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn imported_records_use_their_own_namespace_and_version() {
+    let graph = schema(include_str!("../../../axi/axon.sysgraph.axi"));
+    let mut realm = schema(include_str!("../../../axi/axon.realm.axi"));
+    let codec = Codec::new(&graph, &[&realm], "Graph", "snapshot", Return).unwrap();
+    let snapshot = concat!(
+        r#"[{"realm":{"id":1,"parent":null,"name":"root","instances":[{"id":2,"name":"log","state":"Active"}]},"#,
+        r#""bindings":[{"key":"a","provider":2,"interceptors":[4,5]}],"scopes":[]}]"#,
+    );
+    round_trip(&codec, snapshot);
+    realm.package_version += 1;
+    for imports in [&[][..], &[&realm][..]] {
+        assert!(matches!(
+            Codec::new(&graph, imports, "Graph", "snapshot", Return),
+            Err(Error::UnknownType)
+        ));
+    }
+}
+
+#[test]
+fn nested_arguments_and_replies_match_real_services() {
+    let realm = schema(include_str!("../../../axi/axon.realm.axi"));
+    let patch = Codec::new(&realm, &[], "Manager", "apply_patch", Arguments).unwrap();
+    round_trip(
+        &patch,
+        concat!(
+            r#"{"realm":1,"patch":{"layer":"site","operations":[{"Remove":{"instance":3}},"#,
+            r#"{"Add":{"manifest":{"name":"net","plugin":"p","provides":[],"injects":[],"restart":"Never","config":[1,2]}}}]}}"#,
+        ),
+    );
+    let log = schema(include_str!("../../../axi/axon.log.axi"));
+    round_trip(
+        &Codec::new(&log, &[], "Sink", "write", Arguments).unwrap(),
+        r#"{"record":{"level":"Info","target":"x","message":"","fields":{"a":"1","b":"two"}}}"#,
+    );
+    assert!(
+        round_trip(
+            &Codec::new(&log, &[], "Sink", "write", Return).unwrap(),
+            "null"
+        )
+        .is_empty()
+    );
+    let journal = schema(include_str!("../../../axi/axon.journal.axi"));
+    round_trip(
+        &Codec::new(&journal, &[], "Journal", "query", Arguments).unwrap(),
+        r#"{"filter":{"realm":1,"scope":null,"kind":"Log"},"range":{"first_seq":0,"limit":2}}"#,
+    );
+    let events = schema(include_str!("../../../axi/axon.events.axi"));
+    round_trip(
+        &Codec::new(&events, &[], "Bus", "publish", Return).unwrap(),
+        r#"{"Ok":[[],[255],[1,2,3]]}"#,
+    );
+    let net = schema(include_str!("../../../axi/axon.net.axi"));
+    let connect = Codec::new(&net, &[], "Socket", "connect", Arguments).unwrap();
+    round_trip(
+        &connect,
+        r#"{"addr":{"ip":{"V4":{"octets":[127,0,0,1]}},"port":80},"timeout_ms":10}"#,
+    );
+    assert!(
+        connect
+            .encode(r#"{"addr":{"ip":{"V4":{"octets":[1]}},"port":80},"timeout_ms":10}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn resources_handles_slots_and_channels_are_only_table_indices() {
+    let net = schema(include_str!("../../../axi/axon.net.axi"));
+    let dev = schema(include_str!("../../../axi/axon.dev.axi"));
+    let fs = schema(include_str!("../../../axi/axon.fs.axi"));
+    for (doc, protocol, method) in [
+        (&net, "Socket", "connect"),
+        (&dev, "Block", "open_queue"),
+        (&fs, "Directory", "lookup"),
+        (&fs, "Node", "mmap"),
+    ] {
+        let codec = Codec::new(doc, &[], protocol, method, Return).unwrap();
+        let wire = round_trip(&codec, r#"{"Ok":4294967295}"#);
+        assert_eq!(&wire[4..8], &u32::MAX.to_le_bytes());
+        assert!(codec.encode(r#"{"Ok":4294967296}"#).is_err());
+    }
+    let lifecycle = schema(include_str!("../../../axi/axon.lifecycle.axi"));
+    let handoff = Codec::new(&lifecycle, &[], "Instance", "import_state", Arguments).unwrap();
+    round_trip(
+        &handoff,
+        r#"{"snapshot":{"version":1,"state":[0,1],"handles":[2,7]}}"#,
+    );
+}
+
+#[test]
 fn arguments_are_objects_in_any_order_but_wire_follows_schema() {
     let fs = schema(include_str!("../../../axi/axon.fs.axi"));
     let args = r#"{ "len": 1, "offset": 18446744073709551615 }"#;
