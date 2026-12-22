@@ -46,6 +46,7 @@ required-features = ["freestanding"]
 axon-axi = { path = "../libs/axon-axi" }
 
 [dependencies]
+axon-devmgr = { path = "../libs/axon-devmgr" }
 axon-plugin = { path = "../libs/axon-plugin" }
 axon-journald = { path = "../libs/axon-journald" }
 axon-axi = { path = "../libs/axon-axi" }

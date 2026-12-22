@@ -27,6 +27,7 @@ pub struct Services {
     pub broker: Rc<Broker<axon_rt::executor::Reactor, VolumeJournal<crate::disk::JournalDisk>>>,
     pub patches: axon_realmd::patch::PatchLayers,
     pub startup: axon_realmd::builtin::Overrides,
+    pub inventory: axon_devmgr::DeviceTree,
     pub console: Console,
     pub network: Option<Stack<Nic>>,
     pub sectors: u64,
@@ -212,12 +213,16 @@ impl Services {
                         .map_err(|_| Status::BAD_STATE)?;
                     bus = Some((broker, session));
                 }
-                "realm" | "sysgraph" => {}
+                "realm" | "sysgraph" | "devmgr" => {}
                 "dev.net.0" => nic = Some(Nic::open(devices)?),
                 "net" => network = Some(nic.take().ok_or(Status::BAD_STATE)?.configure(seed)?),
                 _ => return Err(Status::NOT_SUPPORTED),
             }
             realm.start(key).map_err(failure)?;
+            let instance = realm
+                .declaration_id(axon_realmd::RealmId::ROOT, key)
+                .ok_or(Status::BAD_STATE)?;
+            devices.bind_pending(instance)?;
         }
         let net_client = realm.slot("net").map(OwnedHandle::try_clone).transpose()?;
         let counter = crate::counter::Counter::new(
@@ -228,6 +233,7 @@ impl Services {
         let journal = journal.ok_or(Status::BAD_STATE)?;
         let (broker, events) = bus.ok_or(Status::BAD_STATE)?;
         Ok(Self {
+            inventory: devices.finish_inventory(),
             broker,
             runtime,
             scope,

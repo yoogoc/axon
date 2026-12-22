@@ -226,6 +226,7 @@ dependencies = [
  "axon-abi",
  "axon-axi",
  "axon-boot",
+ "axon-devmgr",
  "axon-journald",
  "axon-netd",
  "axon-plugin",

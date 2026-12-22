@@ -93,7 +93,20 @@ impl Services {
         // Always consume the implicit reply, including provider-side errors.
         let encoded = if request.header == header && args.decode(request.payload).is_ok() {
             let operation = &protocol.methods[request.header.method as usize];
-            let response = if key == "sysgraph" {
+            let response = if key == "devmgr" {
+                match axon_devmgr::manager::Manager::new(&self.inventory) {
+                    Ok(manager) => self
+                        .runtime
+                        .block_on(axon_devmgr::manager::wire::dispatch(
+                            &manager,
+                            header.protocol,
+                            header.method,
+                            request.payload,
+                        ))
+                        .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH)),
+                    Err(_) => Err(Status::NO_RESOURCES),
+                }
+            } else if key == "sysgraph" {
                 let root = axon_realmd::RealmId::ROOT;
                 let interceptors = |owner, service: &str| {
                     if owner == root && service == "fs" {

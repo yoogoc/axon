@@ -64,11 +64,12 @@ macro_rules! schema {
 pub const CATALOG: &[Schema] = &[
     schema!("dev.rng.0", "virtio-rng", &[], "axon.dev", "Entropy"),
     schema!("fs", "vfsd", &["dev.blk.0"], "axon.fs", "Filesystem"),
-    schema!("dev.blk.0", "virtio-blk", &[], "axon.dev", "Block"),
+    schema!("devmgr", "devmgr", &[], "axon.dev", "Manager"),
+    schema!("dev.blk.0", "virtio-blk", &["devmgr"], "axon.dev", "Block"),
     schema!(
         "dev.console.0",
         "virtio-console",
-        &[],
+        &["devmgr"],
         "axon.dev",
         "Console"
     ),
@@ -83,7 +84,13 @@ pub const CATALOG: &[Schema] = &[
     schema!("realm", "realmd", &["events"], "axon.realm", "Manager"),
     schema!("sysgraph", "sysgraph", &["realm"], "axon.sysgraph", "Graph"),
     schema!("net", "netd", &["dev.net.0"], "axon.net", "Interface"),
-    schema!("dev.net.0", "virtio-net", &[], "axon.dev", "NetDevice"),
+    schema!(
+        "dev.net.0",
+        "virtio-net",
+        &["devmgr"],
+        "axon.dev",
+        "NetDevice"
+    ),
 ];
 
 pub fn schema(name: &str) -> Option<&'static Schema> {

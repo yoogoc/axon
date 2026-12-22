@@ -13,7 +13,9 @@ use axon_virtio::{
 pub struct Devices {
     memory: DriverMemory,
     layout: VirtioLayout,
-    claimed: u32,
+    available: [Option<Transport<Mmio>>; 32],
+    inventory: axon_devmgr::DeviceTree,
+    pending: Option<alloc::string::String>,
     pages: u8,
 }
 pub struct Device(pub Transport<Mmio>);
@@ -36,32 +38,65 @@ impl Devices {
         let mut buf = alloc::vec![0; MAX_FRAME];
         let record = axon_sys::ipc::reply_recv(endpoint, None, &mut buf, Instant(0))?;
         let (memory, layout) = VirtioLayout::unpack(record.header, record.payload)?;
+        let mut inventory = axon_devmgr::DeviceTree::new(layout.irqs.len());
+        let mut available = core::array::from_fn(|_| None);
+        for (i, slot) in available.iter_mut().enumerate() {
+            let offset = i as u64 * VirtioLayout::STRIDE;
+            // SAFETY: the kernel validated the complete aperture. Construct each
+            // exclusive register view once; probing only reads identification.
+            let regs = unsafe { Mmio::new((memory.mmio + offset) as usize) };
+            match Transport::new(regs) {
+                Ok(transport) => {
+                    let path = alloc::format!("/virtio_mmio@{:x}", layout.base + offset);
+                    inventory
+                        .enumerate(axon_devmgr::Device {
+                            name: &path,
+                            compatible: "virtio,mmio",
+                            irq: Some(layout.irqs[i].into()),
+                        })
+                        .map_err(|_| Status::BAD_STATE)?;
+                    *slot = Some(transport);
+                }
+                Err(Error::NoDevice) => (),
+                Err(error) => return Err(driver_error(error)),
+            }
+        }
         Ok(Self {
             memory,
             layout,
-            claimed: 0,
+            available,
+            inventory,
+            pending: None,
             pages: 0,
         })
     }
+    pub fn bind_pending(&mut self, instance: u64) -> Result<(), Status> {
+        if let Some(path) = self.pending.take() {
+            self.inventory
+                .bind_driver(&path, instance)
+                .map_err(|_| Status::BAD_STATE)?;
+        }
+        Ok(())
+    }
+    pub fn finish_inventory(&mut self) -> axon_devmgr::DeviceTree {
+        core::mem::replace(&mut self.inventory, axon_devmgr::DeviceTree::new(0))
+    }
     pub fn take(&mut self, id: u32, required: u64, optional: u64) -> Result<Device, Status> {
-        for i in 0..32 {
-            if self.claimed & (1 << i) != 0 {
+        if self.pending.is_some() {
+            return Err(Status::BAD_STATE);
+        }
+        for (i, slot) in self.available.iter_mut().enumerate() {
+            if slot.as_ref().is_none_or(|dev| dev.info().device_id != id) {
                 continue;
             }
-            // SAFETY: DTB-validated 16 KiB window. Each 512-byte transport is
-            // handed out only once; inactive devices are never written.
-            let regs = unsafe { Mmio::new(self.memory.mmio as usize + i * 512) };
-            let Ok(mut transport) = Transport::new(regs) else {
-                continue;
-            };
-            if transport.info().device_id != id {
-                continue;
-            }
-            self.claimed |= 1 << i;
+            let mut transport = slot.take().unwrap();
             transport
                 .initialize(required, optional)
                 .map_err(driver_error)?;
             let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
+            if id != RNG_DEVICE_ID {
+                self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
+            }
             axon_rt::println!(
                 "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
                 self.layout.irqs[i]

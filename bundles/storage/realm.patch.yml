@@ -1,4 +1,5 @@
 - add: { key: fs, plugin: "@axon/vfsd" }
+- add: { key: devmgr, plugin: "@axon/devmgr" }
 - add: { key: dev.blk.0, plugin: "@axon/virtio-blk" }
 - add: { key: dev.console.0, plugin: "@axon/virtio-console" }
 - add: { key: journal, plugin: "@axon/journald" }
