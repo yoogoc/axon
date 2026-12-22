@@ -110,6 +110,15 @@ impl Reactor {
         Ok(count)
     }
 
+    pub fn pop_kind(&mut self, kind: EventKind) -> Option<Event> {
+        let index = self.queue.iter().position(|event| event.kind == kind)?;
+        self.queue.remove(index)
+    }
+
+    pub fn has_kind(&self, kind: EventKind) -> bool {
+        self.queue.iter().any(|event| event.kind == kind)
+    }
+
     pub fn pop_reply(&mut self, key: u64) -> Option<Event> {
         let index = self
             .queue
@@ -259,6 +268,28 @@ mod tests {
         assert!(reactor.has_reply(2));
         assert!(!reactor.has_reply(1));
         assert_eq!(reactor.len(), 2);
+    }
+
+    #[test]
+    fn pop_kind_selects_first_matching_event() {
+        let mut reactor = Reactor::new(3).unwrap();
+        reactor
+            .push(Event {
+                key: 1,
+                kind: EventKind::User,
+                data: [0; 4],
+            })
+            .unwrap();
+        reactor
+            .push(Event {
+                key: 2,
+                kind: EventKind::Timer,
+                data: [0; 4],
+            })
+            .unwrap();
+        assert!(reactor.has_kind(EventKind::Timer));
+        assert_eq!(reactor.pop_kind(EventKind::Timer).unwrap().key, 2);
+        assert!(!reactor.has_kind(EventKind::Timer));
     }
 
     #[test]
