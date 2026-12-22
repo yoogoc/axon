@@ -46,6 +46,20 @@ impl Bus {
             cursor: 0,
         });
     }
+    pub fn unsubscribe(&mut self, topic: &str) -> bool {
+        let before = self.subscriptions.len();
+        self.subscriptions
+            .retain(|subscription| subscription.topic != topic);
+        before != self.subscriptions.len()
+    }
+
+    pub fn subscriber_count(&self, topic: &str) -> usize {
+        self.subscriptions
+            .iter()
+            .filter(|subscription| subscription.topic == topic)
+            .count()
+    }
+
     pub fn publish(&mut self, event: Event) -> Result<(), Error> {
         if self.events.len() == self.capacity {
             return Err(Error::Full);
@@ -100,6 +114,17 @@ mod tests {
             Err(Error::Full)
         );
     }
+    #[test]
+    fn subscriptions_can_be_removed_and_counted() {
+        let mut bus = Bus::new(2);
+        bus.subscribe("log", Mode::Broadcast);
+        bus.subscribe("log", Mode::Sticky);
+        assert_eq!(bus.subscriber_count("log"), 2);
+        assert!(bus.unsubscribe("log"));
+        assert_eq!(bus.subscriber_count("log"), 0);
+        assert!(!bus.unsubscribe("log"));
+    }
+
     #[test]
     fn unknown_topics_are_rejected() {
         let mut bus = Bus::new(2);
