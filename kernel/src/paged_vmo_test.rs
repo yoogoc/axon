@@ -95,7 +95,8 @@ fn blocked_supply() {
     let wait = pending(vmo.arm_paged(&scope, 0, target.clone()).unwrap());
     let supply_vmo = vmo.clone();
     let supply_port = port.clone();
-    let irq = sync::disable_interrupts();
+    // After publication an idle secondary CPU can immediately supply the page.
+    assert!(!wait.notified());
     let thread = crate::sched::spawn("kernel-pager", 20, move || {
         let packet = supply_port.try_recv().unwrap();
         assert_eq!(packet.kind, PacketKind::PageRequest);
@@ -106,11 +107,13 @@ fn blocked_supply() {
             .supply_page(packet.data[1], packet.data[3], &[0x5a; 4096])
             .unwrap();
     });
-    assert!(!wait.notified());
-    while !wait.notified() {
-        crate::sched::block();
+    loop {
+        let token = crate::sched::prepare_wait();
+        if wait.notified() {
+            break;
+        }
+        token.block();
     }
-    sync::restore_interrupts(irq);
     drop(wait);
     while crate::sched::is_alive(thread) {
         crate::sched::sleep(Duration::from_millis(1));

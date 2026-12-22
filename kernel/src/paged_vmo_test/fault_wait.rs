@@ -32,9 +32,7 @@ fn case(mode: u8) -> Result {
     let service_vmo = vmo.clone();
     let service_port = port.clone();
     let control = mapped.control();
-    let irq = sync::disable_interrupts();
     let worker = crate::sched::spawn("fault-wait-service", 20, move || {
-        let _irq = sync::disable_interrupts();
         let result = (|| {
             match mode {
                 0 => {
@@ -56,17 +54,26 @@ fn case(mode: u8) -> Result {
             crate::sched::wake(parent);
         }
     });
-    while !wait.notified() && OUTCOME.lock().is_none() {
-        crate::sched::block();
+    // Masking local IRQs cannot exclude a remote wake between check and block.
+    loop {
+        let token = crate::sched::prepare_wait();
+        if wait.notified() || OUTCOME.lock().is_some() {
+            break;
+        }
+        token.block();
     }
-    let notified = wait.notified();
-    let reaped = !crate::sched::is_alive(worker);
-    sync::restore_interrupts(irq);
-    let service = OUTCOME.lock().take();
+    // The VM callback wakes us inside the operation, before result publication
+    // and before the worker releases its references. Join independently.
+    while crate::sched::is_alive(worker) {
+        crate::sched::sleep(Duration::from_millis(1));
+    }
+    if OUTCOME.lock().take() != Some(Ok(())) {
+        return Err("fault wait service failed");
+    }
+    if !wait.notified() {
+        return Err("fault wait notification missing");
+    }
     drop(wait);
-    if service != Some(Ok(())) || !notified || !reaped {
-        return Err("fault wait notification or service reap");
-    }
     if mode == 0 {
         space
             .fault(address, FaultAccess::Write)
