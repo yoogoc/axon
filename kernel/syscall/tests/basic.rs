@@ -173,6 +173,25 @@ fn ipc_call_validates_message_and_reports_pending_call() {
         )),
         Err(Status::NOT_SUPPORTED)
     );
+    assert_eq!(
+        response::ipc_call(dispatch(
+            &mut handler,
+            request::ipc_call(handle, lo, hi, 0, 0, Instant(1))
+        )),
+        Err(Status::TIMED_OUT)
+    );
+    let wrong = axon_abi::MsgHeader {
+        protocol: 8,
+        ..Default::default()
+    };
+    let [wrong_lo, wrong_hi] = wrong.words().unwrap();
+    assert_eq!(
+        response::ipc_call(dispatch(
+            &mut handler,
+            request::ipc_call(handle, wrong_lo, wrong_hi, 0, 0, Instant(10))
+        )),
+        Err(Status::PROTOCOL_MISMATCH)
+    );
     drop((table, cap, endpoint));
     reclaim(owner);
     empty(&backend);
