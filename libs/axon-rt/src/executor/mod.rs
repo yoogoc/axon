@@ -17,6 +17,9 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
+mod reactor;
+pub use reactor::{PendingCall, Reactor, Runtime};
+
 const MAX_TASKS: usize = 64;
 
 struct Ready {
