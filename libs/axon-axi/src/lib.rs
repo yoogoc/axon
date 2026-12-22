@@ -99,7 +99,7 @@ impl Document {
                 output.push_str(&argument.ty);
                 output.push(']');
             }
-            output.push_str(")");
+            output.push(')');
             if let Some(result) = &method.result {
                 output.push_str(" -> ");
                 output.push_str(result);
@@ -138,7 +138,7 @@ impl Document {
                     json_escape(&field.ty)
                 ));
             }
-            output.push_str("]");
+            output.push(']');
             if let Some(result) = &method.result {
                 output.push_str(&format!(",\"result\":\"{}\"", json_escape(result)));
             }

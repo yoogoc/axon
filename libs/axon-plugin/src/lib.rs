@@ -11,14 +11,16 @@ pub mod reactor;
 
 /// A plugin's lifecycle contract. The host owns the returned future and may
 /// cancel it by dropping the future during scope disposal.
+type ApplyFuture = Pin<Box<dyn Future<Output = Result<(), Error>>>>;
+
 pub trait Plugin: Sized + 'static {
     type Config: Default + 'static;
-    fn apply(ctx: &Ctx, config: Self::Config) -> Pin<Box<dyn Future<Output = Result<(), Error>>>>;
+    fn apply(ctx: &Ctx, config: Self::Config) -> ApplyFuture;
 }
 
 pub struct Host<P: Plugin> {
     ctx: Ctx,
-    apply: Option<Pin<Box<dyn Future<Output = Result<(), Error>>>>>,
+    apply: Option<ApplyFuture>,
     _plugin: core::marker::PhantomData<P>,
 }
 impl<P: Plugin> Host<P> {
@@ -34,9 +36,7 @@ impl<P: Plugin> Host<P> {
     pub fn context(&self) -> &Ctx {
         &self.ctx
     }
-    pub fn take_apply_future(
-        &mut self,
-    ) -> Option<Pin<Box<dyn Future<Output = Result<(), Error>>>>> {
+    pub fn take_apply_future(&mut self) -> Option<ApplyFuture> {
         self.apply.take()
     }
     pub fn dispose(&mut self) {

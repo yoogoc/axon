@@ -64,6 +64,9 @@ impl PendingReplies {
     pub fn contains(&self, key: u64) -> bool {
         self.keys.contains(&key)
     }
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
     pub fn len(&self) -> usize {
         self.keys.len()
     }
