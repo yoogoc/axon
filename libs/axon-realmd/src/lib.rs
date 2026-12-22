@@ -1,7 +1,8 @@
 #![no_std]
 extern crate alloc;
-
 use alloc::vec::Vec;
+pub mod profile;
+pub use profile::{Bundle, Profile, ProfileSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
