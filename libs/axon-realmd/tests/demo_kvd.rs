@@ -1,7 +1,7 @@
 //! Host transport for exercising the real Realm transaction with independent
 //! demo-kvd instances. Only the transport owns the admission gate and storage.
 use axon_realmd::{
-    Error, HandoffBackend, Instance, Lifecycle, LifecycleBackend, Realm, RealmPlan, Service,
+    Error, HandoffBackend, Instance, Lifecycle, LifecycleBackend, Realm, RealmPlan, Service, Stage,
 };
 use std::collections::BTreeMap;
 use std::sync::mpsc;
@@ -24,6 +24,8 @@ struct Route {
     paused: bool,
     in_flight: usize,
     waiting: usize,
+    disposed: Vec<u64>,
+    resumes: usize,
 }
 
 #[derive(Default)]
@@ -80,6 +82,18 @@ struct Host {
     slots: BTreeMap<&'static str, Arc<Slot>>,
     // When running the stress test, prove a request actually overlaps every transfer.
     require_waiter: bool,
+    fail_once: Arc<Mutex<Option<Stage>>>,
+}
+
+impl Host {
+    fn check(&self, stage: Stage) -> Result<(), i64> {
+        let mut fail = self.fail_once.lock().unwrap();
+        if *fail == Some(stage) {
+            *fail = None;
+            return Err(-42);
+        }
+        Ok(())
+    }
 }
 
 impl LifecycleBackend for Host {
@@ -87,12 +101,14 @@ impl LifecycleBackend for Host {
     type Provider = Arc<DemoKvd>;
 
     fn create_slot(&mut self, service: &'static str) -> Result<Self::Slot, i64> {
+        self.check(Stage::CreateSlot)?;
         let slot = Arc::new(Slot::default());
         assert!(self.slots.insert(service, slot.clone()).is_none());
         Ok(slot)
     }
 
     fn apply(&mut self, candidate: Instance) -> Result<Self::Provider, i64> {
+        self.check(Stage::Apply)?;
         assert_eq!(candidate.lifecycle, Lifecycle::Loading);
         Ok(Arc::new(DemoKvd {
             instance: candidate,
@@ -103,6 +119,7 @@ impl LifecycleBackend for Host {
     fn slot_rebind(&mut self, slot: &Self::Slot, new: &Self::Provider) -> Result<(), i64> {
         assert!(Arc::ptr_eq(slot, &self.slots[new.instance.service]));
         let mut route = slot.route.lock().unwrap();
+        self.check(Stage::Rebind)?;
         route.bound = Some(new.clone());
         route.paused = false;
         slot.changed.notify_all();
@@ -119,6 +136,7 @@ impl LifecycleBackend for Host {
         {
             route.bound = None;
         }
+        route.disposed.push(provider.instance.generation);
         assert_eq!(Arc::strong_count(&provider), 1, "provider still serving");
     }
 }
@@ -131,6 +149,7 @@ impl HandoffBackend for Host {
         assert!(Arc::ptr_eq(route.bound.as_ref().unwrap(), old));
         assert!(!route.paused);
         route.paused = true;
+        self.check(Stage::Quiesce)?;
         slot.changed.notify_all();
         let (_drained, timeout) = slot
             .changed
@@ -148,6 +167,7 @@ impl HandoffBackend for Host {
     fn export_state(&mut self, old: &Self::Provider) -> Result<Store, i64> {
         let route = self.slots[old.instance.service].route.lock().unwrap();
         assert!(route.paused && route.in_flight == 0);
+        self.check(Stage::Export)?;
         Ok(old.store.lock().unwrap().clone())
     }
 
@@ -155,12 +175,13 @@ impl HandoffBackend for Host {
         // Import into the still-private shadow. Publishing early would share the Arc.
         let private = Arc::get_mut(new).expect("shadow published before import");
         *private.store.get_mut().unwrap() = state;
-        Ok(())
+        self.check(Stage::Import)
     }
 
     fn resume(&mut self, slot: &Self::Slot, old: &Self::Provider) {
         let mut route = slot.route.lock().unwrap();
         assert!(Arc::ptr_eq(route.bound.as_ref().unwrap(), old));
+        route.resumes += 1;
         route.paused = false;
         slot.changed.notify_all();
     }
@@ -199,6 +220,138 @@ fn demo_kvd_migrates_only_live_providers() {
     realm.stop(KV).unwrap();
     assert_eq!(realm.replace_with_handoff(KV), Err(Error::InvalidState));
     assert!(slot.route.lock().unwrap().bound.is_none());
+}
+
+#[test]
+fn failed_first_publication_leaves_no_binding_or_generation() {
+    let host = Host::default();
+    *host.fail_once.lock().unwrap() = Some(Stage::CreateSlot);
+    assert!(matches!(
+        Realm::with_backend(&plan(), host),
+        Err(Error::Backend {
+            stage: Stage::CreateSlot,
+            status: -42
+        })
+    ));
+    for stage in [Stage::Apply, Stage::Rebind] {
+        let host = Host::default();
+        *host.fail_once.lock().unwrap() = Some(stage);
+        let mut realm = Realm::with_backend(&plan(), host).unwrap();
+        assert_eq!(
+            realm.start_all(),
+            Err(Error::Backend { stage, status: -42 })
+        );
+        assert_eq!(realm.get(KV).unwrap().lifecycle, Lifecycle::Failed);
+        assert_eq!(realm.get(KV).unwrap().generation, 0);
+        assert_eq!(realm.get("consumer").unwrap().lifecycle, Lifecycle::Pending);
+        assert!(
+            realm
+                .slot(KV)
+                .unwrap()
+                .route
+                .lock()
+                .unwrap()
+                .bound
+                .is_none()
+        );
+        realm.start_all().unwrap();
+        assert_eq!(realm.get(KV).unwrap().generation, 1);
+    }
+}
+
+#[test]
+fn demo_kvd_rolls_back_each_failed_stage_and_retries_without_data_loss() {
+    for stage in [
+        Stage::Apply,
+        Stage::Quiesce,
+        Stage::Export,
+        Stage::Import,
+        Stage::Rebind,
+    ] {
+        let host = Host::default();
+        let fault = host.fail_once.clone();
+        let mut realm = Realm::with_backend(&plan(), host).unwrap();
+        realm.start_all().unwrap();
+        let slot = realm.slot(KV).unwrap().clone();
+        let before = realm.get(KV).unwrap();
+        let dependent = realm.get("consumer");
+        assert_eq!(slot.put(7, 9), None);
+        *fault.lock().unwrap() = Some(stage);
+        assert_eq!(
+            realm.replace_with_handoff(KV),
+            Err(Error::Backend { stage, status: -42 })
+        );
+        assert_eq!(realm.get(KV), Some(before));
+        assert_eq!(realm.get("consumer"), dependent);
+        {
+            let route = slot.route.lock().unwrap();
+            assert!(!route.paused);
+            assert_eq!(route.bound.as_ref().unwrap().instance.generation, 1);
+            let shadow_applied = stage != Stage::Apply;
+            assert_eq!(route.resumes, usize::from(shadow_applied));
+            assert_eq!(
+                route.disposed,
+                if shadow_applied { vec![2] } else { vec![] }
+            );
+        }
+        assert_eq!(slot.get(7), Some(9));
+        assert_eq!(slot.put(7, 11), Some(9));
+        realm.replace_with_handoff(KV).unwrap();
+        assert_eq!(slot.get(7), Some(11));
+        assert_eq!(realm.get(KV).unwrap().generation, 2);
+        assert_eq!(slot.route.lock().unwrap().disposed.last(), Some(&1));
+    }
+}
+
+#[test]
+fn drained_write_and_queued_call_survive_both_commit_and_rollback() {
+    for fault in [None, Some(Stage::Rebind)] {
+        let host = Host {
+            require_waiter: true,
+            ..Host::default()
+        };
+        let fail_once = host.fail_once.clone();
+        let mut realm = Realm::with_backend(&plan(), host).unwrap();
+        realm.start_all().unwrap();
+        *fail_once.lock().unwrap() = fault;
+        let slot = realm.slot(KV).unwrap().clone();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                slot.call(|store, _| {
+                    tx.send(()).unwrap();
+                    let route = slot.route.lock().unwrap();
+                    let (_paused, timeout) = slot
+                        .changed
+                        .wait_timeout_while(route, TIMEOUT, |r| !r.paused)
+                        .unwrap();
+                    assert!(!timeout.timed_out());
+                    store.insert(7, 11);
+                })
+            });
+            rx.recv_timeout(TIMEOUT).unwrap();
+            let reader = scope.spawn(|| {
+                let route = slot.route.lock().unwrap();
+                let (paused, timeout) = slot
+                    .changed
+                    .wait_timeout_while(route, TIMEOUT, |r| !r.paused)
+                    .unwrap();
+                assert!(!timeout.timed_out());
+                drop(paused);
+                slot.call(|store, peer| (store.get(&7).copied(), peer))
+            });
+            let result = realm.replace_with_handoff(KV);
+            assert_eq!(
+                result,
+                fault.map_or(Ok(()), |stage| Err(Error::Backend { stage, status: -42 }))
+            );
+            writer.join().unwrap();
+            assert_eq!(
+                reader.join().unwrap(),
+                (Some(11), if fault.is_some() { 1 } else { 2 })
+            );
+        });
+    }
 }
 
 #[test]
