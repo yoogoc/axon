@@ -54,6 +54,7 @@ pub fn schema(name: &str) -> Option<&'static Schema> {
 }
 
 pub struct Services {
+    pub runtime: axon_rt::executor::Runtime,
     pub files: Files<Disk>,
     pub journal: axon_journald::volume::Volume<crate::disk::JournalDisk>,
     pub patches: axon_realmd::patch::PatchLayers,
@@ -176,6 +177,7 @@ impl Services {
             counter_image,
         )?;
         Ok(Self {
+            runtime: axon_rt::executor::Runtime::new(scope)?,
             scope,
             counter,
             net_client,

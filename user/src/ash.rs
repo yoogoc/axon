@@ -1,6 +1,6 @@
 //! The console and network queues share one cooperative service loop.
 use crate::{console::INPUT, devices::now_ms, editor::Editor, services::Services};
-use axon_abi::{Instant, Status};
+use axon_abi::Status;
 
 pub fn run(mut host: Services, kvd: &[u8]) -> Result<(), Status> {
     let mut editor = Editor::new();
@@ -10,7 +10,9 @@ pub fn run(mut host: Services, kvd: &[u8]) -> Result<(), Status> {
         poll_services(&mut host)?;
         let count = host.console.read(&mut input)?;
         if count == 0 {
-            idle()?;
+            // Poll device queues at most one timer tick apart until IRQ binding.
+            host.runtime
+                .block_on(host.runtime.reactor().sleep(1_000_000))??;
             continue;
         }
         for &byte in &input[..count] {
@@ -50,17 +52,4 @@ pub fn poll_services(host: &mut Services) -> Result<(), Status> {
         net.poll(now_ms()?);
     }
     Ok(())
-}
-
-fn idle() -> Result<(), Status> {
-    // Until device IRQs are bound to a Port, park for one timer tick at most.
-    let word = 0u32;
-    // SAFETY: the aligned word is initialized and live until futex_wait returns.
-    unsafe {
-        let deadline = Instant(axon_sys::clock_get()?.0.saturating_add(1_000_000));
-        match axon_sys::futex_wait(core::ptr::addr_of!(word) as u64, 0, deadline) {
-            Err(Status::TIMED_OUT) => Ok(()),
-            other => other,
-        }
-    }
 }

@@ -1,14 +1,13 @@
 //! Dynamic ash calls enter the kernel Slot even for a colocated provider.
-//! One submission per private reply Port; the host drains it before polling ash.
+//! Each submission owns a distinct entry on the service loop's reply Port.
 use crate::services::{Services, schema};
 use alloc::{format, string::String, vec};
 use axon_abi::{
-    Handle, Instant, MsgHeader, PacketKind, Status,
+    Handle, Instant, MsgHeader, Status,
     ipc::{IPC_BUFFER_BYTES, MAX_FRAME},
 };
 use axon_axi::dynamic::{Codec, Part};
 use axon_rt::ipc;
-use axon_sys::OwnedHandle;
 use core::fmt::{self, Write};
 
 impl Services {
@@ -66,25 +65,17 @@ impl Services {
             len: payload.len() as u32,
             ..Default::default()
         };
-        // A Port's Scope owns it even after its last handle closes. Use a
-        // short-lived child so cancellation and successful calls both reclaim
-        // the queue without accumulating root Scope effects.
-        // SAFETY: adopt fresh handles, dropping the Port before its controller.
-        let call_scope = unsafe {
-            OwnedHandle::from_raw(axon_sys::scope_create(self.scope, 64 << 10, 2, 2, 0)?)
-        };
-        let port =
-            unsafe { OwnedHandle::from_raw(axon_sys::port_create(call_scope.as_handle(), 2)?) };
-        let port = port.as_handle();
+        let reactor = self.runtime.reactor();
+        let expires = crate::plugin_process::deadline()?;
         let mut frame = vec![0; MAX_FRAME];
         // An out-of-process interceptor must run and forward through NEXT
         // before the colocated provider can receive, then relay its reply.
         let deadline = if key == "fs" && self.counter.active() {
-            crate::plugin_process::deadline()?
+            expires
         } else {
             Instant(0)
         };
-        ipc::call_async(slot, header, &payload, port, 1)?;
+        let pending = reactor.submit(slot, header, &payload)?;
         let request = ipc::reply_recv(endpoint, None, &mut frame, deadline)?;
         // Always consume the implicit reply, including provider-side errors.
         let encoded = if request.header == header && args.decode(request.payload).is_ok() {
@@ -108,12 +99,8 @@ impl Services {
             encoded.as_deref().unwrap_or(&[]),
             &mut frame,
         )?;
-        // SAFETY: only this call can post to this private port.
-        let (key, kind, _, token, _, _, _) = unsafe { axon_sys::port_wait(port, deadline)? };
-        if key != 1 || PacketKind::from_raw(kind) != Some(PacketKind::Reply) {
-            return Err(Status::BAD_STATE);
-        }
-        let reply = axon_rt::ipc::take_reply(port, token, &mut frame)?;
+        let receive = reactor.timeout(pending.receive(&mut frame), expires);
+        let reply = self.runtime.block_on(receive)?.flatten()?;
         encoded?;
         if reply.header.protocol != header.protocol || reply.header.method != header.method {
             return Err(Status::PROTOCOL_MISMATCH);
