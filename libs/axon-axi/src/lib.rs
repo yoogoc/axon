@@ -1015,53 +1015,53 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
         imports.push(Import { path, version });
     }
     let mut types = Vec::new();
-    while starts_with(&lexer, "struct")
-        || starts_with(&lexer, "enum")
-        || starts_with(&lexer, "resource")
-    {
-        let kind_position = lexer.position();
-        let kind = word(&mut lexer, kind_position)?;
-        skip_ws(&mut lexer);
-        let name_position = lexer.position();
-        let name = word(&mut lexer, name_position)?.into();
-        skip_ws(&mut lexer);
-        if kind == "resource" {
-            let base = if peek(&lexer) == Some(b':') {
-                lexer.advance();
-                skip_ws(&mut lexer);
-                Some(type_text(&mut lexer)?)
-            } else {
-                None
-            };
-            skip_ws(&mut lexer);
-            consume(&mut lexer, b';')?;
-            types.push(TypeDecl::Resource { name, base });
-            skip_ws(&mut lexer);
-            continue;
-        }
-        consume(&mut lexer, b'{')?;
-        if kind == "enum" {
-            let variants = parse_enum_variants(&mut lexer)?;
-            consume(&mut lexer, b'}')?;
-            types.push(TypeDecl::Enum { name, variants });
-            skip_ws(&mut lexer);
-            continue;
-        }
-        let fields = parse_fields(&mut lexer)?;
-        consume(&mut lexer, b'}')?;
-        types.push(TypeDecl::Struct { name, fields });
-        skip_ws(&mut lexer);
-    }
     let mut protocols = Vec::new();
     while lexer.offset < source.len() {
         let docs = parse_doc_comment(&mut lexer);
-        let start = lexer.position();
-        expect_word(&mut lexer, "protocol", start)?;
+        let position = lexer.position();
+        let kind = word(&mut lexer, position)?;
         skip_ws(&mut lexer);
         let name_position = lexer.position();
         let name: String = word(&mut lexer, name_position)?.into();
-        let id = protocol_id(&package, &name, package_version);
         skip_ws(&mut lexer);
+        if kind != "protocol" {
+            let declaration = match kind {
+                "resource" => {
+                    let base = if peek(&lexer) == Some(b':') {
+                        lexer.advance();
+                        skip_ws(&mut lexer);
+                        Some(type_text(&mut lexer)?)
+                    } else {
+                        None
+                    };
+                    skip_ws(&mut lexer);
+                    consume(&mut lexer, b';')?;
+                    TypeDecl::Resource { name, base }
+                }
+                "enum" => {
+                    consume(&mut lexer, b'{')?;
+                    let variants = parse_enum_variants(&mut lexer)?;
+                    consume(&mut lexer, b'}')?;
+                    TypeDecl::Enum { name, variants }
+                }
+                "struct" => {
+                    consume(&mut lexer, b'{')?;
+                    let fields = parse_fields(&mut lexer)?;
+                    consume(&mut lexer, b'}')?;
+                    TypeDecl::Struct { name, fields }
+                }
+                _ => {
+                    return Err(ParseError {
+                        position,
+                        kind: ErrorKind::UnexpectedToken,
+                    });
+                }
+            };
+            types.push(declaration);
+            skip_ws(&mut lexer);
+            continue;
+        }
+        let id = protocol_id(&package, &name, package_version);
         consume(&mut lexer, b'{')?;
         let mut methods = Vec::new();
         loop {
@@ -1169,7 +1169,7 @@ fn parse_enum_variants(l: &mut Lexer<'_>) -> Result<Vec<Variant>, ParseError> {
         skip_ws(l);
         let fields = if peek(l) == Some(b'(') {
             l.advance();
-            let fields = parse_fields_until(l, b')')?;
+            let fields = parse_variant_tuple(l)?;
             consume(l, b')')?;
             fields
         } else if peek(l) == Some(b'{') {
@@ -1189,6 +1189,32 @@ fn parse_enum_variants(l: &mut Lexer<'_>) -> Result<Vec<Variant>, ParseError> {
         }
     }
     Ok(variants)
+}
+// Named and positional payloads share the same field-based wire layout.
+// Decide once per tuple so mixed syntax is rejected rather than reinterpreted.
+fn parse_variant_tuple(l: &mut Lexer<'_>) -> Result<Vec<Field>, ParseError> {
+    skip_ws(l);
+    let mut look = l.clone();
+    if word(&mut look, l.position()).is_ok() {
+        skip_ws(&mut look);
+        if peek(&look) == Some(b':') {
+            return parse_fields_until(l, b')');
+        }
+    }
+    let mut fields = Vec::new();
+    while peek(l) != Some(b')') {
+        fields.push(Field {
+            name: format!("_{}", fields.len()),
+            ty: type_text(l)?,
+        });
+        skip_ws(l);
+        if peek(l) != Some(b',') {
+            break;
+        }
+        l.advance();
+        skip_ws(l);
+    }
+    Ok(fields)
 }
 fn parse_fields_until(l: &mut Lexer<'_>, end: u8) -> Result<Vec<Field>, ParseError> {
     let mut fields = Vec::new();
