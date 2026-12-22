@@ -53,17 +53,24 @@ impl Executor {
         }
         completed
     }
-    pub fn run(&mut self) -> usize {
+    pub fn poll_once(&mut self) -> usize {
+        self.run_until_stalled()
+    }
+
+    /// Drive the executor until no task made progress. This is bounded by the
+    /// number of queued tasks per pass and never spins on a permanently pending
+    /// future.
+    pub fn run_until_idle(&mut self) -> usize {
         let mut total = 0;
-        while !self.tasks.is_empty() {
+        loop {
             let completed = self.run_until_stalled();
             total += completed;
             if completed == 0 {
-                break;
+                return total;
             }
         }
-        total
     }
+
     pub fn cancel_all(&mut self) -> usize {
         let count = self.tasks.len();
         self.tasks.clear();
