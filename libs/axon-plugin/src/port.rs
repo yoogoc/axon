@@ -78,6 +78,21 @@ mod tests {
     }
 
     #[test]
+    fn batch_translation_is_atomic_on_unsupported_packet() {
+        let mut adapter = PortAdapter::new(3).unwrap();
+        let result = adapter.push_packets([
+            PortPacket::user(1, [0; 4]),
+            PortPacket {
+                key: 2,
+                kind: PacketKind::Irq,
+                signals: 0,
+                data: [0; 4],
+            },
+        ]);
+        assert_eq!(result, Err(Error::Unsupported));
+        assert!(adapter.is_empty());
+    }
+    #[test]
     fn translates_supported_port_packets_and_rejects_unknown_kind() {
         let mut adapter = PortAdapter::new(2).unwrap();
         adapter.push_packet(PortPacket::user(11, [0; 4])).unwrap();
