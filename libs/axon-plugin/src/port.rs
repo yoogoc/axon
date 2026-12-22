@@ -53,6 +53,9 @@ impl PortAdapter {
     pub fn wait(&mut self) -> Option<Event> {
         self.pop_event()
     }
+    pub fn wait_or(&mut self, fallback: Event) -> Event {
+        self.wait().unwrap_or(fallback)
+    }
     pub fn dispatch_one(&mut self, handler: impl FnMut(Event)) -> bool {
         self.reactor.dispatch_one(handler)
     }
