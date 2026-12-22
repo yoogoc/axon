@@ -4,6 +4,8 @@ use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME};
 use axon_rt::{executor::Runtime, ipc};
 use axon_sys::OwnedHandle;
 
+mod typed;
+
 pub fn run(parent: Handle) -> Result<(), Status> {
     // SAFETY: the test Scope owns both endpoints; no handles escape this test.
     let scope =
@@ -58,7 +60,13 @@ pub fn run(parent: Handle) -> Result<(), Status> {
             .saturating_add(2_000_000_000),
     );
     runtime
-        .block_on(reactor.timeout(objects(parent, &reactor, &unanswered), limit))?
+        .block_on(reactor.timeout(
+            async {
+                objects(parent, &reactor, &unanswered).await?;
+                typed::run(parent, &reactor).await
+            },
+            limit,
+        ))?
         .flatten()
 }
 
