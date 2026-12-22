@@ -19,6 +19,9 @@ pub struct Bootstrap {
 }
 
 impl Bootstrap {
+    /// A successful startup report at this stage requests supervision until exit.
+    pub const SERVICE_READY: u64 = 11;
+
     pub const HEADER: MsgHeader = MsgHeader {
         protocol: 0,
         method: 0,

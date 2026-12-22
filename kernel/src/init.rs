@@ -156,7 +156,7 @@ pub fn run(
     virtio: Option<axon_hal::devices::VirtioWindow>,
     cpus: u32,
     memory: u64,
-) -> Result<(), Status> {
+) -> Result<bool, Status> {
     let quota = Quota {
         kernel_bytes: 32 << 20,
         objects: 512,
@@ -284,30 +284,42 @@ pub fn run(
         report_handle.as_raw() as u64,
     ))?;
     let start = crate::time::now().0;
+    let mut startup = None;
     loop {
-        if let Some(code) = thread.thread_info().exit_code {
-            let report = call.try_reply()?;
-            let payload = report.bytes();
-            if payload.len() != 16 {
-                return Err(Status::BAD_STATE);
+        let exit = thread.thread_info().exit_code;
+        if startup.is_none() {
+            match call.try_reply() {
+                Ok(report) => {
+                    let payload = report.bytes();
+                    if payload.len() != 16 {
+                        return Err(Status::BAD_STATE);
+                    }
+                    let status = i64::from_le_bytes(payload[..8].try_into().unwrap());
+                    let stage = u64::from_le_bytes(payload[8..].try_into().unwrap());
+                    startup = Some((stage, Status::from_raw(status).ok_or(Status::BAD_STATE)?));
+                }
+                Err(Status::SHOULD_WAIT) if exit.is_none() => {}
+                Err(error) => return Err(error),
             }
-            let bytes = payload[..8].try_into().unwrap();
-            log::info!(
-                "init stage={} status={} exit={code}",
-                u64::from_le_bytes(payload[8..].try_into().unwrap()),
-                i64::from_le_bytes(bytes)
-            );
-            let status = Status::from_raw(i64::from_le_bytes(bytes)).ok_or(Status::BAD_STATE)?;
+        }
+        // Only a successful service handshake disables the startup watchdog.
+        let serving = startup == Some((Bootstrap::SERVICE_READY, Status::OK)) && fuzz_seconds == 0;
+        if let Some(code) = exit {
+            let (stage, status) = startup.ok_or(Status::BAD_STATE)?;
+            log::info!("init stage={stage} status={} exit={code}", status.as_raw());
             if status != Status::OK {
                 return Err(status);
             }
             return if code == 0 {
-                Ok(())
+                Ok(serving)
             } else {
                 Err(Status::BAD_STATE)
             };
         }
-        if crate::time::now().0 - start > 20_000_000_000 + u64::from(fuzz_seconds) * 1_000_000_000 {
+        if !serving
+            && crate::time::now().0 - start
+                > 20_000_000_000 + u64::from(fuzz_seconds) * 1_000_000_000
+        {
             return Err(Status::TIMED_OUT);
         }
         // This only observes init exit; checkpoint IPC never needs the boot

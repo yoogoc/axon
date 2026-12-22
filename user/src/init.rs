@@ -17,14 +17,30 @@ pub extern "C" fn _start(raw: u64, completion: u64) -> ! {
     // SAFETY: entry registers come from the kernel. Init retains its log and heap.
     let result = unsafe { axon_rt::start_init(boot, Handle::from_raw(completion as u32), &HEAP) }
         .and_then(|record| launch(record, &mut stage));
+    if stage != axon_abi::bootstrap::Bootstrap::SERVICE_READY {
+        report(
+            Handle::from_raw(completion as u32),
+            stage,
+            result.err().unwrap_or(Status::OK),
+        );
+    } else if let Err(error) = result {
+        axon_rt::println!("service host failed: {error:?}");
+        fail();
+    }
+    unsafe {
+        let _ = axon_sys::thread_exit();
+    }
+    fail()
+}
+
+fn report(completion: Handle, stage: u64, status: Status) {
     // Consume the kernel's completion request only after all child IPC: each
     // thread has exactly one implicit reply slot.
-    let completion = Handle::from_raw(completion as u32);
     let empty = RegisterMessage::new(Default::default(), &[]).unwrap();
     if axon_sys::ipc_registers(number::IPC_REPLY_RECV, completion, empty, Instant(0)).is_err() {
         fail();
     }
-    let code = result.err().unwrap_or(Status::OK).as_raw();
+    let code = status.as_raw();
     let header = axon_abi::MsgHeader {
         len: 16,
         ..Default::default()
@@ -32,17 +48,13 @@ pub extern "C" fn _start(raw: u64, completion: u64) -> ! {
     let mut payload = [0; 16];
     payload[..8].copy_from_slice(&code.to_le_bytes());
     payload[8..].copy_from_slice(&stage.to_le_bytes());
-    if let Ok(report) = RegisterMessage::new(header, &payload) {
-        // Reply first, then poll the empty bootstrap endpoint.
-        if axon_sys::ipc_registers(number::IPC_REPLY_RECV, completion, report, Instant(0)).err()
-            == Some(Status::TIMED_OUT)
-        {
-            unsafe {
-                let _ = axon_sys::thread_exit();
-            }
-        }
+    let report = RegisterMessage::new(header, &payload).unwrap();
+    // Reply first, then poll the empty bootstrap endpoint.
+    if axon_sys::ipc_registers(number::IPC_REPLY_RECV, completion, report, Instant(0)).err()
+        != Some(Status::TIMED_OUT)
+    {
+        fail();
     }
-    fail()
 }
 fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(), Status> {
     let empty = RegisterMessage::new(Default::default(), &[])?;
