@@ -82,6 +82,19 @@ mod tests {
     use super::*;
     use core::task::Poll;
     #[test]
+    fn rejects_more_than_sixty_four_tasks() {
+        let mut ex = Executor::new();
+        for _ in 0..64 {
+            ex.spawn(core::future::pending::<()>()).unwrap();
+        }
+        assert_eq!(
+            ex.spawn(core::future::pending::<()>()),
+            Err(Error::AtCapacity)
+        );
+        assert_eq!(ex.len(), 64);
+    }
+
+    #[test]
     fn runs_ready_tasks_and_retains_pending_tasks() {
         let mut ex = Executor::new();
         ex.spawn(async {}).unwrap();
