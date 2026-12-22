@@ -28,6 +28,12 @@ pub fn check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     .to_json_schema(&protocol.name)
                     .ok_or("unknown protocol")?,
             )?,
+            "--rust" => fs::write(
+                output,
+                current
+                    .generate_rust(&protocol.name)
+                    .ok_or("unknown protocol")?,
+            )?,
             _ => return Err("unknown axi-check option".into()),
         }
         index += 2;
@@ -49,6 +55,7 @@ mod tests {
         fs::write(&current, "package p @1; protocol S { ping(); extra(); }").unwrap();
         let markdown = dir.join("schema.md");
         let json = dir.join("schema.json");
+        let rust = dir.join("schema.rs");
         let args = vec![
             current.to_string_lossy().into_owned(),
             "--baseline".into(),
@@ -57,6 +64,8 @@ mod tests {
             markdown.to_string_lossy().into_owned(),
             "--json".into(),
             json.to_string_lossy().into_owned(),
+            "--rust".into(),
+            rust.to_string_lossy().into_owned(),
         ];
         assert!(check(&args).is_ok());
         assert!(fs::read_to_string(markdown).unwrap().contains("# S"));
@@ -65,6 +74,7 @@ mod tests {
                 .unwrap()
                 .contains("\"title\":\"S\"")
         );
+        assert!(fs::read_to_string(rust).unwrap().contains("trait SServer"));
         let _ = fs::remove_dir_all(dir);
     }
 }
