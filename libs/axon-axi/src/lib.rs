@@ -238,11 +238,11 @@ mod tests {
     fn parser_retains_protocol_methods_and_fields() {
         assert_eq!(
             parse(
-                "package axon.net; protocol Socket { connect(addr: SocketAddr, timeout_ms: u32) -> Result; local_addr(); }"
+                "package axon.net @2; protocol Socket { connect(addr: SocketAddr, timeout_ms: u32) -> Result; local_addr(); }"
             ),
             Ok(Document {
                 package: "axon.net".into(),
-                package_version: 1,
+                package_version: 2,
                 protocols: vec![Protocol {
                     name: "Socket".into(),
                     methods: vec![
