@@ -1,0 +1,64 @@
+//! Per-generation process host. Only a duplicate of the server endpoint
+//! crosses proc_start. The supervisor owns the exception Port and controller.
+use axon_abi::{Handle, Instant, Status};
+use axon_boot::elf::Elf;
+use axon_sys::OwnedHandle;
+
+pub struct PluginProcess {
+    pub endpoint: OwnedHandle,
+    pub exceptions: OwnedHandle,
+    scope: OwnedHandle,
+}
+
+impl PluginProcess {
+    pub fn launch(
+        parent: Handle,
+        image: &Elf<'_>,
+        name: &str,
+        protocol: u32,
+    ) -> Result<Self, Status> {
+        let len = name.len() as u64;
+        let name = name.as_ptr() as u64;
+        // SAFETY: the child has a fresh address space. Adopt every new handle
+        // once; closing the controller on early return disposes partial loads.
+        unsafe {
+            let (process, region, scope) =
+                axon_sys::proc_create(parent, 4 << 20, 64, 32, 128, name, len)?;
+            let scope = OwnedHandle::from_raw(scope);
+            let process = OwnedHandle::from_raw(process);
+            let region = OwnedHandle::from_raw(region);
+            let (entry, sp) = axon_rt::loader::load(scope.as_handle(), region.as_handle(), image)?;
+            let thread =
+                OwnedHandle::from_raw(axon_sys::thread_create(process.as_handle(), name, len)?);
+            let endpoint = OwnedHandle::from_raw(axon_sys::endpoint_create(
+                scope.as_handle(),
+                protocol.into(),
+            )?);
+            let exceptions = OwnedHandle::from_raw(axon_sys::port_create(scope.as_handle(), 2)?);
+            axon_sys::proc_bind_exception_port(process.as_handle(), exceptions.as_handle())?;
+            let send = endpoint.try_clone()?;
+            axon_sys::proc_start(
+                process.as_handle(),
+                thread.as_handle(),
+                entry,
+                sp,
+                protocol.into(),
+                send.as_handle(),
+            )?;
+            let _ = send.into_raw();
+            Ok(Self {
+                endpoint,
+                exceptions,
+                scope,
+            })
+        }
+    }
+
+    /// Wait only after detaching/rebinding and releasing outstanding routes.
+    pub fn dispose_unbound(self) -> Result<(), Status> {
+        drop(self.endpoint);
+        drop(self.exceptions);
+        // SAFETY: this process generation owns the child Scope controller.
+        unsafe { axon_sys::scope_dispose(self.scope.as_handle(), Instant(0)) }
+    }
+}

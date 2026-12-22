@@ -24,9 +24,7 @@ pub fn deadline() -> Result<Instant, Status> {
 }
 
 struct Process {
-    endpoint: OwnedHandle,
-    exceptions: OwnedHandle,
-    scope: OwnedHandle,
+    process: crate::plugin_process::PluginProcess,
     protocol: u32,
     binding: core::cell::Cell<Option<u64>>,
 }
@@ -40,7 +38,7 @@ impl Process {
         };
         let mut output = [0; MAX_FRAME];
         let reply = axon_rt::ipc::call(
-            self.endpoint.as_handle(),
+            self.process.endpoint.as_handle(),
             header,
             &[],
             &mut output,
@@ -61,51 +59,20 @@ struct Backend {
 impl Backend {
     fn launch(&self) -> Result<Process, Status> {
         let protocol = schema("fs").ok_or(Status::NOT_FOUND)?.id();
-        let name = NAME.as_ptr() as u64;
-        let len = NAME.len() as u64;
-        // SAFETY: the child has a fresh address space. Adopt every new handle
-        // once; closing the controller on early return disposes partial loads.
-        unsafe {
-            let (process, region, scope) =
-                axon_sys::proc_create(self.parent, 4 << 20, 64, 32, 128, name, len)?;
-            let scope = OwnedHandle::from_raw(scope);
-            let process = OwnedHandle::from_raw(process);
-            let region = OwnedHandle::from_raw(region);
-            let (entry, sp) =
-                axon_rt::loader::load(scope.as_handle(), region.as_handle(), &self.image)?;
-            let thread =
-                OwnedHandle::from_raw(axon_sys::thread_create(process.as_handle(), name, len)?);
-            let endpoint = OwnedHandle::from_raw(axon_sys::endpoint_create(
-                scope.as_handle(),
-                protocol.into(),
-            )?);
-            // A private Port per generation prevents late packets from being
-            // attributed to a successor. The child has no handle to this Port.
-            let exceptions = OwnedHandle::from_raw(axon_sys::port_create(scope.as_handle(), 2)?);
-            axon_sys::proc_bind_exception_port(process.as_handle(), exceptions.as_handle())?;
-            let send = endpoint.try_clone()?;
-            axon_sys::proc_start(
-                process.as_handle(),
-                thread.as_handle(),
-                entry,
-                sp,
-                protocol.into(),
-                send.as_handle(),
-            )?;
-            // Successful proc_start transferred the duplicate to the child.
-            let _ = send.into_raw();
-            let child = Process {
-                exceptions,
-                scope,
-                endpoint,
+        let process = Process {
+            process: crate::plugin_process::PluginProcess::launch(
+                self.parent,
+                &self.image,
+                NAME,
                 protocol,
-                binding: Default::default(),
-            };
-            if child.count()? != 0 {
-                return Err(Status::BAD_STATE);
-            }
-            Ok(child)
+            )?,
+            protocol,
+            binding: Default::default(),
+        };
+        if process.count()? != 0 {
+            return Err(Status::BAD_STATE);
         }
+        Ok(process)
     }
 }
 
@@ -122,9 +89,10 @@ impl LifecycleBackend for Backend {
     }
     fn slot_rebind(&mut self, _: &(), child: &Process) -> Result<(), i64> {
         // SAFETY: both handles are owned by this backend and its candidate.
-        let id =
-            unsafe { axon_sys::slot_intercept(self.fs.as_handle(), child.endpoint.as_handle(), 0) }
-                .map_err(Status::as_raw)?;
+        let id = unsafe {
+            axon_sys::slot_intercept(self.fs.as_handle(), child.process.endpoint.as_handle(), 0)
+        }
+        .map_err(Status::as_raw)?;
         child.binding.set(Some(id));
         Ok(())
     }
@@ -135,11 +103,8 @@ impl LifecycleBackend for Backend {
             if let Some(id) = child.binding.get() {
                 axon_sys::slot_detach(self.fs.as_handle(), id).expect("detach fs counter");
             }
-            drop(child.endpoint);
-            drop(child.exceptions);
-            axon_sys::scope_dispose(child.scope.as_handle(), Instant(0))
-                .expect("dispose fs counter");
         }
+        child.process.dispose_unbound().expect("dispose fs counter");
     }
 }
 
@@ -179,7 +144,7 @@ impl Counter {
             return Ok(None);
         };
         // SAFETY: the Port is live until we retire this provider below.
-        let packet = unsafe { axon_sys::port_wait(child.exceptions.as_handle(), until) };
+        let packet = unsafe { axon_sys::port_wait(child.process.exceptions.as_handle(), until) };
         let (key, kind, signals, a, b, c, d) = match packet {
             Err(Status::TIMED_OUT) => return Ok(None),
             result => result?,
@@ -238,7 +203,7 @@ impl Counter {
         };
         axon_sys::ipc_registers(
             number::IPC_SEND,
-            child.endpoint.as_handle(),
+            child.process.endpoint.as_handle(),
             RegisterMessage::new(header, &[])?,
             Instant(0),
         )?;

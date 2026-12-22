@@ -11,6 +11,7 @@ mod editor;
 mod files;
 mod network;
 mod patches;
+mod plugin_process;
 mod services;
 #[global_allocator]
 static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
