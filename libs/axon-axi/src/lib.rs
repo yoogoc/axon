@@ -218,8 +218,22 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
             let base = if peek(&lexer) == Some(b':') {
                 lexer.advance();
                 skip_ws(&mut lexer);
-                let position = lexer.position();
-                Some(word(&mut lexer, position)?.into())
+                let start = lexer.offset;
+                while let Some(byte) = peek(&lexer) {
+                    if byte.is_ascii_alphanumeric()
+                        || byte == b'_'
+                        || byte == b'.'
+                        || byte == b'<'
+                        || byte == b'>'
+                        || byte == b','
+                        || byte.is_ascii_whitespace()
+                    {
+                        lexer.advance();
+                    } else {
+                        break;
+                    }
+                }
+                Some(source[start..lexer.offset].trim().into())
             } else {
                 None
             };
@@ -779,6 +793,17 @@ mod tests {
                         fields: Vec::new()
                     }
                 ]
+            }]
+        );
+    }
+    #[test]
+    fn parser_retains_generic_resource_base() {
+        let document = parse("package net; resource Stream : channel<IoOp, IoDone>;").unwrap();
+        assert_eq!(
+            document.types,
+            vec![TypeDecl::Resource {
+                name: "Stream".into(),
+                base: Some("channel<IoOp, IoDone>".into())
             }]
         );
     }
