@@ -137,6 +137,14 @@ impl Bus {
         count
     }
 
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn remaining_capacity(&self) -> usize {
+        self.capacity.saturating_sub(self.events.len())
+    }
+
     pub fn len(&self) -> usize {
         self.events.len()
     }
@@ -251,6 +259,19 @@ mod tests {
         .unwrap();
         assert_eq!(bus.poll_next("log").unwrap().unwrap().data, [1; 16]);
         assert_eq!(bus.len(), 1);
+    }
+
+    #[test]
+    fn reports_capacity_and_remaining_slots() {
+        let mut bus = Bus::new(2).unwrap();
+        assert_eq!(bus.capacity(), 2);
+        assert_eq!(bus.remaining_capacity(), 2);
+        bus.publish(Event {
+            topic: "log",
+            data: [0; 16],
+        })
+        .unwrap();
+        assert_eq!(bus.remaining_capacity(), 1);
     }
 
     #[test]
