@@ -21,6 +21,10 @@ struct Terminal {
 
 impl Terminal {
     fn expect(&mut self, marker: &str, timeout: Duration) -> Result<String> {
+        self.receive_until(marker, timeout, true)
+    }
+
+    fn receive_until(&mut self, marker: &str, timeout: Duration, trace: bool) -> Result<String> {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(pos) = self
@@ -39,7 +43,9 @@ impl Terminal {
                 .output
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|e| format!("waiting for {marker:?}: {e}"))?;
-            std::io::stdout().write_all(&chunk)?;
+            if trace {
+                std::io::stdout().write_all(&chunk)?;
+            }
             self.pending.extend(chunk);
             if self
                 .pending
@@ -63,7 +69,12 @@ impl Terminal {
             }
         }
         self.input.write_all(b"\r")?;
-        let response = self.expect("ash> ", TIMEOUT)?;
+        // Keep entropy samples out of the serial trace, including on failure.
+        let trace = !command.starts_with("call dev.rng.0 read ");
+        let response = self.receive_until("ash> ", TIMEOUT, trace)?;
+        if !trace {
+            println!("\r\n[entropy response redacted]\r\nash> ");
+        }
         let body = response
             .strip_prefix("\r\n")
             .ok_or("missing command newline")?;
@@ -165,7 +176,7 @@ fn minimal(release: bool) -> Result<()> {
     options.journal = Some(path.clone());
     let (mut term, child, boot) = launch(&options)?;
     if !boot.contains("init: profile minimal")
-        || !boot.contains("realmd: AXI profile planned 9 services")
+        || !boot.contains("realmd: AXI profile planned 10 services")
         || boot.contains("netd: DHCPv4 lease ")
     {
         return Err("wrong minimal composition".into());
@@ -218,7 +229,7 @@ fn launch_with_monitor(
     };
     let boot = term.expect("ash> ", Duration::from_secs(90))?;
     let network = options.profile == qemu::Profile::Server;
-    let expected = if network { 11 } else { 9 };
+    let expected = if network { 12 } else { 10 };
     let events = term.command("events")?;
     let lines: Vec<_> = events.lines().collect();
     if lines.len() != expected * 2 + 1 + usize::from(network)
@@ -238,7 +249,11 @@ fn launch_with_monitor(
             return Err(format!("wrong activation: {pair:?}").into());
         }
     }
-    if seen.contains("net") != network || !seen.contains("fs") {
+    if seen.contains("net") != network
+        || !seen.contains("fs")
+        || !seen.contains("dev.rng.0")
+        || !boot.contains("devmgr: dev.rng.0 returned 16 bytes")
+    {
         return Err("wrong service announcement set".into());
     }
     Ok((term, child, boot))
@@ -284,7 +299,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     }
     for marker in [
         "init: profile server",
-        "realmd: AXI profile planned 11 services",
+        "realmd: AXI profile planned 12 services",
         "(ext4, ro), /etc/motd verified",
         "netd: DHCPv4 lease ",
     ] {
@@ -563,12 +578,47 @@ fn graph_snapshot(term: &mut Terminal) -> Result<axon_realmd::sysgraph::wire::Sn
         .map_err(|_| "invalid graph response".into())
 }
 
+fn check_entropy(term: &mut Terminal) -> Result<()> {
+    use axon_axi::{
+        Message,
+        dynamic::{Codec, Part},
+    };
+    use axon_devmgr::entropy::{MAX_READ, wire};
+    term.check("slot describe dev.rng.0", "axon.dev.Entropy@1")?;
+    let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.dev.axi"))
+        .map_err(|_| "invalid device schema")?;
+    let codec = Codec::new(&doc, &[], "Entropy", "read", Part::Return)
+        .map_err(|_| "missing entropy response")?;
+    let read = |term: &mut Terminal, len: u32| -> Result<()> {
+        let reply = term.command(&format!(r#"call dev.rng.0 read {{"len":{len}}}"#))?;
+        let body = codec.encode(&reply).map_err(|_| "invalid entropy JSON")?;
+        match wire::ReadResponse::decode(&body).map_err(|_| "invalid entropy response")? {
+            Ok(bytes) if len as usize <= MAX_READ && bytes.0.len() == len as usize => Ok(()),
+            Err(wire::DeviceError::OutOfRange) if len as usize > MAX_READ => Ok(()),
+            _ => Err(format!("wrong entropy result for len={len}").into()),
+        }
+    };
+    let max = MAX_READ as u32;
+    read(term, max)?;
+    let before = term.command("realm scope")?;
+    // Exercise a complete ring wrap and make a valid read after rejected sizes.
+    for len in [0, 1, 16, 16, 32, max, max + 1, u32::MAX, 64, 16, max] {
+        read(term, len)?;
+    }
+    if term.command("realm scope")? != before {
+        return Err("entropy Scope drift".into());
+    }
+    println!("ENTROPY PASS: repeated Slot reads through {max} bytes, bounds and stable Scope");
+    Ok(())
+}
+
 fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
     use axon_axi::{
         Message,
         dynamic::{self, Part},
     };
     use axon_devmgr::manager::wire;
+    check_entropy(term)?;
     term.check("slot describe devmgr", "axon.dev.Manager@1")?;
     let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.dev.axi"))
         .map_err(|_| "bad dev schema")?;
@@ -581,13 +631,13 @@ fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
         return Err("expected one Realm".into());
     };
     let mut expected = vec![
-        (4, None),
-        (2, Some("dev.blk.0")),
-        (2, Some("journal")),
-        (3, Some("dev.console.0")),
+        (4, "dev.rng.0"),
+        (2, "dev.blk.0"),
+        (2, "journal"),
+        (3, "dev.console.0"),
     ];
     if network {
-        expected.push((1, Some("dev.net.0")));
+        expected.push((1, "dev.net.0"));
     }
     for device in &devices {
         let path = &device.path;
@@ -604,14 +654,9 @@ fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
         let pos = expected
             .iter()
             .position(|&(id, key)| {
-                let provider = key.and_then(|key| {
-                    host.bindings
-                        .iter()
-                        .find(|b| b.key == key)
-                        .map(|b| b.provider)
-                });
-                (key.is_none() || provider.is_some())
-                    && device.driver_instance == provider
+                host.bindings
+                    .iter()
+                    .any(|b| b.key == key && device.driver_instance == Some(b.provider))
                     && boot.contains(&format!(
                         "virtio-mmio[{index}] device={id} path={path} irq={}",
                         48 + index
