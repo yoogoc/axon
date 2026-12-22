@@ -238,11 +238,15 @@ mod tests {
         .unwrap();
         let mut realm = Realm::from_plan(&plan);
         assert_eq!(realm.get("log").unwrap().lifecycle, Lifecycle::Planned);
+        assert!(realm.provider_mut("log").is_none());
         realm.start("log").unwrap();
+        assert!(realm.provider_mut("log").is_some());
+        assert_eq!(realm.instances().next(), realm.get("log"));
         realm.restart("log").unwrap();
         assert_eq!(realm.get("log").unwrap().restarts, 1);
         realm.stop("log").unwrap();
         assert_eq!(realm.get("log").unwrap().lifecycle, Lifecycle::Stopped);
+        assert!(realm.provider_mut("log").is_none());
     }
 
     #[test]
@@ -294,6 +298,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(realm.get("log").unwrap().lifecycle, Lifecycle::Stopped);
+        assert!(realm.provider_mut("log").is_none());
     }
 
     #[test]

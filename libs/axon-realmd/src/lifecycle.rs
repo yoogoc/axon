@@ -219,6 +219,17 @@ impl<B: LifecycleBackend> Realm<B> {
         Some(&self.entries[self.index(service).ok()?].slot)
     }
 
+    /// Borrow only a committed provider. The borrow prevents a concurrent
+    /// replacement or disposal while a colocated host is serving a request.
+    pub fn provider_mut(&mut self, service: &str) -> Option<&mut B::Provider> {
+        let index = self.index(service).ok()?;
+        self.entries[index].provider.as_mut()
+    }
+
+    pub fn instances(&self) -> impl ExactSizeIterator<Item = Instance> + '_ {
+        self.entries.iter().map(|entry| entry.instance)
+    }
+
     pub fn start_all(&mut self) -> Result<(), Error> {
         for index in 0..self.entries.len() {
             self.start(self.entries[index].instance.service)?;
