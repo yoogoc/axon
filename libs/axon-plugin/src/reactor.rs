@@ -1,6 +1,6 @@
 use alloc::collections::VecDeque;
 
-use crate::{Error, executor::Executor};
+use crate::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
@@ -47,12 +47,13 @@ impl Reactor {
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
-    pub fn drive(&mut self, executor: &mut Executor) -> usize {
-        let mut events = 0;
-        while self.pop().is_some() {
-            events += 1;
+    pub fn dispatch(&mut self, mut handler: impl FnMut(Event)) -> usize {
+        let mut count = 0;
+        while let Some(event) = self.pop() {
+            handler(event);
+            count += 1;
         }
-        events + executor.poll_once()
+        count
     }
 }
 
@@ -84,5 +85,14 @@ mod tests {
         assert_eq!(reactor.pop().unwrap().key, 1);
         assert_eq!(reactor.pop().unwrap().key, 2);
         assert!(reactor.is_empty());
+        let mut seen = [0; 2];
+        let mut index = 0;
+        assert_eq!(
+            reactor.dispatch(|event| {
+                seen[index] = event.key;
+                index += 1;
+            }),
+            0
+        );
     }
 }
