@@ -1478,6 +1478,9 @@
 - **T2.9 路径解析**：`d092a3a`、`ee64f91` 共用挂载与符号链接遍历，ash 和 AP1 读取都先检查真实路径组件。`d64ff03` 原生验证 `missing/..`、`motd/../motd` 分别报 `NotFound`、`NotDirectory`，失败后 cwd 不变。
 - **T2.11 / T2.12 日志查询**：`625bad2` 检查点，`cargo xtask test-server --release` 四次冷启动依次恢复 0、3、4、5 条。两个 AP1 应用之间的 `ash/checkpoint` 事件经 Bus 写入，Journal Slot 每次只读出一条 `seq=1`，按生成类型核对完整 AXI 载荷；跨 Realm 查询和伪造写入均被拒绝。查询先过滤再计数，页受 IPC 和动态 JSON 预算限制，从最后一条序号加一续读。文本 `journal tail` 不是 Channel follow。
 - **`625bad2` 宿主回归**：workspace 781 项通过，格式、严格 Clippy、63 个核心源文件架构边界和本地 `axi-check --baseline main` 通过。上述实测分属不同检查点，不等于阶段验收。
+- **T2.4 Realm 管理**：`6bc0037`、`bf5fc2e`、`76dfeed` 将 Manager 的 list、describe、create_child_realm、dispose_realm 接到实际树和内核 Scope。声明 ID 不随换代和兄弟节点移除变化；管理根隐藏祖先，递归销毁先撤销后代 Bus 会话。原生验证 team/job 两级委派、同名拒绝、禁止删除管理根和完整 Scope 回收。此检查点未授予 Manager 补丁权限。
+- **T2.4 / T2.12 Sysgraph**：`b1eb293` 验证 8 次快照、继承 Slot、同一 fs 提供者的截获链 `[] → [2] → []`。ash 按版本解析内置 AXI import。首次大快照额外触及 3 个物理页，保留首次 Manager 回收检查，另在快照预热后重复三轮，Scope 所有计费字段一致。`memory_limit` 是内核字节额度，`dma` 标记引导映射，不是通用 DMA 授权。
+- **T2.4 / T2.13 编译与启动**：`68ff049`、`30105a0` 编译进程 TOML，EL0 校验 bootfs 中的 demo-instance Manifest 后启动四代。`4dc2e5c` 至 `7289842` 把三个 profile 及 YAML bundle 编译为 AXI Add 层，guest 按内置清单逐字段复核，再按依赖顺序启动。release QEMU 单核、四核 boot 均 UTEST PASS；base 目前仅一次性 RNG 探测，长期服务为 0。minimal 实测 7 个服务、ext4 可读、无 net / dev.net.0；server 9 个服务，四次冷启动重放 0、3、4、5 条。此检查点 workspace 794 项通过，格式、严格 Clippy、架构（63 个核心源文件）及本地 AXI 基线检查通过。
 - **仍待交付**：驱动与 ash 同进程，DMA 使用引导预留页，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、DMA 授权、文件 pager、文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
