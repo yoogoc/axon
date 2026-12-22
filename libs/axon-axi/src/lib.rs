@@ -222,28 +222,22 @@ pub struct Field {
 pub struct TypeExpr {
     pub name: String,
     pub arguments: Vec<TypeExpr>,
+    /// Outer dimension. For a multidimensional array, `name` is `"[]"` and
+    /// the sole argument retains the inner dimensions.
     pub array_len: Option<usize>,
 }
 impl TypeExpr {
     /// Return the fixed-width slot size used by the AXI wire encoder.
     pub fn wire_size(&self) -> Option<usize> {
-        match self.name.as_str() {
+        let element = match self.name.as_str() {
             "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32"
-            | "f64" | "handle" | "string" | "bytes" | "vec" | "map" | "channel" | "slot" => Some(8),
-            "option" => self
-                .arguments
-                .first()
-                .and_then(Self::wire_size)
-                .map(|size| size + 4),
-            "Result" if self.arguments.len() == 2 => Some(4),
-            _ if self.array_len.is_some() => self.array_len.and_then(|len| {
-                self.arguments
-                    .first()
-                    .and_then(Self::wire_size)
-                    .map(|size| size * len)
-            }),
-            _ => None,
-        }
+            | "f64" | "handle" | "string" | "bytes" | "vec" | "map" | "channel" | "slot" => 8,
+            "option" => self.arguments.first()?.wire_size()?.checked_add(4)?,
+            "Result" if self.arguments.len() == 2 => 4,
+            "[]" => self.arguments.first()?.wire_size()?,
+            _ => return None,
+        };
+        element.checked_mul(self.array_len.unwrap_or(1))
     }
 
     /// Return the fixed section size and aligned tail size for a value.
@@ -256,7 +250,7 @@ impl TypeExpr {
             _ if self.array_len.is_some() => tail_len,
             _ => 0,
         };
-        Some((fixed, (tail + 7) & !7))
+        Some((fixed, tail.checked_add(7)? & !7))
     }
 
     /// Compute a struct's fixed section from its declared fields.
@@ -773,7 +767,7 @@ fn validate_type_expr(ty: &TypeExpr) -> Result<(), ParseError> {
     );
     let generic = matches!(
         ty.name.as_str(),
-        "vec" | "option" | "handle" | "channel" | "slot" | "Result" | "map"
+        "vec" | "option" | "handle" | "channel" | "slot" | "Result" | "map" | "[]"
     );
     if !primitive
         && !generic
@@ -791,7 +785,7 @@ fn validate_type_expr(ty: &TypeExpr) -> Result<(), ParseError> {
     }
     let expected = match ty.name.as_str() {
         "map" | "Result" | "channel" => 2,
-        "vec" | "option" | "handle" | "slot" => 1,
+        "vec" | "option" | "handle" | "slot" | "[]" => 1,
         _ => 0,
     };
     if ty.arguments.len() != expected {
@@ -882,10 +876,17 @@ fn parse_type_expr(l: &mut Lexer<'_>) -> Result<TypeExpr, ParseError> {
         })?;
         skip_ws(l);
         consume(l, b']')?;
-        return Ok(TypeExpr {
-            name: element.name,
-            arguments: element.arguments,
-            array_len: Some(length),
+        return Ok(if element.array_len.is_some() {
+            TypeExpr {
+                name: "[]".into(),
+                arguments: alloc::vec![element],
+                array_len: Some(length),
+            }
+        } else {
+            TypeExpr {
+                array_len: Some(length),
+                ..element
+            }
         });
     }
     let position = l.position();
@@ -1524,6 +1525,17 @@ mod tests {
         let ty = parse_type("bytes").unwrap();
         assert_eq!(ty.wire_layout(9), Some((8, 16)));
         assert_eq!(ty.wire_layout(0), Some((8, 0)));
+    }
+
+    #[test]
+    fn array_layout_preserves_dimensions_and_checks_overflow() {
+        assert_eq!(parse_type("[u8;4]").unwrap().wire_size(), Some(32));
+        let nested = parse_type("[[u16;3];2]").unwrap();
+        validate_type_expr(&nested).unwrap();
+        assert_eq!(nested.wire_size(), Some(48));
+        let large = parse_type(&format!("[u8;{}]", usize::MAX)).unwrap();
+        assert_eq!(large.wire_size(), None);
+        assert_eq!(parse_type("bytes").unwrap().wire_layout(usize::MAX), None);
     }
 
     #[test]
