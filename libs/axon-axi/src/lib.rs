@@ -407,6 +407,19 @@ mod tests {
         );
     }
     #[test]
+    fn parser_retains_extended_method_annotations() {
+        let document = parse("package net; protocol P { @requires_approval @deprecated(old) @since(2) @cost(cpu=3, io=5) run(); }").unwrap();
+        assert_eq!(
+            document.protocols[0].methods[0].annotations,
+            vec![
+                Annotation::RequiresApproval,
+                Annotation::Deprecated("old".into()),
+                Annotation::Since(2),
+                Annotation::Cost { cpu: 3, io: 5 },
+            ]
+        );
+    }
+    #[test]
     fn package_parser_reports_position() {
         let e = parse("pack").unwrap_err();
         assert_eq!(e.position, Position { line: 1, column: 1 });
