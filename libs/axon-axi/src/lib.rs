@@ -23,11 +23,15 @@ pub struct ProtocolSchema {
     pub version: u16,
     pub protocol: String,
     pub id: u64,
+    pub docs: Option<String>,
+    pub imports: Vec<Import>,
+    pub types: Vec<TypeDecl>,
     pub methods: Vec<MethodSchema>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MethodSchema {
     pub name: String,
+    pub docs: Option<String>,
     pub arguments: Vec<Field>,
     pub result: Option<String>,
     pub annotations: Vec<Annotation>,
@@ -65,8 +69,14 @@ impl Document {
     pub fn to_markdown(&self, protocol: &str) -> Option<String> {
         let schema = self.describe(protocol)?;
         let mut output = format!("# {}\n\nProtocol ID: `{}`\n\n", schema.protocol, schema.id);
+        if let Some(docs) = schema.docs {
+            output.push_str(&format!("{docs}\n\n"));
+        }
         for method in schema.methods {
             output.push_str(&format!("## {}\n\n", method.name));
+            if let Some(docs) = method.docs {
+                output.push_str(&format!("{docs}\n\n"));
+            }
             if !method.arguments.is_empty() {
                 output.push_str("Arguments:\n");
                 for argument in method.arguments {
@@ -83,12 +93,18 @@ impl Document {
     /// Generate a minimal no_std Rust trait surface for one protocol.
     pub fn generate_rust(&self, protocol: &str) -> Option<String> {
         let protocol = self.protocols.iter().find(|item| item.name == protocol)?;
-        let mut output = format!("pub trait {}Server {{\n", protocol.name);
+        let mut output = String::new();
+        if let Some(docs) = &protocol.docs {
+            for line in docs.split('\n') {
+                output.push_str(&format!("/// {line}\n"));
+            }
+        }
+        output.push_str(&format!("pub trait {}Server {{\n", protocol.name));
         for method in &protocol.methods {
             if let Some(docs) = &method.docs {
-                output.push_str("    /// ");
-                output.push_str(docs);
-                output.push('\n');
+                for line in docs.split('\n') {
+                    output.push_str(&format!("    /// {line}\n"));
+                }
             }
             output.push_str("    fn ");
             output.push_str(&method.name);
@@ -159,11 +175,15 @@ impl Document {
                 version: self.package_version,
                 protocol: item.name.clone(),
                 id: item.id,
+                docs: item.docs.clone(),
+                imports: self.imports.clone(),
+                types: self.types.clone(),
                 methods: item
                     .methods
                     .iter()
                     .map(|method| MethodSchema {
                         name: method.name.clone(),
+                        docs: method.docs.clone(),
                         arguments: method.arguments.clone(),
                         result: method.result.clone(),
                         annotations: method.annotations.clone(),
@@ -196,6 +216,7 @@ pub struct Variant {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Protocol {
     pub name: String,
+    pub docs: Option<String>,
     pub methods: Vec<Method>,
     pub id: u64,
 }
@@ -1033,6 +1054,7 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
     }
     let mut protocols = Vec::new();
     while lexer.offset < source.len() {
+        let docs = parse_doc_comment(&mut lexer);
         let start = lexer.position();
         expect_word(&mut lexer, "protocol", start)?;
         skip_ws(&mut lexer);
@@ -1076,7 +1098,12 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
                 docs,
             });
         }
-        protocols.push(Protocol { name, methods, id });
+        protocols.push(Protocol {
+            name,
+            docs,
+            methods,
+            id,
+        });
         skip_ws(&mut lexer);
     }
     Ok(Document {
@@ -1212,19 +1239,22 @@ fn parse_fields(l: &mut Lexer<'_>) -> Result<Vec<Field>, ParseError> {
 
 fn parse_doc_comment(l: &mut Lexer<'_>) -> Option<String> {
     skip_ws(l);
-    if !l.source[l.offset..].starts_with("///") {
-        return None;
-    }
-    l.offset += 3;
-    l.column += 3;
-    let start = l.offset;
-    while let Some(byte) = peek(l) {
-        if byte == b'\n' {
-            break;
+    let mut docs: Option<String> = None;
+    while l.source[l.offset..].starts_with("///") {
+        l.offset += 3;
+        l.column += 3;
+        let start = l.offset;
+        while peek(l).is_some_and(|b| b != b'\n') {
+            l.advance();
         }
-        l.advance();
+        if let Some(text) = &mut docs {
+            text.push('\n');
+        }
+        docs.get_or_insert_with(String::new)
+            .push_str(l.source[start..l.offset].trim());
+        skip_ws(l);
     }
-    Some(l.source[start..l.offset].trim().into())
+    docs
 }
 fn parse_annotations(l: &mut Lexer<'_>) -> Result<Vec<Annotation>, ParseError> {
     let mut annotations = Vec::new();
@@ -1416,6 +1446,33 @@ mod tests {
         assert!(document.describe("Missing").is_none());
     }
     #[test]
+    fn reflection_retains_imports_types_and_multiline_docs() {
+        let doc = parse_and_validate(
+            "package axon.test; import other @2;
+            struct Answer { value: u32 }
+            /// 示例
+            /// Second line
+            protocol P {
+                /// Read
+                /// the answer.
+                @effect(read) get() -> Answer;
+            }",
+        )
+        .unwrap();
+        let schema = doc.describe_id(protocol_id("axon.test", "P", 1)).unwrap();
+        assert_eq!(schema.docs.as_deref(), Some("示例\nSecond line"));
+        assert_eq!(schema.methods[0].docs.as_deref(), Some("Read\nthe answer."));
+        assert_eq!(schema.imports, doc.imports);
+        assert_eq!(schema.types, doc.types);
+        assert!(doc.to_markdown("P").unwrap().contains("Read\nthe answer."));
+        assert!(
+            doc.generate_rust("P")
+                .unwrap()
+                .contains("/// Read\n    /// the answer.")
+        );
+    }
+
+    #[test]
     fn compatibility_rejects_removed_method() {
         let baseline = parse("package p @1; protocol S { ping(); }").unwrap();
         let current = parse("package p @1; protocol S { pong(); }").unwrap();
@@ -1476,6 +1533,7 @@ mod tests {
                 types: Vec::new(),
                 protocols: vec![Protocol {
                     name: "Socket".into(),
+                    docs: None,
                     id: protocol_id("axon.net", "Socket", 2),
                     methods: vec![
                         Method {
