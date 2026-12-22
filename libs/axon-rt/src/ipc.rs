@@ -110,6 +110,54 @@ pub fn call<'a>(
     frame(output)
 }
 
+/// Move capabilities into a synchronous request to another process. As for
+/// `call`, pass a plain header: the wrapper builds the handle count and suffix.
+/// The arguments are consumed even on error: a timeout can occur on either
+/// side of delivery, so returning the handles would be unsound.
+pub fn call_with_handles<'a, const N: usize>(
+    target: Handle,
+    mut header: MsgHeader,
+    payload: &[u8],
+    handles: [OwnedHandle; N],
+    output: &'a mut [u8],
+    deadline: Instant,
+) -> Result<Frame<'a>, Status> {
+    use axon_abi::ipc::{IPC_BUFFER_BYTES, MAX_HANDLES};
+    if output.len() < MAX_FRAME {
+        return Err(Status::NO_RESOURCES);
+    }
+    outbound(header, payload)?;
+    if N == 0 || N > MAX_HANDLES {
+        return Err(Status::INVALID_ARGS);
+    }
+    header.flags = MsgHeader::HAS_HANDLES;
+    header.handles = N as u8;
+    let [lo, hi] = header.words()?;
+    let mut bytes = [0; IPC_BUFFER_BYTES + MAX_HANDLES * 4];
+    let (body, suffix) = bytes.split_at_mut(payload.len());
+    body.copy_from_slice(payload);
+    for (chunk, handle) in suffix.as_chunks_mut::<4>().0.iter_mut().zip(&handles) {
+        *chunk = handle.as_handle().as_raw().to_le_bytes();
+    }
+    // SAFETY: the kernel snapshots the initialized body and exactly N entries.
+    // A reply proves delivery. On error Drop closes any unmoved entries; moved
+    // handle values cannot alias later entries (non-wrapping generations).
+    unsafe {
+        axon_sys::ipc_call(
+            target,
+            lo,
+            hi,
+            bytes.as_ptr() as u64,
+            output.as_mut_ptr() as u64,
+            deadline,
+        )?;
+    }
+    for handle in handles {
+        let _ = handle.into_raw();
+    }
+    frame(output)
+}
+
 /// Reply to this thread's previous request, if any, then receive the next.
 /// The deadline applies to the receive, not publication of the reply.
 pub fn reply_recv<'a>(
@@ -147,6 +195,17 @@ mod tests {
     #[test]
     fn rejects_short_buffers_and_unowned_attachments_before_svc() {
         let h = Handle::INVALID;
+        assert!(matches!(
+            call_with_handles(
+                h,
+                MsgHeader::default(),
+                &[],
+                [],
+                &mut [0; MAX_FRAME],
+                Instant(0)
+            ),
+            Err(Status::INVALID_ARGS)
+        ));
         let header = MsgHeader {
             len: 2,
             ..Default::default()
