@@ -1,7 +1,10 @@
 #![no_std]
 
+extern crate alloc;
+
 pub mod channel;
 pub mod console;
+pub mod executor;
 pub mod heap;
 pub use axon_sys::ipc;
 pub mod loader;
