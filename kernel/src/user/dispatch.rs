@@ -161,6 +161,17 @@ impl<H: Handler> Handler for Running<'_, H> {
         )?);
         Ok(())
     }
+    fn ipc_call_async(
+        &mut self,
+        _slot: Handle,
+        _lo: u64,
+        _hi: u64,
+        _payload: u64,
+        _port: Handle,
+        _key: u64,
+    ) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
     fn ipc_reply_recv(
         &mut self,
         endpoint: Handle,
