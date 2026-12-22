@@ -23,10 +23,20 @@ impl ChildBackend for crate::PlanOnly {
     }
 }
 
+/// Only these validated root operations can reach the trusted commit path.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PatchCommand {
+    Apply(crate::builtin::Overrides),
+    Revert(u64),
+}
+
+type Commit<'a, B> = dyn FnMut(&mut Realm<B>, PatchCommand) -> Result<u64, RealmError> + 'a;
+
 pub struct Manager<'a, B: LifecycleBackend> {
     tree: RefCell<&'a mut Realm<B>>,
     root: RealmId,
     revoke: &'a dyn Fn(RealmId),
+    commit: core::cell::Cell<Option<&'a mut Commit<'a, B>>>,
 }
 
 impl<'a, B: LifecycleBackend> Manager<'a, B> {
@@ -35,7 +45,29 @@ impl<'a, B: LifecycleBackend> Manager<'a, B> {
             tree: RefCell::new(tree),
             root,
             revoke,
+            commit: Default::default(),
         }
+    }
+
+    /// Bind a single approved dispatch, never a permission in the wire body.
+    /// A rejected patch also consumes the approval.
+    pub fn approve_once(self, commit: &'a mut Commit<'a, B>) -> Self {
+        self.commit.set(Some(commit));
+        self
+    }
+
+    fn patch(
+        &self,
+        realm: u64,
+        validate: impl FnOnce(&Realm<B>) -> Result<PatchCommand, RealmError>,
+    ) -> Result<u64, RealmError> {
+        let commit = self.commit.take().ok_or(RealmError::PermissionDenied)?;
+        if self.root != RealmId::ROOT || realm != self.root.as_u64() {
+            return Err(RealmError::PermissionDenied);
+        }
+        let mut tree = self.tree.try_borrow_mut().map_err(|_| RealmError::Busy)?;
+        let command = validate(&tree)?;
+        commit(&mut tree, command)
     }
 }
 
@@ -158,11 +190,25 @@ impl<B: ChildBackend> ManagerServer for Manager<'_, B> {
         tree.dispose_realm(id).map_err(|_| RealmError::Busy)
     }
 
-    // Managing child scopes does not confer permission to publish code.
-    async fn apply_patch(&self, _: wire::ApplyPatchRequest) -> wire::ApplyPatchResponse {
-        Err(RealmError::PermissionDenied)
+    async fn apply_patch(&self, request: wire::ApplyPatchRequest) -> wire::ApplyPatchResponse {
+        self.patch(request.realm, |tree| {
+            if request.patch.layer != "runtime" {
+                return Err(RealmError::InvalidPatch);
+            }
+            crate::builtin::Overrides::validate(&request.patch, |key| {
+                tree.declaration_id(self.root, key)
+            })
+            .map(PatchCommand::Apply)
+            .map_err(|_| RealmError::InvalidPatch)
+        })
     }
-    async fn revert_patch(&self, _: wire::RevertPatchRequest) -> wire::RevertPatchResponse {
-        Err(RealmError::PermissionDenied)
+    async fn revert_patch(&self, request: wire::RevertPatchRequest) -> wire::RevertPatchResponse {
+        self.patch(request.realm, |_| {
+            if request.patch_id == 0 {
+                return Err(RealmError::InvalidPatch);
+            }
+            Ok(PatchCommand::Revert(request.patch_id))
+        })
+        .map(|_| ())
     }
 }

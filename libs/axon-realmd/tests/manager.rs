@@ -117,6 +117,85 @@ fn generated_dispatch_observes_live_state_and_stable_ids_after_compaction() {
 }
 
 #[test]
+fn patch_approval_is_root_only_and_consumed_on_rejection_or_success() {
+    use axon_realmd::{
+        builtin::{FS_COUNTER, Overrides},
+        manager::PatchCommand,
+    };
+    let mut tree = Realm::from_plan(&RealmPlan::build(SERVICES).unwrap());
+    let child = tree.create_child_realm(ROOT, SERVICES, PlanOnly).unwrap();
+    let apply = |realm, layer: &str, instance| wire::ApplyPatchRequest {
+        realm,
+        patch: wire::Patch {
+            layer: layer.into(),
+            operations: vec![wire::Operation::Intercept {
+                key: "fs".into(),
+                instance,
+            }],
+        },
+    };
+    let request = apply(0, "runtime", FS_COUNTER);
+    let revert = wire::RevertPatchRequest {
+        realm: 0,
+        patch_id: 44,
+    };
+    let denied = RealmError::PermissionDenied;
+    let plain = Manager::new(&mut tree, ROOT, &|_| {});
+    assert_eq!(
+        ready(plain.apply_patch(request.clone())),
+        Err(denied.clone())
+    );
+    assert_eq!(
+        ready(plain.revert_patch(revert.clone())),
+        Err(denied.clone())
+    );
+    let mut reject = |_: &mut Realm, _| panic!("unapproved commit");
+    for (root, bad, error) in [
+        (child, request.clone(), denied.clone()),
+        (
+            ROOT,
+            apply(child.as_u64(), "runtime", FS_COUNTER),
+            denied.clone(),
+        ),
+        (
+            ROOT,
+            apply(0, "startup", FS_COUNTER),
+            RealmError::InvalidPatch,
+        ),
+        (ROOT, apply(0, "runtime", 1), RealmError::InvalidPatch),
+    ] {
+        let manager = Manager::new(&mut tree, root, &|_| {}).approve_once(&mut reject);
+        assert_eq!(ready(manager.apply_patch(bad)), Err(error));
+        assert_eq!(
+            ready(manager.revert_patch(revert.clone())),
+            Err(denied.clone())
+        );
+    }
+    let mut calls = vec![];
+    let mut commit = |_: &mut Realm, op| {
+        calls.push(op);
+        Ok(44)
+    };
+    let manager = Manager::new(&mut tree, ROOT, &|_| {}).approve_once(&mut commit);
+    let body = request.encode().unwrap();
+    let reply = ready(wire::dispatch(&manager, wire::PROTOCOL_ID as u32, 2, &body)).unwrap();
+    assert_eq!(wire::ApplyPatchResponse::decode(&reply).unwrap(), Ok(44));
+    assert_eq!(ready(manager.revert_patch(revert.clone())), Err(denied));
+    let manager = Manager::new(&mut tree, ROOT, &|_| {}).approve_once(&mut commit);
+    assert_eq!(ready(manager.revert_patch(revert)), Ok(()));
+    assert_eq!(
+        calls,
+        [
+            PatchCommand::Apply(Overrides {
+                replace_net: false,
+                fs_counter: Some(true)
+            }),
+            PatchCommand::Revert(44)
+        ]
+    );
+}
+
+#[test]
 fn maximum_named_child_list_fits_one_reply_and_reuses_capacity_not_ids() {
     let mut tree = Realm::from_plan(&RealmPlan::build(&[]).unwrap());
     let server = Manager::new(&mut tree, ROOT, &|_| {});
