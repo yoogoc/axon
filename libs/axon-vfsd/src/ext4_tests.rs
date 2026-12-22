@@ -66,6 +66,41 @@ fn directory() -> Vec<u8> {
 }
 
 #[test]
+fn resolves_absolute_paths_and_limits_links_and_components() {
+    let mut disk = directory();
+    dirent(&mut disk, 7 * B, 13, 16, b"link");
+    let link = FILE + 128;
+    put16(&mut disk, link, 0xa1ff);
+    put16(&mut disk, link + 26, 1);
+    put32(&mut disk, link + 4, 4);
+    disk[link + 40..link + 44].copy_from_slice(b"file");
+    put32(&mut disk, FILE + 4, 3);
+    put16(&mut disk, FILE + 42, 1);
+    extent(&mut disk, FILE + 52, 0, 1, 9);
+    disk[9 * B..9 * B + 3].copy_from_slice(b"abc");
+    let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
+    assert!(fs.resolve_path("/").unwrap().is_dir());
+    assert!(fs.lookup(2, "link").unwrap().is_symlink());
+    let mut out = [0; 4];
+    assert_eq!(fs.read_file("/.././..//link", 1, &mut out), Ok(2));
+    assert_eq!(out, *b"bc\0\0");
+    assert_eq!(fs.resolve_path(b"/\xff").unwrap().number, 12);
+    for path in ["", "relative", "/bad\0name"] {
+        assert_eq!(fs.resolve_path(path), Err(Error::InvalidPath));
+    }
+    for path in ["/file/", "/file/..", "/link/."] {
+        assert_eq!(fs.resolve_path(path), Err(Error::NotDirectory));
+    }
+    let mut long = [b'a'; 257];
+    long[0] = b'/';
+    assert_eq!(fs.resolve_path(long), Err(Error::InvalidPath));
+    assert_eq!(fs.resolve_path([b'/'; 4097]), Err(Error::InvalidPath));
+    disk[link + 40..link + 44].copy_from_slice(b"link");
+    let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
+    assert_eq!(fs.resolve_path("/link"), Err(Error::TooManySymlinks));
+}
+
+#[test]
 fn looks_up_raw_names_and_lists_only_live_entries_across_blocks() {
     let disk = directory();
     let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();

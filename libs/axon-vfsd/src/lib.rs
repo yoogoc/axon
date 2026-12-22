@@ -7,6 +7,7 @@ pub mod ext4;
 pub mod ext4_dir;
 pub mod ext4_extent;
 pub mod ext4_inode;
+mod ext4_path;
 #[cfg(test)]
 mod ext4_tests;
 pub mod fat;

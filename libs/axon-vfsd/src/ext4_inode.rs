@@ -25,6 +25,7 @@ impl Inode {
 pub(crate) struct DiskInode {
     pub info: Inode,
     pub blocks: [u8; 60],
+    pub extents: bool,
 }
 
 impl<D: BlockDevice> Ext4Fs<D> {
@@ -54,6 +55,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         Ok(DiskInode {
             info: inode,
             blocks: raw[40..100].try_into().unwrap(),
+            extents: flags & EXTENTS != 0,
         })
     }
 }
