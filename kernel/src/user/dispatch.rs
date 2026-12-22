@@ -239,7 +239,7 @@ impl<H: Handler> Handler for Running<'_, H> {
             return Ok(());
         }
         let header = axon_abi::MsgHeader::from_words([lo, hi])?;
-        if header.flags != 0 {
+        if header.flags & axon_abi::MsgHeader::ONEWAY != 0 {
             return Err(Status::INVALID_ARGS);
         }
         // A user page fault can restart dispatch. Consume nothing until the
@@ -251,7 +251,7 @@ impl<H: Handler> Handler for Running<'_, H> {
             header,
             payload,
         )?;
-        self.deferred.take(token)?.send(message)
+        self.deferred.finish(token, message, crate::time::now())
     }
     fn ipc_reply_recv(
         &mut self,

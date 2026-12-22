@@ -27,6 +27,20 @@ enum Payload<A: BlockAllocator> {
 struct Attachments<A: BlockAllocator> {
     source: ScopedWeak<HandleTable<A>, A>,
     handles: Vec<Handle, ScopeAllocator<A>>,
+    close_on_drop: bool,
+}
+impl<A: BlockAllocator> Drop for Attachments<A> {
+    fn drop(&mut self) {
+        // Only deferred sends relinquish ownership before collection. A
+        // successful move has already removed these exact generations.
+        if self.close_on_drop
+            && let Some(source) = self.source.upgrade()
+        {
+            for &handle in &self.handles {
+                let _ = source.close(handle);
+            }
+        }
+    }
 }
 pub struct Message<A: BlockAllocator> {
     attachments: Option<Attachments<A>>,
@@ -121,6 +135,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Message<A> {
         self.attachments = Some(Attachments {
             source: Arc::downgrade(source),
             handles: values,
+            close_on_drop: false,
         });
         Ok(self)
     }

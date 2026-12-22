@@ -488,6 +488,9 @@ rights = []
 errors = ["NO_MEMORY", "NO_RESOURCES", "CANCELED"]
 
 # Thread-local single-use token. All-zero header and null payload cancel it.
+# HAS_HANDLES transfers cleanup of Vmo, Channel, Slot and Notification entries
+# to the published reply. Discard/close releases unmoved entries. A CANCELED
+# send also consumes the attachments; validation failures leave the token live.
 [[syscall]]
 number = 55
 name = "ipc_finish_reply"

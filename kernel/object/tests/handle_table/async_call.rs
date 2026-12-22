@@ -175,6 +175,111 @@ fn deferred_replies_finish_out_of_order_cancel_independently_and_close() {
 }
 
 #[test]
+fn deferred_attachments_survive_retry_and_close_on_discard_or_cancellation() {
+    use axon_object::{endpoint::DeferredReplies, notification::Notification};
+    let backend = TestAllocator::new();
+    let owner = scope(&backend, 16);
+    {
+        let client = Table::new(&owner, 2).unwrap();
+        let server = owner.allocate_arc(Table::new(&owner, 3).unwrap()).unwrap();
+        let ep = Endpoint::new(&owner).unwrap();
+        let port = Port::new(&owner, 1).unwrap();
+        let dest = publish(&owner, &client, ep.clone());
+        let base = publish(&owner, &client, port.clone());
+        let object = Notification::new(&owner).unwrap();
+        let original = publish(&owner, &server, object.clone());
+        let mut saved = DeferredReplies::new(&owner);
+        for key in 0..64 {
+            let entry = client.duplicate(&owner, base, NOW).unwrap();
+            client
+                .ipc_call_async(&owner, dest, msg(), entry, key, NOW)
+                .unwrap();
+            let token = saved
+                .save(Endpoint::receive(&ep).unwrap().reply.unwrap())
+                .unwrap();
+            if key == 0 {
+                let port_handle = publish(&owner, &server, port.clone());
+                let rejected = msg()
+                    .attach(&owner, &server, &[original, port_handle], NOW)
+                    .unwrap();
+                assert_eq!(
+                    saved.finish(token, rejected, NOW),
+                    Err(Status::NOT_SUPPORTED)
+                );
+                server.close(port_handle).unwrap();
+                let stale = msg().attach(&owner, &server, &[original], NOW).unwrap();
+                assert_eq!(saved.finish(0, stale, NOW), Err(Status::NOT_FOUND));
+            }
+            let handles = [(); 2].map(|_| server.duplicate(&owner, original, NOW).unwrap());
+            let response = msg().attach(&owner, &server, &handles, NOW).unwrap();
+            if key % 4 == 0 {
+                client.close(entry).unwrap();
+                assert_eq!(saved.finish(token, response, NOW), Err(Status::CANCELED));
+            } else {
+                saved.finish(token, response, NOW).unwrap();
+                assert_eq!(server.info().live, 3);
+                let packet = port.try_recv().unwrap();
+                assert_eq!(packet.key, key);
+                let id = packet.data[0];
+                assert_eq!(
+                    client.ipc_take_reply(entry, id, NOW, |reply| {
+                        reply.deliver_handles(
+                            &owner,
+                            &client,
+                            || NOW,
+                            |_| Err(Status::INVALID_ADDRESS),
+                        )
+                    }),
+                    Err(Status::INVALID_ADDRESS)
+                );
+                assert_eq!(server.info().live, 3);
+                assert_eq!(client.info().live, 3);
+                match key % 4 {
+                    1 => (), // close the Port entry with a ready reply
+                    2 => client.ipc_take_reply(entry, id, NOW, |_| Ok(())).unwrap(),
+                    _ => {
+                        let mut received = [Handle::INVALID; 2];
+                        client
+                            .ipc_take_reply(entry, id, NOW, |reply| {
+                                reply.deliver_handles(
+                                    &owner,
+                                    &client,
+                                    || NOW,
+                                    |bytes| {
+                                        for (slot, raw) in
+                                            received.iter_mut().zip(bytes.as_chunks::<4>().0)
+                                        {
+                                            *slot = Handle::from_raw(u32::from_le_bytes(*raw));
+                                            assert!(
+                                                client.lookup(*slot, NOW, Rights::NONE).is_err()
+                                            );
+                                        }
+                                        Ok(())
+                                    },
+                                )
+                            })
+                            .unwrap();
+                        for handle in received {
+                            assert_eq!(
+                                client.obj_info(handle, BASIC, NOW).unwrap().koid,
+                                object.koid()
+                            );
+                            client.close(handle).unwrap();
+                        }
+                    }
+                }
+                client.close(entry).unwrap();
+            }
+            assert_eq!(saved.take(token).err(), Some(Status::NOT_FOUND));
+            assert_eq!(object.info().handles, 1);
+            assert_eq!(server.info().live, 1);
+            assert_eq!(client.info().live, 2);
+        }
+    }
+    reclaimed(&backend, owner);
+}
+
+#[test]
 fn slot_rebind_preserves_pending_route_and_releases_it_on_reply() {
     let backend = TestAllocator::new();
     let owner = scope(&backend, 12);
