@@ -856,7 +856,19 @@ fn type_text(l: &mut Lexer<'_>) -> Result<String, ParseError> {
     Ok(text)
 }
 
+const MAX_TYPE_DEPTH: usize = 16;
+
 fn parse_type_expr(l: &mut Lexer<'_>) -> Result<TypeExpr, ParseError> {
+    parse_type_at(l, 0)
+}
+
+fn parse_type_at(l: &mut Lexer<'_>, depth: usize) -> Result<TypeExpr, ParseError> {
+    if depth >= MAX_TYPE_DEPTH {
+        return Err(ParseError {
+            position: l.position(),
+            kind: ErrorKind::UnexpectedToken,
+        });
+    }
     skip_ws(l);
     if peek(l) == Some(b'(') {
         l.advance();
@@ -870,7 +882,7 @@ fn parse_type_expr(l: &mut Lexer<'_>) -> Result<TypeExpr, ParseError> {
     }
     if peek(l) == Some(b'[') {
         l.advance();
-        let element = parse_type_expr(l)?;
+        let element = parse_type_at(l, depth + 1)?;
         skip_ws(l);
         consume(l, b';')?;
         skip_ws(l);
@@ -901,7 +913,7 @@ fn parse_type_expr(l: &mut Lexer<'_>) -> Result<TypeExpr, ParseError> {
     if peek(l) == Some(b'<') {
         l.advance();
         loop {
-            arguments.push(parse_type_expr(l)?);
+            arguments.push(parse_type_at(l, depth + 1)?);
             skip_ws(l);
             if peek(l) == Some(b',') {
                 l.advance();
@@ -1685,6 +1697,13 @@ mod tests {
             schema.protocols[0].methods[0].result.as_deref(),
             Some("Result<(), Error>")
         );
+    }
+
+    #[test]
+    fn excessive_type_nesting_is_rejected_before_recursing() {
+        let deep = format!("{}u8{}", "vec<".repeat(4096), ">".repeat(4096));
+        assert!(parse_type(&deep).is_err());
+        assert!(parse(&format!("package p; protocol S {{ get() -> {deep}; }}")).is_err());
     }
 
     #[test]
