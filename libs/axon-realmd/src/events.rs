@@ -30,6 +30,7 @@ use core::{
     task::Poll,
 };
 
+pub mod durable;
 pub mod bus {
     include!(concat!(env!("OUT_DIR"), "/Bus.rs"));
 }

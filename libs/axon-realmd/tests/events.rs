@@ -20,6 +20,9 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+#[path = "events/volume.rs"]
+mod volume;
+
 const NAME: &str = "net/link-up";
 const ROOT: RealmId = RealmId::ROOT;
 
