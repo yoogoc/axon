@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 pub mod dhcp;
 pub mod dns;
 pub mod socket;
+pub mod stack;
 pub use dhcp::{DhcpClient, DhcpLease, DhcpState};
 pub use dns::{DnsRecord, Resolver};
 pub use socket::{Endpoint, Protocol, Socket, SocketError, SocketState, SocketTable};
