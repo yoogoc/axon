@@ -13,10 +13,10 @@ pub fn deadline() -> Result<Instant, Status> {
     ))
 }
 
-enum Startup {
+enum Startup<'a> {
     Provider,
     Instance,
-    Client { slot: OwnedHandle, offset: u64 },
+    Client { slot: OwnedHandle, payload: &'a [u8] },
 }
 
 pub struct PluginProcess {
@@ -51,14 +51,17 @@ impl PluginProcess {
         name: &str,
         protocol: u32,
         slot: OwnedHandle,
-        offset: u64,
+        payload: &[u8],
     ) -> Result<Self, Status> {
+        if payload.len() > axon_abi::ipc::IPC_BUFFER_BYTES {
+            return Err(Status::NO_RESOURCES);
+        }
         Self::start(
             parent,
             image,
             name,
             protocol.into(),
-            Startup::Client { slot, offset },
+            Startup::Client { slot, payload },
         )
     }
 
@@ -67,7 +70,7 @@ impl PluginProcess {
         image: &Elf<'_>,
         name: &str,
         protocol: u64,
-        startup: Startup,
+        startup: Startup<'_>,
     ) -> Result<Self, Status> {
         let needs_bootstrap = !matches!(startup, Startup::Provider);
         let len = name.len() as u64;
@@ -119,18 +122,18 @@ impl PluginProcess {
                     12,
                     80,
                 )?);
-                if let Startup::Client { slot, offset } = startup {
+                if let Startup::Client { slot, payload } = startup {
                     let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];
                     let header = axon_abi::MsgHeader {
                         protocol: protocol as u32,
                         method: 1,
-                        len: 8,
+                        len: payload.len() as u32,
                         ..Default::default()
                     };
                     let ack = axon_rt::ipc::call_with_handles(
                         bootstrap.as_handle(),
                         header,
-                        &offset.to_le_bytes(),
+                        payload,
                         [
                             budget,
                             region,

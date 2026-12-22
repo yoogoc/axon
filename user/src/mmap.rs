@@ -53,7 +53,7 @@ fn run(
     let mut runtime = Runtime::new(group)?;
     let reactor = runtime.reactor();
     let endpoint = Endpoint::new(&reactor, &provider, 1)?;
-    let client = PluginProcess::client(group, &image, "mmap-client", CLIENT, slot, offset)?;
+    let client = PluginProcess::client(group, &image, "mmap-client", CLIENT, slot, &offset.to_le_bytes())?;
     let server = Box::pin(endpoint.serve_resources(|req| node.reply(req)));
     let length = file.size - offset;
     let pages = length.div_ceil(PAGE);
