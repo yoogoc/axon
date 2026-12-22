@@ -35,6 +35,12 @@ pub struct MethodSchema {
 }
 
 impl Document {
+    pub fn describe_id(&self, id: u64) -> Option<ProtocolSchema> {
+        self.protocols
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| self.describe(&item.name))
+    }
     pub fn describe(&self, protocol: &str) -> Option<ProtocolSchema> {
         self.protocols
             .iter()
