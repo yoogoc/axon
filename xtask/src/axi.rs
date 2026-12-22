@@ -54,7 +54,7 @@ mod tests {
         ];
         let markdown = dir.join("schema.md");
         let json = dir.join("schema.json");
-        let mut args = vec![
+        let args = vec![
             current.to_string_lossy().into_owned(),
             "--baseline".into(),
             base.to_string_lossy().into_owned(),
@@ -70,6 +70,6 @@ mod tests {
                 .unwrap()
                 .contains("\"title\":\"S\"")
         );
-        args.truncate(3);
+        let _ = fs::remove_dir_all(dir);
     }
 }
