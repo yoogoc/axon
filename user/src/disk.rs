@@ -1,7 +1,8 @@
 use crate::devices::{Device, Devices, wait};
+use crate::{file_pager::FilePager, files::Files};
 use alloc::string::String;
 use axon_abi::Status;
-use axon_vfsd::{BlockDevice, BlockError, Ext4Fs, SECTOR_SIZE};
+use axon_vfsd::{BlockDevice, BlockError, SECTOR_SIZE};
 use axon_virtio::{
     block::{self, IdError},
     dma::{Buffer, Queue},
@@ -45,20 +46,27 @@ impl Disk {
             })
     }
 
-    pub fn mount(self) -> Result<Ext4Fs<Self>, Status> {
+    pub fn mount(self, scope: axon_abi::Handle) -> Result<Files<Self, FilePager>, Status> {
         // Only the stable read-only root gets an LRU. JournalDisk uses raw I/O.
-        let mut fs = crate::files::mount_root(self).map_err(|e| {
+        let root = crate::files::mount_root(self).map_err(|e| {
             axon_rt::println!("vfsd: mount failed: {e:?}");
             Status::BAD_STATE
         })?;
-        let mut data = [0; 64];
-        let n = fs
-            .read_file("/etc/motd", 0, &mut data)
-            .map_err(|_| Status::NOT_FOUND)?;
-        if &data[..n] != b"Welcome to Axon\n" {
+        let mut fs = Files::new(root).with_reader(FilePager::new(scope)?);
+        let mut data = [0xff; 64];
+        let n = fs.read_file("/etc/motd", 0, &mut data).map_err(|e| {
+            axon_rt::println!("vfsd: motd read failed: {e:?}");
+            Status::BAD_STATE
+        })?;
+        if &data[..n] != b"Welcome to Axon\n"
+            || data[n..].iter().any(|&b| b != 0xff)
+            || fs.reader.supplied != 1
+        {
             return Err(Status::BAD_STATE);
         }
-        axon_rt::println!("vfsd: mounted dev.blk.0 on / (ext4, ro), /etc/motd verified");
+        axon_rt::println!(
+            "vfsd: mounted dev.blk.0 on / (ext4, ro), /etc/motd verified via PageRequest"
+        );
         Ok(fs)
     }
 

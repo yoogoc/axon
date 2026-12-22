@@ -21,7 +21,7 @@ pub fn package_source(package: &str, version: u16) -> Option<&'static str> {
 
 pub struct Services {
     pub runtime: axon_rt::executor::Runtime,
-    pub files: Files<Disk>,
+    pub files: Files<Disk, crate::file_pager::FilePager>,
     pub journal: Rc<RefCell<axon_journald::volume::Volume<crate::disk::JournalDisk>>>,
     pub events: Session<axon_rt::executor::Reactor, VolumeJournal<crate::disk::JournalDisk>>,
     pub broker: Rc<Broker<axon_rt::executor::Reactor, VolumeJournal<crate::disk::JournalDisk>>>,
@@ -209,7 +209,7 @@ impl Services {
                     };
                     disk = Some(dev);
                 }
-                "fs" => files = Some(Files::new(disk.take().ok_or(Status::BAD_STATE)?.mount()?)),
+                "fs" => files = Some(disk.take().ok_or(Status::BAD_STATE)?.mount(scope)?),
                 "dev.console.0" => console = Some(Console::open(devices)?),
                 "journal" => {
                     // The boot disk must have claimed the first block device.

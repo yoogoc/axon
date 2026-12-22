@@ -8,6 +8,7 @@ mod counter;
 mod devices;
 mod disk;
 mod editor;
+mod file_pager;
 mod files;
 mod kv_wire;
 mod kvd;
