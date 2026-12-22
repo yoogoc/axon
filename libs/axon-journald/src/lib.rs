@@ -8,6 +8,7 @@ pub mod patch;
 pub mod replay;
 pub mod restore;
 pub mod scheduler;
+pub mod volume;
 pub use scheduler::FlushScheduler;
 pub mod boot_ring;
 pub mod file_store;
