@@ -627,18 +627,33 @@ fn peek(l: &Lexer<'_>) -> Option<u8> {
     l.source.as_bytes().get(l.offset).copied()
 }
 fn skip_ws(l: &mut Lexer<'_>) {
-    while let Some(b) = peek(l) {
-        if b.is_ascii_whitespace() {
-            if b == b'\n' {
-                l.line += 1;
-                l.column = 1;
-                l.offset += 1;
+    loop {
+        while let Some(b) = peek(l) {
+            if b.is_ascii_whitespace() {
+                if b == b'\n' {
+                    l.line += 1;
+                    l.column = 1;
+                    l.offset += 1;
+                } else {
+                    l.advance();
+                }
             } else {
-                l.advance();
+                break;
             }
-        } else {
-            break;
         }
+        if peek(l) == Some(b'/')
+            && l.source.as_bytes().get(l.offset + 1) == Some(&b'/')
+            && l.source.as_bytes().get(l.offset + 2) != Some(&b'/')
+        {
+            while let Some(b) = peek(l) {
+                l.advance();
+                if b == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
     }
 }
 
