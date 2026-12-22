@@ -100,6 +100,20 @@ pub struct Ipv4Routes {
     pub gateway: Option<[u8; 4]>,
 }
 
+/// A parked, empty echo provider. Dropping it cancels replacement without
+/// touching the running stack. It never owns or snapshots the NIC or lease.
+#[must_use = "commit the replacement or drop it to cancel"]
+pub struct Replacement {
+    echo: tcp::Socket<'static>,
+}
+
+fn echo_socket() -> tcp::Socket<'static> {
+    let buffer = || tcp::SocketBuffer::new(vec![0; TCP_BUFFER_LEN]);
+    let mut echo = tcp::Socket::new(buffer(), buffer());
+    echo.set_timeout(Some(Duration::from_secs(60)));
+    echo
+}
+
 /// A single-interface stack owning its device and reusable frame buffers.
 pub struct Stack<D> {
     adapter: Adapter<D>,
@@ -129,10 +143,7 @@ impl<D: Ethernet> Stack<D> {
         let iface = Interface::new(config, &mut adapter, Instant::from_millis(now_ms));
         let mut sockets = SocketSet::new(Vec::with_capacity(2));
         let dhcp = sockets.add(dhcpv4::Socket::new());
-        let buffer = || tcp::SocketBuffer::new(vec![0; TCP_BUFFER_LEN]);
-        let mut echo = tcp::Socket::new(buffer(), buffer());
-        echo.set_timeout(Some(Duration::from_secs(60)));
-        let echo = sockets.add(echo);
+        let echo = sockets.add(echo_socket());
         Self {
             adapter,
             iface,
@@ -141,6 +152,31 @@ impl<D: Ethernet> Stack<D> {
             dhcp,
             echo,
         }
+    }
+
+    /// Allocate a fresh provider (two 4 KiB TCP buffers) off the live path.
+    /// The running stack can keep polling until commit or cancellation.
+    pub fn prepare_replacement(&self) -> Replacement {
+        Replacement {
+            echo: echo_socket(),
+        }
+    }
+
+    /// Switch echo providers in place without polling, allocating or restarting
+    /// DHCP. Any old TCP connection is discarded. The new listener uses the
+    /// lease at commit time, not the lease at preparation time.
+    pub fn commit_replacement(&mut self, mut replacement: Replacement) {
+        if let Some(ip) = self.iface.ipv4_addr() {
+            // The parked socket is always closed and ECHO_PORT is nonzero.
+            replacement
+                .echo
+                .listen((ip, ECHO_PORT))
+                .expect("fresh echo socket");
+        }
+        // Reinsert into the vacated slot to clear old per-socket ARP backoff
+        // as well as TCP state. SocketSet::add cannot need to grow here.
+        self.sockets.remove(self.echo);
+        self.echo = self.sockets.add(replacement.echo);
     }
 
     /// Drive incoming frames, timers and transmission. Call periodically even

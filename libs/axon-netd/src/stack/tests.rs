@@ -186,14 +186,105 @@ fn dhcp_installs_address_and_route_then_restarts_after_expiry() {
     take_dhcp(&mut stack.adapter.device, DhcpMessageType::Discover);
 }
 
-#[test]
-fn echo_survives_backpressure_and_relistens_after_fin() {
-    let mut stack = acquire_lease();
+fn tcp_peer() -> (Adapter<Nic>, Interface) {
     let mut peer = Adapter::new(Nic::new(SERVER_MAC));
     let mut iface = Interface::new(Config::new(SERVER_MAC.into()), &mut peer, Instant::ZERO);
     iface.update_ip_addrs(|addrs| {
         addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(SERVER, 24))).unwrap();
     });
+    (peer, iface)
+}
+
+#[test]
+fn replacement_keeps_the_live_lease_and_accepts_a_new_client() {
+    let mut stack = acquire_lease();
+    let routes = stack.routes();
+    let (mut peer, mut iface) = tcp_peer();
+    let mut ms = 4;
+    let mut exchange = |stack: &mut Stack<Nic>, port, payload: &[u8]| {
+        let mut sockets = SocketSet::new(Vec::new());
+        let buffer = || tcp::SocketBuffer::new(vec![0; 128]);
+        let mut client = tcp::Socket::new(buffer(), buffer());
+        // Flush the echo ACK before this simulated client leaves the link.
+        client.set_ack_delay(None);
+        client
+            .connect(iface.context(), (CLIENT, ECHO_PORT), port)
+            .unwrap();
+        let handle = sockets.add(client);
+        let mut sent = false;
+        for _ in 0..100 {
+            iface.poll(Instant::from_millis(ms), &mut peer, &mut sockets);
+            let client = sockets.get_mut::<tcp::Socket>(handle);
+            if client.can_send() && !sent {
+                assert_eq!(client.send_slice(payload).unwrap(), payload.len());
+                sent = true;
+            }
+            stack.adapter.device.rx.append(&mut peer.device.tx);
+            stack.poll(ms);
+            peer.device.rx.append(&mut stack.adapter.device.tx);
+            ms += 1;
+            if client.can_recv() {
+                assert_eq!(client.peek(payload.len()).unwrap(), payload);
+                return;
+            }
+        }
+        panic!("no echo for client port {port}");
+    };
+    exchange(&mut stack, 49152, b"old");
+    drop(stack.prepare_replacement());
+    assert_eq!(
+        stack.sockets.get::<tcp::Socket>(stack.echo).state(),
+        tcp::State::Established
+    );
+    let replacement = stack.prepare_replacement();
+    stack.commit_replacement(replacement);
+    assert!(stack.sockets.get::<tcp::Socket>(stack.echo).is_listening());
+    assert_eq!(stack.mac(), CLIENT_MAC.0);
+    assert_eq!(stack.routes(), routes);
+    exchange(&mut stack, 49153, b"new");
+
+    // At the original T1, renew by unicast using the existing neighbor cache.
+    // Replace again while the ACK is in flight; it must still extend our lease.
+    stack.poll(30_003);
+    let bytes = stack.adapter.device.tx.pop_front().unwrap();
+    let frame = EthernetFrame::new_checked(bytes.as_slice()).unwrap();
+    assert_eq!(frame.dst_addr(), SERVER_MAC);
+    let ip = Ipv4Packet::new_checked(frame.payload()).unwrap();
+    assert_eq!(ip.dst_addr(), SERVER);
+    let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+    let packet = DhcpPacket::new_checked(udp.payload()).unwrap();
+    let msg = DhcpRepr::parse(&packet).unwrap();
+    assert_eq!(msg.message_type, DhcpMessageType::Request);
+    assert_eq!(msg.client_ip, CLIENT);
+    stack.commit_replacement(stack.prepare_replacement());
+    stack
+        .adapter
+        .device
+        .rx
+        .push_back(reply(DhcpMessageType::Ack, msg.transaction_id));
+    stack.poll(30_004);
+    stack.poll(60_003);
+    assert!(stack.adapter.device.tx.is_empty());
+    assert_eq!(stack.routes(), routes);
+    assert!(stack.sockets.get::<tcp::Socket>(stack.echo).is_listening());
+}
+
+#[test]
+fn replacement_does_not_restore_an_expired_lease() {
+    let mut stack = acquire_lease();
+    let replacement = stack.prepare_replacement();
+    stack.poll(60_003);
+    stack.commit_replacement(replacement);
+    assert_eq!(stack.routes(), None);
+    assert!(!stack.sockets.get::<tcp::Socket>(stack.echo).is_open());
+    stack.poll(60_004);
+    take_dhcp(&mut stack.adapter.device, DhcpMessageType::Discover);
+}
+
+#[test]
+fn echo_survives_backpressure_and_relistens_after_fin() {
+    let mut stack = acquire_lease();
+    let (mut peer, mut iface) = tcp_peer();
     let mut sockets = SocketSet::new(Vec::new());
     let data: Vec<u8> = (0..(3 * TCP_BUFFER_LEN + 37)).map(|i| i as u8).collect();
     let mut client = tcp::Socket::new(
