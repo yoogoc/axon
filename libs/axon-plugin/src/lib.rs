@@ -16,6 +16,7 @@ pub mod lifecycle;
 mod local;
 pub use local::{Interceptor, Position, Registry};
 pub mod port;
+pub mod process;
 pub mod reactor;
 mod scope;
 pub use scope::PluginScope;
