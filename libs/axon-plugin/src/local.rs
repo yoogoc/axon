@@ -1,20 +1,99 @@
 //! A shared, process-local service table for colocated plugins. Clients
-//! resolve the current binding on each call; in-flight calls retain the old
-//! binding. No callback runs with the table borrowed.
-use crate::{Error, ServiceKey};
+//! resolve the current route on each call; in-flight calls retain the old
+//! provider and chain. No callback runs with the table borrowed.
+use crate::{Ctx, Error, ServiceKey};
 use alloc::{rc::Rc, vec::Vec};
 use core::{any::TypeId, cell::RefCell};
 
-type Dispatch = dyn Fn(&[u8]) -> Result<Vec<u8>, Error>;
+/// A synchronous hook for protocol `P`. Forward once (possibly rewriting the
+/// request or reply), or short-circuit by returning without calling `next`.
+pub trait Interceptor<P: ?Sized> {
+    fn intercept(
+        &self,
+        request: &[u8],
+        next: impl FnOnce(&[u8]) -> Result<Vec<u8>, Error>,
+    ) -> Result<Vec<u8>, Error>;
+}
 
-struct Binding {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Position {
+    /// Before all existing interceptors.
+    First,
+    /// After all existing interceptors, just before the provider.
+    Last,
+}
+
+impl Ctx {
+    /// Host-supplied grants on this context only. Neither importing nor
+    /// exporting a key grants permission to intercept its calls.
+    pub fn with_intercept_grants(mut self, grants: &'static [ServiceKey<'static>]) -> Self {
+        self.registry.intercept_grants = grants;
+        self
+    }
+
+    /// Attach to a local slot until this context is disposed. The chain is
+    /// independent of the provider and follows same-protocol republication.
+    pub fn intercept<P: ?Sized + 'static>(
+        &self,
+        key: &str,
+        interceptor: impl Interceptor<P> + 'static,
+        position: Position,
+    ) -> Result<(), Error> {
+        if self.is_disposed() {
+            return Err(Error::Disposed);
+        }
+        if key.is_empty() {
+            return Err(Error::InvalidKey);
+        }
+        let key = self
+            .registry
+            .intercept_grants
+            .iter()
+            .copied()
+            .find(|grant| grant.as_str() == key)
+            .ok_or(Error::NotFound)?;
+        let hop: Rc<Hop> = Rc::new(move |request, next| interceptor.intercept(request, next));
+        let remove = self.registry.attach::<P>(key, hop, position)?;
+        self.effect(remove)
+    }
+}
+
+// Match the kernel Slot's bound on synchronous forwarding depth.
+const MAX_INTERCEPTORS: usize = 8;
+type Reply = Result<Vec<u8>, Error>;
+type Dispatch = dyn Fn(&[u8]) -> Reply;
+type Hop = dyn Fn(&[u8], &dyn Fn(&[u8]) -> Reply) -> Reply;
+
+fn forward(chain: &[Rc<Hop>], provider: &Dispatch, request: &[u8]) -> Reply {
+    match chain.split_first() {
+        Some((hop, rest)) => hop(request, &|bytes| forward(rest, provider, bytes)),
+        None => provider(request),
+    }
+}
+
+struct Slot {
     key: ServiceKey<'static>,
     protocol: TypeId,
-    dispatch: Rc<Dispatch>,
+    provider: Option<Rc<Dispatch>>,
+    // Copy on mutation during dispatch, not on every call.
+    chain: Rc<Vec<Rc<Hop>>>,
+}
+
+impl Slot {
+    fn check<P: ?Sized + 'static>(&self) -> Result<(), Error> {
+        if self.protocol != TypeId::of::<P>() {
+            return Err(Error::ProtocolMismatch);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default)]
-pub struct Registry(Rc<RefCell<Vec<Binding>>>);
+pub struct Registry {
+    slots: Rc<RefCell<Vec<Slot>>>,
+    // Only the table is shared; the host configures grants on the Ctx's handle.
+    intercept_grants: &'static [ServiceKey<'static>],
+}
 
 impl Registry {
     pub fn new() -> Self {
@@ -22,54 +101,101 @@ impl Registry {
     }
 
     pub(super) fn bound(&self, key: ServiceKey<'static>) -> bool {
-        self.0.borrow().iter().any(|entry| entry.key == key)
+        self.slots
+            .borrow()
+            .iter()
+            .any(|slot| slot.key == key && slot.provider.is_some())
     }
 
     pub(super) fn lookup<P: ?Sized + 'static>(
         &self,
         key: ServiceKey<'static>,
-    ) -> Result<Rc<Dispatch>, Error> {
-        let entries = self.0.borrow();
-        let entry = entries
-            .iter()
-            .find(|entry| entry.key == key)
-            .ok_or(Error::NotFound)?;
-        if entry.protocol != TypeId::of::<P>() {
-            return Err(Error::ProtocolMismatch);
-        }
-        Ok(entry.dispatch.clone())
+    ) -> Result<impl Fn(&[u8]) -> Reply + 'static, Error> {
+        let slots = self.slots.borrow();
+        let slot = slots.iter().find(|s| s.key == key).ok_or(Error::NotFound)?;
+        let provider = slot.provider.clone().ok_or(Error::NotFound)?;
+        slot.check::<P>()?;
+        let chain = slot.chain.clone();
+        Ok(move |request: &[u8]| forward(&chain, provider.as_ref(), request))
     }
 
     pub(super) fn bind<P: ?Sized + 'static>(
         &self,
         key: ServiceKey<'static>,
-        dispatch: impl Fn(&[u8]) -> Result<Vec<u8>, Error> + 'static,
+        dispatch: impl Fn(&[u8]) -> Reply + 'static,
     ) -> Result<impl FnOnce() + 'static, Error> {
-        if self.bound(key) {
-            return Err(Error::AlreadyRegistered);
-        }
         let dispatch: Rc<Dispatch> = Rc::new(dispatch);
-        let mut entries = self.0.borrow_mut();
-        if entries.len() == 256 {
-            return Err(Error::AtCapacity);
+        let mut slots = self.slots.borrow_mut();
+        if let Some(slot) = slots.iter_mut().find(|s| s.key == key) {
+            if slot.provider.is_some() {
+                return Err(Error::AlreadyRegistered);
+            }
+            slot.check::<P>()?;
+            slot.provider = Some(dispatch.clone());
+        } else {
+            if slots.len() == 256 {
+                return Err(Error::AtCapacity);
+            }
+            slots.try_reserve(1).map_err(|_| Error::AtCapacity)?;
+            slots.push(Slot {
+                key,
+                protocol: TypeId::of::<P>(),
+                provider: Some(dispatch.clone()),
+                chain: Rc::default(),
+            });
         }
-        entries.try_reserve(1).map_err(|_| Error::AtCapacity)?;
-        entries.push(Binding {
-            key,
-            protocol: TypeId::of::<P>(),
-            dispatch: dispatch.clone(),
-        });
         let registry = self.clone();
         Ok(move || {
-            let mut entries = registry.0.borrow_mut();
-            if let Some(i) = entries
-                .iter()
-                .position(|e| Rc::ptr_eq(&e.dispatch, &dispatch))
-            {
-                let removed = entries.swap_remove(i);
-                drop(entries);
-                drop(removed);
-            }
+            registry.remove(key, |slot| {
+                if slot
+                    .provider
+                    .as_ref()
+                    .is_some_and(|p| Rc::ptr_eq(p, &dispatch))
+                {
+                    slot.provider = None;
+                }
+            });
         })
+    }
+
+    fn attach<P: ?Sized + 'static>(
+        &self,
+        key: ServiceKey<'static>,
+        hop: Rc<Hop>,
+        position: Position,
+    ) -> Result<impl FnOnce() + 'static, Error> {
+        let mut slots = self.slots.borrow_mut();
+        let slot = slots
+            .iter_mut()
+            .find(|s| s.key == key)
+            .ok_or(Error::NotFound)?;
+        slot.check::<P>()?;
+        if slot.chain.len() == MAX_INTERCEPTORS {
+            return Err(Error::AtCapacity);
+        }
+        let chain = Rc::make_mut(&mut slot.chain);
+        chain.try_reserve(1).map_err(|_| Error::AtCapacity)?;
+        match position {
+            Position::First => chain.insert(0, hop.clone()),
+            Position::Last => chain.push(hop.clone()),
+        }
+        let registry = self.clone();
+        Ok(move || {
+            registry.remove(key, |slot| {
+                Rc::make_mut(&mut slot.chain).retain(|h| !Rc::ptr_eq(h, &hop));
+            });
+        })
+    }
+
+    // Each disposer holds its own Rc across removal, so plugin destructors
+    // cannot run until after this borrow has ended.
+    fn remove(&self, key: ServiceKey<'static>, detach: impl FnOnce(&mut Slot)) {
+        let mut slots = self.slots.borrow_mut();
+        if let Some(i) = slots.iter().position(|slot| slot.key == key) {
+            detach(&mut slots[i]);
+            if slots[i].provider.is_none() && slots[i].chain.is_empty() {
+                slots.swap_remove(i);
+            }
+        }
     }
 }

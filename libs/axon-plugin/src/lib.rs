@@ -11,7 +11,7 @@ use effects::Effects;
 pub mod executor;
 pub mod join;
 mod local;
-pub use local::Registry;
+pub use local::{Interceptor, Position, Registry};
 pub mod port;
 pub mod reactor;
 
