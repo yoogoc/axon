@@ -1,7 +1,9 @@
 #![no_std]
 
 extern crate alloc;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
+use axon_axi::Message;
+use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::{future::Future, pin::Pin};
 pub mod executor;
@@ -11,27 +13,78 @@ pub use local::Registry;
 pub mod port;
 pub mod reactor;
 
-/// A plugin's lifecycle contract. The host owns the returned future and may
-/// cancel it by dropping the future during scope disposal.
 type ApplyFuture = Pin<Box<dyn Future<Output = Result<(), Error>>>>;
 
+// A partially applied provider must not remain visible if the driver drops
+// its future, including before the first poll.
+struct Rollback(Option<Rc<Ctx>>);
+impl Drop for Rollback {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.0.take() {
+            ctx.dispose();
+        }
+    }
+}
+
 pub trait Plugin: Sized + 'static {
-    type Config: Default + 'static;
-    fn apply(ctx: &Ctx, config: Self::Config) -> ApplyFuture;
+    type Config: Message + Default + 'static;
+    fn apply(ctx: &Ctx, config: Self::Config) -> impl Future<Output = Result<(), Error>>;
 }
 
 pub struct Host<P: Plugin> {
-    ctx: Ctx,
+    ctx: Rc<Ctx>,
     apply: Option<ApplyFuture>,
     _plugin: core::marker::PhantomData<P>,
 }
 impl<P: Plugin> Host<P> {
     pub fn new(services: &'static [ServiceKey<'static>], config: P::Config) -> Self {
-        let ctx = Ctx::new(services);
-        let apply = Some(P::apply(&ctx, config));
+        Self::with_context(Ctx::new(services), config)
+    }
+    pub fn with_context(ctx: Ctx, config: P::Config) -> Self {
+        let snapshot = config
+            .encode_with_handles(0)
+            .and_then(|bytes| P::Config::decode_with_handles(&bytes, 0))
+            .map_err(|_| Error::InvalidConfig);
+        Self::start(ctx, config, snapshot)
+    }
+    /// Lifecycle apply carries bytes, not an attachment table. Reject forged
+    /// indices and noncanonical input before invoking any plugin code.
+    pub fn from_wire(ctx: Ctx, bytes: &[u8]) -> Result<Self, Error> {
+        let config = P::Config::decode_with_handles(bytes, 0).map_err(|_| Error::InvalidConfig)?;
+        let snapshot =
+            P::Config::decode_with_handles(bytes, 0).map_err(|_| Error::InvalidConfig)?;
+        Ok(Self::start(ctx, config, Ok(snapshot)))
+    }
+    fn start(mut ctx: Ctx, config: P::Config, snapshot: Result<P::Config, Error>) -> Self {
+        let config = snapshot.map(|snapshot| {
+            ctx.config = Some(Box::new(snapshot));
+            config
+        });
+        let ctx = Rc::new(ctx);
+        let rollback = Rollback(Some(ctx.clone()));
+        let apply = Box::pin(async move {
+            let mut rollback = rollback;
+            let owner = rollback.0.as_ref().unwrap().clone();
+            if owner.is_disposed() {
+                return Err(Error::Disposed);
+            }
+            let mut work = core::pin::pin!(P::apply(&owner, config?));
+            core::future::poll_fn(|cx| {
+                if owner.is_disposed() {
+                    return core::task::Poll::Ready(Err(Error::Disposed));
+                }
+                work.as_mut().poll(cx)
+            })
+            .await?;
+            if owner.is_disposed() {
+                return Err(Error::Disposed);
+            }
+            rollback.0 = None;
+            Ok(())
+        });
         Self {
             ctx,
-            apply,
+            apply: Some(apply),
             _plugin: core::marker::PhantomData,
         }
     }
@@ -57,6 +110,7 @@ pub enum Error {
     AtCapacity,
     NotFound,
     InvalidKey,
+    InvalidConfig,
     ProtocolMismatch,
     Unsupported,
     Disposed,
@@ -119,6 +173,7 @@ pub struct Ctx {
     services: &'static [ServiceKey<'static>],
     exports: &'static [ServiceKey<'static>],
     registry: Registry,
+    config: Option<Box<dyn Any>>,
     disposed: Cell<bool>,
     effects: RefCell<Vec<Effect>>,
 }
@@ -149,9 +204,20 @@ impl Ctx {
             services,
             exports,
             registry,
+            config: None,
             disposed: Cell::new(false),
             effects: RefCell::new(Vec::new()),
         }
+    }
+    /// Immutable apply-time snapshot; configuration need not implement Clone.
+    pub fn config<T: Message + 'static>(&self) -> Result<&T, Error> {
+        if self.is_disposed() {
+            return Err(Error::Disposed);
+        }
+        self.config
+            .as_deref()
+            .and_then(|config| config.downcast_ref())
+            .ok_or(Error::InvalidConfig)
     }
     pub fn try_get(&self, key: &str) -> Option<ServiceKey<'static>> {
         if self.is_disposed() || key.is_empty() {
@@ -298,18 +364,17 @@ mod tests {
         struct TestPlugin;
         impl Plugin for TestPlugin {
             type Config = ();
-            fn apply(
-                _ctx: &Ctx,
-                _: Self::Config,
-            ) -> Pin<Box<dyn Future<Output = Result<(), Error>>>> {
-                Box::pin(core::future::pending())
+            async fn apply(_ctx: &Ctx, _: Self::Config) -> Result<(), Error> {
+                core::future::pending().await
             }
         }
         static EMPTY: [ServiceKey<'static>; 0] = [];
         let mut host = Host::<TestPlugin>::new(&EMPTY, ());
-        assert!(host.take_apply_future().is_some());
+        let apply = host.take_apply_future().unwrap();
+        assert!(host.take_apply_future().is_none());
         assert!(!host.context().is_disposed());
         host.dispose();
+        drop(apply);
         assert!(host.context().is_disposed());
     }
     #[test]

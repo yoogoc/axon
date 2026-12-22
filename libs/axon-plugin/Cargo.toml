@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 axon-abi = { path = "../axon-abi" }
+axon-axi = { path = "../axon-axi" }
 [dev-dependencies]

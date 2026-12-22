@@ -131,6 +131,7 @@ name = "axon-plugin"
 version = "0.1.0"
 dependencies = [
  "axon-abi",
+ "axon-axi",
 ]
 
 [[package]]
