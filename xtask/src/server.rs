@@ -165,12 +165,13 @@ fn minimal(release: bool) -> Result<()> {
     options.journal = Some(path.clone());
     let (mut term, child, boot) = launch(&options)?;
     if !boot.contains("init: profile minimal")
-        || !boot.contains("realmd: AXI profile planned 7 services")
+        || !boot.contains("realmd: AXI profile planned 8 services")
         || boot.contains("netd: DHCPv4 lease ")
     {
         return Err("wrong minimal composition".into());
     }
     term.check("cat /etc/motd", "Welcome to Axon")?;
+    check_devices(&mut term, &boot, false)?;
     term.check("slot describe net", "slot: not found")?;
     term.check("slot describe dev.net.0", "slot: not found")?;
     term.check("call net addresses {}", "call: Status(-10)")?;
@@ -213,7 +214,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     let (mut term, child, boot) = launch(options)?;
     for marker in [
         "init: profile server",
-        "realmd: AXI profile planned 9 services",
+        "realmd: AXI profile planned 10 services",
         "(ext4, ro), /etc/motd verified",
         "netd: DHCPv4 lease ",
     ] {
@@ -227,6 +228,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     let event = "seq=1 event name=ash/checkpoint bytes=3 ";
     if records == 0 {
         check_server(&mut term, addr)?;
+        check_devices(&mut term, &boot, true)?;
     } else {
         check_event(&mut term, event)?;
     }
@@ -367,6 +369,80 @@ fn graph_snapshot(term: &mut Terminal) -> Result<axon_realmd::sysgraph::wire::Sn
         .map_err(|_| format!("invalid graph: {rows}"))?;
     axon_realmd::sysgraph::wire::SnapshotResponse::decode(&body)
         .map_err(|_| "invalid graph response".into())
+}
+
+fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
+    use axon_axi::{
+        Message,
+        dynamic::{self, Part},
+    };
+    use axon_devmgr::manager::wire;
+    term.check("slot describe devmgr", "axon.dev.Manager@1")?;
+    let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.dev.axi"))
+        .map_err(|_| "bad dev schema")?;
+    let list = term.command("call devmgr list {}")?;
+    let bytes = dynamic::encode(&doc, "Manager", "list", Part::Return, &list)
+        .map_err(|_| format!("bad inventory: {list}"))?;
+    let devices = wire::ListResponse::decode(&bytes).map_err(|_| "bad device list")?;
+    let rows = graph_snapshot(term)?;
+    let [host] = rows.as_slice() else {
+        return Err("expected one Realm".into());
+    };
+    let mut expected = vec![
+        (4, None),
+        (2, Some("dev.blk.0")),
+        (2, Some("journal")),
+        (3, Some("dev.console.0")),
+    ];
+    if network {
+        expected.push((1, Some("dev.net.0")));
+    }
+    for device in &devices {
+        let path = &device.path;
+        let addr = u64::from_str_radix(
+            path.strip_prefix("/virtio_mmio@")
+                .ok_or("wrong transport path")?,
+            16,
+        )?;
+        let offset = addr.checked_sub(0xa000000).ok_or("bad MMIO base")?;
+        if offset >= 0x4000 || offset % 512 != 0 || device.compatible != "virtio,mmio" {
+            return Err(format!("bad DTB device: {device:?}").into());
+        }
+        let index = offset / 512;
+        let pos = expected
+            .iter()
+            .position(|&(id, key)| {
+                let provider = key.and_then(|key| {
+                    host.bindings
+                        .iter()
+                        .find(|b| b.key == key)
+                        .map(|b| b.provider)
+                });
+                (key.is_none() || provider.is_some())
+                    && device.driver_instance == provider
+                    && boot.contains(&format!(
+                        "virtio-mmio[{index}] device={id} path={path} irq={}",
+                        48 + index
+                    ))
+            })
+            .ok_or_else(|| {
+                format!("inventory doesn't match probes and live bindings: {device:?}")
+            })?;
+        expected.remove(pos);
+        let reply = term.command(&format!(r#"call devmgr describe {{"path":"{path}"}}"#))?;
+        let body = dynamic::encode(&doc, "Manager", "describe", Part::Return, &reply)
+            .map_err(|_| "bad device description")?;
+        if wire::DescribeResponse::decode(&body).ok() != Some(Ok(device.clone())) {
+            return Err("device list/describe mismatch".into());
+        }
+    }
+    if !expected.is_empty() {
+        return Err(format!("missing devices: {expected:?}").into());
+    }
+    term.check(
+        r#"call devmgr describe {"path":"/unknown"}"#,
+        r#"{"Err":"NotFound"}"#,
+    )
 }
 
 fn check_realms(term: &mut Terminal) -> Result<()> {

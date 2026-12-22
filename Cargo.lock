@@ -1104,6 +1104,7 @@ dependencies = [
  "addr2line",
  "axon-axi",
  "axon-boot",
+ "axon-devmgr",
  "axon-journald",
  "axon-realmd",
  "proc-macro2",
