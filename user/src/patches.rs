@@ -38,11 +38,9 @@ impl Services {
         let old = self.patches.effective();
         let change = if let Some(path) = args.strip_prefix("apply ") {
             let mut bytes = [0; PATCH_LEN + 1];
-            let path = self.files.path(path.trim());
             let len = self
                 .files
-                .root
-                .read_file(path.as_bytes(), 0, &mut bytes)
+                .read_file(path.trim(), 0, &mut bytes)
                 .map_err(|_| "cannot read patch")?;
             self.patches.apply(&bytes[..len]).map_err(|e| match e {
                 axon_realmd::patch::Error::Duplicate => "already applied",

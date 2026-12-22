@@ -1,10 +1,13 @@
-//! ash's logical working directory. Resolve every operation through the mounted disk.
+//! ash's working directory in the server's mount namespace.
 use alloc::string::String;
-use axon_vfsd::{BlockDevice, Ext4Error, Ext4Fs};
+use axon_vfsd::{BlockDevice, Ext4Error, Ext4Fs, Namespace, NodeKind, ResolveError, ResolvedPath};
 use core::{fmt::Write, ops::ControlFlow};
+
+const ROOT_DEVICE: &str = "dev.blk.0";
 
 pub struct Files<D> {
     pub root: Ext4Fs<D>,
+    pub namespace: Namespace,
     cwd: String,
 }
 
@@ -12,57 +15,77 @@ impl<D: BlockDevice> Files<D> {
     pub fn new(root: Ext4Fs<D>) -> Self {
         Self {
             root,
+            namespace: Namespace::with_root(ROOT_DEVICE, true),
             cwd: String::from("/"),
         }
     }
 
+    /// Only anchor the argument. Even `.` and trailing slashes require directory
+    /// checks, and `..` must be interpreted after following links and mounts.
     pub fn path(&self, arg: &str) -> String {
-        let mut path = if arg.starts_with('/') {
-            String::new()
-        } else {
-            self.cwd.clone()
-        };
-        for part in arg.split('/') {
-            match part {
-                "" | "." => (),
-                ".." => path.truncate(path.rfind('/').unwrap_or(0)),
-                name => {
-                    if path != "/" {
-                        path.push('/');
-                    }
-                    path.push_str(name);
-                }
-            }
+        if arg.starts_with('/') {
+            return String::from(arg);
         }
-        if path.is_empty() {
+        let mut path = self.cwd.clone();
+        if path != "/" && !arg.is_empty() {
             path.push('/');
         }
+        path.push_str(arg);
         path
     }
 
-    pub fn command(&mut self, cmd: &str, arg: &str, out: &mut impl Write) -> core::fmt::Result {
+    fn resolve(&mut self, arg: &str) -> Result<ResolvedPath, ResolveError> {
         let path = self.path(arg);
+        self.namespace
+            .resolve_path(path, &mut [(ROOT_DEVICE, &mut self.root)])
+    }
+
+    // Only this disk is registered. Other source keys fail during traversal;
+    // bind mounts of this disk share its inode numbers.
+    fn inode(&mut self, arg: &str) -> Result<u32, ResolveError> {
+        let resolved = self.resolve(arg)?;
+        u32::try_from(resolved.id).map_err(|_| Ext4Error::InvalidInode.into())
+    }
+
+    pub fn read_file(
+        &mut self,
+        arg: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ResolveError> {
+        let number = self.inode(arg)?;
+        Ok(self.root.read_at(number, offset, out)?)
+    }
+
+    fn cd(&mut self, arg: &str) -> Result<(), ResolveError> {
+        let dir = self.resolve(if arg.is_empty() { "/" } else { arg })?;
+        if dir.kind != NodeKind::Directory {
+            return Err(ResolveError::NotDirectory);
+        }
+        self.cwd =
+            String::from_utf8(dir.into_absolute_path()).map_err(|_| ResolveError::InvalidPath)?;
+        Ok(())
+    }
+
+    pub fn command(&mut self, cmd: &str, arg: &str, out: &mut impl Write) -> core::fmt::Result {
         let result = match cmd {
-            "pwd" if arg.is_empty() => return write!(out, "{}\r\n", self.cwd),
-            "mount" if arg.is_empty() => return out.write_str("dev.blk.0 on / type ext4 (ro)\r\n"),
-            "cd" => {
-                let path = if arg.is_empty() {
-                    String::from("/")
-                } else {
-                    path
-                };
-                self.root.resolve_path(&path).and_then(|inode| {
-                    if !inode.is_dir() {
-                        return Err(Ext4Error::NotDirectory);
-                    }
-                    self.cwd = path;
-                    Ok(())
-                })
+            "pwd" if arg.is_empty() => return write!(out, "{}\r\n", self.cwd.escape_debug()),
+            "mount" if arg.is_empty() => {
+                for mount in self.namespace.mounts() {
+                    let mode = if mount.read_only { "ro" } else { "rw" };
+                    write!(
+                        out,
+                        "{} on {} type ext4 ({mode})\r\n",
+                        mount.filesystem, mount.path
+                    )?;
+                }
+                return Ok(());
             }
+            "cd" => self.cd(arg),
             "ls" => {
                 let mut output = Ok(());
-                let result = self.root.resolve_path(&path).and_then(|inode| {
-                    self.root.read_dir(inode.number, |entry| {
+                let result = self.inode(arg).and_then(|number| {
+                    self.root.read_dir(number, |entry| {
                         if !matches!(entry.name, b"." | b"..") {
                             let name = String::from_utf8_lossy(entry.name);
                             output = write!(out, "{:>8}  {}\r\n", entry.inode, name.escape_debug());
@@ -71,15 +94,16 @@ impl<D: BlockDevice> Files<D> {
                             }
                         }
                         ControlFlow::Continue(())
-                    })
+                    })?;
+                    Ok(())
                 });
                 output?;
-                result.map(|_| ())
+                result
             }
             "cat" if !arg.is_empty() => {
                 // Bound output and allocations so a large file cannot monopolize the NIC loop.
                 let mut data = alloc::vec![0; 8193];
-                match self.root.read_file(&path, 0, &mut data) {
+                match self.read_file(arg, 0, &mut data) {
                     Ok(n) => {
                         let text = String::from_utf8_lossy(&data[..n.min(8192)]);
                         for line in text.lines() {
@@ -96,7 +120,10 @@ impl<D: BlockDevice> Files<D> {
             _ => return write!(out, "{cmd}: invalid arguments\r\n"),
         };
         if let Err(error) = result {
-            write!(out, "{cmd}: {arg}: {error:?}\r\n")?;
+            match error {
+                ResolveError::Ext4(e) => write!(out, "{cmd}: {arg}: {e:?}\r\n")?,
+                _ => write!(out, "{cmd}: {arg}: {error:?}\r\n")?,
+            }
         }
         Ok(())
     }

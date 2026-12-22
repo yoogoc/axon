@@ -1,5 +1,7 @@
 #![no_std]
 extern crate alloc;
+#[cfg(test)]
+extern crate self as axon_vfsd;
 use alloc::collections::BTreeMap;
 pub mod block;
 pub mod cache;

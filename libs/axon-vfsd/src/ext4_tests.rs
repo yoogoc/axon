@@ -153,6 +153,81 @@ fn namespace_follows_disk_links_from_the_realm_root_and_keeps_raw_names() {
     assert!(!back.mount.read_only);
 }
 
+// Exercise the actual freestanding server adapter with the same in-memory disk.
+#[path = "../../../user/src/files.rs"]
+mod files;
+
+#[test]
+fn server_walks_links_and_bind_mounts_before_applying_dotdot() {
+    use crate::{Mount, ResolveError};
+    use alloc::string::String;
+
+    let mut disk = directory();
+    dirent(&mut disk, 7 * B, 13, 16, b"jump");
+    let link = FILE + 128;
+    let target = b"/outer/inner";
+    put16(&mut disk, link, 0xa1ff);
+    put16(&mut disk, link + 26, 1);
+    put32(&mut disk, link + 4, target.len() as u32);
+    disk[link + 40..link + 40 + target.len()].copy_from_slice(target);
+    put32(&mut disk, FILE + 4, 3);
+    put16(&mut disk, FILE + 42, 1);
+    extent(&mut disk, FILE + 52, 0, 1, 9);
+    disk[9 * B..9 * B + 3].copy_from_slice(b"abc");
+    let mut files = files::Files::new(Ext4Fs::mount(disk.as_slice()).unwrap());
+    let mut out = String::new();
+    files.command("mount", "", &mut out).unwrap();
+    assert_eq!(out, "dev.blk.0 on / type ext4 (ro)\r\n");
+    // Cover /file, but not /outer/file. Lexical cancellation of jump/.. or
+    // dropping the visible mount prefix from cwd would select the wrong node.
+    for path in ["/outer", "/outer/inner", "/file"] {
+        files
+            .namespace
+            .mount(Mount {
+                path,
+                filesystem: "dev.blk.0",
+                read_only: true,
+            })
+            .unwrap();
+    }
+    out.clear();
+    files.command("cat", "/jump/../file", &mut out).unwrap();
+    files.command("cd", "jump", &mut out).unwrap();
+    files.command("pwd", "", &mut out).unwrap();
+    files.command("cd", "..", &mut out).unwrap();
+    files.command("pwd", "", &mut out).unwrap();
+    assert_eq!(out, "abc\r\n/outer/inner\r\n/outer\r\n");
+    let mut buf = [0; 2];
+    assert_eq!(files.read_file("./file", 1, &mut buf), Ok(2));
+    assert_eq!(buf, *b"bc");
+    out.clear();
+    files.command("ls", "", &mut out).unwrap();
+    assert!(out.contains("12  file\r\n"));
+    for path in ["file/", "file/.", "file/../file"] {
+        assert_eq!(
+            files.read_file(path, 0, &mut buf),
+            Err(ResolveError::NotDirectory)
+        );
+    }
+    out.clear();
+    files.command("cd", "missing/..", &mut out).unwrap();
+    files.command("pwd", "", &mut out).unwrap();
+    assert_eq!(out, "cd: missing/..: NotFound\r\n/outer\r\n");
+
+    files
+        .namespace
+        .mount(Mount {
+            path: "/outer/file",
+            filesystem: "other",
+            read_only: true,
+        })
+        .unwrap();
+    assert_eq!(
+        files.read_file("file", 0, &mut buf),
+        Err(ResolveError::MissingSource)
+    );
+}
+
 #[test]
 fn resolves_absolute_paths_and_limits_links_and_components() {
     let mut disk = directory();
