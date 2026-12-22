@@ -23,6 +23,11 @@ impl OwnedHandle {
         // SAFETY: the borrow keeps this entry alive, and DUP creates a new entry.
         unsafe { crate::handle_dup(self.0).map(Self) }
     }
+    /// Derive a new entry without adding rights, changing the badge, or extending expiry.
+    pub fn restrict(&self, rights: crate::Rights) -> Result<Self, Status> {
+        // SAFETY: the original stays borrowed; success creates a distinct entry.
+        unsafe { crate::handle_restrict(self.0, rights.bits()).map(Self) }
+    }
     pub fn close(self) -> Result<(), Status> {
         // SAFETY: consuming self prevents a second close on Drop.
         unsafe { crate::handle_close(self.into_raw()) }

@@ -266,6 +266,48 @@ fn ipc_call_validates_message_and_reports_pending_call() {
 }
 
 #[test]
+fn restricted_handles_keep_identity_badge_expiry_and_parent_revocation() {
+    let backend = TestAllocator::new();
+    let owner = root_scope(&backend, 16);
+    let table = Table::new(&owner, 3).unwrap();
+    let tree = tree(&owner, Rights::ALL, None);
+    let root = table.insert_cap(&owner, tree.root(), Instant(0)).unwrap();
+    let grant = Grant {
+        rights: Rights::READ | Rights::DUP,
+        expiry: Some(Instant(8)),
+        badge: 37,
+    };
+    let h = table.attenuate(&owner, root, grant, Instant(1)).unwrap();
+    let mut handler = Basic::new(&owner, &table, || Instant(2)).unwrap();
+    let mut restrict = |h, bits| {
+        response::handle_restrict(dispatch(&mut handler, request::handle_restrict(h, bits)))
+    };
+    assert_eq!(restrict(h, 1 << 31), Err(Status::INVALID_ARGS));
+    assert_eq!(
+        restrict(h, Rights::WRITE.bits()),
+        Err(Status::ACCESS_DENIED)
+    );
+    let child = restrict(h, Rights::READ.bits()).unwrap();
+    assert_eq!(restrict(child, 0), Err(Status::ACCESS_DENIED));
+    table.close(h).unwrap();
+    let cap = table.lookup(child, Instant(7), Rights::READ).unwrap();
+    assert_eq!(
+        cap.grant(),
+        Grant {
+            rights: Rights::READ,
+            ..grant
+        }
+    );
+    assert_eq!(cap.object().koid(), tree.root().object().koid());
+    assert_eq!(cap.check(Instant(8), Rights::READ), Err(Status::BAD_HANDLE));
+    table.revoke(root, Instant(3)).unwrap();
+    assert_eq!(table.info().live, 0);
+    drop((cap, table, tree));
+    reclaim(owner);
+    empty(&backend);
+}
+
+#[test]
 fn rights_expiry_and_stale_handles_are_checked_by_real_operations() {
     let backend = TestAllocator::new();
     let owner = root_scope(&backend, 16);

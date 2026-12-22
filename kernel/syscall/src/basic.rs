@@ -578,6 +578,19 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn handle_dup(&mut self, handle: Handle) -> Result<Handle, Status> {
         self.table.duplicate(self.owner, handle, (self.clock)())
     }
+    fn handle_restrict(&mut self, handle: Handle, rights: u32) -> Result<Handle, Status> {
+        use axon_abi::Rights;
+        use axon_object::capability::{CapNode, Grant};
+        let rights = Rights::from_bits(rights).ok_or(Status::INVALID_ARGS)?;
+        let now = (self.clock)();
+        let parent = self.table.lookup(handle, now, Rights::DUP)?;
+        let grant = Grant {
+            rights,
+            ..parent.grant()
+        };
+        let child = CapNode::derive(&parent, self.owner, grant, now)?;
+        self.table.insert_cap(self.owner, &child, now)
+    }
     fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
         self.table.revoke(handle, (self.clock)()).map(|_| ())
     }

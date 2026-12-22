@@ -454,6 +454,10 @@ impl Handler for Backend {
         self.operation("dup", handle)?;
         Ok(Handle::from_raw(u32::MAX))
     }
+    fn handle_restrict(&mut self, handle: Handle, _: u32) -> Result<Handle, Status> {
+        self.operation("restrict", handle)?;
+        Ok(Handle::from_raw(5))
+    }
     fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
         self.operation("revoke", handle)
     }
@@ -702,14 +706,16 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::OBJ_KOID,
             number::VMO_PREFETCH,
             number::VMO_PAGER_VIEW,
+            number::HANDLE_RESTRICT,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 66);
+    assert_eq!(syscall::CALLS.len(), 67);
+    assert_eq!(syscall::CALLS[66].rights[0].rights, Rights::DUP);
     assert_eq!(
         syscall::CALLS[65].rights[0].rights,
         Rights::MANAGE | Rights::READ | Rights::MAP

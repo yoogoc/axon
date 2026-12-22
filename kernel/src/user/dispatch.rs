@@ -652,6 +652,9 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn handle_dup(&mut self, handle: Handle) -> Result<Handle, Status> {
         self.basic.handle_dup(handle)
     }
+    fn handle_restrict(&mut self, handle: Handle, rights: u32) -> Result<Handle, Status> {
+        self.basic.handle_restrict(handle, rights)
+    }
     fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
         self.basic.handle_revoke(handle)
     }
