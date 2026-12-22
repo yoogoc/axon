@@ -7,6 +7,7 @@ pub mod memory_sink;
 pub mod scheduler;
 pub mod replay;
 pub mod patch;
+pub mod restore;
 pub use scheduler::FlushScheduler;
 pub mod boot_ring;
 pub mod file_store;
