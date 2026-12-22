@@ -6,6 +6,33 @@ pub struct Inode {
     pub number: u32,
     pub size: u64,
     pub mode: u16,
+    /// Unix nanoseconds; pre-1970 times are clamped to zero for the unsigned ABI.
+    pub modified_ns: u64,
+}
+
+fn modified_ns(raw: &[u8]) -> Result<u64, Error> {
+    // For larger inodes only the prefix declared by i_extra_isize belongs to
+    // the extended inode. Later bytes may contain unrelated extended attributes.
+    let extra_size = if raw.len() > 128 {
+        le16(raw, 128) as usize
+    } else {
+        0
+    };
+    if !extra_size.is_multiple_of(4) || 128 + extra_size > raw.len() {
+        return Err(Error::InvalidInode);
+    }
+    let extra = if extra_size >= 12 { le32(raw, 136) } else { 0 };
+    let nanos = extra >> 2;
+    if nanos >= 1_000_000_000 {
+        return Err(Error::InvalidInode);
+    }
+    // ext4 sign-extends i_mtime before adding the two epoch bits. The maximum
+    // is 7 * 2^31 - 1 seconds, which still fits in u64 after conversion to ns.
+    let seconds = i64::from(le32(raw, 16) as i32) + (i64::from(extra & 3) << 32);
+    if seconds < 0 {
+        return Ok(0);
+    }
+    Ok(seconds as u64 * 1_000_000_000 + u64::from(nanos))
 }
 
 impl Inode {
@@ -40,6 +67,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         let inode = Inode {
             number,
             mode: le16(raw, 0),
+            modified_ns: modified_ns(raw)?,
             size: le32(raw, 4) as u64 | ((le32(raw, 108) as u64) << 32),
         };
         if inode.mode & 0xf000 == 0 || le16(raw, 26) == 0 || inode.size > (block_size as u64) << 32
@@ -71,6 +99,7 @@ impl Reader {
                 input[4], input[5], input[6], input[7], input[8], input[9], input[10], input[11],
             ]),
             mode: u16::from_le_bytes([input[12], input[13]]),
+            modified_ns: 0, // legacy model records have no timestamp
         })
     }
 }
@@ -78,6 +107,37 @@ impl Reader {
 mod tests {
     use super::*;
     use crate::ext4::Superblock;
+    #[test]
+    fn decodes_signed_seconds_epoch_bits_and_nanoseconds() {
+        let mut raw = [0; 256];
+        raw[16..20].copy_from_slice(&42i32.to_le_bytes());
+        raw[136..140].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(modified_ns(&raw[..128]), Ok(42_000_000_000));
+        raw[128] = 8; // mtime_extra not present; ignore bytes beyond extra_isize
+        assert_eq!(modified_ns(&raw), Ok(42_000_000_000));
+        raw[128] = 12;
+        raw[16..20].copy_from_slice(&(-1i32).to_le_bytes());
+        for (epoch, expected) in [(0, 0), (1, 4_294_967_295_123_456_789)] {
+            raw[136..140].copy_from_slice(&((123_456_789u32 << 2) | epoch).to_le_bytes());
+            assert_eq!(modified_ns(&raw), Ok(expected));
+        }
+        raw[16..20].copy_from_slice(&i32::MAX.to_le_bytes());
+        raw[136..140].copy_from_slice(&((999_999_999u32 << 2) | 3).to_le_bytes());
+        assert_eq!(modified_ns(&raw), Ok(15_032_385_535_999_999_999));
+    }
+
+    #[test]
+    fn rejects_malformed_extended_timestamps() {
+        let mut raw = [0; 256];
+        for size in [11, 132] {
+            raw[128] = size;
+            assert_eq!(modified_ns(&raw), Err(Error::InvalidInode));
+        }
+        raw[128] = 32;
+        raw[136..140].copy_from_slice(&(1_000_000_000u32 << 2).to_le_bytes());
+        assert_eq!(modified_ns(&raw), Err(Error::InvalidInode));
+    }
+
     #[test]
     fn parses_inode_record() {
         let reader = Reader::new(Superblock {

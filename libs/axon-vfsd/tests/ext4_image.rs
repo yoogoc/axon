@@ -44,6 +44,11 @@ fn reads_mke2fs_images_with_real_sector_io() {
     fs::create_dir(source.join("many")).unwrap();
     let data: Vec<_> = (0..16389).map(|i| (i % 251) as u8).collect();
     fs::write(source.join("etc/data"), &data).unwrap();
+    let mtime = std::time::Duration::from_secs(1_700_000_123);
+    File::open(source.join("etc/data"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + mtime)
+        .unwrap();
     fs::write(source.join("empty"), []).unwrap();
     symlink("../data", source.join("etc/sub/relative")).unwrap();
     symlink("/etc/sub", source.join("absolute")).unwrap();
@@ -117,6 +122,9 @@ fn reads_mke2fs_images_with_real_sector_io() {
             .find_map(|s| s.strip_prefix("Free blocks:"))
             .unwrap();
         assert_eq!(stats.free_blocks, free.trim().parse::<u64>().unwrap());
+        let file = fs.resolve_path("/absolute/relative").unwrap();
+        assert_eq!(file.modified_ns, mtime.as_nanos() as u64);
+        assert_eq!(fs.inode(file.number).unwrap().modified_ns, file.modified_ns);
         let many = fs.lookup(ROOT_INODE, "many").unwrap();
         let mut names = Vec::new();
         fs.read_dir(many.number, |entry| {
