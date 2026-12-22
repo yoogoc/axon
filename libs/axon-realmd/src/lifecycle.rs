@@ -32,6 +32,9 @@ pub struct Instance {
 pub enum Stage {
     CreateSlot,
     Apply,
+    Quiesce,
+    Export,
+    Import,
     Rebind,
 }
 
@@ -60,6 +63,21 @@ pub trait LifecycleBackend {
     /// its successor. Drain outstanding calls; queue deferred reclamation if
     /// necessary. This ownership transfer must not fail after publication.
     fn dispose(&mut self, provider: Self::Provider);
+}
+
+/// State transfer for live providers. A snapshot may be an owned VMO handle;
+/// neither a byte copy nor a cloneable provider is required.
+pub trait HandoffBackend: LifecycleBackend {
+    type Snapshot;
+
+    /// Gate new calls at the stable slot and wait for accepted calls to drain.
+    /// Keep waiters queued until `slot_rebind` or `resume` releases them.
+    fn quiesce(&mut self, slot: &Self::Slot, old: &Self::Provider) -> Result<(), i64>;
+    /// Export non-destructively: rollback must still be able to serve from old.
+    fn export_state(&mut self, old: &Self::Provider) -> Result<Self::Snapshot, i64>;
+    fn import_state(&mut self, new: &mut Self::Provider, state: Self::Snapshot) -> Result<(), i64>;
+    /// Release the gate on the original binding, even after partial quiescence.
+    fn resume(&mut self, slot: &Self::Slot, old: &Self::Provider);
 }
 
 /// Metadata-only backend for callers of the original `Realm::from_plan`.
@@ -164,6 +182,19 @@ impl<B: LifecycleBackend> Realm<B> {
     }
 
     fn publish(&mut self, index: usize, restart: bool) -> Result<(), Error> {
+        self.publish_with(index, restart, |backend, entry, new| {
+            backend
+                .slot_rebind(&entry.slot, new)
+                .map_err(|e| Stage::Rebind.error(e))
+        })
+    }
+
+    fn publish_with(
+        &mut self,
+        index: usize,
+        restart: bool,
+        bind: impl FnOnce(&mut B, &Entry<B>, &mut B::Provider) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         for &key in self.entries[index].dependencies {
             if !key.starts_with('?')
                 && self.get(key).map(|s| s.lifecycle) != Some(Lifecycle::Active)
@@ -188,10 +219,10 @@ impl<B: LifecycleBackend> Realm<B> {
             .backend
             .apply(candidate)
             .map_err(|e| Stage::Apply.error(e))
-            .and_then(|new| {
-                if let Err(status) = self.backend.slot_rebind(&entry.slot, &new) {
+            .and_then(|mut new| {
+                if let Err(error) = bind(&mut self.backend, entry, &mut new) {
                     self.backend.dispose(new);
-                    return Err(Stage::Rebind.error(status));
+                    return Err(error);
                 }
                 Ok(new)
             });
@@ -226,6 +257,39 @@ impl<B: LifecycleBackend> Realm<B> {
             self.backend.dispose(provider);
         }
         entry.instance.lifecycle = Lifecycle::Disposed;
+    }
+}
+
+impl<B: HandoffBackend> Realm<B> {
+    /// Replace a running provider with state migration. The only commit point
+    /// is the atomic slot rebind: never roll back writes accepted by a new peer.
+    pub fn replace_with_handoff(&mut self, service: &str) -> Result<(), Error> {
+        let index = self.index(service)?;
+        if self.entries[index].provider.is_none() {
+            return Err(Error::InvalidState);
+        }
+        self.publish_with(index, false, |backend, entry, new| {
+            let old = entry.provider.as_ref().ok_or(Error::InvalidState)?;
+            let slot = &entry.slot;
+            let result = (|| {
+                backend
+                    .quiesce(slot, old)
+                    .map_err(|e| Stage::Quiesce.error(e))?;
+                let state = backend
+                    .export_state(old)
+                    .map_err(|e| Stage::Export.error(e))?;
+                backend
+                    .import_state(new, state)
+                    .map_err(|e| Stage::Import.error(e))?;
+                backend
+                    .slot_rebind(slot, new)
+                    .map_err(|e| Stage::Rebind.error(e))
+            })();
+            if result.is_err() {
+                backend.resume(slot, old);
+            }
+            result
+        })
     }
 }
 

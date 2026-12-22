@@ -2,7 +2,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 mod lifecycle;
-pub use lifecycle::{Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, Stage};
+pub use lifecycle::{HandoffBackend, Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, Stage};
 pub mod profile;
 pub mod profile_loader;
 pub use profile::{Bundle, Profile, ProfileSet};
