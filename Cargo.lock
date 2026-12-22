@@ -193,6 +193,7 @@ dependencies = [
  "axon-realmd",
  "axon-rt",
  "axon-sys",
+ "axon-vfsd",
  "axon-virtio",
 ]
 

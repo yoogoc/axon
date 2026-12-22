@@ -2,6 +2,7 @@
 #![no_main]
 extern crate alloc;
 mod devices;
+mod disk;
 #[global_allocator]
 static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, Status, ipc::RegisterMessage, syscall::number};
@@ -69,6 +70,11 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     let mut devices = unsafe { devices::Devices::receive(record.drivers)? };
     let seed = devices.entropy()?;
     axon_rt::println!("devmgr: dev.rng.0 returned {} bytes", seed.len());
+    let _root = if profile != axon_realmd::Profile::Boot {
+        Some(disk::Disk::mount(&mut devices)?)
+    } else {
+        None
+    };
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
         .map_err(|_| Status::INVALID_ARGS)?;
 
