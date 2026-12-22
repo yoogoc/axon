@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 pub mod node;
 pub mod cache;
 pub mod block;
+pub mod tmpfs;
+pub use tmpfs::{Error as TmpfsError, File, Tmpfs};
 pub use block::{Block, BlockCache};
 pub use cache::{CacheError, Page, PageCache};
 pub use node::{Error as NodeError, Node, NodeKind, Tree};
