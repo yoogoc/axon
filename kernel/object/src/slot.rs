@@ -93,14 +93,14 @@ pub struct Slot<A: BlockAllocator> {
     header: ObjectHeader<A>,
     changes: ScopedArc<crate::notification::Notification<A>, A>,
     key: u64,
-    protocol: u32,
+    protocol: u64,
     state: SpinLock<State<A>>,
 }
 impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
     pub fn new_with<T>(
         owner: &Scope<A>,
         key: u64,
-        protocol: u32,
+        protocol: u64,
         publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<T, Status>,
     ) -> Result<T, Status> {
         owner.create_object_with(
@@ -159,6 +159,10 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
     pub fn key(&self) -> u64 {
         self.key
     }
+    /// AXI reflection uses the full ID; endpoints and frames carry its low word.
+    pub fn protocol_id(&self) -> u64 {
+        self.protocol
+    }
     pub fn rebind(
         this: &ScopedArc<Self, A>,
         owner: &Scope<A>,
@@ -180,7 +184,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
         endpoint: ScopedArc<Endpoint<A>, A>,
         position: Option<usize>,
     ) -> Result<u64, Status> {
-        if endpoint.protocol() != this.protocol {
+        if endpoint.protocol() != this.protocol as u32 {
             return Err(Status::PROTOCOL_MISMATCH);
         }
         let id = {
@@ -275,7 +279,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
         self.changes.mark(signals::PEER_CHANGED).expect("live slot");
     }
     pub fn route(&self, protocol: u32) -> Result<Route<A>, Status> {
-        if protocol != self.protocol {
+        if protocol != self.protocol as u32 {
             return Err(Status::PROTOCOL_MISMATCH);
         }
         let state = self.state.lock();

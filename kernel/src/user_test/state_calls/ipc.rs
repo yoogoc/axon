@@ -745,8 +745,14 @@ fn slot_case(
     filter_pc: u64,
 ) -> Result {
     use axon_object::endpoint::Endpoint;
-    let p = client.start(calls::slot_create(target, 42, 0))?;
+    // The wire protocol stays zero, but reflection must retain the upper bits.
+    let protocol = 0xfedc_ba98_0000_0000;
+    let p = client.start(calls::slot_create(target, 42, protocol))?;
     let slot = response::slot_create(client.reply(p, Status::OK)?).map_err(|_| "slot creation")?;
+    let p = client.start(calls::slot_protocol(slot))?;
+    if response::slot_protocol(client.reply(p, Status::OK)?) != Ok(protocol) {
+        return Err("unbound slot protocol truncated");
+    }
     let mut make = |protocol| {
         let p = client.start(calls::endpoint_create(target, protocol))?;
         response::endpoint_create(client.reply(p, Status::OK)?).map_err(|_| "slot endpoint")
@@ -769,6 +775,11 @@ fn slot_case(
         return Err("slot peer change");
     }
     client.invoke(calls::slot_rebind(slot, wrong), Status::PROTOCOL_MISMATCH)?;
+    client.invoke(calls::slot_protocol(a), Status::BAD_HANDLE)?;
+    let p = client.start(calls::slot_protocol(slot))?;
+    if response::slot_protocol(client.reply(p, Status::OK)?) != Ok(protocol) {
+        return Err("bound slot protocol changed");
+    }
     let resources = client
         .created
         .process

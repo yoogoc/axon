@@ -300,6 +300,9 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn slot_intercept(&mut self, slot: Handle, ep: Handle, pos: u64) -> Result<u64, Status> {
         self.basic.slot_intercept(slot, ep, pos)
     }
+    fn slot_protocol(&mut self, slot: Handle) -> Result<u64, Status> {
+        self.basic.slot_protocol(slot)
+    }
     fn slot_detach(&mut self, slot: Handle, id: u64) -> Result<(), Status> {
         self.basic.slot_detach(slot, id)
     }

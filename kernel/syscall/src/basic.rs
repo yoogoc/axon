@@ -330,6 +330,14 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             usize::try_from(position).map_err(|_| Status::INVALID_ARGS)?,
         )
     }
+    fn slot_protocol(&mut self, slot: Handle) -> Result<u64, Status> {
+        let slot = self.table.lookup_object::<axon_object::slot::Slot<A>>(
+            slot,
+            (self.clock)(),
+            axon_abi::Rights::INSPECT,
+        )?;
+        Ok(slot.protocol_id())
+    }
     fn slot_detach(&mut self, slot: Handle, id: u64) -> Result<(), Status> {
         self.table
             .lookup_object::<axon_object::slot::Slot<A>>(
@@ -360,9 +368,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
                 now,
                 axon_abi::Rights::MANAGE,
             )?;
-        let protocol = u32::try_from(protocol_id).map_err(|_| Status::INVALID_ARGS)?;
         controller.with_scope(|owner| {
-            axon_object::slot::Slot::new_with(owner, key, protocol, |s| {
+            axon_object::slot::Slot::new_with(owner, key, protocol_id, |s| {
                 self.publish(owner, s.clone(), now)
             })
         })
