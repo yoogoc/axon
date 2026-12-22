@@ -11,3 +11,25 @@ pub fn check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "invalid current AXI schema")?;
     check_compatibility(&baseline, &current).map_err(|_| "incompatible AXI schema".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    #[test]
+    fn accepts_compatible_idl_files() {
+        let dir = std::env::temp_dir().join(format!("axon-axi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("base.idl");
+        let current = dir.join("current.idl");
+        fs::write(&base, "package p @1; protocol S { ping(); }").unwrap();
+        fs::write(&current, "package p @1; protocol S { ping(); extra(); }").unwrap();
+        let args = vec![
+            current.to_string_lossy().into_owned(),
+            "--baseline".into(),
+            base.to_string_lossy().into_owned(),
+        ];
+        assert!(check(&args).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+}
