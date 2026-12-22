@@ -1465,6 +1465,8 @@
 - **T2.4 原生 handoff**：`a749110` 的 `realm kvd stress` 在 QEMU 单客户端循环中保留同一 Slot，连续 16 次启动独立 EL0 影子进程、排空最后一笔异步 PUT、通过两页 VMO 转移状态、换绑并回收旧代。每轮复查全部已写入键，最终 512 个键，零错误。额外破坏一次快照版本，确认导入失败、代号不变、原实例可读写。压力运行期间还验证 TCP 回显，结束后完整 Scope 统计不变。与上面的宿主多客户端并发测试互补。
 - **T2.4 / T2.8 / T2.11**：`689bd8c` 起，自动测试以独立的可写 virtio-blk 镜像连续冷启动四次，核对 0、2、3、4 条记录与有效补丁层，最终过滤查询各返回两次应用和两次撤销。交互运行保留 `target/axon-<profile>.journal`。目前为 128 KiB 定长卷（最多 255 条，记录及提交头分别校验、FLUSH），异常写入后拒绝继续写，不自动修复损坏卷。AP1 仅覆盖 fs 计数截获与 net 替换，并非通用 AXI Patch 或分段日志。
 - **内核回归**：`cfb8a4c` 只对 KTEST 协议行严格解码 UTF-8，避免 WSL 的 UTF-16 提示遮蔽失败。QEMU 6.2 未正确报告未对齐 PC；8.2.2 在未映射目标也先报告取指缺页。`49da973` 将 PC 对齐用例的目标放在已映射的代码页，仍严格要求 `Alignment` 和准确 PC，独立执行缺页用例不变。QEMU 8.2.2 TCG 上 `cargo xtask test`、`--release`、`--smp 4` 各 72/72；`--inject-failure` 仅 `framework::injected_failure` 失败，`framework::after_failure` 通过，73/1，退出码 1。`cargo xtask test-server --release` 四次启动全部通过。
+- **T2.1 / T2.12 共享执行器**：无堆 IPC 保留在 `axon-sys`，由 `axon-rt` 重导出。`01e9f12`、`a3ea211`、`2b23623` 接入单线程唤醒调度、任务取消与 Join、定时器、超时和按分支顺序优先的 `select!`。每个 Runtime 使用一个私有 Port；每次异步调用独占一份 Port 表项，取消只关闭这一项。ash 动态请求和空闲计时复用该 Runtime；1 ms 设备轮询尚未换成 IRQ。
+- **T2.1 等待和取消**：`25f50be` 增加 `port_unbind`（52）及 `notify_take`（53）。取消按源、Port、key 精确匹配，已入队包仍可读，Reactor 不复用旧 key。`056a70c` 在 `cargo xtask run --release --profile boot` 实测：超时不早于截止时间，保留同 Port 的另一笔回复，原 Endpoint 随即可复用，Join 返回 42；预热后 128 次取消不改变源 Scope 统计；验证掩码消费、Channel 门铃与关闭、Slot 变更和 Endpoint 可读，最终 `UTEST PASS`。此检查点 workspace 683 项通过，严格 Clippy、架构检查及本地 AXI 基线检查通过；QEMU 8.2.2 内核 debug、release、四核各 72/72，server release 四次冷启动通过。
 - **仍待交付**：驱动与 ash 同进程，DMA 使用引导预留页，设备轮询。仍需完善 Port 执行器、通用插件宿主与 Realm/事件接口、DMA 授权、文件 pager、文件系统和网络数据面、日志及 profile 组合等；上述通过项不等于阶段验收。
 
 ## 后续阶段
