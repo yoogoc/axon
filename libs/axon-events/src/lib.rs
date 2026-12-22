@@ -1,0 +1,108 @@
+#![no_std]
+extern crate alloc;
+
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Broadcast,
+    RoundRobin,
+    Sticky,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Full,
+    NotFound,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub topic: &'static str,
+    pub data: [u8; 16],
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subscription {
+    pub topic: &'static str,
+    pub mode: Mode,
+    pub cursor: usize,
+}
+
+pub struct Bus {
+    capacity: usize,
+    events: Vec<Event>,
+    subscriptions: Vec<Subscription>,
+}
+impl Bus {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            events: Vec::new(),
+            subscriptions: Vec::new(),
+        }
+    }
+    pub fn subscribe(&mut self, topic: &'static str, mode: Mode) {
+        self.subscriptions.push(Subscription {
+            topic,
+            mode,
+            cursor: 0,
+        });
+    }
+    pub fn publish(&mut self, event: Event) -> Result<(), Error> {
+        if self.events.len() == self.capacity {
+            return Err(Error::Full);
+        }
+        self.events.push(event);
+        Ok(())
+    }
+    pub fn poll(&mut self, topic: &str) -> Result<Option<Event>, Error> {
+        let subscription = self
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.topic == topic)
+            .ok_or(Error::NotFound)?;
+        let index = self.events.iter().position(|event| event.topic == topic);
+        match subscription.mode {
+            Mode::Broadcast | Mode::Sticky => Ok(index.map(|index| self.events[index])),
+            Mode::RoundRobin => {
+                let event = index.map(|index| self.events[index]);
+                if event.is_some() {
+                    subscription.cursor = subscription.cursor.saturating_add(1);
+                }
+                Ok(event)
+            }
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_bus_publishes_and_polls_topics() {
+        let mut bus = Bus::new(1);
+        bus.subscribe("log", Mode::Broadcast);
+        bus.publish(Event {
+            topic: "log",
+            data: [1; 16],
+        })
+        .unwrap();
+        assert_eq!(bus.poll("log").unwrap().unwrap().data, [1; 16]);
+        assert_eq!(
+            bus.publish(Event {
+                topic: "log",
+                data: [2; 16]
+            }),
+            Err(Error::Full)
+        );
+    }
+    #[test]
+    fn unknown_topics_are_rejected() {
+        let mut bus = Bus::new(2);
+        assert_eq!(bus.poll("missing"), Err(Error::NotFound));
+    }
+}
