@@ -69,7 +69,23 @@ impl<'a> ServiceKey<'a> {
     }
 }
 
-/// Minimal host context for the first framework slice. The storage is supplied
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Client<P: ?Sized> {
+    service: ServiceKey<'static>,
+    _protocol: core::marker::PhantomData<fn() -> P>,
+}
+impl<P: ?Sized> Client<P> {
+    const fn new(service: ServiceKey<'static>) -> Self {
+        Self {
+            service,
+            _protocol: core::marker::PhantomData,
+        }
+    }
+    pub const fn service(&self) -> ServiceKey<'static> {
+        self.service
+    }
+}
+
 /// by realmd in the next slice; this type deliberately exposes no fake service
 /// implementation or unbounded allocation.
 pub struct Ctx {
@@ -151,6 +167,9 @@ impl Ctx {
     }
     pub fn get(&self, key: &str) -> Result<ServiceKey<'static>, Error> {
         self.try_get(key).ok_or(Error::NotFound)
+    }
+    pub fn client<P: ?Sized>(&self, key: &str) -> Result<Client<P>, Error> {
+        Ok(Client::new(self.get(key)?))
     }
 }
 
