@@ -712,6 +712,10 @@ pub fn port_test() {
 pub fn ipc_test() {
     check(ipc::case);
 }
+mod dma;
+pub fn dma_test() {
+    check(dma::case);
+}
 mod vmo_create;
 pub fn vmo_create_test() {
     check(vmo_create::case);

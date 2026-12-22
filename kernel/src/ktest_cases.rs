@@ -139,6 +139,10 @@ fn user_vmo_create_scope_authority_lazy_pages_and_atomic_publication() {
     crate::user_test::vmo_create_test();
 }
 #[ktest]
+fn user_dma_contiguous_pin_copyout_retry_and_reclamation() {
+    crate::user_test::dma_test();
+}
+#[ktest]
 fn user_vmo_read_write_round_trip_rights_bounds_and_error_cases() {
     crate::user_test::vmo_read_write_test();
 }
