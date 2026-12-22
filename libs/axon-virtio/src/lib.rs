@@ -3,6 +3,7 @@
 pub mod block;
 pub mod dma;
 pub mod drivers;
+pub mod net;
 
 pub mod mmio {
     pub const MAGIC_VALUE: usize = 0x000;
@@ -27,6 +28,7 @@ pub mod mmio {
     pub const QUEUE_DRIVER_HIGH: usize = 0x094;
     pub const QUEUE_DEVICE_LOW: usize = 0x0a0;
     pub const QUEUE_DEVICE_HIGH: usize = 0x0a4;
+    pub const CONFIG_GENERATION: usize = 0x0fc;
     pub const CONFIG: usize = 0x100;
     pub const MAGIC: u32 = 0x7472_6976;
     pub const VERSION_2: u32 = 2;
@@ -59,6 +61,7 @@ pub trait RegisterIo {
 pub struct Transport<R> {
     io: R,
     info: DeviceInfo,
+    negotiated: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Descriptor {
@@ -78,6 +81,7 @@ pub const DESC_NEXT: u16 = 1;
 pub const DESC_WRITE: u16 = 2;
 pub const STATUS_FAILED: u32 = 128;
 pub const STATUS_FEATURES_OK: u32 = 8;
+const DRIVER_READY: u32 = 1 | 2 | STATUS_FEATURES_OK | 4;
 pub struct DmaBuffer {
     pub address: u64,
     pub length: u32,
@@ -205,12 +209,16 @@ impl<R: RegisterIo> Transport<R> {
                 vendor_id: io.read32(mmio::VENDOR_ID),
             },
             io,
+            negotiated: 0,
         })
     }
     pub fn info(&self) -> DeviceInfo {
         self.info
     }
     pub fn set_status(&mut self, status: u32) {
+        if status & STATUS_FEATURES_OK == 0 {
+            self.negotiated = 0;
+        }
         self.io.write32(mmio::STATUS, status);
     }
     pub fn status(&self) -> u32 {
@@ -258,14 +266,31 @@ impl<R: RegisterIo> Transport<R> {
             self.set_status(self.status() | STATUS_FAILED);
             return Err(Error::FeaturesRejected);
         }
+        self.negotiated = negotiated;
         Ok(negotiated)
+    }
+    /// Features accepted by both sides since the last reset, not all offered bits.
+    pub fn negotiated_features(&self) -> u64 {
+        self.negotiated
     }
     pub fn driver_ready(&mut self) -> Result<(), Error> {
         if self.status() != (1 | 2 | STATUS_FEATURES_OK) {
             return Err(Error::FeaturesRejected);
         }
-        self.set_status(1 | 2 | STATUS_FEATURES_OK | 4);
+        self.set_status(DRIVER_READY);
         Ok(())
+    }
+    /// Retry the whole snapshot if the device changes its configuration.
+    /// Bound retries so a busy or faulty device cannot stall a polled driver.
+    pub fn read_config_stable<T>(&self, read: impl Fn(&Self) -> T) -> Option<T> {
+        for _ in 0..8 {
+            let generation = self.io.read32(mmio::CONFIG_GENERATION);
+            let value = read(self);
+            if generation == self.io.read32(mmio::CONFIG_GENERATION) {
+                return Some(value);
+            }
+        }
+        None
     }
     pub fn config32(&self, offset: usize) -> u32 {
         assert!(offset < 0x100 && offset.is_multiple_of(4));
