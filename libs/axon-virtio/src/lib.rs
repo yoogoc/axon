@@ -102,8 +102,7 @@ pub struct SplitQueue<const N: usize> {
     descriptors: [Option<Descriptor>; N],
     available: [u16; N],
     available_len: usize,
-    used: [Option<UsedElement>; N],
-    completed_descriptors: [Option<Descriptor>; N],
+    used: [Option<(Descriptor, UsedElement)>; N],
     used_len: usize,
 }
 
@@ -114,7 +113,6 @@ impl<const N: usize> SplitQueue<N> {
             available: [0; N],
             available_len: 0,
             used: [None; N],
-            completed_descriptors: [None; N],
             used_len: 0,
         }
     }
@@ -142,18 +140,17 @@ impl<const N: usize> SplitQueue<N> {
         Some(index)
     }
     pub fn take_completed(&mut self) -> Option<UsedElement> {
+        self.reclaim_completed().map(|(_, element)| element)
+    }
+    pub fn reclaim_completed(&mut self) -> Option<(Descriptor, UsedElement)> {
         if self.used_len == 0 {
             return None;
         }
-        let element = self.used[0].take();
+        let completion = self.used[0].take();
         self.used.copy_within(1..self.used_len, 0);
         self.used_len -= 1;
-        element
-    }
-    pub fn reclaim_completed(&mut self) -> Option<(Descriptor, UsedElement)> {
-        let element = self.take_completed()?;
-        let descriptor = self.completed_descriptors[element.id as usize].take()?;
-        Some((descriptor, element))
+        self.used[self.used_len] = None;
+        completion
     }
 
     pub fn complete(&mut self, element: UsedElement) -> Result<Descriptor, Error> {
@@ -163,9 +160,10 @@ impl<const N: usize> SplitQueue<N> {
         let descriptor = self.descriptors[element.id as usize]
             .take()
             .ok_or(Error::QueueUnavailable)?;
-        self.used[self.used_len] = Some(element);
+        // Device completion order is independent of descriptor index. Keep
+        // each pair together even if the index is reused before reclamation.
+        self.used[self.used_len] = Some((descriptor, element));
         self.used_len += 1;
-        self.completed_descriptors[self.used_len - 1] = Some(descriptor);
         Ok(descriptor)
     }
 
@@ -307,6 +305,29 @@ mod tests {
             DmaBuffer::new(0x1000, 4096).unwrap().end_address(),
             Some(0x2000)
         );
+    }
+    #[test]
+    fn reclaim_preserves_out_of_order_and_reused_descriptors() {
+        let mut queue = SplitQueue::<4>::new();
+        let a = DmaBuffer::new(0x1000, 64).unwrap().descriptor(0);
+        let b = DmaBuffer::new(0x2000, 32).unwrap().descriptor(0);
+        let c = DmaBuffer::new(0x3000, 16).unwrap().descriptor(0);
+        queue.submit(1, a).unwrap();
+        queue.submit(3, b).unwrap();
+        assert_eq!(queue.next_available(), Some(1));
+        assert_eq!(queue.next_available(), Some(3));
+        let first = UsedElement { id: 3, len: 32 };
+        let second = UsedElement { id: 1, len: 64 };
+        let third = UsedElement { id: 3, len: 16 };
+        queue.complete(first).unwrap();
+        queue.complete(second).unwrap();
+        queue.submit(3, c).unwrap();
+        assert_eq!(queue.next_available(), Some(3));
+        queue.complete(third).unwrap();
+        assert_eq!(queue.reclaim_completed(), Some((b, first)));
+        assert_eq!(queue.take_completed(), Some(second));
+        assert_eq!(queue.reclaim_completed(), Some((c, third)));
+        assert_eq!(queue.reclaim_completed(), None);
     }
     #[test]
     fn split_queue_submits_and_completes() {
