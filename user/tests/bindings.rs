@@ -9,6 +9,28 @@ use axon_axi::{
 use axon_net_interface::*;
 use core::task::{Context, Poll, Waker};
 
+#[test]
+fn static_and_parsed_reflection_are_identical() {
+    for (table, text) in [
+        (&SCHEMA, include_str!("../../axi/axon.net.axi")),
+        (
+            &axon_realm_manager::SCHEMA,
+            include_str!("../../axi/axon.realm.axi"),
+        ),
+        (
+            &axon_sysgraph_graph::SCHEMA,
+            include_str!("../../axi/axon.sysgraph.axi"),
+        ),
+        (
+            &axon_fs_directory::SCHEMA,
+            include_str!("../../axi/axon.fs.axi"),
+        ),
+    ] {
+        let doc = axon_axi::parse_and_validate(text).unwrap();
+        assert_eq!(table.describe(), doc.describe_id(table.id).unwrap());
+    }
+}
+
 struct Loopback;
 impl InterfaceServer for Loopback {
     async fn addresses(&self, _: AddressesRequest) -> AddressesResponse {

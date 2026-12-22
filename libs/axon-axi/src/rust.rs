@@ -1,4 +1,5 @@
 //! Source generation for one protocol per Rust module.
+mod schema;
 use crate::{
     Document, Field, TypeDecl, TypeExpr,
     dynamic::{Codec, Part},
@@ -263,6 +264,7 @@ pub(super) fn generate(doc: &Document, protocol: &str, imports: &[&Document]) ->
         "pub async fn dispatch(server: &impl {prefix}Server, protocol: u32, ordinal: u16, body: &[u8]) -> __wire::WireResult<alloc::vec::Vec<u8>> {{\n    if protocol != PROTOCOL_ID as u32 {{ return Err(__axi::dynamic::Error::UnknownProtocol); }}\n    match ordinal {{\n"
     );
     writeln!(g.output, "pub const PROTOCOL_ID: u64 = {};", p.id).ok()?;
+    schema::emit(&mut g.output, doc, p);
     for (index, m) in p.methods.iter().enumerate() {
         let ordinal = u16::try_from(index).ok()?;
         for part in [Part::Arguments, Part::Return] {

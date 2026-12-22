@@ -5,6 +5,7 @@ pub mod dynamic;
 pub mod message;
 pub mod rpc;
 mod rust;
+pub mod schema;
 use alloc::{format, string::String, vec::Vec};
 pub use message::Message;
 

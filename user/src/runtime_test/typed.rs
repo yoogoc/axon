@@ -25,7 +25,10 @@ impl ResolverServer for Provider {
 }
 
 pub(super) async fn run(parent: Handle, reactor: &Reactor) -> Result<(), Status> {
-    let id = u64::from(PROTOCOL_ID as u32);
+    if SCHEMA.protocol != "Resolver" || SCHEMA.methods[0].name != "lookup" {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    let id = u64::from(SCHEMA.id as u32);
     // SAFETY: each returned entry is adopted once; the owner outlives both
     // providers and the two references to the same kernel Slot.
     let (scope, slot) = unsafe {
