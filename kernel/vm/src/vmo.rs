@@ -265,18 +265,73 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         key: u64,
         publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<U, Status>,
     ) -> Result<U, Status> {
-        owner.track_object_with(
-            ObjKind::Vmo,
+        Self::track_paged(
+            owner,
             |header| Self::paged_source(owner, size, source, port, key, header),
-            |vmo, registration| {
-                {
-                    let mut state = vmo.state.lock();
-                    let view = state.pager.as_mut().ok_or(Status::BAD_STATE)?;
-                    view.registration = Some(registration);
-                }
-                publish(vmo)
-            },
+            publish,
         )
+    }
+    /// Export only an aligned range of the immutable supplied baseline, not
+    /// the root's private CoW writes. A view cannot answer or close requests.
+    pub fn pager_view_with<U>(
+        &self,
+        owner: &Scope<A>,
+        offset: u64,
+        len: u64,
+        publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<U, Status>,
+    ) -> Result<U, Status>
+    where
+        S: Clone,
+    {
+        if len == 0
+            || !(offset | len).is_multiple_of(PAGE_SIZE as u64)
+            || offset > self.size
+            || len > self.size - offset
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        let pager = {
+            let state = self.state.lock();
+            self.ready(&state)?;
+            let view = state.pager.as_ref().ok_or(Status::NOT_SUPPORTED)?;
+            if !view.root || self.info().scope != owner.id() {
+                return Err(Status::ACCESS_DENIED);
+            }
+            view.pager.clone()
+        };
+        let source = self.source.as_ref().ok_or(Status::BAD_STATE)?.clone();
+        Self::track_paged(
+            owner,
+            |header| {
+                Self::paged_view(
+                    owner,
+                    len,
+                    source,
+                    pager::View {
+                        pager,
+                        offset: offset / PAGE_SIZE as u64,
+                        root: false,
+                        registration: None,
+                    },
+                    header,
+                )
+            },
+            publish,
+        )
+    }
+    fn track_paged<U>(
+        owner: &Scope<A>,
+        build: impl FnOnce(ObjectHeader<A>) -> Result<Self, Status>,
+        publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<U, Status>,
+    ) -> Result<U, Status> {
+        owner.track_object_with(ObjKind::Vmo, build, |vmo, registration| {
+            {
+                let mut state = vmo.state.lock();
+                let view = state.pager.as_mut().ok_or(Status::BAD_STATE)?;
+                view.registration = Some(registration);
+            }
+            publish(vmo)
+        })
     }
     fn paged_source(
         owner: &Scope<A>,
@@ -290,18 +345,33 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             .checked_add(PAGE_SIZE as u64 - 1)
             .ok_or(Status::INVALID_ARGS)?
             & !(PAGE_SIZE as u64 - 1);
+        let pager = Pager::new(owner, port, header.base().info().koid, key)?;
+        Self::paged_view(
+            owner,
+            size,
+            source,
+            pager::View {
+                pager,
+                offset: 0,
+                root: true,
+                registration: None,
+            },
+            header,
+        )
+    }
+    fn paged_view(
+        owner: &Scope<A>,
+        size: u64,
+        source: S,
+        view: pager::View<A, S::Frame>,
+        header: ObjectHeader<A>,
+    ) -> Result<Self, Status> {
         let head = Layer::new(size / PAGE_SIZE as u64, None, &owner.allocator())
             .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
-        let pager = Pager::new(owner, port, header.base().info().koid, key)?;
         Ok(Self {
             state: SpinLock::new(State {
                 head: Some(head),
-                pager: Some(pager::View {
-                    pager,
-                    offset: 0,
-                    root: true,
-                    registration: None,
-                }),
+                pager: Some(view),
                 cow_copies: 0,
                 mappings: Radix::new(owner.allocator()),
                 next_mapping: 1,
@@ -933,7 +1003,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> KernelObject for
             .lock()
             .pager
             .as_ref()
-            .filter(|view| view.registration.is_some())
+            .filter(|view| view.root && view.registration.is_some())
             .map(|view| view.pager.clone());
         if let Some(source) = source {
             source.close();

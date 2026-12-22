@@ -123,6 +123,56 @@ fn byte(vmo: &Memory, offset: u64) -> u8 {
         .unwrap();
     data[0]
 }
+#[test]
+fn exported_views_share_only_supplied_pages_and_never_own_the_request_stream() {
+    let (backend, scope, source) = fixture();
+    let port = Port::new(&scope, 1).unwrap();
+    let root = Vmo::paged(&scope, 4 * 4096, source.clone(), port.clone(), 11).unwrap();
+    let export = |start, len| root.pager_view_with(&scope, start, len, |v| Ok(v.clone()));
+    for (offset, len) in [
+        (0, 0),
+        (1, 4096),
+        (0, 4095),
+        (12288, 8192),
+        (u64::MAX - 4095, 4096),
+    ] {
+        assert_eq!(export(offset, len).err(), Some(Status::INVALID_ARGS));
+    }
+    let other = owner(&backend);
+    assert_eq!(
+        root.pager_view_with(&other, 0, 4096, |_| Ok(())),
+        Err(Status::ACCESS_DENIED)
+    );
+    drop(other);
+    root.prefetch_page(4096, &[42; PAGE_SIZE]).unwrap();
+    root.write_page(4096, &[7]).unwrap();
+    assert_eq!(byte(&root, 4096), 7);
+    let view = export(4096, 8192).unwrap();
+    let handle = ObjectHandle::new(view.clone(), &scope).unwrap();
+    assert_eq!(byte(&view, 0), 42);
+    assert_eq!(view.commit_page(8192).err(), Some(Status::INVALID_ADDRESS));
+    assert_eq!(view.commit_page(4096).err(), Some(Status::SHOULD_WAIT));
+    let packet = port.try_recv().unwrap();
+    assert_eq!(packet.data[1], 8192);
+    assert_eq!(
+        view.fail_page(4096, packet.data[3]),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        view.pager_view_with(&scope, 0, 4096, |_| Ok(())),
+        Err(Status::ACCESS_DENIED)
+    );
+    drop(handle);
+    supply(&root, packet, 13);
+    assert_eq!(byte(&view, 4096), 13);
+    assert_eq!(
+        view.commit_page(4096).unwrap().address(),
+        root.commit_page(8192).unwrap().address()
+    );
+    drop((root, view, port));
+    recovered(backend, scope, source);
+}
+
 fn supply(vmo: &Memory, packet: PortPacket, fill: u8) {
     assert_eq!(packet.kind, PacketKind::PageRequest);
     assert_eq!(packet.data[0], vmo.koid().as_raw());
