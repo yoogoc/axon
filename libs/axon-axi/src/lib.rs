@@ -2,6 +2,7 @@
 extern crate alloc;
 
 pub mod dynamic;
+mod markdown;
 pub mod message;
 pub mod rpc;
 mod rust;
@@ -73,28 +74,7 @@ impl Document {
     }
     /// Render a stable Markdown description of this protocol schema.
     pub fn to_markdown(&self, protocol: &str) -> Option<String> {
-        let schema = self.describe(protocol)?;
-        let mut output = format!("# {}\n\nProtocol ID: `{}`\n\n", schema.protocol, schema.id);
-        if let Some(docs) = schema.docs {
-            output.push_str(&format!("{docs}\n\n"));
-        }
-        for method in schema.methods {
-            output.push_str(&format!("## {}\n\n", method.name));
-            if let Some(docs) = method.docs {
-                output.push_str(&format!("{docs}\n\n"));
-            }
-            if !method.arguments.is_empty() {
-                output.push_str("Arguments:\n");
-                for argument in method.arguments {
-                    output.push_str(&format!("- `{}`: `{}`\n", argument.name, argument.ty));
-                }
-                output.push('\n');
-            }
-            if let Some(result) = method.result {
-                output.push_str(&format!("Returns: `{}`\n\n", result));
-            }
-        }
-        Some(output)
+        Some(markdown::generate(&self.describe(protocol)?))
     }
     /// Generate one no_std module. Include each protocol in its own module.
     pub fn generate_rust(&self, protocol: &str) -> Option<String> {
