@@ -1,6 +1,8 @@
 //! Trusted, colocated boot drivers. Only this process gets the driver record.
 use axon_abi::{
-    Handle, Instant, Status, bootstrap::DriverMemory, ipc::RegisterMessage, syscall::number,
+    Handle, Instant, Status,
+    bootstrap::{DriverMemory, VirtioLayout},
+    ipc::MAX_FRAME,
 };
 use axon_virtio::{
     Error, Transport,
@@ -10,6 +12,7 @@ use axon_virtio::{
 
 pub struct Devices {
     memory: DriverMemory,
+    layout: VirtioLayout,
     claimed: u32,
     pages: u8,
 }
@@ -30,10 +33,12 @@ impl Devices {
     /// Called once with the initial process's kernel-only bootstrap endpoint.
     /// Its VMAR mappings must be retained while any driver is live.
     pub unsafe fn receive(endpoint: Handle) -> Result<Self, Status> {
-        let empty = RegisterMessage::new(Default::default(), &[])?;
-        let record = axon_sys::ipc_registers(number::IPC_REPLY_RECV, endpoint, empty, Instant(0))?;
+        let mut buf = alloc::vec![0; MAX_FRAME];
+        let record = axon_sys::ipc::reply_recv(endpoint, None, &mut buf, Instant(0))?;
+        let (memory, layout) = VirtioLayout::unpack(record.header, record.payload)?;
         Ok(Self {
-            memory: DriverMemory::decode(record)?,
+            memory,
+            layout,
             claimed: 0,
             pages: 0,
         })
@@ -56,7 +61,11 @@ impl Devices {
             transport
                 .initialize(required, optional)
                 .map_err(driver_error)?;
-            axon_rt::println!("devmgr: virtio-mmio[{i}] device={id}");
+            let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
+            axon_rt::println!(
+                "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
+                self.layout.irqs[i]
+            );
             return Ok(Device(transport));
         }
         Err(Status::NOT_FOUND)

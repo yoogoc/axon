@@ -153,7 +153,10 @@ pub fn run(
     image: &Elf<'_>,
     fuzz_seconds: u32,
     archive: &[u8],
-    virtio: Option<axon_hal::devices::VirtioWindow>,
+    virtio: Option<(
+        axon_hal::devices::VirtioWindow,
+        axon_abi::bootstrap::VirtioLayout,
+    )>,
     cpus: u32,
     memory: u64,
 ) -> Result<bool, Status> {
@@ -177,7 +180,9 @@ pub fn run(
         |owner| {
             Ok(TablePages::new(
                 ScopedTablePages::new(owner, RamTablePages),
-                virtio.map_or_else(UserContext::default, UserContext::driver),
+                virtio.map_or_else(UserContext::default, |(window, _)| {
+                    UserContext::driver(window)
+                }),
                 owner.allocator(),
             ))
         },
@@ -234,23 +239,16 @@ pub fn run(
     let log = export(&child, &root, logger, Rights::WRITE)?;
     use axon_abi::bootstrap::Bootstrap;
     let mut payload = [0; 64];
-    let drivers = if let Some(window) = virtio {
+    let drivers = if let Some((window, layout)) = virtio {
         let memory = driver_memory(&child, &root, window.region())?;
         let drivers = Endpoint::new(&child.scope)?;
         let handle = export(&child, &child.scope, drivers.clone(), Rights::READ)?;
-        for (dst, w) in payload
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip(memory.words())
-        {
-            dst.copy_from_slice(&w.to_le_bytes());
-        }
-        Endpoint::submit(
-            &drivers,
-            0,
-            Message::new(axon_abi::bootstrap::DriverMemory::HEADER, &payload)?,
+        let record = Message::snapshot(
+            &child.scope,
+            axon_abi::bootstrap::VirtioLayout::HEADER,
+            |body| layout.pack(memory, body),
         )?;
+        Endpoint::submit(&drivers, 0, record)?;
         handle
     } else {
         Handle::INVALID
