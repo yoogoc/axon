@@ -30,6 +30,10 @@ pub struct Method {
 pub enum Annotation {
     Effect(String),
     Idempotent,
+    RequiresApproval,
+    Deprecated(String),
+    Since(u16),
+    Cost { cpu: u32, io: u32 },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -220,6 +224,26 @@ fn parse_annotations(l: &mut Lexer<'_>) -> Result<Vec<Annotation>, ParseError> {
         let name = word(l, position)?;
         match name {
             "idempotent" => annotations.push(Annotation::Idempotent),
+            "requires_approval" => annotations.push(Annotation::RequiresApproval),
+            "deprecated" => {
+                let value = parse_annotation_string(l)?;
+                annotations.push(Annotation::Deprecated(value));
+            }
+            "since" => {
+                let value = parse_annotation_u16(l)?;
+                annotations.push(Annotation::Since(value));
+            }
+            "cost" => {
+                skip_ws(l);
+                consume(l, b'(')?;
+                let cpu = parse_named_u32(l, "cpu")?;
+                skip_ws(l);
+                consume(l, b',')?;
+                let io = parse_named_u32(l, "io")?;
+                skip_ws(l);
+                consume(l, b')')?;
+                annotations.push(Annotation::Cost { cpu, io });
+            }
             "effect" => {
                 skip_ws(l);
                 consume(l, b'(')?;
@@ -237,6 +261,34 @@ fn parse_annotations(l: &mut Lexer<'_>) -> Result<Vec<Annotation>, ParseError> {
             }
         }
     }
+}
+
+fn parse_annotation_string(l: &mut Lexer<'_>) -> Result<String, ParseError> {
+    skip_ws(l);
+    consume(l, b'(')?;
+    skip_ws(l);
+    let value = word(l, l.position())?.into();
+    skip_ws(l);
+    consume(l, b')')?;
+    Ok(value)
+}
+fn parse_annotation_u16(l: &mut Lexer<'_>) -> Result<u16, ParseError> {
+    parse_annotation_string(l)?.parse().map_err(|_| ParseError {
+        position: l.position(),
+        kind: ErrorKind::UnexpectedToken,
+    })
+}
+fn parse_named_u32(l: &mut Lexer<'_>, expected: &str) -> Result<u32, ParseError> {
+    skip_ws(l);
+    let position = l.position();
+    expect_word(l, expected, position)?;
+    skip_ws(l);
+    consume(l, b'=')?;
+    skip_ws(l);
+    word(l, l.position())?.parse().map_err(|_| ParseError {
+        position,
+        kind: ErrorKind::UnexpectedToken,
+    })
 }
 
 fn expect_word(l: &mut Lexer<'_>, expected: &str, p: Position) -> Result<(), ParseError> {
