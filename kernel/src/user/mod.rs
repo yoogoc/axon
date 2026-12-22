@@ -273,6 +273,7 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
                 };
                 if let Err(error) = result {
                     if runner.stopping() || runner.process().exception_binding()?.is_none() {
+                        log::debug!("unhandled EL0 fault: {address:#x} {access:?}: {error:?}");
                         return Err(error);
                     }
                     let info = state.exception_info(trap).ok_or(Status::BAD_STATE)?;
@@ -285,6 +286,7 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
             }
             UserEvent::Exception => {
                 if runner.process().exception_binding()?.is_none() {
+                    log::debug!("unhandled EL0 exception: {trap:?}");
                     return Err(Status::BAD_STATE);
                 }
                 let info = state.exception_info(trap).ok_or(Status::BAD_STATE)?;
