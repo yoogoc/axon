@@ -147,6 +147,21 @@ impl Services {
         let out = &mut self.console;
         let show = |seq, record: Record<'_>| {
             let op = match record.kind {
+                axon_realmd::journal::LOG => {
+                    let log = axon_realmd::journal::decode_log(record)?;
+                    return write!(
+                        out,
+                        "seq={seq} log {:?} {}: {:?} {:?} time={} realm={} scope={}\r\n",
+                        log.level,
+                        log.target,
+                        log.message,
+                        log.fields,
+                        record.time,
+                        record.realm,
+                        record.scope
+                    )
+                    .map_err(|_| Io::Io);
+                }
                 DURABLE_EVENT => {
                     let event = decode_event(record)?;
                     return write!(
@@ -178,8 +193,10 @@ impl Services {
             "query apply" => journal.query(0, 32, Some(APPLY), show),
             "query revert" => journal.query(0, 32, Some(REVERT), show),
             "query event" => journal.query(0, 32, Some(DURABLE_EVENT), show),
+            "query log" => journal.query(0, 32, Some(axon_realmd::journal::LOG), show),
             _ => {
-                return out.write_str("usage: journal tail | journal query apply|revert|event\r\n");
+                return out
+                    .write_str("usage: journal tail | journal query apply|revert|event|log\r\n");
             }
         };
         if let Err(e) = result {
