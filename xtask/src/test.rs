@@ -94,7 +94,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
-struct ChildGuard(Child);
+pub(crate) struct ChildGuard(pub(crate) Child);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
