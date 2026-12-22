@@ -213,3 +213,12 @@ pub fn try_box<T, A: BlockAllocator, P: Budget>(
     drop(policy);
     Ok(value)
 }
+
+// The verifier supplies its own global heap. Charge exact layouts so the
+// production receipt and Scope paths still run without a physical slab arena.
+#[cfg(kani)]
+impl BlockAllocator for alloc::alloc::Global {
+    fn charge_size(&self, layout: Layout) -> Result<usize, AllocError> {
+        Ok(layout.size())
+    }
+}

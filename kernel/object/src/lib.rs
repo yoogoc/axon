@@ -25,3 +25,6 @@ pub mod signal;
 pub mod slot;
 pub mod wait;
 pub use object::{KernelObject, ObjectBase, ObjectHandle, ObjectHeader, ObjectLease, ObjectRef};
+
+#[cfg(kani)]
+mod proofs;
