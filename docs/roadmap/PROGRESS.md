@@ -1493,7 +1493,11 @@
 - **T2.5 / T2.10**：`321fc66` 仅在测试进程的 stdio 复用器启用 QEMU HMP。`set_link lan off/on` 后 `dev.net.0` 与 `net` 的 `link_up` 均依次返回 false、true，收到且仅收到初始 up、down、up，恢复后新连接完整回显 5888 字节。
 - **T2.8 / T2.13**：`0395fbf` 将可信驱动握手升级为 method 3、144 字节、七个独立预留页，拒绝旧帧和地址别名；并非通用 DMA 授权。`e601f80`、`ea992c0`、`e9d7065`、`0c6fa99` 保留给 netd 提供种子的真实 RNG 队列，发布 `dev.rng.0`。boot 自测仍只探测一次。宿主验证短完成累积、异常长度、超时后禁止复用与 DMA 缓冲擦除。minimal（10 项）与 server（12 项）核对设备和 Sysgraph 声明 ID、跨环回绕读取、0/510 字节边界、511 和 `u32::MAX` 拒绝以及完整 Scope 不变。两种 profile 共 24 次调用，测试日志不输出样本。一次 minimal 和七次 server 均 `stage=11 status=0 exit=0`，移除通知数与 Slot 数一致，临时层未改变 journal 字节。
 - **回归**：`0c6fa99` 工作区 835 项通过；格式、工作区与 AArch64 内核及用户态严格 Clippy、架构检查（63 个核心文件）、AXI 对 main 基线均通过。内核 debug、release、SMP4 各 72/72；故障注入 73 通过，仅 `framework::injected_failure` 失败，`after_failure` 通过且退出码 1。boot 单核和四核均有 9 次跨进程 Bus 回调、16 次双 VMO handoff、`stage=9 status=0 exit=0` 与 UTEST PASS。
-- **仍待交付**：驱动与 ash 同进程，DMA 使用引导预留页，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、DMA 授权、文件 pager、文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
+- **T2.5**：`a921b50` 逆序退出时逐个核对 removal / Disposed 的声明 ID、名称与代数，不再依赖 32 条事件窗口能同时容纳全部退出通知。
+- **T2.6**：`76f8f55`、`92b4573` 在一次 buddy 分配中拆分独占帧，归还未用尾部；`364568e`、`d3d393a` 实现受具体 DMA Resource 授权的连续 RAM VMO（按页计费、不可执行、不可 CoW）。`7ac87a3`、`131883e`、`a8a3f56`、`5ec5bd3` 接入 syscall 57–59：`vmo_create_contiguous(resource,size,align)`、`vmo_pin(resource,vmo,offset,len,output,capacity)`、`vmo_unpin(pin)`。pin 限同一签发者及调用 Scope，按页保留强引用；capacity 和返回 count 以小端 u64 地址为单位，失败时须丢弃全部输出。回归覆盖部分写入、分配/发布失败、撤销后释放及重复关闭。`7ea7353` 原生 EL0 在两个缺页间重试，确认完成前无 pin 句柄，返回的三个地址与 64 KiB 对齐的实际页映射一致，结束后 Scope、buddy、slab 和页表计数恢复。
+- **T2.6 / T2.8**：`cb53bb3` 将七个实际 virtio 队列迁至内核授权、32 KiB 对齐的连续 DMA VMO。init 只获得固定映射和七个地址；内核将这一次引导分配保留至关机，避免异常退出时硬件仍访问已回收的帧。并非独立驱动持有 Resource 或已支持动态回收。
+- **回归**：`cb53bb3` 工作区 856 项、格式、工作区与双端 AArch64 严格 Clippy、架构检查（66 个核心文件）、AXI 对 main 基线均通过。内核 debug、release、SMP4 各 73/73；故障注入 74 通过、仅预期 1 项失败，后继用例通过且退出码 1。boot 单核和四核 UTEST PASS；一次 minimal、七次 server 均验证连续页，移除 10 / 12 项，`stage=11 status=0 exit=0`，entropy、启动覆盖、链路和 TCP 恢复通过。
+- **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、独立驱动 DMA 授权与停机回收、文件 pager、文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
 
