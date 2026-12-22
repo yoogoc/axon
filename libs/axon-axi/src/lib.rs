@@ -182,6 +182,59 @@ fn validate_fields(fields: &[Field]) -> Result<(), ParseError> {
                 kind: ErrorKind::DuplicateDeclaration,
             });
         }
+        validate_type_expr(&parse_type(&field.ty)?)?;
+    }
+    Ok(())
+}
+
+fn validate_type_expr(ty: &TypeExpr) -> Result<(), ParseError> {
+    let primitive = matches!(
+        ty.name.as_str(),
+        "bool"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "f32"
+            | "f64"
+            | "string"
+            | "bytes"
+    );
+    let generic = matches!(
+        ty.name.as_str(),
+        "vec" | "option" | "handle" | "channel" | "slot" | "Result" | "map"
+    );
+    if !primitive
+        && !generic
+        && !ty
+            .name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return Err(ParseError {
+            position: Position { line: 1, column: 1 },
+            kind: ErrorKind::UnexpectedToken,
+        });
+    }
+    let expected = match ty.name.as_str() {
+        "map" => 2,
+        "vec" | "option" | "handle" | "channel" | "slot" => 1,
+        "Result" => 2,
+        _ => 0,
+    };
+    if generic && ty.arguments.len() != expected {
+        return Err(ParseError {
+            position: Position { line: 1, column: 1 },
+            kind: ErrorKind::UnexpectedToken,
+        });
+    }
+    for argument in &ty.arguments {
+        validate_type_expr(argument)?;
     }
     Ok(())
 }
