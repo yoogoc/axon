@@ -42,6 +42,25 @@ impl PortAdapter {
 mod tests {
     use super::*;
     #[test]
+    fn adapter_preserves_capacity_and_rejects_kernel_only_packets() {
+        let mut adapter = PortAdapter::new(1).unwrap();
+        assert_eq!(
+            adapter.push_packet(PortPacket {
+                key: 3,
+                kind: PacketKind::Irq,
+                signals: 0,
+                data: [0; 4]
+            }),
+            Err(Error::Unsupported)
+        );
+        adapter.push_packet(PortPacket::user(9, [0; 4])).unwrap();
+        assert_eq!(
+            adapter.push_packet(PortPacket::user(10, [0; 4])),
+            Err(Error::AtCapacity)
+        );
+    }
+
+    #[test]
     fn translates_supported_port_packets_and_rejects_unknown_kind() {
         let mut adapter = PortAdapter::new(2).unwrap();
         adapter.push_packet(PortPacket::user(11, [0; 4])).unwrap();
