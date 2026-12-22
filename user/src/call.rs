@@ -1,6 +1,9 @@
 //! Dynamic ash calls enter the kernel Slot even for a colocated provider.
 //! Each submission owns a distinct entry on the service loop's reply Port.
-use crate::services::{Services, schema};
+use crate::{
+    patches::Approval,
+    services::{Services, schema},
+};
 use alloc::{format, string::String, vec};
 use axon_abi::{
     Handle, Instant, MsgHeader, Status,
@@ -12,6 +15,10 @@ use core::fmt::{self, Write};
 
 impl Services {
     pub fn call(&mut self, args: &str) -> fmt::Result {
+        let (approval, args) = match args.strip_prefix("--approve ") {
+            Some(args) => (Approval::Runtime, args.trim_start()),
+            None => (Approval::Denied, args),
+        };
         let Some((key, args)) = args.split_once(' ') else {
             return self
                 .console
@@ -20,30 +27,27 @@ impl Services {
         let Some((method, json)) = args.trim_start().split_once(' ') else {
             return self.console.write_str("call: expected JSON arguments\r\n");
         };
-        match self.invoke(key, method, json.trim()) {
+        if matches!(approval, Approval::Runtime)
+            && !(key == "realm" && matches!(method, "apply_patch" | "revert_patch"))
+        {
+            return self
+                .console
+                .write_str("call: --approve is only for realm patch methods\r\n");
+        }
+        match self.invoke(key, method, json.trim(), approval) {
             Ok(result) => write!(self.console, "{result}\r\n"),
             Err(error) => write!(self.console, "call: {error:?}\r\n"),
         }
     }
 
-    fn invoke(&mut self, key: &str, method: &str, json: &str) -> Result<String, Status> {
+    fn invoke(
+        &mut self,
+        key: &str,
+        method: &str,
+        json: &str,
+        approval: Approval,
+    ) -> Result<String, Status> {
         let schema = schema(key).ok_or(Status::NOT_FOUND)?;
-        let slot = if key == "net" {
-            self.net_client.as_ref()
-        } else {
-            self.realm.slot(key)
-        }
-        .ok_or(Status::NOT_FOUND)?;
-        if axon_rt::axi::protocol_id(slot)? != schema.protocol_id() {
-            return Err(Status::PROTOCOL_MISMATCH);
-        }
-        let slot = slot.as_handle();
-        let endpoint = self
-            .realm
-            .provider_mut(key)
-            .ok_or(Status::BAD_STATE)?
-            .endpoint
-            .as_handle();
         let doc = axon_axi::parse_and_validate(schema.source).map_err(|_| Status::BAD_STATE)?;
         let protocol = doc
             .protocols
@@ -72,6 +76,40 @@ impl Services {
         let args = codec(Part::Arguments)?;
         let result = codec(Part::Return)?;
         let payload = args.encode(json).map_err(|_| Status::INVALID_ARGS)?;
+        let reply = self.exchange(key, ordinal, &payload, |host, header, body| {
+            args.decode(body).map_err(|_| Status::PROTOCOL_MISMATCH)?;
+            host.dispatch_request(key, method, header, body, &result, approval)
+        })?;
+        result.decode(&reply).map_err(|_| Status::PROTOCOL_MISMATCH)
+    }
+
+    pub(super) fn exchange(
+        &mut self,
+        key: &str,
+        ordinal: usize,
+        payload: &[u8],
+        dispatch: impl FnOnce(&mut Self, MsgHeader, &[u8]) -> Result<alloc::vec::Vec<u8>, Status>,
+    ) -> Result<alloc::vec::Vec<u8>, Status> {
+        let schema = schema(key).ok_or(Status::NOT_FOUND)?;
+        let slot = if key == "net" {
+            self.net_client.as_ref()
+        } else {
+            self.realm.slot(key)
+        }
+        .ok_or(Status::NOT_FOUND)?;
+        if axon_rt::axi::protocol_id(slot)? != schema.protocol_id() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let slot = slot.as_handle();
+        let endpoint = self
+            .realm
+            .provider_mut(key)
+            .ok_or(Status::BAD_STATE)?
+            .endpoint
+            .as_handle();
+        if payload.len() > IPC_BUFFER_BYTES {
+            return Err(Status::NO_RESOURCES);
+        }
         let header = MsgHeader {
             protocol: schema.id(),
             method: ordinal.try_into().map_err(|_| Status::BAD_STATE)?,
@@ -88,102 +126,14 @@ impl Services {
         } else {
             Instant(0)
         };
-        let pending = reactor.submit(slot, header, &payload)?;
+        let pending = reactor.submit(slot, header, payload)?;
         let request = ipc::reply_recv(endpoint, None, &mut frame, deadline)?;
         // Always consume the implicit reply, including provider-side errors.
-        let encoded = if request.header == header && args.decode(request.payload).is_ok() {
-            let operation = &protocol.methods[request.header.method as usize];
-            let response = if key == "log" {
-                self.log_request(header, request.payload)
-            } else if key == "devmgr" {
-                match axon_devmgr::manager::Manager::new(&self.inventory) {
-                    Ok(manager) => self
-                        .runtime
-                        .block_on(axon_devmgr::manager::wire::dispatch(
-                            &manager,
-                            header.protocol,
-                            header.method,
-                            request.payload,
-                        ))
-                        .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH)),
-                    Err(_) => Err(Status::NO_RESOURCES),
-                }
-            } else if key == "sysgraph" {
-                let root = axon_realmd::RealmId::ROOT;
-                let interceptors = |owner, service: &str| {
-                    if owner == root && service == "fs" {
-                        self.counter.binding().into_iter().collect()
-                    } else {
-                        vec![]
-                    }
-                };
-                let graph = axon_realmd::sysgraph::Graph {
-                    tree: &self.realm,
-                    root,
-                    interceptors: &interceptors,
-                };
-                let dispatch = axon_realmd::sysgraph::wire::dispatch(
-                    &graph,
-                    header.protocol,
-                    header.method,
-                    request.payload,
-                );
-                self.runtime
-                    .block_on(dispatch)
-                    .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH))
-            } else if key == "realm" {
-                let revoke = |id| self.broker.close_realm(id);
-                let manager = axon_realmd::manager::Manager::new(
-                    &mut self.realm,
-                    axon_realmd::RealmId::ROOT,
-                    &revoke,
-                );
-                let dispatch = axon_realmd::manager::wire::dispatch(
-                    &manager,
-                    header.protocol,
-                    header.method,
-                    request.payload,
-                );
-                self.runtime
-                    .block_on(dispatch)
-                    .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH))
-            } else if key == "journal" {
-                let reader = axon_realmd::journal::Reader::new(
-                    self.journal.clone(),
-                    axon_realmd::RealmId::ROOT,
-                );
-                let dispatch = axon_realmd::journal::wire::dispatch(
-                    &reader,
-                    header.protocol,
-                    header.method,
-                    request.payload,
-                );
-                self.runtime
-                    .block_on(dispatch)
-                    .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH))
-            } else if key == "events" {
-                let packet = axon_axi::rpc::Packet {
-                    body: request.payload.to_vec(),
-                    handles: vec![],
-                };
-                let dispatch = axon_realmd::events::bus::dispatch_resources(
-                    &self.events,
-                    header.protocol,
-                    header.method,
-                    packet,
-                );
-                self.runtime.block_on(dispatch).and_then(|reply| {
-                    let reply = reply.map_err(|_| Status::PROTOCOL_MISMATCH)?;
-                    if !reply.handles.is_empty() {
-                        return Err(Status::NOT_SUPPORTED);
-                    }
-                    Ok(reply.body)
-                })
-            } else {
-                self.dispatch(key, &operation.name, request.payload)
-                    .and_then(|json| result.encode(&json).map_err(|_| Status::PROTOCOL_MISMATCH))
-            };
-            response.and_then(|bytes| {
+        // An approval from the console is bound to the exact submitted bytes.
+        // Non-management interceptors may still transform valid requests.
+        let encoded = if request.header == header && (key != "realm" || request.payload == payload)
+        {
+            dispatch(self, header, request.payload).and_then(|bytes| {
                 if bytes.len() <= IPC_BUFFER_BYTES {
                     Ok(bytes)
                 } else {
@@ -206,9 +156,84 @@ impl Services {
         if reply.header.protocol != header.protocol || reply.header.method != header.method {
             return Err(Status::PROTOCOL_MISMATCH);
         }
-        result
-            .decode(reply.payload)
-            .map_err(|_| Status::PROTOCOL_MISMATCH)
+        Ok(reply.payload.to_vec())
+    }
+
+    fn dispatch_request(
+        &mut self,
+        key: &str,
+        method: &str,
+        header: MsgHeader,
+        body: &[u8],
+        result: &Codec<'_>,
+        approval: Approval,
+    ) -> Result<alloc::vec::Vec<u8>, Status> {
+        if key == "log" {
+            self.log_request(header, body)
+        } else if key == "devmgr" {
+            match axon_devmgr::manager::Manager::new(&self.inventory) {
+                Ok(manager) => self
+                    .runtime
+                    .block_on(axon_devmgr::manager::wire::dispatch(
+                        &manager,
+                        header.protocol,
+                        header.method,
+                        body,
+                    ))
+                    .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH)),
+                Err(_) => Err(Status::NO_RESOURCES),
+            }
+        } else if key == "sysgraph" {
+            let root = axon_realmd::RealmId::ROOT;
+            let interceptors = |owner, service: &str| {
+                if owner == root && service == "fs" {
+                    self.counter.binding().into_iter().collect()
+                } else {
+                    vec![]
+                }
+            };
+            let graph = axon_realmd::sysgraph::Graph {
+                tree: &self.realm,
+                root,
+                interceptors: &interceptors,
+            };
+            let dispatch =
+                axon_realmd::sysgraph::wire::dispatch(&graph, header.protocol, header.method, body);
+            self.runtime
+                .block_on(dispatch)
+                .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH))
+        } else if key == "realm" {
+            self.manager_request(header, body, approval)
+        } else if key == "journal" {
+            let reader =
+                axon_realmd::journal::Reader::new(self.journal.clone(), axon_realmd::RealmId::ROOT);
+            let dispatch =
+                axon_realmd::journal::wire::dispatch(&reader, header.protocol, header.method, body);
+            self.runtime
+                .block_on(dispatch)
+                .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH))
+        } else if key == "events" {
+            let packet = axon_axi::rpc::Packet {
+                body: body.to_vec(),
+                handles: vec![],
+            };
+            let dispatch = axon_realmd::events::bus::dispatch_resources(
+                &self.events,
+                header.protocol,
+                header.method,
+                packet,
+            );
+            self.runtime.block_on(dispatch).and_then(|reply| {
+                let reply = reply.map_err(|_| Status::PROTOCOL_MISMATCH)?;
+                if !reply.handles.is_empty() {
+                    return Err(Status::NOT_SUPPORTED);
+                }
+                Ok(reply.body)
+            })
+        } else {
+            self.dispatch(key, method, body)
+                .and_then(|json| result.encode(&json).map_err(|_| Status::PROTOCOL_MISMATCH))
+        }
     }
 
     fn dispatch(&mut self, key: &str, method: &str, body: &[u8]) -> Result<String, Status> {

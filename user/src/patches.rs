@@ -1,12 +1,26 @@
 //! Only ash can submit a patch. Its single service loop gates admission to
 //! fs and net until both the new configuration and journal are committed.
-use crate::services::Services;
-use axon_abi::Status;
-use axon_journald::volume::{Error as Io, Record};
+use crate::{
+    counter::Counter,
+    disk::JournalDisk,
+    network::Nic,
+    services::{Host, Services},
+};
+use alloc::vec::Vec;
+use axon_abi::{MsgHeader, Status};
+use axon_axi::Message;
+use axon_journald::volume::{Error as Io, Record, Volume};
+use axon_netd::stack::Stack;
 use axon_realmd::{
-    Error,
+    Error, Realm, RealmId,
+    builtin::{FS_COUNTER, Overrides, schema},
     events::durable::{DISK_ROOT, DURABLE_EVENT, decode_event, recover},
+    manager::{
+        Manager, PatchCommand,
+        wire::{self, Operation, RealmError},
+    },
     patch::{APPLY, PATCH_LEN, PatchFile, REVERT},
+    patch::{Error as PatchError, PatchLayers},
 };
 use core::fmt::{self, Write};
 
@@ -29,32 +43,176 @@ impl Services {
         Ok(())
     }
 
+    pub fn manager_request(
+        &mut self,
+        header: MsgHeader,
+        body: &[u8],
+        approval: Approval,
+    ) -> Result<Vec<u8>, Status> {
+        let revoke = |id| self.broker.close_realm(id);
+        let scope = self.scope_info()?.koid.as_raw();
+        let mut changes = Changes {
+            scope,
+            patches: &mut self.patches,
+            startup: self.startup,
+            network: &mut self.network,
+            counter: &mut self.counter,
+            journal: &self.journal,
+        };
+        let mut commit = |tree: &mut Realm<Host>, command| changes.commit(tree, command, &approval);
+        let manager = Manager::new(&mut self.realm, RealmId::ROOT, &revoke);
+        let manager = match approval {
+            Approval::Denied => manager,
+            _ => manager.approve_once(&mut commit),
+        };
+        self.runtime
+            .block_on(wire::dispatch(
+                &manager,
+                header.protocol,
+                header.method,
+                body,
+            ))?
+            .map_err(|_| Status::PROTOCOL_MISMATCH)
+    }
+
+    fn submit_patch(
+        &mut self,
+        method: &str,
+        request: impl Message,
+        approval: Approval,
+    ) -> Result<Vec<u8>, &'static str> {
+        let ordinal = wire::SCHEMA
+            .methods
+            .iter()
+            .position(|m| m.name == method)
+            .ok_or("unknown method")?;
+        let payload = request
+            .encode_with_handles(0)
+            .map_err(|_| "invalid patch")?;
+        self.exchange("realm", ordinal, &payload, |host, header, body| {
+            host.manager_request(header, body, approval)
+        })
+        .map_err(|_| "manager unavailable")
+    }
+
     fn update(&mut self, args: &str) -> Result<u64, &'static str> {
-        let scope = self
-            .scope_info()
-            .map_err(|_| "scope unavailable")?
-            .koid
-            .as_raw();
-        // SAFETY: no pointer arguments.
-        let time = unsafe { axon_sys::clock_get() }
-            .map_err(|_| "clock unavailable")?
-            .0;
-        let old = self.startup.resolve(self.patches.effective());
-        let change = if let Some(path) = args.strip_prefix("apply ") {
+        if let Some(path) = args.strip_prefix("apply ") {
             let mut bytes = [0; PATCH_LEN + 1];
             let len = self
                 .files
                 .read_file(path.trim(), 0, &mut bytes)
                 .map_err(|_| "cannot read patch")?;
-            self.patches.apply(&bytes[..len]).map_err(|e| match e {
-                axon_realmd::patch::Error::Duplicate => "already applied",
-                _ => "invalid patch",
-            })?
+            let file = PatchFile::decode(&bytes[..len]).map_err(|_| "invalid patch")?;
+            let mut operations = Vec::new();
+            if file.replace_net {
+                operations.push(Operation::Replace {
+                    instance: self
+                        .realm
+                        .declaration_id(RealmId::ROOT, "net")
+                        .ok_or("net unavailable")?,
+                    manifest: schema("net").unwrap().manifest(),
+                });
+            }
+            if let Some(on) = file.fs_counter {
+                let key = "fs".into();
+                operations.push(if on {
+                    Operation::Intercept {
+                        key,
+                        instance: FS_COUNTER,
+                    }
+                } else {
+                    Operation::Unintercept {
+                        key,
+                        instance: FS_COUNTER,
+                    }
+                });
+            }
+            let request = wire::ApplyPatchRequest {
+                realm: 0,
+                patch: wire::Patch {
+                    layer: "runtime".into(),
+                    operations,
+                },
+            };
+            let reply = self.submit_patch("apply_patch", request, Approval::File(file.id))?;
+            wire::ApplyPatchResponse::decode(&reply)
+                .map_err(|_| "bad manager reply")?
+                .map_err(|e| match e {
+                    RealmError::AlreadyExists => "already applied",
+                    RealmError::InvalidPatch => "invalid patch",
+                    _ => "apply failed",
+                })
         } else if let Some(id) = args.strip_prefix("revert ") {
-            let id = id.trim().parse().map_err(|_| "invalid id")?;
-            self.patches.revert(id).map_err(|_| "not active")?
+            let patch_id = id.trim().parse().map_err(|_| "invalid id")?;
+            let request = wire::RevertPatchRequest { realm: 0, patch_id };
+            let reply = self.submit_patch("revert_patch", request, Approval::Runtime)?;
+            wire::RevertPatchResponse::decode(&reply)
+                .map_err(|_| "bad manager reply")?
+                .map_err(|e| match e {
+                    RealmError::NotFound => "not active",
+                    RealmError::InvalidPatch => "invalid id",
+                    _ => "revert failed",
+                })?;
+            Ok(patch_id)
         } else {
-            return Err("usage: patch apply <file> | patch revert <id> | patch ls");
+            Err("usage: patch apply <file> | patch revert <id> | patch ls")
+        }
+    }
+}
+
+// Only the local file adapter can supply an explicit legacy AP1 ID. It is
+// never derived from the untrusted AXI layer name or operation fields.
+pub enum Approval {
+    Denied,
+    Runtime,
+    File(u64),
+}
+
+struct Changes<'a> {
+    scope: u64,
+    patches: &'a mut PatchLayers,
+    startup: Overrides,
+    network: &'a mut Option<Stack<Nic>>,
+    counter: &'a mut Counter,
+    journal: &'a core::cell::RefCell<Volume<JournalDisk>>,
+}
+
+impl Changes<'_> {
+    fn commit(
+        &mut self,
+        realm: &mut Realm<Host>,
+        command: PatchCommand,
+        approval: &Approval,
+    ) -> Result<u64, RealmError> {
+        let scope = self.scope;
+        // SAFETY: no pointer arguments.
+        let time = unsafe { axon_sys::clock_get() }
+            .map_err(|_| RealmError::Busy)?
+            .0;
+        let old = self.startup.resolve(self.patches.effective());
+        let change = match command {
+            PatchCommand::Apply(ops) => {
+                let id = match approval {
+                    Approval::File(id) => *id,
+                    Approval::Runtime => self.patches.next_id().map_err(|_| RealmError::Busy)?,
+                    Approval::Denied => return Err(RealmError::PermissionDenied),
+                };
+                let file = PatchFile {
+                    id,
+                    replace_net: ops.replace_net,
+                    fs_counter: ops.fs_counter,
+                };
+                self.patches
+                    .apply(&file.encode().map_err(|_| RealmError::InvalidPatch)?)
+                    .map_err(|e| match e {
+                        PatchError::Duplicate => RealmError::AlreadyExists,
+                        PatchError::Full => RealmError::Busy,
+                        _ => RealmError::InvalidPatch,
+                    })?
+            }
+            PatchCommand::Revert(id) => {
+                self.patches.revert(id).map_err(|_| RealmError::NotFound)?
+            }
         };
         let next = self.startup.resolve(change.next());
         let (kind, bytes) = change.record();
@@ -63,7 +221,7 @@ impl Services {
             Some(
                 self.network
                     .as_ref()
-                    .ok_or("net unavailable")?
+                    .ok_or(RealmError::NotFound)?
                     .prepare_replacement(),
             )
         } else {
@@ -71,9 +229,7 @@ impl Services {
         };
         let attach = next.fs_counter && !self.counter.active();
         if attach {
-            self.counter
-                .set(true)
-                .map_err(|_| "cannot attach interceptor")?;
+            self.counter.set(true).map_err(|_| RealmError::Busy)?;
         }
         // Start an added process before persisting, but defer destroying a
         // removed one until success so an abort preserves the old count.
@@ -91,7 +247,7 @@ impl Services {
                 .map_err(|_| Error::Persistence)
         };
         let outcome = if replacement.is_some() {
-            self.realm.replace_transactional("net", persist)
+            realm.replace_transactional("net", persist)
         } else {
             persist()
         };
@@ -99,11 +255,8 @@ impl Services {
             if attach {
                 self.counter.set(false).expect("abort staged interceptor");
             }
-            return Err(if error == Error::Persistence {
-                "journal write failed"
-            } else {
-                "net replacement failed"
-            });
+            axon_rt::println!("realmd: patch commit failed: {error:?}");
+            return Err(RealmError::Busy);
         }
         if let Some(socket) = replacement {
             self.network.as_mut().unwrap().commit_replacement(socket);
@@ -114,7 +267,9 @@ impl Services {
         change.commit();
         Ok(id)
     }
+}
 
+impl Services {
     pub fn patch(&mut self, args: &str) -> fmt::Result {
         if args == "ls" {
             self.console.write_str("active=[")?;
