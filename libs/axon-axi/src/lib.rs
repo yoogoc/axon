@@ -1,6 +1,7 @@
 #![no_std]
 extern crate alloc;
 use alloc::{
+    format,
     string::{String, ToString},
     vec::Vec,
 };
@@ -40,6 +41,25 @@ impl Document {
             .iter()
             .find(|item| item.id == id)
             .and_then(|item| self.describe(&item.name))
+    }
+    /// Render a stable Markdown description of this protocol schema.
+    pub fn to_markdown(&self, protocol: &str) -> Option<String> {
+        let schema = self.describe(protocol)?;
+        let mut output = format!("# {}\n\nProtocol ID: `{}`\n\n", schema.protocol, schema.id);
+        for method in schema.methods {
+            output.push_str(&format!("## {}\n\n", method.name));
+            if !method.arguments.is_empty() {
+                output.push_str("Arguments:\n");
+                for argument in method.arguments {
+                    output.push_str(&format!("- `{}`: `{}`\n", argument.name, argument.ty));
+                }
+                output.push('\n');
+            }
+            if let Some(result) = method.result {
+                output.push_str(&format!("Returns: `{}`\n\n", result));
+            }
+        }
+        Some(output)
     }
     pub fn describe(&self, protocol: &str) -> Option<ProtocolSchema> {
         self.protocols
@@ -1253,6 +1273,14 @@ mod tests {
         assert_eq!(bytes, [0x78, 0x56, 0x34, 0x12]);
         assert_eq!(TypeExpr::decode_handle_index(&bytes).unwrap(), 0x1234_5678);
         assert!(TypeExpr::decode_handle_index(&bytes[..3]).is_err());
+    }
+
+    #[test]
+    fn document_renders_markdown_schema() {
+        let document = parse("package net; protocol P { ping(value: u32) -> u32; }").unwrap();
+        let markdown = document.to_markdown("P").unwrap();
+        assert!(markdown.contains("# P"));
+        assert!(markdown.contains("`value`: `u32`"));
     }
 
     #[test]
