@@ -115,3 +115,79 @@ fn a_canceled_graceful_drain_resumes_the_same_disposer() {
     ctx.dispose();
     assert_eq!(count.get(), 11);
 }
+
+#[test]
+fn abandoned_apply_cannot_force_or_steal_an_independent_graceful_drain() {
+    for repoll in [false, true] {
+        let mut host = Host::<Test>::new(&[], ());
+        let mut apply = host.take_apply_future().unwrap();
+        assert!(poll(apply.as_mut()).is_pending());
+        let count = Rc::new(Cell::new(0));
+        let progress = count.clone();
+        host.context()
+            .effect_async(move || {
+                poll_fn(move |cx| {
+                    progress.set(progress.get() + 1);
+                    if progress.get() == 1 {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+            })
+            .unwrap();
+        assert!(poll(Box::pin(host.dispose_async()).as_mut()).is_pending());
+        if repoll {
+            assert_eq!(poll(apply.as_mut()), Poll::Ready(Err(Error::Disposed)));
+        }
+        drop(apply);
+        assert_eq!(count.get(), 1);
+        assert_eq!(
+            poll(Box::pin(host.dispose_async()).as_mut()),
+            Poll::Ready(Ok(()))
+        );
+        assert_eq!(count.get(), 2);
+    }
+}
+
+#[test]
+fn apply_failure_waits_for_cleanup_and_canceling_it_still_unwinds_sync_effects() {
+    struct Reject;
+    impl Plugin for Reject {
+        type Config = ();
+        async fn apply(_: &Ctx, _: ()) -> Result<(), Error> {
+            Err(Error::Unsupported)
+        }
+    }
+    for cancel in [false, true] {
+        let mut host = Host::<Reject>::new(&[], ());
+        let count = Rc::new(Cell::new(0));
+        let flag = count.clone();
+        host.context()
+            .effect(move || flag.set(flag.get() + 10))
+            .unwrap();
+        let progress = count.clone();
+        host.context()
+            .effect_async(move || {
+                poll_fn(move |cx| {
+                    progress.set(progress.get() + 1);
+                    if progress.get() == 1 {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+            })
+            .unwrap();
+        let mut apply = host.take_apply_future().unwrap();
+        assert!(poll(apply.as_mut()).is_pending());
+        assert_eq!(count.get(), 1);
+        if !cancel {
+            assert_eq!(poll(apply.as_mut()), Poll::Ready(Err(Error::Unsupported)));
+        }
+        drop(apply);
+        assert_eq!(count.get(), if cancel { 11 } else { 12 });
+    }
+}

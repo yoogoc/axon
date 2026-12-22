@@ -25,10 +25,17 @@ type ApplyFuture = Pin<Box<dyn Future<Output = Result<(), Error>>>>;
 
 // A partially applied provider must not remain visible if the driver drops
 // its future, including before the first poll.
-struct Rollback(Option<Rc<Ctx>>);
+struct Rollback {
+    owner: Option<Rc<Ctx>>,
+    cleaning: bool,
+}
 impl Drop for Rollback {
     fn drop(&mut self) {
-        if let Some(ctx) = self.0.take() {
+        // An independent unload may have paused its own async disposer.
+        // Cancel only cleanup that this apply started itself.
+        if let Some(ctx) = self.owner.take()
+            && (self.cleaning || !ctx.is_disposed())
+        {
             ctx.dispose();
         }
     }
@@ -69,10 +76,13 @@ impl<P: Plugin> Host<P> {
             config
         });
         let ctx = Rc::new(ctx);
-        let rollback = Rollback(Some(ctx.clone()));
+        let rollback = Rollback {
+            owner: Some(ctx.clone()),
+            cleaning: false,
+        };
         let apply = Box::pin(async move {
             let mut rollback = rollback;
-            let owner = rollback.0.as_ref().unwrap().clone();
+            let owner = rollback.owner.as_ref().unwrap().clone();
             if owner.is_disposed() {
                 return Err(Error::Disposed);
             }
@@ -91,14 +101,15 @@ impl<P: Plugin> Host<P> {
                 ready
             })
             .await;
-            if let Err(error) = result {
-                owner.dispose_async().await?;
-                return Err(error);
-            }
             if owner.is_disposed() {
                 return Err(Error::Disposed);
             }
-            rollback.0 = None;
+            if let Err(error) = result {
+                rollback.cleaning = true;
+                owner.dispose_async().await?;
+                return Err(error);
+            }
+            rollback.owner = None;
             Ok(())
         });
         Self {
