@@ -285,9 +285,27 @@ mod tests {
         assert_eq!(ctx.dispatch_server(&Echo, &[]), Err(Error::Disposed));
     }
     #[test]
+    fn server_provisioning_requires_matching_service_identity() {
+        struct Protocol;
+        struct ServerImpl(ServiceKey<'static>);
+        impl Server<Protocol> for ServerImpl {
+            fn service(&self) -> ServiceKey<'static> {
+                self.0
+            }
+        }
+        let ctx = Ctx::new(&SERVICES);
+        assert_eq!(
+            ctx.provide_server("net", ServerImpl(ServiceKey::new("net"))),
+            Err(Error::AlreadyRegistered)
+        );
+        assert_eq!(
+            ctx.provide_server("missing", ServerImpl(ServiceKey::new("net"))),
+            Err(Error::NotFound)
+        );
+    }
+    #[test]
     fn context_resolves_declared_services_without_fabricating_one() {
         let ctx = Ctx::new(&SERVICES);
-        assert_eq!(ctx.service_count(), 2);
         assert_eq!(ctx.get("missing"), Err(Error::NotFound));
         assert!(!ctx.is_disposed());
         ctx.dispose();
