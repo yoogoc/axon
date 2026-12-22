@@ -147,7 +147,16 @@ pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>>
 
 #[cfg(test)]
 mod tests {
-    use super::Options;
+    use super::{Options, Profile};
+
+    #[test]
+    fn parses_profiles() {
+        assert_eq!(Profile::parse("boot").unwrap(), Profile::Boot);
+        assert_eq!(Profile::parse("minimal").unwrap(), Profile::Minimal);
+        assert_eq!(Profile::parse("server").unwrap(), Profile::Server);
+        assert_eq!(Profile::Server.name(), "server");
+        assert!(Profile::parse("unknown").is_err());
+    }
     fn parse(args: &[&str]) -> Result<Options, Box<dyn std::error::Error>> {
         Options::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
     }
