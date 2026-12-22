@@ -96,6 +96,23 @@ mod tests {
         assert!(adapter.is_empty());
     }
     #[test]
+    fn dispatch_consumes_events_in_fifo_order() {
+        let mut adapter = PortAdapter::new(2).unwrap();
+        adapter.push_packet(PortPacket::user(1, [0; 4])).unwrap();
+        adapter.push_packet(PortPacket::user(2, [0; 4])).unwrap();
+        let mut seen = [0; 2];
+        let mut index = 0;
+        assert_eq!(
+            adapter.dispatch(|event| {
+                seen[index] = event.key;
+                index += 1;
+            }),
+            2
+        );
+        assert_eq!(seen, [1, 2]);
+        assert!(adapter.is_empty());
+    }
+    #[test]
     fn translates_supported_port_packets_and_rejects_unknown_kind() {
         let mut adapter = PortAdapter::new(2).unwrap();
         adapter.push_packet(PortPacket::user(11, [0; 4])).unwrap();
