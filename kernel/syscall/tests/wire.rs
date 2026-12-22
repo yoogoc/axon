@@ -160,6 +160,9 @@ impl Handler for Backend {
     fn slot_intercept(&mut self, _: Handle, _: Handle, _: u64) -> Result<u64, Status> {
         Err(Status::BAD_STATE)
     }
+    fn obj_koid(&mut self, object: Handle) -> Result<u64, Status> {
+        self.operation("obj_koid", object).map(|_| u64::MAX)
+    }
     fn slot_protocol(&mut self, _: Handle) -> Result<u64, Status> {
         Err(Status::BAD_STATE)
     }
@@ -518,6 +521,23 @@ fn asynchronous_ipc_keeps_full_width_keys_and_rejects_high_handle_bits() {
 }
 
 #[test]
+fn object_identity_is_a_full_word_and_never_truncates_the_handle() {
+    let mut backend = Backend::default();
+    let handle = Handle::from_raw(u32::MAX);
+    let mut call = request::obj_koid(handle);
+    assert_eq!(
+        response::obj_koid(dispatch(&mut backend, call)),
+        Ok(u64::MAX)
+    );
+    call.args[0] |= 1 << 32;
+    assert_eq!(
+        dispatch(&mut backend, call),
+        Reply::error(Status::INVALID_ARGS)
+    );
+    assert_eq!(backend.calls, [("obj_koid", handle)]);
+}
+
+#[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
     let first_unknown = syscall::CALLS.len() as u64;
@@ -670,14 +690,16 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::PAGER_CREATE,
             number::VMO_CREATE_PAGED,
             number::VMO_FAIL,
+            number::OBJ_KOID,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 63);
+    assert_eq!(syscall::CALLS.len(), 64);
+    assert_eq!(syscall::CALLS[63].rights[0].rights, Rights::INSPECT);
     assert_eq!(syscall::CALLS[60].rights[0].rights, Rights::WRITE);
     assert_eq!(syscall::CALLS[61].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[62].rights[0].rights, Rights::WRITE);

@@ -564,3 +564,12 @@ args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { 
 returns = []
 rights = [{ arg = "vmo", flags = ["WRITE"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NOT_FOUND", "SHOULD_WAIT"]
+
+# Match Port packet identities against a live object, never a raw handle.
+[[syscall]]
+number = 63
+name = "obj_koid"
+args = [{ name = "object", type = "handle" }]
+returns = [{ name = "koid", type = "u64" }]
+rights = [{ arg = "object", flags = ["INSPECT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]

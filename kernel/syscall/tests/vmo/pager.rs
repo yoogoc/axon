@@ -36,6 +36,15 @@ fn factory_routes_by_pager_and_original_vmo_and_faults_end_on_port_close() {
         .object()
         .info();
     assert_eq!(info.kind, ObjKind::Pager);
+    let mut basic = Basic::new(&f.caller, &f.table, || Instant(1)).unwrap();
+    assert_eq!(
+        dispatch(&mut basic, request::obj_koid(wait)),
+        Reply::error(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        axon_abi::syscall::response::obj_koid(dispatch(&mut basic, request::obj_koid(factory))),
+        Ok(info.koid.as_raw())
+    );
     let make = |h, size| calls.create_paged(&f.caller, h, size, f.source.clone());
     assert_eq!(make(handle, 4096), Err(Status::BAD_HANDLE));
     assert_eq!(make(factory, u64::MAX), Err(Status::INVALID_ARGS));

@@ -330,6 +330,12 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             usize::try_from(position).map_err(|_| Status::INVALID_ARGS)?,
         )
     }
+    fn obj_koid(&mut self, object: Handle) -> Result<u64, Status> {
+        let info =
+            self.table
+                .obj_info(object, axon_abi::ObjInfoTopic::Basic as u32, (self.clock)())?;
+        Ok(info.koid.as_raw())
+    }
     fn slot_protocol(&mut self, slot: Handle) -> Result<u64, Status> {
         let slot = self.table.lookup_object::<axon_object::slot::Slot<A>>(
             slot,

@@ -300,6 +300,9 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn slot_intercept(&mut self, slot: Handle, ep: Handle, pos: u64) -> Result<u64, Status> {
         self.basic.slot_intercept(slot, ep, pos)
     }
+    fn obj_koid(&mut self, object: Handle) -> Result<u64, Status> {
+        self.basic.obj_koid(object)
+    }
     fn slot_protocol(&mut self, slot: Handle) -> Result<u64, Status> {
         self.basic.slot_protocol(slot)
     }
