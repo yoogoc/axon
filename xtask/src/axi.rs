@@ -1,15 +1,163 @@
-use axon_axi::check_compatibility;
-use std::{fs, path::Path};
+use axon_axi::{Document, check_compatibility_detailed, parse_and_validate};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    process::Command,
+};
 
-pub fn check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if args.len() < 3 || args[1] != "--baseline" {
-        return Err("usage: cargo xtask axi-check <current.idl> --baseline <baseline.idl> [--markdown <out>] [--json <out>]".into());
+type Error = Box<dyn std::error::Error>;
+
+fn parse(source: &str, label: &str) -> Result<Document, Error> {
+    parse_and_validate(source).map_err(|e| {
+        format!(
+            "{label}:{}:{}: invalid AXI schema: {:?}",
+            e.position.line, e.position.column, e.kind
+        )
+        .into()
+    })
+}
+
+fn compare(baseline: &Document, current: &Document, path: &str) -> Result<(), Error> {
+    check_compatibility_detailed(baseline, current)
+        .map_err(|(_, reason)| format!("{path}: incompatible AXI schema: {reason}").into())
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<String, Error> {
+    let output = Command::new("git").current_dir(root).args(args).output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
     }
-    let baseline = axon_axi::parse_and_validate(&fs::read_to_string(Path::new(&args[2]))?)
-        .map_err(|_| "invalid baseline AXI schema")?;
-    let current = axon_axi::parse_and_validate(&fs::read_to_string(Path::new(&args[0]))?)
-        .map_err(|_| "invalid current AXI schema")?;
-    check_compatibility(&baseline, &current).map_err(|_| "incompatible AXI schema")?;
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+// Resolve once. Only a successful tree listing can establish that a file is new;
+// a missing commit, failed object read or invalid baseline must fail the check.
+fn baseline_files(root: &Path, reference: &str) -> Result<BTreeMap<String, String>, Error> {
+    if reference.trim().is_empty() {
+        return Err("empty AXI baseline reference".into());
+    }
+    let commit = git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{reference}^{{commit}}"),
+        ],
+    )?;
+    let tree = git(
+        root,
+        &["ls-tree", "-rz", "--full-tree", commit.trim(), "--", "axi/"],
+    )?;
+    let mut files = BTreeMap::new();
+    for entry in tree.split_terminator('\0') {
+        let (header, path) = entry.split_once('\t').ok_or("invalid git ls-tree entry")?;
+        if !path.ends_with(".axi") {
+            continue;
+        }
+        let mut parts = header.split_whitespace();
+        if !matches!(parts.next(), Some("100644" | "100755")) || parts.next() != Some("blob") {
+            return Err(format!("{reference}:{path}: expected a regular AXI file").into());
+        }
+        files.insert(
+            path.to_owned(),
+            parts.next().ok_or("missing blob ID")?.to_owned(),
+        );
+    }
+    Ok(files)
+}
+
+fn current_files(root: &Path, path: &str, files: &mut BTreeSet<String>) -> Result<(), Error> {
+    let metadata = fs::symlink_metadata(root.join(path))?;
+    if metadata.is_symlink() {
+        return Err(format!("{path}: symlinks are not supported under axi/").into());
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(root.join(path))? {
+            let name = entry?
+                .file_name()
+                .into_string()
+                .map_err(|_| "non-UTF-8 path under axi/")?;
+            current_files(root, &format!("{path}/{name}"), files)?;
+        }
+    } else if path.ends_with(".axi") {
+        if !metadata.is_file() {
+            return Err(format!("{path}: expected a regular AXI file").into());
+        }
+        files.insert(path.to_owned());
+    }
+    Ok(())
+}
+
+fn check_file(
+    root: &Path,
+    path: &str,
+    reference: Option<&str>,
+    blob: Option<String>,
+) -> Result<&'static str, Error> {
+    let source = fs::read_to_string(root.join(path)).map_err(|e| format!("{path}: {e}"))?;
+    let current = parse(&source, path)?;
+    let Some(reference) = reference else {
+        return Ok("validated");
+    };
+    let Some(blob) = blob else {
+        return Ok("added");
+    };
+    let previous =
+        git(root, &["cat-file", "blob", &blob]).map_err(|e| format!("{reference}:{path}: {e}"))?;
+    let baseline = parse(&previous, &format!("{reference}:{path}"))?;
+    compare(&baseline, &current, path)?;
+    Ok(if baseline == current {
+        "unchanged"
+    } else {
+        "compatible change"
+    })
+}
+
+fn check_tree(root: &Path, reference: Option<&str>) -> Result<(), Error> {
+    let mut old = match reference {
+        Some(reference) => baseline_files(root, reference)?,
+        None => BTreeMap::new(),
+    };
+    let mut files = BTreeSet::new();
+    if root.join("axi").try_exists()? {
+        current_files(root, "axi", &mut files)?;
+    }
+    let mut errors = Vec::new();
+    for path in &files {
+        match check_file(root, path, reference, old.remove(path)) {
+            Ok(status) => println!("{status}: {path}"),
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    for path in old.keys() {
+        errors.push(format!("deleted AXI file: {path}"));
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("\n").into());
+    }
+    if files.is_empty() {
+        return Err("no .axi files found under axi/".into());
+    }
+    Ok(())
+}
+
+pub fn check(args: &[String]) -> Result<(), Error> {
+    match args {
+        [flag, reference] if flag == "--baseline" => return check_tree(Path::new("."), Some(reference)),
+        [flag] if flag == "--validate-only" => return check_tree(Path::new("."), None),
+        [current, flag, _, ..] if !current.starts_with("--") && flag == "--baseline" => {}
+        _ => return Err("usage: cargo xtask axi-check --baseline <git-ref> | --validate-only | <current.idl> --baseline <baseline.idl> [--markdown <out>] [--json <out>] [--rust <out>]".into()),
+    }
+    let baseline = parse(&fs::read_to_string(&args[2])?, &args[2])?;
+    let current = parse(&fs::read_to_string(&args[0])?, &args[0])?;
+    compare(&baseline, &current, &args[0])?;
     let mut index = 3;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -45,6 +193,88 @@ pub fn check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn git_baseline_distinguishes_additions_changes_deletions_and_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "axon-axi-git-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let run = |args: &[&str]| git(&dir, args).unwrap();
+        run(&["init", "--quiet"]);
+        let commit = |path: &str| {
+            run(&["add", "--", path]);
+            run(&[
+                "-c",
+                "user.name=AXI Test",
+                "-c",
+                "user.email=axi@example.invalid",
+                "commit",
+                "-m",
+                "fixture (T2.2)",
+                "-m",
+                "Co-Authored-By: Claude <noreply@anthropic.com>",
+                "--",
+                path,
+            ]);
+        };
+        fs::write(dir.join("other"), "not a schema").unwrap();
+        commit("other");
+        let check_ref = |reference| check_tree(&dir, Some(reference));
+        assert!(check_ref("HEAD").is_err());
+        let nested = dir.join("axi/nested dir");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("one.axi");
+        fs::write(&file, "package p; protocol S { ping(); }").unwrap();
+        check_ref("HEAD").unwrap();
+        commit("axi/nested dir/one.axi");
+        run(&["tag", "baseline"]);
+        check_ref("HEAD^").unwrap();
+        check_ref("baseline").unwrap();
+        for invalid in ["", "missing-ref", "--help", "HEAD:axi/nested dir/one.axi"] {
+            assert!(check_ref(invalid).is_err(), "{invalid}");
+        }
+        let added = dir.join("axi/new.axi");
+        fs::write(&added, "package q; protocol Q { bad(a: vec<>); }").unwrap();
+        assert!(
+            check_ref("HEAD")
+                .unwrap_err()
+                .to_string()
+                .contains("axi/new.axi")
+        );
+        fs::write(&added, "package q; protocol Q { method(); }").unwrap();
+        fs::write(&file, "package p; protocol S { ping(); extra(); }").unwrap();
+        check_ref("baseline").unwrap();
+        fs::write(&file, "package p; protocol S { extra(); }").unwrap();
+        assert!(
+            check_ref("baseline")
+                .unwrap_err()
+                .to_string()
+                .contains("S.ping")
+        );
+        fs::remove_file(&file).unwrap();
+        assert!(
+            check_ref("HEAD")
+                .unwrap_err()
+                .to_string()
+                .contains("deleted AXI file: axi/nested dir/one.axi")
+        );
+        fs::write(&file, "not valid AXI").unwrap();
+        commit("axi/nested dir/one.axi");
+        fs::write(&file, "package p; protocol S { ping(); }").unwrap();
+        assert!(
+            check_ref("HEAD")
+                .unwrap_err()
+                .to_string()
+                .contains("HEAD:axi/nested dir/one.axi")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn accepts_compatible_idl_files() {
         let dir = std::env::temp_dir().join(format!("axon-axi-{}", std::process::id()));
