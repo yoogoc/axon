@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod dma;
 pub mod drivers;
 
 pub mod mmio {
@@ -108,6 +109,12 @@ pub struct SplitQueue<const N: usize> {
     available_len: usize,
     used: [Option<(Descriptor, UsedElement)>; N],
     used_len: usize,
+}
+
+impl<const N: usize> Default for SplitQueue<N> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<const N: usize> SplitQueue<N> {
