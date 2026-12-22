@@ -7,12 +7,29 @@ pub struct Document {
     pub package: String,
     pub package_version: u16,
     pub imports: Vec<Import>,
+    pub types: Vec<TypeDecl>,
     pub protocols: Vec<Protocol>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Import {
     pub path: String,
     pub version: u16,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeDecl {
+    Struct {
+        name: String,
+        fields: Vec<Field>,
+    },
+    Enum {
+        name: String,
+        variants: Vec<Variant>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variant {
+    pub name: String,
+    pub fields: Vec<Field>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Protocol {
@@ -94,6 +111,33 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
         skip_ws(&mut lexer);
         imports.push(Import { path, version });
     }
+    let mut types = Vec::new();
+    while starts_with(&lexer, "struct") || starts_with(&lexer, "enum") {
+        let kind_position = lexer.position();
+        let kind = word(&mut lexer, kind_position)?;
+        skip_ws(&mut lexer);
+        let name_position = lexer.position();
+        let name = word(&mut lexer, name_position)?.into();
+        skip_ws(&mut lexer);
+        consume(&mut lexer, b'{')?;
+        let fields = parse_fields(&mut lexer)?;
+        consume(&mut lexer, b'}')?;
+        if kind == "struct" {
+            types.push(TypeDecl::Struct { name, fields });
+        } else {
+            types.push(TypeDecl::Enum {
+                name,
+                variants: fields
+                    .into_iter()
+                    .map(|field| Variant {
+                        name: field.name,
+                        fields: Vec::new(),
+                    })
+                    .collect(),
+            });
+        }
+        skip_ws(&mut lexer);
+    }
     let mut protocols = Vec::new();
     while lexer.offset < source.len() {
         let start = lexer.position();
@@ -167,6 +211,7 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
         package,
         package_version,
         imports,
+        types,
         protocols,
     })
 }
@@ -211,6 +256,29 @@ fn parse_version(l: &mut Lexer<'_>) -> Result<u16, ParseError> {
 }
 fn starts_with(l: &Lexer<'_>, word: &str) -> bool {
     l.source[l.offset..].starts_with(word)
+}
+fn parse_fields(l: &mut Lexer<'_>) -> Result<Vec<Field>, ParseError> {
+    let mut fields = Vec::new();
+    loop {
+        skip_ws(l);
+        if peek(l) == Some(b'}') {
+            break;
+        }
+        let position = l.position();
+        let name = word(l, position)?.into();
+        skip_ws(l);
+        consume(l, b':')?;
+        skip_ws(l);
+        let ty = word(l, l.position())?.into();
+        fields.push(Field { name, ty });
+        skip_ws(l);
+        if peek(l) == Some(b',') {
+            l.advance();
+        } else if peek(l) != Some(b'}') {
+            consume(l, b';')?;
+        }
+    }
+    Ok(fields)
 }
 fn parse_annotations(l: &mut Lexer<'_>) -> Result<Vec<Annotation>, ParseError> {
     let mut annotations = Vec::new();
@@ -374,6 +442,7 @@ mod tests {
                     path: "axon.common".into(),
                     version: 1,
                 }],
+                types: Vec::new(),
                 protocols: vec![Protocol {
                     name: "Socket".into(),
                     methods: vec![
