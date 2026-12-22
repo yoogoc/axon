@@ -33,6 +33,8 @@
 //! [`MAX_DEPTH`]. Recursive types, zero-width vector elements, nullable option
 //! payloads and non-string map keys are unsupported.
 
+mod evolution;
+pub use evolution::{Revision, Transcoder};
 mod json;
 mod layout;
 mod schema;
