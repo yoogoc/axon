@@ -6,12 +6,16 @@ mod tests;
 use alloc::{boxed::Box, vec, vec::Vec};
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::dhcpv4;
-use smoltcp::time::Instant;
+use smoltcp::socket::{dhcpv4, tcp};
+use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{ETHERNET_HEADER_LEN, EthernetAddress, IpCidr};
 
 const FRAME_LEN: usize = ETHERNET_HEADER_LEN + 1500;
 const RX_BUDGET: usize = 32;
+const TCP_BUFFER_LEN: usize = 4096;
+
+/// RFC 862 TCP echo service. One connection is served at a time.
+pub const ECHO_PORT: u16 = 7;
 
 /// Nonblocking raw Ethernet I/O. Frames include the Ethernet header but no
 /// device-specific prefix or FCS. Checksums are handled in software.
@@ -94,6 +98,7 @@ pub struct Stack<D> {
     iface: Interface,
     sockets: SocketSet<'static>,
     dhcp: SocketHandle,
+    echo: SocketHandle,
 }
 
 impl<D: Ethernet> Stack<D> {
@@ -106,13 +111,18 @@ impl<D: Ethernet> Stack<D> {
         });
         let mut adapter = Adapter::new(device);
         let iface = Interface::new(config, &mut adapter, Instant::from_millis(now_ms));
-        let mut sockets = SocketSet::new(Vec::with_capacity(1));
+        let mut sockets = SocketSet::new(Vec::with_capacity(2));
         let dhcp = sockets.add(dhcpv4::Socket::new());
+        let buffer = || tcp::SocketBuffer::new(vec![0; TCP_BUFFER_LEN]);
+        let mut echo = tcp::Socket::new(buffer(), buffer());
+        echo.set_timeout(Some(Duration::from_secs(60)));
+        let echo = sockets.add(echo);
         Self {
             adapter,
             iface,
             sockets,
             dhcp,
+            echo,
         }
     }
 
@@ -130,10 +140,41 @@ impl<D: Ethernet> Stack<D> {
                 break;
             }
         }
+        self.poll_echo();
         self.iface
             .poll_egress(now, &mut self.adapter, &mut self.sockets);
         // Lease expiry is detected in egress, including polls with no RX.
+        let previous = self.iface.ipv4_addr();
         self.update_dhcp();
+        let address = self.iface.ipv4_addr();
+        let echo = self.sockets.get_mut::<tcp::Socket>(self.echo);
+        if previous != address {
+            echo.abort();
+        }
+        if let Some(ip) = address
+            && !echo.is_open()
+        {
+            echo.listen((ip, ECHO_PORT)).expect("closed echo socket");
+        }
+    }
+
+    fn poll_echo(&mut self) {
+        let echo = self.sockets.get_mut::<tcp::Socket>(self.echo);
+        // Reuse the idle Ethernet RX buffer. Never consume more than fits in
+        // TX: the peer may be slow to acknowledge or have closed its window.
+        while echo.can_recv() && echo.can_send() {
+            let scratch = &mut self.adapter.rx;
+            let room = (echo.send_capacity() - echo.send_queue()).min(scratch.len());
+            let n = echo
+                .recv_slice(&mut scratch[..room])
+                .expect("readable socket");
+            let sent = echo.send_slice(&scratch[..n]).expect("writable socket");
+            debug_assert_eq!(sent, n);
+        }
+        if echo.may_send() && !echo.may_recv() {
+            // Peer sent FIN. smoltcp sends the queued echo before our FIN.
+            echo.close();
+        }
     }
 
     fn update_dhcp(&mut self) {
