@@ -183,6 +183,69 @@ impl Reactor {
         Ok(())
     }
 
+    /// Await a one-shot readiness hint without consuming payload or messages.
+    /// Borrow both handles until unbind, even if a select or timeout cancels us.
+    pub async fn wait_signals(&self, source: &OwnedHandle, mask: u64) -> Result<u64, Status> {
+        struct Binding<'a> {
+            port: &'a OwnedHandle,
+            source: &'a OwnedHandle,
+            key: u64,
+        }
+        impl Drop for Binding<'_> {
+            fn drop(&mut self) {
+                // A fired one-shot has already removed itself. Its late packet
+                // is harmless because registration keys are never reused.
+                let _ = unsafe {
+                    axon_sys::port_unbind(self.port.as_handle(), self.source.as_handle(), self.key)
+                };
+            }
+        }
+        let interest = Interest::new(&self.0.registry, None)?;
+        let port = &self.0.port;
+        // SAFETY: both entries are live, and only this runtime issues keys.
+        unsafe {
+            axon_sys::port_bind(port.as_handle(), source.as_handle(), mask, interest.key, 0)?
+        };
+        let binding = Binding {
+            port,
+            source,
+            key: interest.key,
+        };
+        let packet = interest.await;
+        core::mem::forget(binding); // the kernel retired this one-shot at enqueue
+        match packet.kind {
+            PacketKind::Signal if packet.signals & mask != 0 => Ok(packet.signals & mask),
+            PacketKind::PeerClosed => Err(Status::PEER_CLOSED),
+            _ => Err(Status::BAD_STATE),
+        }
+    }
+
+    /// Consume matching Notification bits or Slot changes. A competing
+    /// consumer can win after the hint; retry the level check in that case.
+    pub async fn notification(&self, source: &OwnedHandle, mask: u64) -> Result<u64, Status> {
+        loop {
+            match unsafe { axon_sys::notify_take(source.as_handle(), mask) } {
+                Err(Status::SHOULD_WAIT) => {
+                    self.wait_signals(source, mask).await?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Consume a Channel doorbell. READABLE and PEER_CLOSED may arrive together.
+    pub async fn channel(&self, end: &OwnedHandle) -> Result<u64, Status> {
+        use axon_abi::signals::{PEER_CLOSED, READABLE};
+        loop {
+            match unsafe { axon_sys::chan_take(end.as_handle()) } {
+                Err(Status::SHOULD_WAIT) => {
+                    self.wait_signals(end, READABLE | PEER_CLOSED).await?;
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub async fn sleep_until(&self, deadline: Instant) -> Result<(), Status> {
         if unsafe { axon_sys::clock_get()? } < deadline {
             Interest::new(&self.0.registry, Some(deadline))?.await;
