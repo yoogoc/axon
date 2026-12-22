@@ -653,6 +653,22 @@ fn skip_ws(l: &mut Lexer<'_>) {
             }
             continue;
         }
+        if peek(l) == Some(b'/') && l.source.as_bytes().get(l.offset + 1) == Some(&b'*') {
+            l.advance();
+            l.advance();
+            while let Some(b) = peek(l) {
+                l.advance();
+                if b == b'*' && peek(l) == Some(b'/') {
+                    l.advance();
+                    break;
+                }
+                if b == b'\n' {
+                    l.line += 1;
+                    l.column = 1;
+                }
+            }
+            continue;
+        }
         break;
     }
 }
@@ -821,6 +837,10 @@ mod tests {
                 base: Some("channel<IoOp, IoDone>".into())
             }]
         );
+    }
+    #[test]
+    fn parser_skips_block_comments() {
+        assert!(parse("/* header */ package net; /* body */ protocol P {}").is_ok());
     }
     #[test]
     fn package_parser_reports_position() {
