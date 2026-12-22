@@ -1,4 +1,4 @@
-use crate::ext4::{Error, Reader, Superblock};
+use crate::ext4::{Error, Reader};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inode { pub number: u32, pub size: u64, pub mode: u16 }
 impl Reader { pub fn parse_inode(&self, input: &[u8]) -> Result<Inode, Error> { if input.len() < 14 { return Err(Error::InvalidSuperblock); } Ok(Inode { number: u32::from_le_bytes([input[0],input[1],input[2],input[3]]), size: u64::from_le_bytes([input[4],input[5],input[6],input[7],input[8],input[9],input[10],input[11]]), mode: u16::from_le_bytes([input[12],input[13]]) }) } }
