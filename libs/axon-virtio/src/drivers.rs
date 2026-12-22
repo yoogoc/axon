@@ -35,6 +35,9 @@ impl<R: super::RegisterIo, const N: usize> VirtioBlk<R, N> {
         BlockCompletion { request, status, bytes }
     }
     pub fn submit_read(&mut self, descriptor: super::Descriptor) -> Result<(), DriverError> { self.submit(BlockRequest::read(0, descriptor.len, descriptor.addr), descriptor) }
+    pub fn submit_read_and_notify(&mut self, descriptor: super::Descriptor) -> Result<(), DriverError> {
+        self.submit_read(descriptor)
+    }
 
     pub fn transport(&self) -> &Transport<R> { &self.transport }
     pub fn pending(&self) -> usize { self.queue.pending() }
