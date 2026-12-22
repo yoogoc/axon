@@ -19,6 +19,46 @@ pub struct Import {
     pub version: u16,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtocolSchema {
+    pub package: String,
+    pub version: u16,
+    pub protocol: String,
+    pub id: u64,
+    pub methods: Vec<MethodSchema>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MethodSchema {
+    pub name: String,
+    pub arguments: Vec<Field>,
+    pub result: Option<String>,
+    pub annotations: Vec<Annotation>,
+}
+
+impl Document {
+    pub fn describe(&self, protocol: &str) -> Option<ProtocolSchema> {
+        self.protocols
+            .iter()
+            .find(|item| item.name == protocol)
+            .map(|item| ProtocolSchema {
+                package: self.package.clone(),
+                version: self.package_version,
+                protocol: item.name.clone(),
+                id: item.id,
+                methods: item
+                    .methods
+                    .iter()
+                    .map(|method| MethodSchema {
+                        name: method.name.clone(),
+                        arguments: method.arguments.clone(),
+                        result: method.result.clone(),
+                        annotations: method.annotations.clone(),
+                    })
+                    .collect(),
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeDecl {
     Struct {
         name: String,
