@@ -1,0 +1,84 @@
+use alloc::{boxed::Box, vec::Vec};
+use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, RawWaker, RawWakerVTable, Waker},
+};
+
+const fn noop_raw() -> RawWaker {
+    RawWaker::new(core::ptr::null(), &VTABLE)
+}
+unsafe fn clone(_: *const ()) -> RawWaker {
+    noop_raw()
+}
+unsafe fn wake(_: *const ()) {}
+unsafe fn wake_by_ref(_: *const ()) {}
+unsafe fn drop_waker(_: *const ()) {}
+static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+fn noop_waker() -> Waker {
+    unsafe { Waker::from_raw(noop_raw()) }
+}
+
+/// Small single-thread cooperative executor. Futures are retained until they
+/// return Ready; dropping the executor cancels all remaining tasks.
+pub struct Executor {
+    tasks: Vec<Pin<Box<dyn Future<Output = ()>>>>,
+}
+impl Executor {
+    pub const fn new() -> Self {
+        Self { tasks: Vec::new() }
+    }
+    pub fn spawn<F: Future<Output = ()> + 'static>(&mut self, future: F) {
+        self.tasks.push(Box::pin(future));
+    }
+    pub fn run_until_stalled(&mut self) -> usize {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut completed = 0;
+        let mut i = 0;
+        while i < self.tasks.len() {
+            if self.tasks[i].as_mut().poll(&mut cx).is_ready() {
+                self.tasks.swap_remove(i);
+                completed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        completed
+    }
+    pub fn len(&self) -> usize {
+        self.tasks.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+}
+impl Default for Executor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::task::Poll;
+    #[test]
+    fn runs_ready_tasks_and_retains_pending_tasks() {
+        let mut ex = Executor::new();
+        ex.spawn(async {});
+        let mut polls = 0;
+        ex.spawn(core::future::poll_fn(move |_| {
+            polls += 1;
+            if polls == 2 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }));
+        assert_eq!(ex.run_until_stalled(), 1);
+        assert_eq!(ex.len(), 1);
+        assert_eq!(ex.run_until_stalled(), 1);
+        assert!(ex.is_empty());
+    }
+}

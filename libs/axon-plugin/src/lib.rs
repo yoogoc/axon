@@ -3,6 +3,7 @@
 extern crate alloc;
 use alloc::boxed::Box;
 use core::{future::Future, pin::Pin};
+pub mod executor;
 
 /// A plugin's lifecycle contract. The host owns the returned future and may
 /// cancel it by dropping the future during scope disposal.
