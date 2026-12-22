@@ -4,8 +4,10 @@ extern crate alloc;
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use axon_axi::Message;
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
+mod effects;
 use core::{future::Future, pin::Pin};
+use effects::Effects;
 pub mod executor;
 pub mod join;
 mod local;
@@ -69,13 +71,24 @@ impl<P: Plugin> Host<P> {
                 return Err(Error::Disposed);
             }
             let mut work = core::pin::pin!(P::apply(&owner, config?));
-            core::future::poll_fn(|cx| {
+            let result = core::future::poll_fn(|cx| {
                 if owner.is_disposed() {
                     return core::task::Poll::Ready(Err(Error::Disposed));
                 }
-                work.as_mut().poll(cx)
+                let ready = work.as_mut().poll(cx);
+                if ready.is_pending() && !owner.is_disposed() {
+                    owner.effects.turn(&owner, cx);
+                }
+                if owner.is_disposed() {
+                    return core::task::Poll::Ready(Err(Error::Disposed));
+                }
+                ready
             })
-            .await?;
+            .await;
+            if let Err(error) = result {
+                owner.dispose_async().await?;
+                return Err(error);
+            }
             if owner.is_disposed() {
                 return Err(Error::Disposed);
             }
@@ -94,6 +107,35 @@ impl<P: Plugin> Host<P> {
     pub fn take_apply_future(&mut self) -> Option<ApplyFuture> {
         self.apply.take()
     }
+    /// Drive this instance on the caller's executor until shutdown. Dropping
+    /// the driver stops polling but leaves the instance available for unload.
+    pub async fn run_until<F: Future>(&mut self, stop: F) -> Result<F::Output, Error> {
+        let mut stop = core::pin::pin!(stop);
+        core::future::poll_fn(|cx| {
+            use core::task::Poll;
+            if self.ctx.is_disposed() {
+                return Poll::Ready(Err(Error::Disposed));
+            }
+            if let Poll::Ready(value) = stop.as_mut().poll(cx) {
+                return Poll::Ready(Ok(value));
+            }
+            if self.ctx.is_disposed() {
+                return Poll::Ready(Err(Error::Disposed));
+            }
+            self.ctx.effects.turn(&self.ctx, cx);
+            if self.ctx.is_disposed() {
+                Poll::Ready(Err(Error::Disposed))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+    pub async fn dispose_async(&mut self) -> Result<(), Error> {
+        self.ctx.dispose_async().await?;
+        self.apply = None;
+        Ok(())
+    }
     pub fn dispose(&mut self) {
         self.apply = None;
         self.ctx.dispose();
@@ -107,6 +149,7 @@ impl<P: Plugin> Drop for Host<P> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     AlreadyRegistered,
+    Busy,
     AtCapacity,
     NotFound,
     InvalidKey,
@@ -175,21 +218,12 @@ pub struct Ctx {
     registry: Registry,
     config: Option<Box<dyn Any>>,
     disposed: Cell<bool>,
-    effects: RefCell<Vec<Effect>>,
+    effects: Effects,
 }
 impl Drop for Ctx {
     fn drop(&mut self) {
-        if !self.disposed.get() {
-            while let Some(mut effect) = self.effects.get_mut().pop() {
-                if let Some(dispose) = effect.dispose.take() {
-                    dispose();
-                }
-            }
-        }
+        self.dispose();
     }
-}
-struct Effect {
-    dispose: Option<Box<dyn FnOnce()>>,
 }
 impl Ctx {
     pub fn new(services: &'static [ServiceKey<'static>]) -> Self {
@@ -206,7 +240,7 @@ impl Ctx {
             registry,
             config: None,
             disposed: Cell::new(false),
-            effects: RefCell::new(Vec::new()),
+            effects: Effects::default(),
         }
     }
     /// Immutable apply-time snapshot; configuration need not implement Clone.
@@ -227,29 +261,6 @@ impl Ctx {
             .iter()
             .copied()
             .find(|service| service.0 == key)
-    }
-    pub fn effect<F>(&self, disposer: F) -> Result<(), Error>
-    where
-        F: FnOnce() + 'static,
-    {
-        if self.is_disposed() {
-            return Err(Error::Disposed);
-        }
-        self.effects.borrow_mut().push(Effect {
-            dispose: Some(Box::new(disposer)),
-        });
-        Ok(())
-    }
-    pub fn dispose(&self) {
-        if self.disposed.replace(true) {
-            return;
-        }
-        let mut effects = self.effects.borrow_mut();
-        while let Some(mut effect) = effects.pop() {
-            if let Some(dispose) = effect.dispose.take() {
-                dispose();
-            }
-        }
     }
     pub fn is_disposed(&self) -> bool {
         self.disposed.get()
