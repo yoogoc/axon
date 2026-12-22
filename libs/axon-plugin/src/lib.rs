@@ -23,8 +23,8 @@ pub enum Error {
     NotFound,
     InvalidKey,
     Unsupported,
+    Disposed,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceKey<'a>(&'a str);
 impl<'a> ServiceKey<'a> {
@@ -67,6 +67,15 @@ impl Ctx {
     }
     pub const fn service_count(&self) -> usize {
         self.services.len()
+    }
+    pub fn provide(&self, key: &'static str) -> Result<ServiceKey<'static>, Error> {
+        if self.is_disposed() {
+            return Err(Error::Disposed);
+        }
+        if self.try_get(key).is_some() {
+            return Err(Error::AlreadyRegistered);
+        }
+        Err(Error::NotFound)
     }
     pub fn get(&self, key: &str) -> Result<ServiceKey<'static>, Error> {
         self.try_get(key).ok_or(Error::NotFound)
