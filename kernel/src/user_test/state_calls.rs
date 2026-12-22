@@ -716,6 +716,10 @@ mod dma;
 pub fn dma_test() {
     check(dma::case);
 }
+mod pager;
+pub fn pager_test() {
+    check(pager::case);
+}
 mod vmo_create;
 pub fn vmo_create_test() {
     check(vmo_create::case);

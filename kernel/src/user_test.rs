@@ -418,6 +418,7 @@ pub use state_calls::dma_test;
 pub use state_calls::futex_test;
 pub use state_calls::grace_test;
 pub use state_calls::ipc_test;
+pub use state_calls::pager_test;
 pub use state_calls::port_test;
 pub use state_calls::process_create_test;
 pub use state_calls::process_start_test;

@@ -143,6 +143,10 @@ fn user_dma_contiguous_pin_copyout_retry_and_reclamation() {
     crate::user_test::dma_test();
 }
 #[ktest]
+fn user_pager_request_routing_supply_retry_fail_and_port_close() {
+    crate::user_test::pager_test();
+}
+#[ktest]
 fn user_vmo_read_write_round_trip_rights_bounds_and_error_cases() {
     crate::user_test::vmo_read_write_test();
 }
