@@ -15,7 +15,47 @@ pub enum EventKind {
     Reply,
 }
 
-/// Bounded event queue owned by one executor. Kernel Port integration can feed
+pub struct PendingReplies {
+    keys: VecDeque<u64>,
+    capacity: usize,
+}
+impl PendingReplies {
+    pub fn new(capacity: usize) -> Result<Self, Error> {
+        if capacity == 0 {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Self {
+            keys: VecDeque::with_capacity(capacity),
+            capacity,
+        })
+    }
+    pub fn register(&mut self, key: u64) -> Result<(), Error> {
+        if self.keys.contains(&key) {
+            return Err(Error::InvalidKey);
+        }
+        if self.keys.len() == self.capacity {
+            return Err(Error::AtCapacity);
+        }
+        self.keys.push_back(key);
+        Ok(())
+    }
+    pub fn complete(&mut self, key: u64) -> bool {
+        let Some(index) = self.keys.iter().position(|candidate| *candidate == key) else {
+            return false;
+        };
+        self.keys.remove(index);
+        true
+    }
+    pub fn cancel_all(&mut self) -> usize {
+        let count = self.keys.len();
+        self.keys.clear();
+        count
+    }
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+}
+
 /// it packets without exposing mutable executor internals.
 pub struct Reactor {
     queue: VecDeque<Event>,
