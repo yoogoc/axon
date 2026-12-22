@@ -236,8 +236,8 @@ mod tests {
     fn selected_bundles_pack_and_resolve_before_consumers() {
         for (profile, count) in [
             (Profile::Boot, 0),
-            (Profile::Minimal, 8),
-            (Profile::Server, 10),
+            (Profile::Minimal, 9),
+            (Profile::Server, 11),
         ] {
             let bytes = compile(profile).unwrap();
             let archive = crate::bootfs::pack(&mut [("realm.patch", &bytes)]).unwrap();

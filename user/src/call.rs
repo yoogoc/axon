@@ -93,7 +93,9 @@ impl Services {
         // Always consume the implicit reply, including provider-side errors.
         let encoded = if request.header == header && args.decode(request.payload).is_ok() {
             let operation = &protocol.methods[request.header.method as usize];
-            let response = if key == "devmgr" {
+            let response = if key == "log" {
+                self.log_request(header, request.payload)
+            } else if key == "devmgr" {
                 match axon_devmgr::manager::Manager::new(&self.inventory) {
                     Ok(manager) => self
                         .runtime

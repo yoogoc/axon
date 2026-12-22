@@ -11,6 +11,7 @@ mod editor;
 mod files;
 mod kv_wire;
 mod kvd;
+mod logging;
 mod network;
 mod patches;
 mod plugin_process;

@@ -28,6 +28,7 @@ pub struct Services {
     pub patches: axon_realmd::patch::PatchLayers,
     pub startup: axon_realmd::builtin::Overrides,
     pub inventory: axon_devmgr::DeviceTree,
+    pub logger: axon_logd::Logger,
     pub console: Console,
     pub network: Option<Stack<Nic>>,
     pub sectors: u64,
@@ -213,7 +214,7 @@ impl Services {
                         .map_err(|_| Status::BAD_STATE)?;
                     bus = Some((broker, session));
                 }
-                "realm" | "sysgraph" | "devmgr" => {}
+                "realm" | "sysgraph" | "devmgr" | "log" => {}
                 "dev.net.0" => nic = Some(Nic::open(devices)?),
                 "net" => network = Some(nic.take().ok_or(Status::BAD_STATE)?.configure(seed)?),
                 _ => return Err(Status::NOT_SUPPORTED),
@@ -233,6 +234,7 @@ impl Services {
         let journal = journal.ok_or(Status::BAD_STATE)?;
         let (broker, events) = bus.ok_or(Status::BAD_STATE)?;
         Ok(Self {
+            logger: axon_logd::Logger::new(16),
             inventory: devices.finish_inventory(),
             broker,
             runtime,

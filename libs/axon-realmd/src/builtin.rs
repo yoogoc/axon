@@ -80,6 +80,13 @@ pub const CATALOG: &[Schema] = &[
         "axon.journal",
         "Journal"
     ),
+    schema!(
+        "log",
+        "logd",
+        &["journal", "dev.console.0"],
+        "axon.log",
+        "Sink"
+    ),
     schema!("events", "events", &["journal"], "axon.events", "Bus"),
     schema!("realm", "realmd", &["events"], "axon.realm", "Manager"),
     schema!("sysgraph", "sysgraph", &["realm"], "axon.sysgraph", "Graph"),

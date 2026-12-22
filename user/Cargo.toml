@@ -49,6 +49,7 @@ axon-axi = { path = "../libs/axon-axi" }
 axon-devmgr = { path = "../libs/axon-devmgr" }
 axon-plugin = { path = "../libs/axon-plugin" }
 axon-journald = { path = "../libs/axon-journald" }
+axon-logd = { path = "../libs/axon-logd" }
 axon-axi = { path = "../libs/axon-axi" }
 axon-netd = { path = "../libs/axon-netd" }
 axon-realmd = { path = "../libs/axon-realmd" }

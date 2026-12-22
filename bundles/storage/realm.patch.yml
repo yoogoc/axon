@@ -6,3 +6,4 @@
 - add: { key: events, plugin: "@axon/events" }
 - add: { key: realm, plugin: "@axon/realmd" }
 - add: { key: sysgraph, plugin: "@axon/sysgraph" }
+- add: { key: log, plugin: "@axon/logd" }
