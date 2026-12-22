@@ -92,10 +92,20 @@ impl<D: Ethernet> Device for Adapter<D> {
     }
 }
 
+/// The directly connected IPv4 subnet and optional default route from DHCP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv4Routes {
+    pub address: [u8; 4],
+    pub prefix_len: u8,
+    pub gateway: Option<[u8; 4]>,
+}
+
 /// A single-interface stack owning its device and reusable frame buffers.
 pub struct Stack<D> {
     adapter: Adapter<D>,
     iface: Interface,
+    // smoltcp 0.12 does not expose a read-only route iterator.
+    gateway: Option<[u8; 4]>,
     sockets: SocketSet<'static>,
     dhcp: SocketHandle,
     echo: SocketHandle,
@@ -126,6 +136,7 @@ impl<D: Ethernet> Stack<D> {
         Self {
             adapter,
             iface,
+            gateway: None,
             sockets,
             dhcp,
             echo,
@@ -203,6 +214,22 @@ impl<D: Ethernet> Stack<D> {
         } else {
             routes.remove_default_ipv4_route();
         }
+        self.gateway = router.map(|ip| ip.octets());
+    }
+
+    /// The NIC's Ethernet address, independent of DHCP state.
+    pub fn mac(&self) -> [u8; 6] {
+        self.adapter.device.mac()
+    }
+
+    /// The active DHCP routes, or `None` while there is no lease.
+    pub fn routes(&self) -> Option<Ipv4Routes> {
+        let cidr = self.iface.ip_addrs().first()?;
+        Some(Ipv4Routes {
+            address: self.ipv4()?,
+            prefix_len: cidr.prefix_len(),
+            gateway: self.gateway,
+        })
     }
 
     /// The leased address, or `None` before DHCP ACK and after loss of lease.

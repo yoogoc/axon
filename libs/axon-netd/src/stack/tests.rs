@@ -118,6 +118,8 @@ fn reply(message: DhcpMessageType, xid: u32) -> Vec<u8> {
 
 fn acquire_lease() -> Stack<Nic> {
     let mut stack = Stack::new(Nic::new(CLIENT_MAC), 0);
+    assert_eq!(stack.mac(), CLIENT_MAC.0);
+    assert_eq!(stack.routes(), None);
     stack.poll(0);
     assert_eq!(stack.ipv4(), None);
     let nic = &mut stack.adapter.device;
@@ -164,8 +166,18 @@ fn dhcp_installs_address_and_route_then_restarts_after_expiry() {
         assert_eq!(routes[0].via_router, SERVER.into());
         assert_eq!(routes[0].cidr.prefix_len(), 0);
     });
+    assert_eq!(
+        stack.routes(),
+        Some(Ipv4Routes {
+            address: CLIENT.octets(),
+            prefix_len: 24,
+            gateway: Some(SERVER.octets()),
+        })
+    );
     stack.poll(60_003);
     assert_eq!(stack.ipv4(), None);
+    assert_eq!(stack.mac(), CLIENT_MAC.0);
+    assert_eq!(stack.routes(), None);
     stack
         .iface
         .routes_mut()
