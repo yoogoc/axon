@@ -38,6 +38,15 @@ impl Reactor {
         self.queue.push_back(event);
         Ok(())
     }
+    pub fn extend<I: IntoIterator<Item = Event>>(&mut self, events: I) -> Result<usize, Error> {
+        let mut count = 0;
+        for event in events {
+            self.push(event)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     pub fn pop(&mut self) -> Option<Event> {
         self.queue.pop_front()
     }
