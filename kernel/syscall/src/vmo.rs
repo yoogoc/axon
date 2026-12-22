@@ -93,24 +93,16 @@ where
         if caller.id() != self.table.info().scope {
             return Err(Status::INVALID_ARGS);
         }
-        let source = self
+        let (source, grant) = self
             .table
-            .lookup_object::<Vmo<A, S>>(vmo, self.now, Rights::DUP)?;
+            .lookup_granted::<Vmo<A, S>>(vmo, self.now, Rights::DUP)?;
         let scope = self
             .table
             .lookup_object::<ScopeObject<A>>(scope, self.now, Rights::MANAGE)?;
         scope.with_scope(|owner| {
             let child = source.clone_cow(owner, offset, len)?;
-            let cap = CapTree::new(
-                owner,
-                child,
-                Grant {
-                    rights: Rights::ALL,
-                    badge: 0,
-                    expiry: None,
-                },
-                self.now,
-            )?;
+            // An independent CoW object does not imply broader authority.
+            let cap = CapTree::new(owner, child, grant, self.now)?;
             self.table.insert_cap(caller, cap.root(), self.now)
         })
     }
