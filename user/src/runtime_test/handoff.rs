@@ -82,7 +82,20 @@ pub(crate) fn serve(
     // SAFETY: the runner supervises only the two test plugins. It never
     // receives the controller for init or the sibling Instance service.
     let resource = unsafe { OwnedHandle::from_raw(axon_sys::notify_create(controller)?) };
-    let (endpoint, completion, bootstrap) = unsafe {
+    use axon_realmd::{
+        RealmId,
+        events::{Broker, bus},
+    };
+    let session = Broker::new(reactor.clone(), ())
+        .session(RealmId::ROOT)
+        .map_err(|_| Status::BAD_STATE)?;
+    let (endpoint, events, completion, bootstrap) = unsafe {
+        let events = OwnedHandle::from_raw(axon_sys::endpoint_create(
+            parent,
+            bus::PROTOCOL_ID as u32 as u64,
+        )?);
+        let bus = OwnedHandle::from_raw(axon_sys::slot_create(parent, 81, bus::PROTOCOL_ID)?);
+        axon_sys::slot_rebind(bus.as_handle(), events.as_handle())?;
         let endpoint = OwnedHandle::from_raw(axon_sys::endpoint_create(
             parent,
             PROTOCOL_ID as u32 as u64,
@@ -94,6 +107,7 @@ pub(crate) fn serve(
         let vmar = OwnedHandle::from_raw(axon_sys::handle_dup(region)?);
         (
             endpoint,
+            events,
             completion,
             [
                 heap,
@@ -101,6 +115,7 @@ pub(crate) fn serve(
                 slot,
                 pair.first.controller().try_clone()?,
                 pair.second.controller().try_clone()?,
+                bus,
             ],
         )
     };
@@ -173,6 +188,7 @@ pub(crate) fn serve(
     // Keep the nested service futures out of the stack-resident select tree:
     // init has a 64 KiB stack, including Reactor and AXI codec call frames.
     let lifecycle = Box::pin(instance.serve(&endpoint));
+    let events = Box::pin(session.serve(&events));
     let supervise = Box::pin(supervise);
     let report_ready = reactor.wait_signals(&completion, signals::READABLE);
     runtime
@@ -180,6 +196,7 @@ pub(crate) fn serve(
             async move {
                 axon_rt::select! {
                     result = lifecycle => result.and(Err(Status::BAD_STATE)),
+                    result = events => result.and(Err(Status::BAD_STATE)),
                     result = supervise => result,
                     result = report_ready => result.map(|_| ()),
                 }

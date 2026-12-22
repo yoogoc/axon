@@ -13,11 +13,12 @@ mod lifecycle {
     include!(concat!(env!("OUT_DIR"), "/axon_lifecycle_instance.rs"));
 }
 use lifecycle::*;
+mod events;
 
 pub fn run(report: Handle) -> Result<(), Status> {
     let mut frame = [0; MAX_FRAME];
     let mut request = ipc::reply_recv(report, None, &mut frame, Instant(u64::MAX))?;
-    if request.header.handles != 5 || !request.payload.is_empty() {
+    if request.header.handles != 6 || !request.payload.is_empty() {
         return Err(Status::PROTOCOL_MISMATCH);
     }
     let mut take = || request.take_handle().ok_or(Status::BAD_STATE);
@@ -25,6 +26,7 @@ pub fn run(report: Handle) -> Result<(), Status> {
     let region = take()?.into_raw();
     let slot = take()?;
     let siblings = [take()?, take()?];
+    let bus = take()?;
     drop(request);
     if ipc::reply_recv(
         report,
@@ -41,6 +43,8 @@ pub fn run(report: Handle) -> Result<(), Status> {
     // entries until process exit so the heap outlives every allocation.
     unsafe { super::HEAP.init(scope, region)? };
     let mut runtime = Runtime::new(scope)?;
+    let reactor = runtime.reactor();
+    runtime.block_on(events::run(scope, bus, reactor))??;
     let client = InstanceClient {
         slot: axon_rt::axi::Slot::new(runtime.reactor(), slot),
     };

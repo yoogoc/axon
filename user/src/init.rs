@@ -146,6 +146,9 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         if report.header.len != 8 || report.words[0] != 1 {
             return Err(Status::BAD_STATE);
         }
+        axon_rt::println!(
+            "axon-events: five Bus modes, 9 cross-process callbacks and scoped unsubscribe passed"
+        );
         axon_rt::println!("axon-axi: two EL0 processes, 16 Instance handoffs with two VMOs passed");
         axon_rt::println!("utest-runner: handles, clock, IPC page, futex and SIMD passed");
         *stage = 9;
