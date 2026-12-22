@@ -129,6 +129,9 @@ impl<R: RegisterIo> Transport<R> {
         Ok(Self { info: DeviceInfo { device_id, vendor_id: io.read32(mmio::VENDOR_ID) }, io })
     }
     pub fn info(&self) -> DeviceInfo { self.info }
+    pub fn set_status(&mut self, status: u32) { self.io.write32(mmio::STATUS, status); }
+    pub fn status(&self) -> u32 { self.io.read32(mmio::STATUS) }
+    pub fn initialize(&mut self) { self.set_status(1); self.set_status(1 | 2 | 4); }
     pub fn negotiate_features(&mut self, supported: u64, wanted: u64) -> u64 {
         let negotiated = supported & wanted;
         self.io.write32(mmio::DEVICE_FEATURES_SEL, 0);
