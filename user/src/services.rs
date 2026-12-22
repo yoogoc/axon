@@ -43,6 +43,7 @@ pub struct Services {
     // ash acquires this client handle only once, not on every replacement.
     pub net_client: Option<OwnedHandle>,
     pub(super) scope: Handle,
+    pub(super) region: Handle,
 }
 
 pub enum Host {
@@ -173,6 +174,7 @@ fn scope_info(scope: Handle) -> Result<axon_abi::scope_info::ScopeInfo, Status> 
 impl Services {
     pub fn start(
         scope: Handle,
+        region: Handle,
         plan: RealmPlan,
         devices: &mut Devices,
         counter_image: &'static [u8],
@@ -271,6 +273,7 @@ impl Services {
             broker,
             runtime,
             scope,
+            region,
             counter,
             net_client,
             files: files.ok_or(Status::BAD_STATE)?,

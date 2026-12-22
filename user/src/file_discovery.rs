@@ -1,7 +1,7 @@
 //! Serve the existing read-only root through the Realm's fs route. Each
 //! session owns one Directory and at most one immutable file binding.
 use crate::{
-    file_node::{FileNode, PROTOCOL},
+    file_node::{FileNode, PROTOCOL, ReadStream},
     file_pager::MappedFile,
     services::Services,
 };
@@ -62,6 +62,7 @@ impl Publication {
 struct Open {
     file: Inode,
     mapped: RefCell<MappedFile>,
+    stream: RefCell<ReadStream>,
 }
 pub struct Session<'a> {
     group: Handle,
@@ -173,10 +174,14 @@ impl<'a> Session<'a> {
         let Some(open) = self.open.get() else {
             return Ok(None);
         };
-        open.mapped
+        let fault = open
+            .mapped
             .borrow_mut()
             .poll(&mut host.files.root)
-            .map_err(|_| Status::BAD_STATE)
+            .map_err(|_| Status::BAD_STATE)?;
+        drop(host);
+        self.file_node(open).poll_stream()?;
+        Ok(fault)
     }
     pub async fn filesystem_reply(&self, req: Request) -> Result<Owned<Vec<u8>>, Status> {
         let header = req.header;
@@ -206,10 +211,19 @@ impl<'a> Session<'a> {
     }
     pub async fn node_reply(&self, req: Request) -> Result<Owned<Vec<u8>>, Status> {
         let open = self.open.get().ok_or(Status::BAD_STATE)?;
+        self.file_node(open).reply(req).await
+    }
+    fn file_node<'b>(
+        &'b self,
+        open: &'b Open,
+    ) -> FileNode<'b, impl Fn(u64, &mut [u8]) -> Result<(), Status> + 'b> {
         let source = open.mapped.borrow().source();
         FileNode {
+            group: self.group,
+            region: self.host.borrow().region,
+            stream: &open.stream,
             file: open.file,
-            read_at: |offset, bytes: &mut [u8]| {
+            read_at: move |offset, bytes: &mut [u8]| {
                 let mut host = self.host.borrow_mut();
                 open.mapped
                     .borrow_mut()
@@ -218,8 +232,6 @@ impl<'a> Session<'a> {
             },
             source,
         }
-        .reply(req)
-        .await
     }
 }
 
@@ -287,6 +299,7 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             self.open.get_or_init(|| Open {
                 file,
                 mapped: RefCell::new(mapped),
+                stream: RefCell::default(),
             });
         }
         export(&self.node.slot, FsError::NoSpace)

@@ -1,14 +1,17 @@
 //! Temporary read-only Node for a regular file resolved by the init host.
+use crate::file_stream::{self, Entry, HEADER};
 use alloc::{vec, vec::Vec};
-use axon_abi::{Handle, Status};
+use axon_abi::{Handle, Rights, Status, channel::Side, signals};
 use axon_axi::{
     Message,
     message::{Bytes, HandleIndex},
     rpc::Packet,
 };
+use axon_rt::channel::MappedChannel;
 use axon_rt::executor::Request;
 use axon_sys::OwnedHandle;
 use axon_vfsd::Inode;
+use core::cell::RefCell;
 
 #[allow(dead_code)]
 mod node {
@@ -19,7 +22,61 @@ use node::*;
 pub const PROTOCOL: u64 = node::PROTOCOL_ID;
 const PAGE: u64 = 4096;
 
-pub struct FileNode<R> {
+#[derive(Default)]
+pub struct ReadStream {
+    channel: Option<MappedChannel>,
+    pending: bool,
+    pub transferred: u64,
+}
+
+impl ReadStream {
+    fn open(&mut self, group: Handle, region: Handle) -> Result<OwnedHandle, FsError> {
+        if self.active().map_err(io)? {
+            return Err(FsError::NoSpace);
+        }
+        let layout = file_stream::layout().map_err(io)?;
+        // SAFETY: own each new end once. Init retains its root VMAR throughout
+        // the session; both ends access the page via atomic Channel operations.
+        let (server, client) = unsafe {
+            let (a, b) =
+                axon_sys::chan_create(group, layout.entries().into(), layout.entry_size() as u64)
+                    .map_err(|_| FsError::NoSpace)?;
+            (OwnedHandle::from_raw(a), OwnedHandle::from_raw(b))
+        };
+        let grant = client
+            .restrict(Rights::MAP | Rights::WAIT | Rights::SIGNAL | Rights::TRANSFER)
+            .map_err(io)?;
+        self.channel =
+            Some(unsafe { MappedChannel::map(region, server, layout, Side::A) }.map_err(io)?);
+        Ok(grant)
+    }
+
+    fn active(&mut self) -> Result<bool, Status> {
+        let Some(channel) = &self.channel else {
+            return Ok(false);
+        };
+        // A concurrent open can consume the doorbell too. Preserve readiness
+        // until the service tick and retire the mapping before re-opening.
+        match unsafe { axon_sys::chan_take(channel.end().as_handle()) } {
+            Ok(bits) if bits & signals::PEER_CLOSED != 0 => {
+                self.channel = None;
+                self.pending = false;
+                Ok(false)
+            }
+            Ok(_) => {
+                self.pending = true;
+                Ok(true)
+            }
+            Err(Status::SHOULD_WAIT) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+pub struct FileNode<'a, R> {
+    pub group: Handle,
+    pub region: Handle,
+    pub stream: &'a RefCell<ReadStream>,
     pub file: Inode,
     pub read_at: R,
     /// The host retains ownership of the file's pager VMO.
@@ -41,7 +98,7 @@ fn io(status: Status) -> FsError {
     }
 }
 
-impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<R> {
+impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
     pub async fn reply(&self, request: Request) -> Result<Packet<Vec<u8>, OwnedHandle>, Status> {
         let header = request.header;
         if header.flags != 0 || header.handles != 0 || !request.handles.is_empty() {
@@ -50,6 +107,76 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<R> {
         dispatch_resources(self, header.protocol, header.method, plain(request.payload))
             .await
             .map_err(|_| Status::PROTOCOL_MISMATCH)
+    }
+
+    fn stream_read(&self, entry: &mut Entry) -> Result<u32, FsError> {
+        let request = file_stream::decode::<IoOp>(entry);
+        entry.fill(0);
+        let req = request.map_err(io)?;
+        if req.op != StreamMode::Read {
+            return Err(FsError::PermissionDenied);
+        }
+        // Check the entire requested buffer before truncating at EOF.
+        let dst = entry[HEADER..]
+            .get_mut(req.buffer_offset as usize..)
+            .and_then(|out| out.get_mut(..req.length as usize))
+            .ok_or_else(|| io(Status::INVALID_ARGS))?;
+        let count = self
+            .file
+            .size
+            .saturating_sub(req.offset)
+            .min(dst.len() as u64) as usize;
+        (self.read_at)(req.offset, &mut dst[..count]).map_err(io)?;
+        Ok(count as u32)
+    }
+
+    pub fn poll_stream(&self) -> Result<(), Status> {
+        let mut stream = self.stream.borrow_mut();
+        if !stream.active()? || !core::mem::take(&mut stream.pending) {
+            return Ok(());
+        }
+        let ReadStream {
+            channel,
+            transferred,
+            ..
+        } = &mut *stream;
+        let Some(end) = channel else { return Ok(()) };
+        let mut ring = end.ring_buffer()?;
+        let mut entry = [0; size_of::<Entry>()];
+        let mut published = false;
+        // Take at most one ring's worth per tick, even if a reader is racing us.
+        for _ in 0..ring.writable()? {
+            match ring.pop(&mut entry) {
+                Ok(()) => (),
+                Err(Status::SHOULD_WAIT) => break,
+                Err(e) => return Err(e),
+            }
+            let done = match self.stream_read(&mut entry) {
+                Ok(n) => IoDone {
+                    transferred: n,
+                    error: None,
+                },
+                Err(e) => {
+                    // A cross-page read may have filled a prefix before failure.
+                    entry.fill(0);
+                    IoDone {
+                        transferred: 0,
+                        error: Some(e),
+                    }
+                }
+            };
+            file_stream::encode(&mut entry, &done)?;
+            ring.push(&entry)?;
+            *transferred = transferred.saturating_add(u64::from(done.transferred));
+            published = true;
+        }
+        if published {
+            match end.notify() {
+                Err(Status::PEER_CLOSED) => *channel = None,
+                other => other?,
+            }
+        }
+        Ok(())
     }
 
     fn view(&self, request: MmapRequest) -> Result<OwnedHandle, FsError> {
@@ -80,7 +207,9 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<R> {
     }
 }
 
-impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> NodeResourceServer<OwnedHandle> for FileNode<R> {
+impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> NodeResourceServer<OwnedHandle>
+    for FileNode<'_, R>
+{
     async fn getattr(&self, _: Owned<GetattrRequest>) -> Owned<GetattrResponse> {
         plain(Ok(Attributes {
             inode: u64::from(self.file.number),
@@ -128,7 +257,16 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> NodeResourceServer<OwnedHandle
         plain(Err(FsError::PermissionDenied))
     }
 
-    async fn open_stream(&self, _: Owned<OpenStreamRequest>) -> Owned<OpenStreamResponse> {
-        plain(Err(io(Status::NOT_SUPPORTED)))
+    async fn open_stream(&self, request: Owned<OpenStreamRequest>) -> Owned<OpenStreamResponse> {
+        if request.body.mode != StreamMode::Read {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        match self.stream.borrow_mut().open(self.group, self.region) {
+            Ok(end) => Packet {
+                body: Ok(HandleIndex(0)),
+                handles: vec![end],
+            },
+            Err(error) => plain(Err(error)),
+        }
     }
 }

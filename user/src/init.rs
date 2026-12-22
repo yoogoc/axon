@@ -11,6 +11,7 @@ mod editor;
 mod file_discovery;
 mod file_node;
 mod file_pager;
+mod file_stream;
 mod files;
 mod kv_wire;
 mod kvd;
@@ -113,7 +114,8 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     let mut devices = unsafe { devices::Devices::receive(record.drivers)? };
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
         let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
-        let mut host = services::Services::start(scope, plan, &mut devices, counter)?;
+        let mut host =
+            services::Services::start(scope, record.region, plan, &mut devices, counter)?;
         host.replay_patches(startup)?;
         host.announce();
         axon_rt::println!(
