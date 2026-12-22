@@ -127,6 +127,7 @@ impl<R: RegisterIo> Transport<R> {
 
     pub fn interrupt_status(&self) -> u32 { self.io.read32(mmio::INTERRUPT_STATUS) }
     pub fn acknowledge_interrupt(&mut self, status: u32) { self.io.write32(mmio::INTERRUPT_ACK, status); }
+    pub fn notify_queue(&mut self, index: u32) { self.io.write32(mmio::QUEUE_NOTIFY, index); }
 }
 
 #[cfg(test)]
