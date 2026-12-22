@@ -32,7 +32,15 @@ fn virtio_grant_requires_a_complete_mmio_window() {
     for bytes in [DTB, include_bytes!("fixtures/qemu-uefi.dtb").as_slice()] {
         let tree = fdt::Fdt::new(bytes).unwrap();
         let window = devices::virtio_window(&tree).unwrap();
-        assert_eq!((window.base, window.size), (0x0a00_0000, 0x4000));
+        let region = window.region();
+        assert_eq!((region.base, region.size), (0x0a00_0000, 0x4000));
+        let va = devices::VirtioWindow::USER_BASE;
+        assert!(window.allows(va + 4096, 0x0a00_1000));
+        assert!(!window.allows(va, 0x0a00_1000));
+        assert!(!window.allows(va + 0x4000, 0x0a00_4000));
+        assert!(window.overlaps(&(va - 1..va + 1)));
+        assert!(!window.overlaps(&(va - 1..va)));
+        assert!(!window.overlaps(&(va..va)));
         let mut blob = bytes.to_vec();
         let pos = blob
             .windows(12)

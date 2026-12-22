@@ -127,7 +127,7 @@ fn driver_memory(
     };
     let mmio = attach(
         &registers,
-        0x9000_0000u64,
+        axon_hal::devices::VirtioWindow::USER_BASE,
         MapFlags {
             memory: MemoryType::Device,
             ..MapFlags::USER_RW
@@ -153,7 +153,7 @@ pub fn run(
     image: &Elf<'_>,
     fuzz_seconds: u32,
     archive: &[u8],
-    virtio: Option<axon_hal::devices::Region>,
+    virtio: Option<axon_hal::devices::VirtioWindow>,
     cpus: u32,
     memory: u64,
 ) -> Result<(), Status> {
@@ -177,7 +177,7 @@ pub fn run(
         |owner| {
             Ok(TablePages::new(
                 ScopedTablePages::new(owner, RamTablePages),
-                UserContext::default(),
+                virtio.map_or_else(UserContext::default, UserContext::driver),
                 owner.allocator(),
             ))
         },
@@ -235,7 +235,7 @@ pub fn run(
     use axon_abi::bootstrap::Bootstrap;
     let mut payload = [0; 64];
     let drivers = if let Some(window) = virtio {
-        let memory = driver_memory(&child, &root, window)?;
+        let memory = driver_memory(&child, &root, window.region())?;
         let drivers = Endpoint::new(&child.scope)?;
         let handle = export(&child, &child.scope, drivers.clone(), Rights::READ)?;
         for (dst, w) in payload

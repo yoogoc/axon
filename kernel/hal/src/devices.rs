@@ -76,9 +76,28 @@ fn region(node: FdtNode<'_, '_>, index: usize) -> Result<Region, &'static str> {
     Ok(region)
 }
 
+/// Validated QEMU virt aperture. No arbitrary physical range can be substituted.
+#[derive(Clone, Copy, Debug)]
+pub struct VirtioWindow(Region);
+impl VirtioWindow {
+    pub const USER_BASE: u64 = 0x9000_0000;
+    pub fn region(self) -> Region {
+        self.0
+    }
+    pub fn allows(self, va: u64, pa: u64) -> bool {
+        va.checked_sub(Self::USER_BASE)
+            .is_some_and(|offset| offset < self.0.size as u64 && pa == self.0.base as u64 + offset)
+    }
+    pub fn overlaps(self, range: &core::ops::Range<u64>) -> bool {
+        !range.is_empty()
+            && range.start < Self::USER_BASE + self.0.size as u64
+            && range.end > Self::USER_BASE
+    }
+}
+
 /// QEMU virt packs eight 512-byte transports into each MMIO page. Grant a
 /// page only if the entire platform window is described by enabled nodes.
-pub fn virtio_window(fdt: &Fdt<'_>) -> Result<Region, &'static str> {
+pub fn virtio_window(fdt: &Fdt<'_>) -> Result<VirtioWindow, &'static str> {
     const BASE: usize = 0x0a00_0000;
     const STRIDE: usize = 0x200;
     let mut slots = 0u32;
@@ -109,10 +128,10 @@ pub fn virtio_window(fdt: &Fdt<'_>) -> Result<Region, &'static str> {
     if slots != u32::MAX {
         return Err("incomplete virtio window");
     }
-    Ok(Region {
+    Ok(VirtioWindow(Region {
         base: BASE,
         size: 32 * STRIDE,
-    })
+    }))
 }
 
 pub fn parse<'a>(fdt: &Fdt<'a>) -> Result<Devices<'a>, &'static str> {

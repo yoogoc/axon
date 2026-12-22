@@ -73,6 +73,33 @@ fn rejects_foreign_roots_children_cycles_and_noncanonical_descriptors() {
 }
 
 #[test]
+fn driver_authorization_never_substitutes_for_ram_ownership() {
+    let mut table = user_tables();
+    let flags = MapFlags {
+        memory: MemoryType::Device,
+        ..MapFlags::USER_RW
+    };
+    table.map(0x4000, 0x0a00_0000, 4096, flags).unwrap();
+    let grant = |va, pa| va == 0x4000 && pa == 0x0a00_0000;
+    table.validate_driver_pages(|_, _| false, grant).unwrap();
+    assert!(
+        table
+            .validate_driver_pages(|_, _| true, |_, _| false)
+            .is_err()
+    );
+    table
+        .map(0x5000, 0x4000_0000, 4096, MapFlags::USER_RW)
+        .unwrap();
+    assert_eq!(
+        table.validate_driver_pages(|_, _| false, |_, _| true),
+        Err(UserRunError::InvalidBacking)
+    );
+    table
+        .validate_driver_pages(|va, pa| va == 0x5000 && pa == 0x4000_0000, grant)
+        .unwrap();
+}
+
+#[test]
 fn rejects_device_uncached_blocks_and_kernel_tables() {
     for flags in [
         MapFlags {
