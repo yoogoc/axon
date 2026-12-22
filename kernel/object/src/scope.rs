@@ -175,7 +175,7 @@ impl<A: BlockAllocator> Account<A> {
                     state
                         .ledger
                         .as_ref()
-                        .map_or(0, |ledger| ledger.info().children),
+                        .map_or(usize::MAX, |ledger| ledger.info().children),
                 ) {
                     return;
                 }
