@@ -83,7 +83,21 @@ impl Services {
         // Always consume the implicit reply, including provider-side errors.
         let encoded = if request.header == header && args.decode(request.payload).is_ok() {
             let operation = &protocol.methods[request.header.method as usize];
-            let response = if key == "events" {
+            let response = if key == "journal" {
+                let reader = axon_realmd::journal::Reader::new(
+                    self.journal.clone(),
+                    axon_realmd::RealmId::ROOT,
+                );
+                let dispatch = axon_realmd::journal::wire::dispatch(
+                    &reader,
+                    header.protocol,
+                    header.method,
+                    request.payload,
+                );
+                self.runtime
+                    .block_on(dispatch)
+                    .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH))
+            } else if key == "events" {
                 let packet = axon_axi::rpc::Packet {
                     body: request.payload.to_vec(),
                     handles: vec![],

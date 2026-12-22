@@ -45,7 +45,8 @@ const STORAGE: &[Schema] = &[
     schema!("fs", &["dev.blk.0"], "axon.fs", "Filesystem"),
     schema!("dev.blk.0", &[], "axon.dev", "Block"),
     schema!("dev.console.0", &[], "axon.dev", "Console"),
-    schema!("events", &["dev.blk.0"], "axon.events", "Bus"),
+    schema!("journal", &["dev.blk.0"], "axon.journal", "Journal"),
+    schema!("events", &["journal"], "axon.events", "Bus"),
 ];
 const NETWORK: &[Schema] = &[
     schema!("net", &["dev.net.0"], "axon.net", "Interface"),
@@ -170,6 +171,7 @@ impl Services {
         let (mut disk, mut nic, mut console, mut files, mut network) =
             (None, None, None, None, None);
         let runtime = axon_rt::executor::Runtime::new(scope)?;
+        let mut journal = None;
         let mut bus = None;
         let mut sectors = 0;
         for &key in plan.iter() {
@@ -181,9 +183,14 @@ impl Services {
                 }
                 "fs" => files = Some(Files::new(disk.take().ok_or(Status::BAD_STATE)?.mount()?)),
                 "dev.console.0" => console = Some(Console::open(devices)?),
-                "events" => {
+                "journal" => {
                     // The boot disk must have claimed the first block device.
-                    let journal = Rc::new(RefCell::new(crate::disk::JournalDisk::open(devices)?));
+                    journal = Some(Rc::new(RefCell::new(crate::disk::JournalDisk::open(
+                        devices,
+                    )?)));
+                }
+                "events" => {
+                    let journal = journal.as_ref().ok_or(Status::BAD_STATE)?;
                     let owner = scope_info(scope)?.koid.as_raw();
                     let sink = VolumeJournal::new(journal.clone(), owner, || {
                         // SAFETY: no pointer arguments.
@@ -194,7 +201,7 @@ impl Services {
                     let session = Broker::new(runtime.reactor(), sink)
                         .session(axon_realmd::RealmId::ROOT)
                         .map_err(|_| Status::BAD_STATE)?;
-                    bus = Some((journal, session));
+                    bus = Some(session);
                 }
                 "dev.net.0" => nic = Some(Nic::open(devices)?),
                 "net" => network = Some(nic.take().ok_or(Status::BAD_STATE)?.configure(seed)?),
@@ -208,7 +215,8 @@ impl Services {
             realm.slot("fs").ok_or(Status::NOT_FOUND)?,
             counter_image,
         )?;
-        let (journal, events) = bus.ok_or(Status::BAD_STATE)?;
+        let journal = journal.ok_or(Status::BAD_STATE)?;
+        let events = bus.ok_or(Status::BAD_STATE)?;
         Ok(Self {
             runtime,
             scope,
