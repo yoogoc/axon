@@ -632,6 +632,26 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         wake.wake();
         Ok(())
     }
+    /// Reject an outstanding read permanently. A failed hole is never
+    /// substituted with zeros or re-requested through a descendant.
+    pub fn fail_page(&self, offset: u64, request: u64) -> Result<(), Status> {
+        if !offset.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(Status::INVALID_ARGS);
+        }
+        if offset >= self.size {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        let state = self.state.lock();
+        self.ready(&state)?;
+        let view = state.pager.as_ref().ok_or(Status::NOT_SUPPORTED)?;
+        if !view.root {
+            return Err(Status::ACCESS_DENIED);
+        }
+        let wake = view.pager.fail(offset / PAGE_SIZE as u64, request)?;
+        drop(state);
+        wake.wake();
+        Ok(())
+    }
     fn fault_ready(&self, state: &State<A, S::Frame>, index: u64) -> bool {
         self.kind == VmoKind::Physical
             || state.closed
@@ -645,7 +665,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                     || state
                         .pager
                         .as_ref()
-                        .is_some_and(|view| view.pager.lookup(view.offset + index).is_some())))
+                        .is_some_and(|view| view.pager.resolved(view.offset + index))))
     }
     pub(crate) fn fault_retryable(&self, offset: u64) -> bool {
         self.fault_ready(&self.state.lock(), offset / PAGE_SIZE as u64)

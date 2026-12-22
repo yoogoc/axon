@@ -202,6 +202,48 @@ fn holes_request_once_and_only_matching_supply_can_publish_immutable_data() {
 }
 
 #[test]
+fn failed_hole_wakes_root_and_slice_without_allocating_or_poisoning_neighbors() {
+    let (backend, scope, source) = fixture();
+    let port = Port::new(&scope, 4).unwrap();
+    let root = Vmo::paged(&scope, 8192, source.clone(), port.clone(), 13).unwrap();
+    let child = root.clone_cow(&scope, 4096, 4096).unwrap();
+    let target = scope.allocate_arc(Counter::default()).unwrap();
+    assert_eq!(child.commit_page(0).err(), Some(Status::SHOULD_WAIT));
+    let token = port.try_recv().unwrap().data[3];
+    let first = pending(root.arm_paged(&scope, 4096, target.clone()).unwrap());
+    let second = pending(child.arm_paged(&scope, 0, target.clone()).unwrap());
+    backend.fail(true);
+    assert_eq!(child.fail_page(0, token), Err(Status::ACCESS_DENIED));
+    assert_eq!(root.fail_page(1, token), Err(Status::INVALID_ARGS));
+    assert_eq!(root.fail_page(8192, token), Err(Status::INVALID_ADDRESS));
+    assert_eq!(root.fail_page(0, token), Err(Status::NOT_FOUND));
+    assert_eq!(root.fail_page(4096, token + 1), Err(Status::NOT_FOUND));
+    assert!(!first.notified() && !second.notified());
+    root.fail_page(4096, token).unwrap();
+    assert!(first.notified() && second.notified());
+    assert_eq!(target.0.load(Ordering::Relaxed), 2);
+    assert_eq!(root.fail_page(4096, token), Err(Status::NOT_FOUND));
+    assert_eq!(
+        root.supply_page(4096, token, &[42; PAGE_SIZE]),
+        Err(Status::NOT_FOUND)
+    );
+    assert_eq!(root.commit_page(4096).err(), Some(Status::INVALID_ADDRESS));
+    assert_eq!(child.write_page(0, &[1]), Err(Status::INVALID_ADDRESS));
+    assert!(matches!(
+        child.arm_paged(&scope, 0, target.clone()).unwrap(),
+        PagedArm::Ready
+    ));
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    assert_eq!(root.vmo_info().committed_pages, 0);
+    backend.fail(false);
+    assert_eq!(root.commit_page(0).err(), Some(Status::SHOULD_WAIT));
+    supply(&root, port.try_recv().unwrap(), 42);
+    assert_eq!(byte(&root, 0), 42);
+    drop((first, second, target, child, root, port));
+    recovered(backend, scope, source);
+}
+
+#[test]
 fn full_port_rolls_back_requests_and_compound_waits_cover_space_supply_and_close() {
     let (backend, scope, source) = fixture();
     let port = Port::new(&scope, 1).unwrap();

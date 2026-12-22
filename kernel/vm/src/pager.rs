@@ -14,9 +14,14 @@ use axon_object::{
     wait::{WaitQueue, WaitRegistration, Waiter, WakeBatch},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Pending(u64),
+    Failed,
+}
 struct State<A: BlockAllocator, F: Frame> {
     pages: Radix<PageRef<A, F>, A>,
-    pending: Radix<u64, A>,
+    requests: Radix<Slot, A>,
     next_request: u64,
     closed: bool,
 }
@@ -58,7 +63,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
         owner.allocate_arc(Self {
             state: SpinLock::new(State {
                 pages: Radix::new(owner.allocator()),
-                pending: Radix::new(owner.allocator()),
+                requests: Radix::new(owner.allocator()),
                 next_request: 1,
                 closed: false,
             }),
@@ -89,14 +94,16 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
         if state.closed || self.budget.check_active().is_err() || self.port.port_info().closed {
             return Err(Status::PEER_CLOSED);
         }
-        if state.pending.get(index).is_some() {
-            return Ok(Request::Pending(None));
+        match state.requests.get(index) {
+            Some(Slot::Failed) => return Err(Status::INVALID_ADDRESS),
+            Some(Slot::Pending(_)) => return Ok(Request::Pending(None)),
+            None => (),
         }
         let request = state.next_request;
         state.next_request = request.checked_add(1).ok_or(Status::NO_RESOURCES)?;
         state
-            .pending
-            .insert(index, request)
+            .requests
+            .insert(index, Slot::Pending(request))
             .map_err(|(error, _)| self.allocation_error(error))?;
         let packet = PortPacket {
             key: self.key,
@@ -112,7 +119,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
         match self.port.enqueue(packet) {
             Ok(enqueued) => Ok(Request::Pending(Some(enqueued))),
             Err(error) => {
-                assert_eq!(state.pending.remove(index), Some(request));
+                assert_eq!(state.requests.remove(index), Some(Slot::Pending(request)));
                 Err(error)
             }
         }
@@ -129,7 +136,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
         if state.closed || self.budget.check_active().is_err() {
             return Err(Status::BAD_STATE);
         }
-        if state.pending.get(index).copied() != Some(request) {
+        if state.requests.get(index) != Some(&Slot::Pending(request)) {
             return Err(Status::NOT_FOUND);
         }
         assert!(state.pages.get(index).is_none());
@@ -138,8 +145,25 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
             .pages
             .insert(index, page)
             .map_err(|(error, _)| self.allocation_error(error))?;
-        assert_eq!(state.pending.remove(index), Some(request));
+        assert_eq!(state.requests.remove(index), Some(Slot::Pending(request)));
         Ok(self.waiters.take_all())
+    }
+    pub fn fail(&self, index: u64, request: u64) -> Result<WakeBatch<A>, Status> {
+        let mut state = self.state.lock();
+        if state.closed || self.budget.check_active().is_err() {
+            return Err(Status::BAD_STATE);
+        }
+        let slot = state.requests.get_mut(index).ok_or(Status::NOT_FOUND)?;
+        if *slot != Slot::Pending(request) {
+            return Err(Status::NOT_FOUND);
+        }
+        // Reuse the outstanding request's storage even under memory pressure.
+        *slot = Slot::Failed;
+        Ok(self.waiters.take_all())
+    }
+    pub fn resolved(&self, index: u64) -> bool {
+        let state = self.state.lock();
+        state.pages.get(index).is_some() || state.requests.get(index) == Some(&Slot::Failed)
     }
     /// Called with the VMO condition lock held. The backing lock covers supply
     /// readiness and subscription; the Port separately serializes its condition.
@@ -152,10 +176,10 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
         {
             return Ok(Arm::Ready);
         }
-        let interest = if state.pending.get(index).is_some() {
-            Interest::Closed
-        } else {
-            Interest::Writable
+        let interest = match state.requests.get(index) {
+            Some(Slot::Failed) => return Ok(Arm::Ready),
+            Some(Slot::Pending(_)) => Interest::Closed,
+            None => Interest::Writable,
         };
         let port = match Port::arm_waiter(&self.port, interest, waiter)? {
             ArmResult::Ready => return Ok(Arm::Ready),
@@ -175,7 +199,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
             let mut state = self.state.lock();
             state.closed = true;
             let pending =
-                core::mem::replace(&mut state.pending, Radix::new(self.allocator.clone()));
+                core::mem::replace(&mut state.requests, Radix::new(self.allocator.clone()));
             (pending, self.waiters.close())
         };
         drop(pending);
