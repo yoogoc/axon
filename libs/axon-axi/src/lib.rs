@@ -1,6 +1,9 @@
 #![no_std]
 extern crate alloc;
-use alloc::{string::String, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
@@ -245,13 +248,14 @@ fn type_word<'a>(l: &mut Lexer<'a>, p: Position) -> Result<&'a str, ParseError> 
     }
 }
 
-fn protocol_id(package: &str, protocol: &str) -> u64 {
+fn protocol_id(package: &str, protocol: &str, version: u16) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in package
         .bytes()
         .chain(b".".iter().copied())
         .chain(protocol.bytes())
-        .chain(b"@1".iter().copied())
+        .chain(b"@".iter().copied())
+        .chain(version.to_string().bytes())
     {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
@@ -356,7 +360,7 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
         skip_ws(&mut lexer);
         let name_position = lexer.position();
         let name: String = word(&mut lexer, name_position)?.into();
-        let id = protocol_id(&package, &name);
+        let id = protocol_id(&package, &name, package_version);
         skip_ws(&mut lexer);
         consume(&mut lexer, b'{')?;
         let mut methods = Vec::new();
@@ -787,7 +791,7 @@ mod tests {
                 types: Vec::new(),
                 protocols: vec![Protocol {
                     name: "Socket".into(),
-                    id: protocol_id("axon.net", "Socket"),
+                    id: protocol_id("axon.net", "Socket", 2),
                     methods: vec![
                         Method {
                             name: "connect".into(),
@@ -957,7 +961,7 @@ mod tests {
     #[test]
     fn parser_assigns_stable_protocol_id() {
         let document = parse("package net; protocol P {}").unwrap();
-        assert_eq!(document.protocols[0].id, protocol_id("net", "P"));
+        assert_eq!(document.protocols[0].id, protocol_id("net", "P", 1));
     }
     #[test]
     fn package_parser_reports_position() {
