@@ -112,6 +112,10 @@ dependencies = [
 [[package]]
 name = "axon-logd"
 version = "0.1.0"
+dependencies = [
+ "axon-axi",
+ "axon-journald",
+]
 
 [[package]]
 name = "axon-netd"

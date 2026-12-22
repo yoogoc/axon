@@ -1,6 +1,8 @@
 #![no_std]
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+
+pub mod sink;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -10,13 +12,14 @@ pub enum Level {
     Warn,
     Error,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub sequence: u64,
     pub timestamp: u64,
     pub level: Level,
-    pub target: &'static str,
-    pub message: &'static str,
+    pub target: String,
+    pub message: String,
+    pub fields: BTreeMap<String, String>,
 }
 pub struct Logger {
     capacity: usize,
@@ -31,29 +34,43 @@ impl Logger {
             next: 0,
         }
     }
-    pub fn append(
-        &mut self,
-        timestamp: u64,
-        level: Level,
-        target: &'static str,
-        message: &'static str,
-    ) -> bool {
+    /// Trusted local writes share sequencing and eviction with the AXI sink.
+    pub fn append(&mut self, timestamp: u64, level: Level, target: &str, message: &str) -> bool {
         if self.capacity == 0 {
             return false;
         }
+        self.push(
+            timestamp,
+            level,
+            target.into(),
+            message.into(),
+            BTreeMap::new(),
+        );
+        true
+    }
+
+    // Both callers check capacity before allocating or sampling the clock.
+    fn push(
+        &mut self,
+        timestamp: u64,
+        level: Level,
+        target: String,
+        message: String,
+        fields: BTreeMap<String, String>,
+    ) -> &Record {
         if self.records.len() == self.capacity {
             self.records.remove(0);
         }
-        let record = Record {
+        self.records.push(Record {
             sequence: self.next,
             timestamp,
             level,
             target,
             message,
-        };
+            fields,
+        });
         self.next = self.next.wrapping_add(1);
-        self.records.push(record);
-        true
+        self.records.last().unwrap()
     }
     pub fn records(&self) -> &[Record] {
         &self.records
