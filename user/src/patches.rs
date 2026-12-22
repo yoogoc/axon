@@ -59,7 +59,13 @@ impl Services {
             counter: &mut self.counter,
             journal: &self.journal,
         };
-        let mut commit = |tree: &mut Realm<Host>, command| changes.commit(tree, command, &approval);
+        let mut commit = |tree: &mut Realm<Host>, command| {
+            let apply = matches!(command, PatchCommand::Apply(_));
+            let before = tree.get("net");
+            let id = changes.commit(tree, command, &approval)?;
+            self.committed = Some((apply.then_some(id), tree.get("net") != before));
+            Ok(id)
+        };
         let manager = Manager::new(&mut self.realm, RealmId::ROOT, &revoke);
         let manager = match approval {
             Approval::Denied => manager,

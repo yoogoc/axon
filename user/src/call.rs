@@ -144,12 +144,18 @@ impl Services {
             Err(Status::PROTOCOL_MISMATCH)
         };
         drop(request);
-        reply(
+        let sent = reply(
             endpoint,
             header,
             encoded.as_deref().unwrap_or(&[]),
             &mut frame,
-        )?;
+        );
+        // A callback may itself receive IPC on this thread. Release the
+        // Manager's implicit reply before entering the subscriber loop.
+        if key == "realm" {
+            self.finish_commit();
+        }
+        sent?;
         let receive = reactor.timeout(pending.receive(&mut frame), expires);
         let reply = self.runtime.block_on(receive)?.flatten()?;
         encoded?;

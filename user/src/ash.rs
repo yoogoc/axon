@@ -27,7 +27,7 @@ pub fn run(mut host: Services, kvd: &[u8]) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
-                    host.console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\ncall --approve realm apply_patch|revert_patch <json>\r\nrealm counter on|off|status|crash  realm kvd stress\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\n")?
+                    host.console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\ncall --approve realm apply_patch|revert_patch <json>\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\n")?
                 }
                 "realm" if arg == "kvd stress" => crate::kvd::command(&mut host, kvd).map_err(|_| Status::BAD_STATE)?,
                 "patch" => host.patch(arg.trim()).map_err(|_| Status::BAD_STATE)?,
@@ -38,7 +38,8 @@ pub fn run(mut host: Services, kvd: &[u8]) -> Result<(), Status> {
                 "ls" | "cat" | "cd" | "pwd" | "mount" => host.files
                     .command(cmd, arg.trim(), &mut host.console)
                     .map_err(|_| Status::BAD_STATE)?,
-                "exit" if arg.is_empty() => return Ok(()),
+                "events" => host.show_events(arg.trim()).map_err(|_| Status::BAD_STATE)?,
+                "exit" if arg.is_empty() => return host.shutdown(),
                 _ => host.console.send(b"ash: unknown command\r\n")?,
             }
             host.console.send(b"ash> ")?;
@@ -48,6 +49,7 @@ pub fn run(mut host: Services, kvd: &[u8]) -> Result<(), Status> {
 
 pub fn poll_services(host: &mut Services) -> Result<(), Status> {
     host.counter.poll()?;
+    host.observe_link();
     if let Some(net) = &mut host.network {
         net.poll(now_ms()?);
     }

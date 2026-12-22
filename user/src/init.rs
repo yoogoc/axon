@@ -13,6 +13,7 @@ mod kv_wire;
 mod kvd;
 mod logging;
 mod network;
+mod notifications;
 mod patches;
 mod plugin_process;
 mod runtime_test;
@@ -113,6 +114,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
         let mut host = services::Services::start(scope, plan, &mut devices, seed, counter)?;
         host.replay_patches(startup)?;
+        host.announce();
         axon_rt::println!(
             "journald: replayed {} records",
             host.journal.borrow().count()

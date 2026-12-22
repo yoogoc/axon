@@ -25,6 +25,9 @@ pub struct Services {
     pub journal: Rc<RefCell<axon_journald::volume::Volume<crate::disk::JournalDisk>>>,
     pub events: Session<axon_rt::executor::Reactor, VolumeJournal<crate::disk::JournalDisk>>,
     pub broker: Rc<Broker<axon_rt::executor::Reactor, VolumeJournal<crate::disk::JournalDisk>>>,
+    pub observer: crate::notifications::Observer<VolumeJournal<crate::disk::JournalDisk>>,
+    pub carrier: Option<bool>,
+    pub committed: Option<(Option<u64>, bool)>,
     pub patches: axon_realmd::patch::PatchLayers,
     pub startup: axon_realmd::builtin::Overrides,
     pub inventory: axon_devmgr::DeviceTree,
@@ -181,7 +184,7 @@ impl Services {
         let mut realm = Realm::with_backend(&plan, Host::Root(scope)).map_err(failure)?;
         let (mut disk, mut nic, mut console, mut files, mut network) =
             (None, None, None, None, None);
-        let runtime = axon_rt::executor::Runtime::new(scope)?;
+        let mut runtime = axon_rt::executor::Runtime::new(scope)?;
         let mut journal = None;
         let mut bus = None;
         let mut sectors = 0;
@@ -241,7 +244,14 @@ impl Services {
         )?;
         let journal = journal.ok_or(Status::BAD_STATE)?;
         let (broker, events) = bus.ok_or(Status::BAD_STATE)?;
+        let listener = broker
+            .session(axon_realmd::RealmId::ROOT)
+            .map_err(|_| Status::BAD_STATE)?;
+        let observer = crate::notifications::Observer::new(scope, &mut runtime, listener)?;
         Ok(Self {
+            observer,
+            committed: None,
+            carrier: None,
             logger: axon_logd::Logger::new(16),
             inventory: devices.finish_inventory(),
             broker,
@@ -282,11 +292,14 @@ impl Services {
     pub fn inspect(&mut self, cmd: &str, args: &str) -> fmt::Result {
         if (cmd, args) == ("realm", "replace net") {
             return match self.replace_net() {
-                Ok(generation) => write!(
-                    self.console,
-                    "net generation={generation} client={}\r\n",
-                    self.net_client.as_ref().unwrap().as_handle().as_raw()
-                ),
+                Ok(generation) => {
+                    self.rebound();
+                    write!(
+                        self.console,
+                        "net generation={generation} client={}\r\n",
+                        self.net_client.as_ref().unwrap().as_handle().as_raw()
+                    )
+                }
                 Err(e) => write!(self.console, "replace: {e:?}\r\n"),
             };
         }

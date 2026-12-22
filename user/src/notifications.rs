@@ -1,0 +1,268 @@
+//! A private Subscriber Slot records the last system callbacks for ash. Keep it
+//! separate from the console's Bus session so it cannot unsubscribe this observer.
+use crate::services::Services;
+use alloc::{collections::VecDeque, vec};
+use axon_abi::{Handle, Status};
+use axon_axi::{message::HandleIndex, rpc::Packet};
+use axon_realmd::{
+    Lifecycle, RealmId, ServiceChange,
+    events::{
+        Broker, Journal, Session,
+        bus::{BusResourceServer, SubscribeRequest},
+        subscriber,
+        system::*,
+    },
+};
+use axon_rt::executor::{Endpoint, Reactor, Runtime};
+use axon_sys::OwnedHandle;
+use core::{
+    cell::RefCell,
+    fmt::{self, Write},
+};
+
+const LIMIT: usize = 32;
+
+pub struct Observer<J> {
+    endpoint: OwnedHandle,
+    _subscriptions: Session<Reactor, J>,
+    recent: RefCell<VecDeque<Notification>>,
+}
+
+impl<J: Journal> Observer<J> {
+    pub fn new(
+        scope: Handle,
+        runtime: &mut Runtime,
+        session: Session<Reactor, J>,
+    ) -> Result<Self, Status> {
+        let protocol = subscriber::PROTOCOL_ID;
+        // SAFETY: both handles remain private; the broker owns a clone per name.
+        let (endpoint, slot) = unsafe {
+            let ep =
+                OwnedHandle::from_raw(axon_sys::endpoint_create(scope, protocol as u32 as u64)?);
+            let slot = OwnedHandle::from_raw(axon_sys::slot_create(
+                scope,
+                axon_axi::protocol_id("ash", "events", 1),
+                protocol,
+            )?);
+            axon_sys::slot_rebind(slot.as_handle(), ep.as_handle())?;
+            (ep, slot)
+        };
+        for &name in NAMES {
+            runtime
+                .block_on(session.subscribe(Packet {
+                    body: SubscribeRequest {
+                        name: name.into(),
+                        target: HandleIndex(0),
+                    },
+                    handles: vec![slot.try_clone()?],
+                }))?
+                .body
+                .map_err(|_| Status::BAD_STATE)?;
+        }
+        Ok(Self {
+            endpoint,
+            _subscriptions: session,
+            recent: RefCell::new(VecDeque::with_capacity(LIMIT)),
+        })
+    }
+
+    async fn deliver(
+        &self,
+        reactor: &Reactor,
+        broker: &Broker<Reactor, J>,
+        source: &Session<Reactor, J>,
+        event: &Notification,
+    ) -> Result<(), Status> {
+        let endpoint = Endpoint::new(reactor, &self.endpoint, 1)?;
+        let listen = endpoint.serve(|req| async move {
+            subscriber::dispatch(self, req.header.protocol, req.header.method, &req.payload)
+                .await
+                .map_err(|_| Status::PROTOCOL_MISMATCH)
+        });
+        axon_rt::select! {
+            result = broker.notify(source, event) => result.map_err(|_| Status::BAD_STATE),
+            result = listen => result.and(Err(Status::BAD_STATE)),
+        }
+    }
+}
+
+impl<J> subscriber::SubscriberServer for Observer<J> {
+    async fn on_event(&self, request: subscriber::OnEventRequest) -> subscriber::OnEventResponse {
+        let e = request.event;
+        if e.durable || e.realm != RealmId::ROOT.as_u64() {
+            return Err(subscriber::BusError::PermissionDenied);
+        }
+        let body = Notification::decode(&e.name, &e.payload.0)
+            .map_err(|_| subscriber::BusError::UnknownEvent)?;
+        let mut recent = self.recent.borrow_mut();
+        if recent.len() == LIMIT {
+            recent.pop_front();
+        }
+        recent.push_back(body);
+        Ok(None)
+    }
+}
+
+impl Services {
+    fn notify(&mut self, event: Notification) {
+        let reactor = self.runtime.reactor();
+        let work = self
+            .observer
+            .deliver(&reactor, &self.broker, &self.events, &event);
+        // No listener can undo an already published binding or disk commit.
+        if let Err(e) = self
+            .runtime
+            .block_on(alloc::boxed::Box::pin(work))
+            .and_then(|r| r)
+        {
+            axon_rt::println!("events: {} delivery failed: {e:?}", event.name());
+        }
+    }
+
+    fn binding_event(&mut self, name: &str, change: ServiceChange) {
+        let instance = self.realm.declaration_id(RealmId::ROOT, name).unwrap();
+        let current = self.realm.get(name).unwrap();
+        let generation = current.generation;
+        let key = name.into();
+        let binding = match change {
+            ServiceChange::Added => Notification::ServiceAdded(ServiceAdded {
+                key,
+                instance,
+                generation,
+            }),
+            ServiceChange::Removed => Notification::ServiceRemoved(ServiceRemoved {
+                key,
+                instance,
+                generation,
+            }),
+            ServiceChange::Rebound => Notification::ServiceRebound(ServiceRebound {
+                key,
+                instance,
+                generation,
+            }),
+        };
+        self.notify(binding);
+        let state = match current.lifecycle {
+            Lifecycle::Active => InstanceState::Active,
+            Lifecycle::Disposed => InstanceState::Disposed,
+            Lifecycle::Disposing => InstanceState::Disposing,
+            Lifecycle::Loading => InstanceState::Loading,
+            Lifecycle::Pending => InstanceState::Pending,
+            Lifecycle::Failed => InstanceState::Failed,
+        };
+        self.notify(Notification::StateChanged(StateChanged {
+            instance: Instance {
+                id: instance,
+                name: name.into(),
+                state,
+            },
+            generation,
+        }));
+    }
+
+    pub fn announce(&mut self) {
+        // Recovery selects a final generation before any boot announcements.
+        let services: alloc::vec::Vec<_> = self.realm.instances().collect();
+        for item in services {
+            if item.lifecycle == Lifecycle::Active {
+                self.binding_event(item.service, ServiceChange::Added);
+            }
+        }
+        self.notify(Notification::FsMounted(FsMounted {
+            path: "/".into(),
+            device: "dev.blk.0".into(),
+            filesystem: "ext4".into(),
+            read_only: true,
+        }));
+        self.observe_link();
+    }
+
+    pub fn observe_link(&mut self) {
+        let Some(up) = self.network.as_ref().and_then(|nic| nic.link_up()) else {
+            return;
+        };
+        if self.carrier.replace(up) != Some(up) {
+            let iface = "eth0".into();
+            self.notify(if up {
+                Notification::LinkUp(LinkUp { iface })
+            } else {
+                Notification::LinkDown(LinkDown { iface })
+            });
+        }
+    }
+
+    pub fn rebound(&mut self) {
+        self.binding_event("net", ServiceChange::Rebound);
+    }
+
+    pub fn finish_commit(&mut self) {
+        if let Some((applied, rebound)) = self.committed.take() {
+            if rebound {
+                self.rebound();
+            }
+            if let Some(patch_id) = applied {
+                self.notify(Notification::PatchApplied(PatchApplied { patch_id }));
+            }
+        }
+    }
+
+    pub fn show_events(&mut self, filter: &str) -> fmt::Result {
+        for event in self.observer.recent.borrow().iter() {
+            if filter.is_empty() || event.name() == filter {
+                write!(self.console, "{} ", event.name())?;
+                match event {
+                    Notification::ServiceAdded(e) => write!(
+                        self.console,
+                        "{} id={} generation={}",
+                        e.key, e.instance, e.generation
+                    )?,
+                    Notification::ServiceRemoved(e) => write!(
+                        self.console,
+                        "{} id={} generation={}",
+                        e.key, e.instance, e.generation
+                    )?,
+                    Notification::ServiceRebound(e) => write!(
+                        self.console,
+                        "{} id={} generation={}",
+                        e.key, e.instance, e.generation
+                    )?,
+                    Notification::StateChanged(e) => write!(
+                        self.console,
+                        "{} id={} generation={} {:?}",
+                        e.instance.name, e.instance.id, e.generation, e.instance.state
+                    )?,
+                    Notification::PatchApplied(e) => write!(self.console, "id={}", e.patch_id)?,
+                    Notification::FsMounted(e) => write!(
+                        self.console,
+                        "{} {} {} read_only={}",
+                        e.path, e.device, e.filesystem, e.read_only
+                    )?,
+                    Notification::LinkUp(e) => self.console.write_str(&e.iface)?,
+                    Notification::LinkDown(e) => self.console.write_str(&e.iface)?,
+                }
+                self.console.write_str("\r\n")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), Status> {
+        self.counter.set(false).map_err(|_| Status::BAD_STATE)?;
+        let services: alloc::vec::Vec<_> = self.realm.instances().collect();
+        for item in services.into_iter().rev() {
+            self.realm
+                .stop(item.service)
+                .map_err(|_| Status::BAD_STATE)?;
+            self.binding_event(item.service, ServiceChange::Removed);
+        }
+        let removed = self
+            .observer
+            .recent
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, Notification::ServiceRemoved(_)))
+            .count();
+        axon_rt::println!("events: observed {removed} service removals");
+        Ok(())
+    }
+}
