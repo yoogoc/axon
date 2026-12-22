@@ -4,7 +4,7 @@ use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME};
 use axon_rt::{executor::Runtime, ipc};
 use axon_sys::OwnedHandle;
 
-mod colocated;
+pub(super) mod colocated;
 pub(super) mod handoff;
 pub(super) mod process;
 mod typed;

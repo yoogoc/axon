@@ -134,10 +134,13 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         let result = axon_sys::endpoint_create(scope, 0)?;
         let send = axon_sys::handle_dup(result)?;
         *stage = 6;
+        // Compare the entire init Scope before starting the runner: its first
+        // blocking receive on `result` also charges the Endpoint owner.
+        let pair = runtime_test::colocated::Pair::load(scope)?;
         axon_sys::proc_start(process, thread, entry, sp, 0, send)?;
         let deadline = Instant(axon_sys::clock_get()?.0.saturating_add(10_000_000_000));
         *stage = 7;
-        runtime_test::handoff::serve(scope, child, region, result, deadline)?;
+        runtime_test::handoff::serve(scope, child, region, result, deadline, pair)?;
         let report = axon_sys::ipc_registers(number::IPC_REPLY_RECV, result, empty, deadline)?;
         *stage = 8;
         if report.header.len != 8 || report.words[0] != 1 {

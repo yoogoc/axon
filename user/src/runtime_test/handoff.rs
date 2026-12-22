@@ -74,12 +74,10 @@ pub(crate) fn serve(
     region: Handle,
     report: Handle,
     deadline: Instant,
+    mut pair: super::colocated::Pair,
 ) -> Result<(), Status> {
     let mut runtime = Runtime::new(parent)?;
     let reactor = runtime.reactor();
-    let mut pair = runtime
-        .block_on(reactor.timeout(super::colocated::Pair::start(parent), deadline))?
-        .flatten()?;
     let controller = pair.first.controller().as_handle();
     // SAFETY: the runner supervises only the two test plugins. It never
     // receives the controller for init or the sibling Instance service.

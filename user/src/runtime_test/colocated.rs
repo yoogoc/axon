@@ -76,7 +76,12 @@ impl Plugin for Observer {
     }
 }
 impl Pair {
-    pub async fn start(parent: Handle) -> Result<Self, Status> {
+    pub fn load(parent: Handle) -> Result<Self, Status> {
+        // No device or timer awaits in this fixture, only local apply futures.
+        axon_rt::executor::Executor::new().drive(Self::start(parent), |_| Err(Status::BAD_STATE))?
+    }
+
+    async fn start(parent: Handle) -> Result<Self, Status> {
         let bus = Dispatcher::new(2).map_err(|_| Status::BAD_STATE)?;
         let group = axon_plugin::host!(First, Second, Observer)
             .map_err(|_| Status::BAD_STATE)?
@@ -123,7 +128,19 @@ impl Pair {
             }
             drop(launch(2).await.map_err(status)?);
         }
-        if super::scope_info(parent)? != before {
+        let after = super::scope_info(parent)?;
+        if after != before {
+            for s in [before, after] {
+                axon_rt::println!(
+                    "host! drift: children={} quota={} effects={} pending={} used={:?}",
+                    s.children,
+                    s.quota_children,
+                    s.effects,
+                    s.pending_charges,
+                    s.used
+                );
+                axon_rt::println!("delegated={:?}", s.delegated);
+            }
             return Err(Status::BAD_STATE);
         }
         axon_rt::println!("axon-plugin: host! failed, canceled and dropped loads, Scope unchanged");
