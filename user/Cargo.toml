@@ -29,6 +29,7 @@ bench = false
 required-features = ["freestanding"]
 
 [dependencies]
+axon-journald = { path = "../libs/axon-journald" }
 axon-axi = { path = "../libs/axon-axi" }
 axon-netd = { path = "../libs/axon-netd" }
 axon-realmd = { path = "../libs/axon-realmd" }

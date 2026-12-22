@@ -15,7 +15,11 @@ pub struct Disk {
 impl Disk {
     pub fn open(devices: &mut Devices) -> Result<Self, Status> {
         const READ_ONLY: u64 = 1 << 5;
-        let mut device = devices.take(BLOCK_DEVICE_ID, 0, READ_ONLY)?;
+        Self::attach(devices, READ_ONLY)
+    }
+
+    fn attach(devices: &mut Devices, required: u64) -> Result<Self, Status> {
+        let mut device = devices.take(BLOCK_DEVICE_ID, required, 0)?;
         let queue = devices.queue(&mut device, 0)?;
         let sectors = u64::from(device.0.config32(0)) | (u64::from(device.0.config32(4)) << 32);
         device.0.driver_ready().map_err(|_| Status::BAD_STATE)?;
@@ -83,6 +87,75 @@ impl Disk {
         self.queue.read(16, out).map_err(|_| BlockError::Io)
     }
 }
+use axon_journald::volume::{self, Error, Sector};
+
+/// Only this newtype can submit writes. The root disk stays read-only.
+pub struct JournalDisk(Disk);
+impl JournalDisk {
+    pub fn open(devices: &mut Devices) -> Result<volume::Volume<Self>, Status> {
+        const FLUSH: u64 = 1 << 9;
+        let disk = Disk::attach(devices, FLUSH)?;
+        volume::Volume::open(Self(disk)).map_err(|error| {
+            axon_rt::println!("journald: cannot open volume: {error:?}");
+            Status::BAD_STATE
+        })
+    }
+    fn submit(&mut self, sector: u64, data: Option<&Sector>) -> Result<(), Error> {
+        let disk = &mut self.0;
+        if sector >= disk.sectors {
+            return Err(Error::Invalid);
+        }
+        let mut header = [0; 16];
+        header[0] = if data.is_some() { 1 } else { 4 }; // VIRTIO_BLK_T_OUT / FLUSH
+        header[8..].copy_from_slice(&sector.to_le_bytes());
+        disk.queue.write(0, &header).map_err(|_| Error::Io)?;
+        let mut len = header.len();
+        if let Some(data) = data {
+            disk.queue.write(len, data).map_err(|_| Error::Io)?;
+            len += data.len();
+        }
+        disk.queue.write(len, &[0xff]).map_err(|_| Error::Io)?;
+        disk.queue
+            .submit(
+                &mut disk.device.0,
+                &[
+                    Buffer {
+                        offset: 0,
+                        len,
+                        writable: false,
+                    },
+                    Buffer {
+                        offset: len,
+                        len: 1,
+                        writable: true,
+                    },
+                ],
+            )
+            .map_err(|_| Error::Io)?;
+        let written = wait(&mut disk.queue).map_err(|_| Error::Io)?;
+        let mut status = [0xff];
+        disk.queue.read(len, &mut status).map_err(|_| Error::Io)?;
+        if written != 1 || status != [0] {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+}
+impl volume::Device for JournalDisk {
+    fn sectors(&self) -> u64 {
+        self.0.sectors
+    }
+    fn read(&mut self, sector: u64, out: &mut Sector) -> Result<(), Error> {
+        self.0.read_sectors(sector, out).map_err(|_| Error::Io)
+    }
+    fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error> {
+        self.submit(sector, Some(data))
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        self.submit(0, None)
+    }
+}
+
 impl BlockDevice for Disk {
     fn sector_count(&self) -> u64 {
         self.sectors

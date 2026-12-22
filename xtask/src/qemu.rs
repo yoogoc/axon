@@ -11,6 +11,7 @@ pub struct Options {
     pub release: bool,
     pub cmdline: String,
     pub profile: Profile,
+    pub journal: Option<String>,
     pub echo_port: Option<std::num::NonZeroU16>,
 }
 
@@ -29,6 +30,7 @@ impl Options {
             release: false,
             cmdline: "log=debug".into(),
             profile: Profile::Boot,
+            journal: None,
             echo_port: None,
         };
         let mut args = args.iter();
@@ -165,6 +167,17 @@ pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>>
         ]);
     if options.echo_port.is_some() && options.profile != Profile::Server {
         return Err("--echo-port requires --profile server".into());
+    }
+    // QEMU virt assigns MMIO slots in descending order; the guest probes in
+    // ascending order. Require RO on the first disk and FLUSH on the second.
+    if options.profile != Profile::Boot {
+        let path = options.journal.as_ref().ok_or("missing journal image")?;
+        command.args([
+            "-drive",
+            &format!("if=none,id=journal,format=raw,file={path}"),
+            "-device",
+            "virtio-blk-device,drive=journal",
+        ]);
     }
     add_devices(&mut command, options.profile, options.echo_port);
     if options.gdb {

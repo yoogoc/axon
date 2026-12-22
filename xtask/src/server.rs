@@ -89,6 +89,17 @@ pub fn run(release: bool) -> Result<()> {
     options.cmdline = "log=info".into();
     crate::build(release)?;
     crate::image::prepare(release, &options.cmdline, options.profile)?;
+    let path = format!("target/test-server-{}.journal", std::process::id());
+    crate::journal::provision(&path, true)?;
+    options.journal = Some(path.clone());
+    let result = session(options);
+    if result.is_ok() {
+        std::fs::remove_file(path)?;
+    }
+    result
+}
+
+fn session(mut options: qemu::Options) -> Result<()> {
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
     options.echo_port = std::num::NonZeroU16::new(addr.port());
     let mut child = ChildGuard(

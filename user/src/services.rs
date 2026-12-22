@@ -55,6 +55,7 @@ pub fn schema(name: &str) -> Option<&'static Schema> {
 
 pub struct Services {
     pub files: Files<Disk>,
+    pub journal: axon_journald::volume::Volume<crate::disk::JournalDisk>,
     pub console: Console,
     pub network: Option<Stack<Nic>>,
     pub sectors: u64,
@@ -178,6 +179,7 @@ impl Services {
             counter,
             net_client,
             files: files.ok_or(Status::BAD_STATE)?,
+            journal: crate::disk::JournalDisk::open(devices)?,
             console: console.ok_or(Status::BAD_STATE)?,
             network,
             sectors,

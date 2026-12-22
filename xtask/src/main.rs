@@ -4,6 +4,7 @@ mod axi;
 mod bootfs;
 mod check_arch;
 mod image;
+mod journal;
 mod qemu;
 mod server;
 mod symbolize;
@@ -49,6 +50,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             build(options.release)?;
             image::prepare(options.release, &options.cmdline, profile)?;
+            if profile != qemu::Profile::Boot {
+                let path = format!("target/axon-{}.journal", profile.name());
+                journal::provision(&path, false)?;
+                options.journal = Some(path);
+            }
             if !qemu::command(&options)?.status()?.success() {
                 return Err("QEMU failed".into());
             }
