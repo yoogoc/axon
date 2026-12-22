@@ -101,6 +101,26 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_drops_pending_tasks() {
+        struct DropFlag(&'static core::sync::atomic::AtomicBool);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, core::sync::atomic::Ordering::Release);
+            }
+        }
+        static DROPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        let mut ex = Executor::new();
+        ex.spawn(async {
+            let _guard = DropFlag(&DROPPED);
+            core::future::pending::<()>().await;
+        })
+        .unwrap();
+        assert_eq!(ex.run_until_stalled(), 0);
+        assert_eq!(ex.cancel_all(), 1);
+        assert!(DROPPED.load(core::sync::atomic::Ordering::Acquire));
+        assert!(ex.is_empty());
+    }
+    #[test]
     fn runs_ready_tasks_and_retains_pending_tasks() {
         let mut ex = Executor::new();
         ex.spawn(async {}).unwrap();
