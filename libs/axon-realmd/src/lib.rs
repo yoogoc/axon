@@ -117,6 +117,46 @@ impl Realm {
             .find(|instance| instance.service == service)
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handoff {
+    pub service: &'static str,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Patch {
+    pub service: &'static str,
+    pub enabled: bool,
+}
+
+impl Realm {
+    pub fn export_handoff(&self, service: &str) -> Result<Handoff, Error> {
+        let instance = self.get(service).ok_or(Error::MissingDependency)?;
+        Ok(Handoff {
+            service: instance.service,
+            generation: instance.restarts as u64 + 1,
+        })
+    }
+
+    pub fn import_handoff(&mut self, handoff: Handoff) -> Result<(), Error> {
+        let instance = self
+            .instances
+            .iter_mut()
+            .find(|instance| instance.service == handoff.service)
+            .ok_or(Error::MissingDependency)?;
+        instance.restarts = handoff.generation.saturating_sub(1) as u32;
+        instance.lifecycle = Lifecycle::Running;
+        Ok(())
+    }
+
+    pub fn apply_patch(&mut self, patch: Patch) -> Result<(), Error> {
+        if patch.enabled {
+            self.start(patch.service)
+        } else {
+            self.stop(patch.service)
+        }
+    }
+}
 fn visit(
     name: &'static str,
     services: &[Service],
@@ -205,6 +245,28 @@ mod tests {
         realm.restart("log").unwrap();
         assert_eq!(realm.get("log").unwrap().restarts, 1);
         realm.stop("log").unwrap();
+        assert_eq!(realm.get("log").unwrap().lifecycle, Lifecycle::Stopped);
+    }
+
+    #[test]
+    fn handoff_and_patches_restore_service_state() {
+        let plan = RealmPlan::build(&[Service {
+            name: "log",
+            dependencies: &[],
+        }])
+        .unwrap();
+        let mut realm = Realm::from_plan(&plan);
+        realm.start("log").unwrap();
+        let handoff = realm.export_handoff("log").unwrap();
+        realm.stop("log").unwrap();
+        realm.import_handoff(handoff).unwrap();
+        assert_eq!(realm.get("log").unwrap().lifecycle, Lifecycle::Running);
+        realm
+            .apply_patch(Patch {
+                service: "log",
+                enabled: false,
+            })
+            .unwrap();
         assert_eq!(realm.get("log").unwrap().lifecycle, Lifecycle::Stopped);
     }
 
