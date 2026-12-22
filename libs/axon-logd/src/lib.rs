@@ -38,6 +38,9 @@ impl Logger {
         target: &'static str,
         message: &'static str,
     ) -> bool {
+        if self.capacity == 0 {
+            return false;
+        }
         if self.records.len() == self.capacity {
             self.records.remove(0);
         }
@@ -58,11 +61,20 @@ impl Logger {
     pub fn len(&self) -> usize {
         self.records.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zero_capacity_rejects_records_without_eviction() {
+        let mut log = Logger::new(0);
+        assert!(!log.append(1, Level::Info, "boot", "start"));
+        assert!(log.is_empty());
+    }
     #[test]
     fn keeps_bounded_recent_records() {
         let mut log = Logger::new(2);
