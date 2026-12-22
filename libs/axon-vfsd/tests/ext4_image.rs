@@ -135,6 +135,22 @@ fn reads_mke2fs_images_with_real_sector_io() {
         .unwrap();
         assert_eq!(names.len(), 322);
         assert!(names.iter().any(|name| name == b"item-319"));
+        let mut cookie = 0;
+        for expected in &names {
+            let next = fs
+                .read_dir_from(many.number, cookie, |entry, next| {
+                    assert_eq!(entry.name, expected);
+                    ControlFlow::Break(next)
+                })
+                .unwrap()
+                .unwrap();
+            assert!(next > cookie);
+            cookie = next;
+        }
+        assert_eq!(
+            fs.read_dir_from(many.number, cookie, |_, _| ControlFlow::Break(())),
+            Ok(None)
+        );
         let mut out = vec![0; expected.len()];
         assert_eq!(fs.read_file("/many/item-319", 0, &mut out), Ok(3));
         assert_eq!(&out[..3], b"319");
