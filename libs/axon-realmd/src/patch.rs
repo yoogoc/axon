@@ -114,7 +114,10 @@ pub const APPLY: u16 = 0;
 pub const REVERT: u16 = 1;
 
 #[derive(Default, Debug, PartialEq, Eq)]
-pub struct PatchLayers(alloc::vec::Vec<PatchFile>);
+pub struct PatchLayers {
+    active: alloc::vec::Vec<PatchFile>,
+    high_water: u64,
+}
 
 #[derive(Default, Debug, PartialEq, Eq, Copy, Clone)]
 pub struct Effective {
@@ -131,11 +134,16 @@ pub struct Change<'a> {
     next: Effective,
 }
 impl PatchLayers {
+    /// Automatically assigned IDs never alias a reverted entry, even after replay.
+    /// Explicit AP1 files retain their original IDs and may be reapplied.
+    pub fn next_id(&self) -> Result<u64, Error> {
+        self.high_water.checked_add(1).ok_or(Error::Full)
+    }
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.0.iter().map(|p| p.id)
+        self.active.iter().map(|p| p.id)
     }
     pub fn effective(&self) -> Effective {
-        Self::resolve(self.0.iter())
+        Self::resolve(self.active.iter())
     }
     fn resolve<'a>(layers: impl Iterator<Item = &'a PatchFile>) -> Effective {
         let mut view = Effective::default();
@@ -154,8 +162,8 @@ impl PatchLayers {
         if self.ids().any(|id| id == patch.id) {
             return Err(Error::Duplicate);
         }
-        self.0.try_reserve(1).map_err(|_| Error::Full)?;
-        let next = Self::resolve(self.0.iter().chain([&patch]));
+        self.active.try_reserve(1).map_err(|_| Error::Full)?;
+        let next = Self::resolve(self.active.iter().chain([&patch]));
         Ok(Change {
             layers: self,
             patch,
@@ -165,9 +173,9 @@ impl PatchLayers {
     }
     pub fn revert(&mut self, id: u64) -> Result<Change<'_>, Error> {
         let i = self.ids().position(|n| n == id).ok_or(Error::NotFound)?;
-        let next = Self::resolve(self.0[..i].iter().chain(&self.0[i + 1..]));
+        let next = Self::resolve(self.active[..i].iter().chain(&self.active[i + 1..]));
         Ok(Change {
-            patch: self.0[i],
+            patch: self.active[i],
             layers: self,
             remove: Some(i),
             next,
@@ -205,9 +213,10 @@ impl Change<'_> {
     }
     pub fn commit(self) {
         if let Some(i) = self.remove {
-            self.layers.0.remove(i);
+            self.layers.active.remove(i);
         } else {
-            self.layers.0.push(self.patch);
+            self.layers.high_water = self.layers.high_water.max(self.patch.id);
+            self.layers.active.push(self.patch);
         }
     }
 }
@@ -260,6 +269,23 @@ mod tests {
         let wrong = encode_patch(1, &[ReplaceNet]).unwrap();
         assert_eq!(live.replay(REVERT, &wrong), Err(Error::InvalidData));
         assert!(live.effective().fs_counter);
+    }
+
+    #[test]
+    fn generated_ids_track_only_committed_applies_across_replay_and_exhaustion() {
+        let mut layers = PatchLayers::default();
+        let a = encode_patch(19, &[ReplaceNet]).unwrap();
+        let b = encode_patch(2, &[SetFsCounter(false)]).unwrap();
+        let last = encode_patch(u64::MAX, &[ReplaceNet]).unwrap();
+        assert!(layers.apply(&a).is_ok());
+        assert_eq!(layers.next_id(), Ok(1));
+        layers.replay(APPLY, &a).unwrap();
+        layers.replay(APPLY, &b).unwrap();
+        layers.replay(REVERT, &a).unwrap();
+        assert_eq!(layers.next_id(), Ok(20));
+        layers.replay(APPLY, &last).unwrap();
+        layers.replay(REVERT, &last).unwrap();
+        assert_eq!(layers.next_id(), Err(Error::Full));
     }
 
     #[test]
