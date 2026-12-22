@@ -37,6 +37,10 @@ pub enum Error {
     NoDevice,
     QueueUnavailable,
     InvalidQueueSize,
+    ResetTimeout,
+    FeaturesRejected,
+    InvalidCompletion,
+    InvalidBuffer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,18 +214,54 @@ impl<R: RegisterIo> Transport<R> {
     pub fn failed(&self) -> bool {
         self.status() & STATUS_FAILED != 0
     }
-    pub fn initialize(&mut self) {
-        self.set_status(1);
-        self.set_status(1 | 2 | 4);
+    pub fn reset(&mut self) -> Result<(), Error> {
+        self.set_status(0);
+        for _ in 0..100_000 {
+            if self.status() == 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(Error::ResetTimeout)
     }
-    pub fn negotiate_features(&mut self, supported: u64, wanted: u64) -> u64 {
-        let negotiated = supported & wanted;
+    /// Negotiate before publishing any queues. Modern MMIO requires VERSION_1.
+    pub fn initialize(&mut self, required: u64, optional: u64) -> Result<u64, Error> {
+        const VERSION_1: u64 = 1 << 32;
+        self.reset()?;
+        self.set_status(1);
+        self.set_status(1 | 2);
+        let required = required | VERSION_1;
         self.io.write32(mmio::DEVICE_FEATURES_SEL, 0);
-        self.io.write32(mmio::DRIVER_FEATURES, negotiated as u32);
-        self.io.write32(mmio::DRIVER_FEATURES_SEL, 1);
-        self.io
-            .write32(mmio::DRIVER_FEATURES, (negotiated >> 32) as u32);
-        negotiated
+        let low = u64::from(self.io.read32(mmio::DEVICE_FEATURES));
+        self.io.write32(mmio::DEVICE_FEATURES_SEL, 1);
+        let supported = low | (u64::from(self.io.read32(mmio::DEVICE_FEATURES)) << 32);
+        if supported & required != required {
+            self.set_status(1 | 2 | STATUS_FAILED);
+            return Err(Error::FeaturesRejected);
+        }
+        let negotiated = supported & (required | optional);
+        for bank in 0..2 {
+            self.io.write32(mmio::DRIVER_FEATURES_SEL, bank);
+            self.io
+                .write32(mmio::DRIVER_FEATURES, (negotiated >> (32 * bank)) as u32);
+        }
+        self.set_status(1 | 2 | STATUS_FEATURES_OK);
+        if !self.features_accepted() || self.failed() {
+            self.set_status(self.status() | STATUS_FAILED);
+            return Err(Error::FeaturesRejected);
+        }
+        Ok(negotiated)
+    }
+    pub fn driver_ready(&mut self) -> Result<(), Error> {
+        if self.status() != (1 | 2 | STATUS_FEATURES_OK) {
+            return Err(Error::FeaturesRejected);
+        }
+        self.set_status(1 | 2 | STATUS_FEATURES_OK | 4);
+        Ok(())
+    }
+    pub fn config32(&self, offset: usize) -> u32 {
+        assert!(offset < 0x100 && offset.is_multiple_of(4));
+        self.io.read32(mmio::CONFIG + offset)
     }
     pub fn select_queue(&mut self, index: u32, size: u32) -> Result<(), Error> {
         self.io.write32(mmio::QUEUE_SEL, index);
@@ -297,6 +337,23 @@ mod tests {
     fn validates_handshake() {
         assert_eq!(Transport::new(Fake::new(2)).unwrap().info().device_id, 2);
         assert!(matches!(Transport::new(Fake::new(0)), Err(Error::NoDevice)));
+    }
+    #[test]
+    fn modern_transport_requires_version_and_defers_driver_ok() {
+        let mut io = Fake::new(2);
+        io.regs[mmio::DEVICE_FEATURES / 4] = 0x21;
+        let mut transport = Transport::new(io).unwrap();
+        assert!(transport.driver_ready().is_err());
+        assert_eq!(transport.initialize(0x20, 0x80), Ok((1 << 32) | 0x20));
+        assert_eq!(transport.status(), 11);
+        assert_eq!(transport.io.read32(mmio::DRIVER_FEATURES_SEL), 1);
+        assert_eq!(transport.io.read32(mmio::DRIVER_FEATURES), 1);
+        transport.driver_ready().unwrap();
+        assert_eq!(transport.status(), 15);
+        assert_eq!(transport.initialize(2, 0), Err(Error::FeaturesRejected));
+        assert!(transport.failed());
+        transport.io.regs[mmio::DEVICE_FEATURES / 4] = 0;
+        assert_eq!(transport.initialize(0, 0), Err(Error::FeaturesRejected));
     }
     #[test]
     fn rejects_dma_address_overflow() {
