@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["user", "libs/axon-logd", "libs/axon-netd", "libs/axon-vfsd", "libs/axon-virtio", "libs/axon-plugin", "libs/axon-axi", "libs/axon-realmd", "libs/axon-events", "libs/axon-devmgr", "kernel", "kernel/hal", "kernel/kmem", "kernel/object", "kernel/vm", "kernel/process", "kernel/syscall", "kernel/ktest-macros", "libs/axon-abi", "libs/axon-sys", "libs/axon-rt", "libs/axon-boot", "tools/syscall-gen", "xtask"]
+members = ["user", "libs/axon-journald", "libs/axon-logd", "libs/axon-netd", "libs/axon-vfsd", "libs/axon-virtio", "libs/axon-plugin", "libs/axon-axi", "libs/axon-realmd", "libs/axon-events", "libs/axon-devmgr", "kernel", "kernel/hal", "kernel/kmem", "kernel/object", "kernel/vm", "kernel/process", "kernel/syscall", "kernel/ktest-macros", "libs/axon-abi", "libs/axon-sys", "libs/axon-rt", "libs/axon-boot", "tools/syscall-gen", "xtask"]
 default-members = ["kernel/hal", "kernel/kmem", "kernel/object", "kernel/vm", "kernel/process", "kernel/syscall", "libs/axon-abi", "libs/axon-sys", "libs/axon-rt", "libs/axon-boot", "xtask"]
 
 [workspace.package]
