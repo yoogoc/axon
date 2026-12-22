@@ -86,11 +86,75 @@ fn export(
         .handles
         .insert_cap(&child.scope, cap.root(), now)
 }
+fn driver_memory(
+    child: &Created,
+    root: &Scope<A>,
+    window: axon_hal::devices::Region,
+) -> Result<axon_abi::bootstrap::DriverMemory, Status> {
+    use axon_abi::bootstrap::DriverMemory;
+    use axon_hal::paging::MemoryType;
+    use axon_object::resource::MmioResource;
+
+    if window.size as u64 != DriverMemory::MMIO_SIZE {
+        return Err(Status::INVALID_ARGS);
+    }
+    let range = window.base as u64..(window.base + window.size) as u64;
+    let resource = MmioResource::bootstrap(root, range.clone())?;
+    let now = crate::time::now();
+    let cap = CapTree::new(
+        root,
+        resource.clone(),
+        Grant {
+            rights: Rights::MANAGE,
+            badge: 0,
+            expiry: None,
+        },
+        now,
+    )?;
+    let registers = Vmo::physical(root, &resource, cap.root(), now, range)?;
+    let attach = |vmo: &ScopedArc<Vmo<A, RamFrames>, A>, address, flags| {
+        child.root_vmar.map(
+            &child.scope,
+            vmo,
+            MapRequest {
+                placement: Placement::At(address - child.root_vmar.vmar_info().range.start),
+                vmo_offset: 0,
+                len: vmo.size(),
+                flags,
+            },
+            || Err(Status::BAD_STATE),
+        )
+    };
+    let mmio = attach(
+        &registers,
+        0x9000_0000u64,
+        MapFlags {
+            memory: MemoryType::Device,
+            ..MapFlags::USER_RW
+        },
+    )?;
+    // Bootstrap alone owns these pages: no VMO handle, clone or arbitrary
+    // physical-address query is delegated to init or its children. Keeping the
+    // VMO in the root Scope pins the pages independently of the driver's VMAR.
+    let pages = Vmo::anonymous(root, DriverMemory::DMA_SIZE, RamFrames)?;
+    let mut physical = [0; 6];
+    for (i, addr) in physical.iter_mut().enumerate() {
+        *addr = pages.commit_page(i as u64 * DriverMemory::PAGE)?.address();
+    }
+    let dma = attach(&pages, 0x9001_0000u64, MapFlags::USER_RW)?;
+    Ok(DriverMemory {
+        mmio: mmio.range.start,
+        dma: dma.range.start,
+        physical,
+    })
+}
+
 pub fn run(
     image: &Elf<'_>,
     fuzz_seconds: u32,
     archive: &[u8],
-    cpus: u64,
+    virtio: Option<axon_hal::devices::Region>,
+    cpus: u32,
     memory: u64,
 ) -> Result<(), Status> {
     let quota = Quota {
@@ -169,8 +233,31 @@ pub fn run(
     let logger = root.create_object(axon_abi::ObjKind::DebugLog, |header| Ok(DebugLog(header)))?;
     let log = export(&child, &root, logger, Rights::WRITE)?;
     use axon_abi::bootstrap::Bootstrap;
+    let mut payload = [0; 64];
+    let drivers = if let Some(window) = virtio {
+        let memory = driver_memory(&child, &root, window)?;
+        let drivers = Endpoint::new(&child.scope)?;
+        let handle = export(&child, &child.scope, drivers.clone(), Rights::READ)?;
+        for (dst, w) in payload
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(memory.words())
+        {
+            dst.copy_from_slice(&w.to_le_bytes());
+        }
+        Endpoint::submit(
+            &drivers,
+            0,
+            Message::new(axon_abi::bootstrap::DriverMemory::HEADER, &payload)?,
+        )?;
+        handle
+    } else {
+        Handle::INVALID
+    };
     let words = Bootstrap {
         scope,
+        drivers,
         fuzz_seconds,
         base: FS,
         len: archive.len() as u64,
@@ -184,7 +271,6 @@ pub fn run(
         completion: report_handle,
     }
     .words();
-    let mut payload = [0; 64];
     for (dst, w) in payload.as_chunks_mut::<8>().0.iter_mut().zip(words) {
         dst.copy_from_slice(&w.to_le_bytes());
     }

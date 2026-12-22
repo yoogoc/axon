@@ -7,7 +7,8 @@ pub struct Bootstrap {
     pub fuzz_seconds: u32,
     pub base: u64,
     pub len: u64,
-    pub cpus: u64,
+    pub cpus: u32,
+    pub drivers: Handle,
     pub memory: u64,
     pub bootfs: Handle,
     pub log: Handle,
@@ -33,7 +34,7 @@ impl Bootstrap {
             pair(self.scope, self.fuzz_seconds),
             self.base,
             self.len,
-            self.cpus,
+            u64::from(self.cpus) | (u64::from(self.drivers.as_raw()) << 32),
             self.memory,
             pair(self.bootfs, self.log.as_raw()),
             pair(self.process, self.region.as_raw()),
@@ -46,6 +47,8 @@ impl Bootstrap {
         let [root, base, len, cpus, memory, files, objects, task] = msg.words;
         let lo = |w: u64| Handle::from_raw(w as u32);
         let hi = |w: u64| lo(w >> 32);
+        let drivers = hi(cpus);
+        let cpus = cpus as u32;
         let handles = [
             lo(root),
             lo(files),
@@ -74,6 +77,7 @@ impl Bootstrap {
             base,
             len,
             cpus,
+            drivers,
             memory,
             bootfs,
             log,
@@ -83,6 +87,80 @@ impl Bootstrap {
             completion,
         })
     }
+}
+
+/// Second, one-way bootstrap record for the trusted QEMU virtio driver host.
+/// DMA pages are individually contiguous, not necessarily adjacent in RAM.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct DriverMemory {
+    pub mmio: u64,
+    pub dma: u64,
+    pub physical: [u64; 6],
+}
+
+impl DriverMemory {
+    pub const HEADER: MsgHeader = MsgHeader {
+        method: 1,
+        ..Bootstrap::HEADER
+    };
+    pub const MMIO_SIZE: u64 = 0x4000;
+    pub const PAGE: u64 = 4096;
+    pub const DMA_SIZE: u64 = 6 * Self::PAGE;
+
+    pub fn words(self) -> [u64; 8] {
+        let mut words = [0; 8];
+        words[0] = self.mmio;
+        words[1] = self.dma;
+        words[2..].copy_from_slice(&self.physical);
+        words
+    }
+
+    pub fn decode(msg: RegisterMessage) -> Result<Self, Status> {
+        let [mmio, dma, physical @ ..] = msg.words;
+        if msg.header != Self::HEADER
+            || msg
+                .words
+                .iter()
+                .any(|&addr| addr == 0 || addr % Self::PAGE != 0)
+            || mmio.checked_add(Self::MMIO_SIZE).is_none()
+            || dma.checked_add(Self::DMA_SIZE).is_none()
+            || (mmio < dma + Self::DMA_SIZE && dma < mmio + Self::MMIO_SIZE)
+            || physical
+                .iter()
+                .enumerate()
+                .any(|(i, pa)| physical[..i].contains(pa) || pa.checked_add(Self::PAGE).is_none())
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        Ok(Self {
+            mmio,
+            dma,
+            physical,
+        })
+    }
+}
+
+#[test]
+fn driver_windows_cannot_alias_or_wrap() {
+    let mut msg = RegisterMessage {
+        header: DriverMemory::HEADER,
+        badge: 0,
+        words: [0x10000, 0x20000, 4096, 8192, 12288, 16384, 20480, 24576],
+    };
+    assert_eq!(DriverMemory::decode(msg).unwrap().words(), msg.words);
+    for (i, value) in [
+        (0, 0),
+        (1, 0x11000),
+        (1, u64::MAX - 4095),
+        (2, 1),
+        (7, 4096),
+    ] {
+        let mut bad = msg;
+        bad.words[i] = value;
+        assert_eq!(DriverMemory::decode(bad), Err(Status::INVALID_ARGS));
+    }
+    msg.header.method = 0;
+    assert_eq!(DriverMemory::decode(msg), Err(Status::INVALID_ARGS));
 }
 
 #[test]

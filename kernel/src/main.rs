@@ -236,7 +236,8 @@ fn kernel_main() -> ! {
         &image,
         fuzz_seconds,
         archive,
-        (ap_count + 1) as u64,
+        axon_hal::devices::virtio_window(&boot.device_tree()).ok(),
+        (ap_count + 1) as u32,
         devices
             .memory_bytes
             .map_or(boot.usable_bytes(), |n| n as u64),
