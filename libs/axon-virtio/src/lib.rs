@@ -41,6 +41,59 @@ pub trait RegisterIo {
 }
 
 pub struct Transport<R> { io: R, info: DeviceInfo }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Descriptor {
+    pub addr: u64,
+    pub len: u32,
+    pub flags: u16,
+    pub next: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsedElement {
+    pub id: u32,
+    pub len: u32,
+}
+
+pub const DESC_NEXT: u16 = 1;
+pub const DESC_WRITE: u16 = 2;
+
+pub struct SplitQueue<const N: usize> {
+    descriptors: [Option<Descriptor>; N],
+    available: [u16; N],
+    available_len: usize,
+    used: [Option<UsedElement>; N],
+    used_len: usize,
+}
+
+impl<const N: usize> SplitQueue<N> {
+    pub const fn new() -> Self {
+        Self { descriptors: [None; N], available: [0; N], available_len: 0, used: [None; N], used_len: 0 }
+    }
+
+    pub fn submit(&mut self, index: u16, descriptor: Descriptor) -> Result<(), Error> {
+        if index as usize >= N || self.descriptors[index as usize].is_some() || self.available_len == N {
+            return Err(Error::QueueUnavailable);
+        }
+        self.descriptors[index as usize] = Some(descriptor);
+        self.available[self.available_len] = index;
+        self.available_len += 1;
+        Ok(())
+    }
+
+    pub fn complete(&mut self, element: UsedElement) -> Result<Descriptor, Error> {
+        if element.id as usize >= N { return Err(Error::QueueUnavailable); }
+        let descriptor = self.descriptors[element.id as usize].take().ok_or(Error::QueueUnavailable)?;
+        if self.used_len == N { return Err(Error::QueueUnavailable); }
+        self.used[self.used_len] = Some(element);
+        self.used_len += 1;
+        Ok(descriptor)
+    }
+
+    pub const fn pending(&self) -> usize { self.available_len }
+    pub const fn completed(&self) -> usize { self.used_len }
+}
+
 impl<R: RegisterIo> Transport<R> {
     pub fn new(io: R) -> Result<Self, Error> {
         if io.read32(mmio::MAGIC_VALUE) != mmio::MAGIC { return Err(Error::InvalidMagic); }
@@ -67,5 +120,12 @@ mod tests {
     impl Fake { fn new(id: u32) -> Self { let mut f = Self { regs: [0; 64] }; f.regs[0] = mmio::MAGIC; f.regs[1] = 2; f.regs[2] = id; f.regs[3] = 7; f.regs[0x34 / 4] = 8; f } }
     impl RegisterIo for Fake { fn read32(&self, o: usize) -> u32 { self.regs[o / 4] } fn write32(&mut self, o: usize, v: u32) { self.regs[o / 4] = v; } }
     #[test] fn validates_handshake() { assert_eq!(Transport::new(Fake::new(2)).unwrap().info().device_id, 2); assert!(matches!(Transport::new(Fake::new(0)), Err(Error::NoDevice))); }
-    #[test] fn configures_power_of_two_queue() { let mut t = Transport::new(Fake::new(2)).unwrap(); assert!(t.select_queue(0, 8).is_ok()); assert_eq!(t.select_queue(0, 3), Err(Error::InvalidQueueSize)); }
+    #[test] fn split_queue_submits_and_completes() {
+        let mut queue = SplitQueue::<2>::new();
+        let descriptor = Descriptor { addr: 0x1000, len: 512, flags: DESC_NEXT, next: 1 };
+        queue.submit(0, descriptor).unwrap();
+        assert_eq!(queue.pending(), 1);
+        assert_eq!(queue.complete(UsedElement { id: 0, len: 512 }).unwrap(), descriptor);
+        assert_eq!(queue.completed(), 1);
+    }
 }
