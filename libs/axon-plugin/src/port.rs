@@ -17,6 +17,10 @@ impl PortAdapter {
         })
     }
     pub fn push_packet(&mut self, packet: PortPacket) -> Result<(), Error> {
+        let event = Self::translate(packet)?;
+        self.reactor.push(event)
+    }
+    pub fn translate(packet: PortPacket) -> Result<Event, Error> {
         let kind = match packet.kind {
             PacketKind::Signal => EventKind::Readable,
             PacketKind::PeerClosed => EventKind::Closed,
@@ -25,7 +29,7 @@ impl PortAdapter {
                 return Err(Error::Unsupported);
             }
         };
-        self.reactor.push(Event {
+        Ok(Event {
             key: packet.key,
             kind,
         })
