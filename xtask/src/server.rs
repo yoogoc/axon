@@ -168,6 +168,45 @@ pub fn run(release: bool) -> Result<()> {
     if term.command("call fs statfs {}")? != stats {
         return Err("detach changed fs response".into());
     }
+    let baseline = term.command("realm scope")?;
+    if !baseline.starts_with("children=") {
+        return Err("missing Scope counters".into());
+    }
+    term.check("realm counter on", "fs counter on calls=0 generation=2")?;
+    for attempt in 1..=3 {
+        term.check(
+            "realm counter crash",
+            "counter exception=Breakpoint policy=Waiting",
+        )?;
+        let end = Instant::now() + TIMEOUT;
+        let expected = format!(
+            "fs counter on calls=0 generation={} restarts={attempt}",
+            attempt + 2
+        );
+        while term.command("realm counter status")? != expected {
+            if Instant::now() >= end {
+                return Err(format!("restart timed out: {expected}").into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if term.command("call fs statfs {}")? != stats {
+            return Err("restart changed fs response".into());
+        }
+        term.check("realm counter status", "fs counter on calls=1 ")?;
+    }
+    term.check(
+        "realm counter crash",
+        "counter exception=Breakpoint policy=CircuitOpen",
+    )?;
+    term.check("realm counter status", "fs counter off")?;
+    if term.command("call fs statfs {}")? != stats {
+        return Err("failed interceptor blocked fs".into());
+    }
+    let after = term.command("realm scope")?;
+    if after != baseline {
+        return Err(format!("scope drift: {baseline} -> {after}").into());
+    }
+    term.check("realm counter off", "fs counter off")?;
     let mut client = None;
     for generation in 2..=4 {
         let response = term.command("realm replace net")?;

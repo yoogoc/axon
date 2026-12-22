@@ -22,6 +22,15 @@ fn serve(protocol: u32, endpoint: Handle) -> Result<(), Status> {
     let mut request = ipc::reply_recv(endpoint, None, &mut input, forever)?;
     loop {
         let header = request.header;
+        // Only direct supervisor messages can be one-way. A Slot call always
+        // carries a reply continuation, even for an unknown method ordinal.
+        if header.protocol == protocol
+            && header.flags == MsgHeader::ONEWAY
+            && header.method == u16::MAX
+            && request.payload.is_empty()
+        {
+            fail();
+        }
         if header.protocol != protocol || header.flags != 0 {
             return Err(Status::PROTOCOL_MISMATCH);
         }

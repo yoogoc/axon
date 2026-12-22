@@ -7,6 +7,7 @@ pub fn run(mut host: Services) -> Result<(), Status> {
     let mut input = [0; INPUT];
     host.console.send(b"ash> ")?;
     loop {
+        host.counter.poll()?;
         if let Some(net) = &mut host.network {
             net.poll(now_ms()?);
         }
@@ -27,7 +28,7 @@ pub fn run(mut host: Services) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
-                    host.console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\nrealm ls [/]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\nrealm counter on|off|status\r\n")?
+                    host.console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\nrealm ls [/]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\nrealm counter on|off|status|crash\r\n")?
                 }
                 "call" => host.call(arg.trim()).map_err(|_| Status::BAD_STATE)?,
                 "realm" if arg.starts_with("counter ") => host.counter.command(arg[8..].trim(), &mut host.console).map_err(|_| Status::BAD_STATE)?,
