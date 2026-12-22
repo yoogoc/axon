@@ -33,7 +33,7 @@ impl Drop for Temp {
 }
 
 #[test]
-#[ignore = "requires Linux e2fsprogs (mke2fs, e2fsck)"]
+#[ignore = "requires Linux e2fsprogs (mke2fs, e2fsck, dumpe2fs)"]
 fn reads_mke2fs_images_with_real_sector_io() {
     let path = std::env::temp_dir().join(format!("axon-ext4-{}", std::process::id()));
     fs::create_dir(&path).unwrap();
@@ -101,6 +101,22 @@ fn reads_mke2fs_images_with_real_sector_io() {
         let mut disk = Disk(File::open(&image).unwrap());
         let mut fs = Ext4Fs::mount(&mut disk).unwrap();
         assert_eq!(fs.superblock().block_size, size);
+        let stats = fs.statfs();
+        assert_eq!(stats.block_size, size);
+        assert_eq!(stats.blocks * u64::from(size), 32 * 1024 * 1024);
+        let dump = Command::new("dumpe2fs")
+            .env("LC_ALL", "C")
+            .arg("-h")
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(dump.status.success());
+        let header = String::from_utf8(dump.stdout).unwrap();
+        let free = header
+            .lines()
+            .find_map(|s| s.strip_prefix("Free blocks:"))
+            .unwrap();
+        assert_eq!(stats.free_blocks, free.trim().parse::<u64>().unwrap());
         let many = fs.lookup(ROOT_INODE, "many").unwrap();
         let mut names = Vec::new();
         fs.read_dir(many.number, |entry| {

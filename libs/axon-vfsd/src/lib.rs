@@ -15,7 +15,9 @@ pub mod node;
 pub mod tmpfs;
 pub use block::{Block, BlockCache, BlockDevice, BlockError, SECTOR_SIZE};
 pub use cache::{CacheError, Page, PageCache};
-pub use ext4::{Error as Ext4Error, Ext4Fs, ROOT_INODE, Reader as Ext4Reader, Superblock};
+pub use ext4::{
+    Error as Ext4Error, Ext4Fs, Ext4StatFs, ROOT_INODE, Reader as Ext4Reader, Superblock,
+};
 pub use ext4_dir::DirEntry;
 pub use ext4_extent::Extent;
 pub use ext4_inode::Inode;

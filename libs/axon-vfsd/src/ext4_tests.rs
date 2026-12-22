@@ -40,6 +40,51 @@ fn image() -> Vec<u8> {
     disk
 }
 
+#[test]
+fn statfs_validates_free_counts_and_decodes_64_bit_totals() {
+    let mut disk = image();
+    put32(&mut disk, B + 12, 21);
+    put32(&mut disk, B + 344, 1); // ignored unless 64BIT is enabled
+    let fs = Ext4Fs::mount(disk.as_slice()).unwrap();
+    assert_eq!(
+        fs.statfs(),
+        crate::Ext4StatFs {
+            block_size: 1024,
+            blocks: 32,
+            free_blocks: 21
+        }
+    );
+    put32(&mut disk, B + 12, 33);
+    assert_eq!(
+        Ext4Fs::mount(disk.as_slice()).err(),
+        Some(Error::InvalidSuperblock)
+    );
+
+    // Only the first group is read during mount; emulate a large sparse device.
+    struct Large<'a>(&'a [u8]);
+    impl BlockDevice for Large<'_> {
+        fn sector_count(&self) -> u64 {
+            (1 << 33) + 64
+        }
+        fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError> {
+            self.0.read_sectors(sector, out)
+        }
+    }
+    put32(&mut disk, B + 96, 0xc2);
+    put16(&mut disk, B + 254, 64);
+    put32(&mut disk, B + 336, 1);
+    put32(&mut disk, B + 32, 8192);
+    put32(&mut disk, B, ((1 << 19) + 1) * 16);
+    assert_eq!(
+        Ext4Fs::mount(Large(&disk)).err(),
+        Some(Error::InvalidSuperblock)
+    );
+    put32(&mut disk, B + 12, 21);
+    let stats = Ext4Fs::mount(Large(&disk)).unwrap().statfs();
+    assert_eq!(stats.blocks, (1 << 32) + 32);
+    assert_eq!(stats.free_blocks, (1 << 32) + 21);
+}
+
 fn extent(disk: &mut [u8], pos: usize, logical: u32, length: u16, physical: u32) {
     put32(disk, pos, logical);
     put16(disk, pos + 4, length);

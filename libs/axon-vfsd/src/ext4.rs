@@ -25,6 +25,15 @@ pub struct Superblock {
     pub block_size: u32,
     pub inode_count: u32,
 }
+
+/// Superblock totals in filesystem blocks, including blocks reserved for root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ext4StatFs {
+    pub block_size: u32,
+    pub blocks: u64,
+    pub free_blocks: u64,
+}
+
 // All fixed offsets below are relative to a complete on-disk record. Check
 // variable record bounds before passing a slice to these helpers.
 pub(crate) fn le16(bytes: &[u8], off: usize) -> u16 {
@@ -38,6 +47,7 @@ pub(crate) fn le32(bytes: &[u8], off: usize) -> u32 {
 struct Layout {
     sb: Superblock,
     blocks: u64,
+    free_blocks: u64,
     descriptors: u64,
     descriptor_size: usize,
     inodes_per_group: u32,
@@ -78,9 +88,11 @@ impl Layout {
         let inodes_per_group = le32(raw, 40);
         let inode_size = le16(raw, 88) as usize;
         let mut blocks = le32(raw, 4) as u64;
+        let mut free_blocks = le32(raw, 12) as u64;
         let mut descriptor_size = 32;
         if incompat & BIT64 != 0 {
             blocks |= (le32(raw, 336) as u64) << 32;
+            free_blocks |= (le32(raw, 344) as u64) << 32;
             descriptor_size = le16(raw, 254) as usize;
             if descriptor_size < 64
                 || !descriptor_size.is_power_of_two()
@@ -91,6 +103,7 @@ impl Layout {
         }
         if first != u32::from(log == 0)
             || blocks <= first as u64 + 1
+            || free_blocks > blocks
             || blocks > sectors / (block_size as u64 / SECTOR_SIZE as u64)
             || per_group == 0
             || per_group > block_size * 8
@@ -118,6 +131,7 @@ impl Layout {
                 inode_count,
             },
             blocks,
+            free_blocks,
             descriptors,
             descriptor_size,
             inodes_per_group,
@@ -157,6 +171,15 @@ impl<D: BlockDevice> Ext4Fs<D> {
 
     pub fn superblock(&self) -> Superblock {
         self.layout.sb
+    }
+
+    /// Validated at mount; no additional device I/O on this read-only volume.
+    pub fn statfs(&self) -> Ext4StatFs {
+        Ext4StatFs {
+            block_size: self.layout.sb.block_size,
+            blocks: self.layout.blocks,
+            free_blocks: self.layout.free_blocks,
+        }
     }
 
     pub fn into_device(self) -> D {
