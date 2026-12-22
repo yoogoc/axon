@@ -86,6 +86,19 @@ pub enum ErrorKind {
 }
 
 pub fn validate(document: &Document) -> Result<(), ParseError> {
+    for declaration in &document.types {
+        let fields = match declaration {
+            TypeDecl::Struct { fields, .. } => fields,
+            TypeDecl::Enum { variants, .. } => {
+                for variant in variants {
+                    validate_fields(&variant.fields)?;
+                }
+                continue;
+            }
+            TypeDecl::Resource { .. } => continue,
+        };
+        validate_fields(fields)?;
+    }
     for (index, left) in document.types.iter().enumerate() {
         let left_name = type_name(left);
         if document.types[index + 1..]
@@ -123,6 +136,20 @@ pub fn validate(document: &Document) -> Result<(), ParseError> {
     Ok(())
 }
 
+fn validate_fields(fields: &[Field]) -> Result<(), ParseError> {
+    for (index, field) in fields.iter().enumerate() {
+        if fields[index + 1..]
+            .iter()
+            .any(|other| other.name == field.name)
+        {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::DuplicateDeclaration,
+            });
+        }
+    }
+    Ok(())
+}
 fn type_name(declaration: &TypeDecl) -> &str {
     match declaration {
         TypeDecl::Struct { name, .. }
