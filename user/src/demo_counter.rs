@@ -45,15 +45,41 @@ fn serve(protocol: u32, endpoint: Handle) -> Result<(), Status> {
                 forever,
             )?;
         } else {
-            let reply = ipc::call(NEXT, header, request.payload, &mut output, forever)?;
+            let mut reply = ipc::call(NEXT, header, request.payload, &mut output, forever)?;
             drop(request);
             count = count.saturating_add(1);
-            request = ipc::reply_recv(
-                endpoint,
-                Some((reply.header, reply.payload)),
-                &mut input,
-                forever,
-            )?;
+            let response = if reply.header.handles == 0 {
+                Some((reply.header, reply.payload))
+            } else {
+                // NEXT needs the implicit reply. Defer only after it returns,
+                // then move the downstream entries into upstream escrow.
+                relay_handles(&mut reply)?;
+                None
+            };
+            request = ipc::reply_recv(endpoint, response, &mut input, forever)?;
+        }
+    }
+}
+
+fn relay_handles(reply: &mut ipc::Frame<'_>) -> Result<(), Status> {
+    // SAFETY: this thread still holds the upstream request's reply slot.
+    let token = match unsafe { axon_sys::ipc_defer_reply() } {
+        Err(Status::CANCELED) => return Ok(()),
+        result => result?,
+    };
+    let header = MsgHeader {
+        flags: 0,
+        handles: 0,
+        ..reply.header
+    };
+    let payload = reply.payload;
+    let handles = core::iter::from_fn(|| reply.take_handle());
+    match ipc::finish_reply_with_handles(token, header, payload, handles) {
+        Ok(()) | Err(Status::CANCELED) => Ok(()),
+        Err(error) => {
+            // SAFETY: discard any saved reply left by a failed snapshot.
+            let _ = unsafe { axon_sys::ipc_finish_reply(token, 0, 0, 0) };
+            Err(error)
         }
     }
 }
