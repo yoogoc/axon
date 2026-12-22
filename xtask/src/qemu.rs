@@ -1,30 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Profile {
-    Boot,
-    Minimal,
-    Server,
-}
-
-impl Profile {
-    pub fn parse(name: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        match name {
-            "boot" => Ok(Self::Boot),
-            "minimal" => Ok(Self::Minimal),
-            "server" => Ok(Self::Server),
-            _ => Err("unknown profile".into()),
-        }
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Boot => "boot",
-            Self::Minimal => "minimal",
-            Self::Server => "server",
-        }
-    }
-}
+pub use axon_realmd::Profile;
 
 #[derive(Debug)]
 pub struct Options {
@@ -161,11 +137,17 @@ mod tests {
 
     #[test]
     fn parses_profiles() {
-        assert_eq!(Profile::parse("boot").unwrap(), Profile::Boot);
-        assert_eq!(Profile::parse("minimal").unwrap(), Profile::Minimal);
-        assert_eq!(Profile::parse("server").unwrap(), Profile::Server);
+        assert_eq!(axon_realmd::parse_profile("boot").unwrap(), Profile::Boot);
+        assert_eq!(
+            axon_realmd::parse_profile("minimal").unwrap(),
+            Profile::Minimal
+        );
+        assert_eq!(
+            axon_realmd::parse_profile("server").unwrap(),
+            Profile::Server
+        );
         assert_eq!(Profile::Server.name(), "server");
-        assert!(Profile::parse("unknown").is_err());
+        assert!(axon_realmd::parse_profile("unknown").is_err());
     }
     fn parse(args: &[&str]) -> Result<Options, Box<dyn std::error::Error>> {
         Options::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())

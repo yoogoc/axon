@@ -62,29 +62,8 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     *stage = 1;
     let fs = BootFs::parse(bytes).map_err(|_| Status::INVALID_ARGS)?;
     let profile = fs.get("profile").ok_or(Status::BAD_STATE)?;
-    let manifest = core::str::from_utf8(profile).map_err(|_| Status::INVALID_ARGS)?;
-    let mut fields = manifest.split('\n');
-    let profile = fields
-        .next()
-        .and_then(|value| value.strip_prefix("profile="))
-        .ok_or(Status::INVALID_ARGS)?;
-    let bundles = fields
-        .next()
-        .and_then(|value| value.strip_prefix("bundles="))
-        .ok_or(Status::INVALID_ARGS)?;
-    if fields.next().is_some() || !matches!(profile, "boot" | "minimal" | "server") {
-        return Err(Status::INVALID_ARGS);
-    }
-    let expected = match profile {
-        "boot" => "base",
-        "minimal" => "base,storage",
-        "server" => "base,storage,net",
-        _ => unreachable!(),
-    };
-    if bundles != expected {
-        return Err(Status::INVALID_ARGS);
-    }
-    axon_rt::println!("init: profile {profile}");
+    let profile = axon_realmd::Profile::from_manifest(profile).ok_or(Status::INVALID_ARGS)?;
+    axon_rt::println!("init: profile {}", profile.name());
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
         .map_err(|_| Status::INVALID_ARGS)?;
 

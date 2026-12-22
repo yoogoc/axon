@@ -4,15 +4,6 @@ use std::{fs, path::Path, process::Command};
 const VERSION: &str = "12.9.4";
 const SHA256: &str = "847334bc4bc142de996fbd132806b89ed73ac9ab34dbc1e90cfebf1fcc68c2b1";
 
-fn profile_manifest(profile: super::qemu::Profile) -> Vec<u8> {
-    let bundles = match profile {
-        super::qemu::Profile::Boot => "base",
-        super::qemu::Profile::Minimal => "base,storage",
-        super::qemu::Profile::Server => "base,storage,net",
-    };
-    format!("profile={}\nbundles={bundles}\n", profile.name()).into_bytes()
-}
-
 pub fn prepare(
     release: bool,
     cmdline: &str,
@@ -51,7 +42,7 @@ pub fn prepare(
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
     }
-    let profile_manifest = profile_manifest(profile);
+    let profile_manifest = profile.manifest();
     let archive_bytes = crate::bootfs::pack(&mut [
         ("init", &init),
         ("utest-runner", &runner),
@@ -134,14 +125,29 @@ fn verify(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     #[test]
     fn manifests_selected_profile() {
-        assert_eq!(
-            super::profile_manifest(super::super::qemu::Profile::Boot),
-            b"profile=boot\nbundles=base\n"
-        );
-        assert_eq!(
-            super::profile_manifest(super::super::qemu::Profile::Server),
-            b"profile=server\nbundles=base,storage,net\n"
-        );
+        use axon_realmd::Profile;
+        for (profile, expected) in [
+            (Profile::Boot, "profile=boot\nbundles=base\n"),
+            (Profile::Minimal, "profile=minimal\nbundles=base,storage\n"),
+            (
+                Profile::Server,
+                "profile=server\nbundles=base,storage,net\n",
+            ),
+        ] {
+            let bytes = crate::bootfs::pack(&mut [("profile", &profile.manifest())]).unwrap();
+            let fs = axon_boot::BootFs::parse(&bytes).unwrap();
+            let manifest = fs.get("profile").unwrap();
+            assert_eq!(manifest, expected.as_bytes());
+            assert_eq!(Profile::from_manifest(manifest), Some(profile));
+        }
+        for invalid in [
+            "profile=boot\nbundles=base\n\n",
+            "profile=boot\nbundles=base\nextra=net\n",
+            "profile=server\nbundles=base\n",
+            "profile=unknown\nbundles=base\n",
+        ] {
+            assert_eq!(Profile::from_manifest(invalid.as_bytes()), None);
+        }
     }
 
     #[test]

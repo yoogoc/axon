@@ -33,7 +33,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if index + 1 >= run_args.len() {
                     return Err("--profile requires boot|minimal|server".into());
                 }
-                let profile = qemu::Profile::parse(&run_args[index + 1])?;
+                let profile = axon_realmd::parse_profile(&run_args[index + 1])
+                    .map_err(|_| "unknown profile; expected boot|minimal|server")?;
                 run_args.drain(index..=index + 1);
                 profile
             } else {

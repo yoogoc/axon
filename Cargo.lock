@@ -187,6 +187,7 @@ version = "0.1.0"
 dependencies = [
  "axon-abi",
  "axon-boot",
+ "axon-realmd",
  "axon-rt",
  "axon-sys",
 ]
@@ -916,6 +917,7 @@ dependencies = [
  "addr2line",
  "axon-axi",
  "axon-boot",
+ "axon-realmd",
  "proc-macro2",
  "sha2",
 ]

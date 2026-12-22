@@ -7,6 +7,35 @@ pub enum Profile {
     Minimal,
     Server,
 }
+impl Profile {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Boot => "boot",
+            Self::Minimal => "minimal",
+            Self::Server => "server",
+        }
+    }
+
+    pub fn manifest(self) -> Vec<u8> {
+        let mut bytes = alloc::format!("profile={}\nbundles=", self.name()).into_bytes();
+        for (i, bundle) in crate::bundles_for(self).iter().enumerate() {
+            if i != 0 {
+                bytes.push(b',');
+            }
+            bytes.extend_from_slice(bundle.name.as_bytes());
+        }
+        bytes.push(b'\n');
+        bytes
+    }
+
+    /// Accept only the exact bundle order and framing emitted by the image builder.
+    pub fn from_manifest(bytes: &[u8]) -> Option<Self> {
+        let (first, _) = core::str::from_utf8(bytes).ok()?.split_once('\n')?;
+        let profile = crate::parse_profile(first.strip_prefix("profile=")?).ok()?;
+        (profile.manifest() == bytes).then_some(profile)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bundle {
     pub name: &'static str,
