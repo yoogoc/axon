@@ -77,6 +77,9 @@ impl Ctx {
         }
         Err(Error::NotFound)
     }
+    pub fn register_service(&self, key: &'static str) -> Result<ServiceKey<'static>, Error> {
+        self.provide(key)
+    }
     pub fn get(&self, key: &str) -> Result<ServiceKey<'static>, Error> {
         self.try_get(key).ok_or(Error::NotFound)
     }
