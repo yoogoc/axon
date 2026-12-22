@@ -1,4 +1,6 @@
 #![feature(allocator_ext)]
+#[path = "vmo/dma.rs"]
+mod dma;
 #[allow(dead_code)]
 #[path = "../../object/tests/support/mod.rs"]
 mod support;

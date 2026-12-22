@@ -1,3 +1,4 @@
+mod dma;
 use axon_abi::{Handle, Instant, Rights, Status};
 use axon_hal::frame::{FrameSource, PAGE_SIZE};
 use axon_kmem::accounted::BlockAllocator;
