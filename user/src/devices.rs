@@ -93,6 +93,14 @@ impl Devices {
                 .map_err(driver_error)?;
             n += len;
         }
+        // RNG is a synchronous boot-only probe. Reset the transport before
+        // handing its page back, including zeroing the previous ring indices.
+        drop(device);
+        self.pages -= 1;
+        let page = self.memory.dma + u64::from(self.pages) * DriverMemory::PAGE;
+        // SAFETY: this exclusive queue has no pending DMA after device reset.
+        // It was the last allocated page, and no other queue shares it.
+        unsafe { core::ptr::write_bytes(page as *mut u8, 0, DriverMemory::PAGE as usize) };
         Ok(bytes)
     }
 }
