@@ -2,6 +2,7 @@ use std::{env, path::Path, process::Command};
 
 mod axi;
 mod bootfs;
+mod bundles;
 mod check_arch;
 mod image;
 mod journal;

@@ -9,6 +9,7 @@ pub fn prepare(
     cmdline: &str,
     profile: super::qemu::Profile,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let realm_patch = crate::bundles::compile(profile)?;
     // Keep user linker flags and build products separate from the kernel.
     let status = Command::new("rustup")
         .args([
@@ -66,6 +67,7 @@ pub fn prepare(
         ("demo-counter", &counter),
         ("demo-kvd", &kvd),
         ("profile", &profile_manifest),
+        ("realm.patch", &realm_patch),
         ("demo-instance.manifest", &instance_manifest),
     ])?;
     let cache = Path::new("target/limine");
