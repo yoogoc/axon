@@ -16,7 +16,10 @@ pub fn deadline() -> Result<Instant, Status> {
 enum Startup<'a> {
     Provider,
     Instance,
-    Client { slot: OwnedHandle, payload: &'a [u8] },
+    Client {
+        slot: OwnedHandle,
+        payload: &'a [u8],
+    },
 }
 
 pub struct PluginProcess {

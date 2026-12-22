@@ -1,74 +1,81 @@
-//! Run an isolated reader against a single host-resolved Node. The host
-//! remains runnable while the reader is parked on a file-backed CPU fault.
+//! An isolated EL0 reader discovers its file from the Realm's fs Slot.
+//! The host remains runnable while the reader is parked on a CPU fault.
 use crate::{
-    file_node::{FileNode, PROTOCOL},
-    file_pager::MappedFile,
+    file_discovery::Session,
     plugin_process::{PluginProcess, deadline},
     services::Services,
 };
 use alloc::{boxed::Box, vec};
-use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME, signals};
+use axon_abi::{
+    Handle, Instant, MsgHeader, Status,
+    ipc::{IPC_BUFFER_BYTES, MAX_FRAME},
+    signals,
+};
 use axon_boot::elf::Elf;
 use axon_rt::{
     executor::{Endpoint, Runtime},
     ipc,
 };
 use axon_sys::OwnedHandle;
-use axon_vfsd::Inode;
+use axon_vfsd::ResolveError;
 use core::fmt::{self, Write};
 
 const CLIENT: u32 = 0x4d4d_4150;
 const PAGE: u64 = 4096;
 
+enum Outcome {
+    Lookup(ResolveError),
+    InvalidRange,
+    Mapped { bytes: u64, faults: u64, hash: u64 },
+}
+
 fn run(
     host: &mut Services,
     group: Handle,
     image: &[u8],
-    file: Inode,
+    path: &str,
     offset: u64,
-) -> Result<u64, Status> {
+) -> Result<Outcome, Status> {
     let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
-    let mut mapped = MappedFile::open(group, file)?;
-    let node = FileNode {
-        file,
-        source: mapped.source(),
-    };
-    // SAFETY: a private publication for this open only. No global fs Slot,
-    // device, or pager authority crosses into the reader process.
-    let (provider, slot) = unsafe {
-        let provider =
-            OwnedHandle::from_raw(axon_sys::endpoint_create(group, PROTOCOL as u32 as u64)?);
-        let slot = OwnedHandle::from_raw(axon_sys::slot_create(
-            group,
-            u64::from(file.number),
-            PROTOCOL,
-        )?);
-        axon_sys::slot_rebind(slot.as_handle(), provider.as_handle())?;
-        use axon_abi::Rights;
-        (
-            provider,
-            slot.restrict(Rights::WRITE | Rights::INSPECT | Rights::TRANSFER)?,
-        )
-    };
+    // Anchor relative input at ash's cwd; only Directory.lookup resolves it.
+    let absolute = host.files.path(path);
+    let name = absolute.trim_start_matches('/');
+    let name = if name.is_empty() { "." } else { name };
+    if name.len() > IPC_BUFFER_BYTES - 64 {
+        return Err(Status::NO_RESOURCES);
+    }
+    let mut payload = offset.to_le_bytes().to_vec();
+    payload.extend_from_slice(name.as_bytes());
+    let session = Session::new(host, group)?;
     let mut runtime = Runtime::new(group)?;
     let reactor = runtime.reactor();
-    let endpoint = Endpoint::new(&reactor, &provider, 1)?;
-    let client = PluginProcess::client(group, &image, "mmap-client", CLIENT, slot, &offset.to_le_bytes())?;
-    let server = Box::pin(endpoint.serve_resources(|req| node.reply(req)));
-    let length = file.size - offset;
-    let pages = length.div_ceil(PAGE);
+    let fs = Endpoint::new(&reactor, &session.filesystem, 1)?;
+    let dir = Endpoint::new(&reactor, &session.directory.endpoint, 1)?;
+    let node = Endpoint::new(&reactor, &session.node.endpoint, 1)?;
+    let client = PluginProcess::client(
+        group,
+        &image,
+        "mmap-client",
+        CLIENT,
+        session.slot()?,
+        &payload,
+    )?;
+    let filesystem = Box::pin(fs.serve_resources(|req| session.filesystem_reply(req)));
+    let directory = Box::pin(dir.serve_resources(|req| session.directory_reply(req)));
+    let server = Box::pin(node.serve_resources(|req| session.node_reply(req)));
     let mut faults = 0;
     let service = async {
         loop {
-            crate::ash::poll_services(host)?;
-            if let Some(page) = mapped
-                .poll(&mut host.files.root)
-                .map_err(|_| Status::BAD_STATE)?
-            {
-                // The client touches EOF first, then scans in file order. The
-                // last page is resident when revisited and must not fault twice.
+            if let Some(page) = session.poll()? {
+                // Touch EOF first, then scan in file order. The last page is
+                // resident when revisited and must not fault twice.
+                let size = session.file().ok_or(Status::BAD_STATE)?.size;
+                let pages = size.saturating_sub(offset).div_ceil(PAGE);
+                if faults >= pages {
+                    return Err(Status::PROTOCOL_MISMATCH);
+                }
                 let expected = if faults == 0 { pages - 1 } else { faults - 1 };
-                if faults >= pages || page != offset + expected * PAGE {
+                if page != offset + expected * PAGE {
                     return Err(Status::PROTOCOL_MISMATCH);
                 }
                 faults += 1;
@@ -86,6 +93,8 @@ fn run(
     let wait = async {
         axon_rt::select! {
             result = done => result.map(|_| ()),
+            result = filesystem => result.and(Err(Status::BAD_STATE)),
+            result = directory => result.and(Err(Status::BAD_STATE)),
             result = server => result.and(Err(Status::BAD_STATE)),
             result = service => result,
         }
@@ -100,42 +109,62 @@ fn run(
         len: 16,
         ..Default::default()
     };
-    if report.header != header || report.payload[..8] != length.to_le_bytes() || faults != pages {
+    if report.header != header {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    let bytes = u64::from_le_bytes(report.payload[..8].try_into().unwrap());
+    let hash = u64::from_le_bytes(report.payload[8..].try_into().unwrap());
+    if bytes == 0 && faults == 0 {
+        if let Some(error) = session.lookup_error.get()
+            && hash == Status::NOT_FOUND.as_raw() as u64
+        {
+            return Ok(Outcome::Lookup(error));
+        }
+        if let Some(file) = session.file()
+            && (!offset.is_multiple_of(PAGE) || offset >= file.size || file.size > 65536)
+            && hash == Status::INVALID_ARGS.as_raw() as u64
+        {
+            return Ok(Outcome::InvalidRange);
+        }
+    }
+    let file = session.file().ok_or(Status::BAD_STATE)?;
+    if bytes == 0 || file.size.checked_sub(offset) != Some(bytes) || faults != bytes.div_ceil(PAGE)
+    {
         return Err(Status::BAD_STATE);
     }
-    Ok(u64::from_le_bytes(report.payload[8..].try_into().unwrap()))
+    Ok(Outcome::Mapped {
+        bytes,
+        faults,
+        hash,
+    })
 }
 
 pub fn command(host: &mut Services, image: &[u8], arg: &str) -> fmt::Result {
     let Some((offset, path)) = crate::files::offset_path(arg) else {
         return host.console.write_str("mmap: invalid arguments\r\n");
     };
-    let file = match host.files.open_regular(path) {
-        Ok(file) => file,
-        Err(error) => return write!(host.console, "mmap: {error:?}\r\n"),
-    };
-    if !offset.is_multiple_of(PAGE) || offset >= file.size || file.size > 65536 {
-        return host
-            .console
-            .write_str("mmap: invalid range (aligned offset, file size 1..65536)\r\n");
-    }
     let result = (|| {
-        // SAFETY: the transient group owns the publication, runtime and child.
-        // Drop all routes and the source before waiting for disposal, even on error.
+        // Drop the session's routes and source before waiting for disposal.
         let group = unsafe {
             OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 6 << 20, 96, 48, 256)?)
         };
-        let result = run(host, group.as_handle(), image, file, offset);
+        let result = run(host, group.as_handle(), image, path, offset);
         unsafe { axon_sys::scope_dispose(group.as_handle(), Instant(0))? };
         result
     })();
-    let bytes = file.size - offset;
     match result {
-        Ok(hash) => write!(
+        Ok(Outcome::Mapped {
+            bytes,
+            faults,
+            hash,
+        }) => write!(
             host.console,
-            "mmap offset={offset} bytes={bytes} faults={} fnv1a={hash:016x} readonly=ok eof=ok\r\n",
-            bytes.div_ceil(PAGE)
+            "mmap offset={offset} bytes={bytes} faults={faults} fnv1a={hash:016x} readonly=ok eof=ok\r\n"
         ),
+        Ok(Outcome::InvalidRange) => host
+            .console
+            .write_str("mmap: invalid range (aligned offset, file size 1..65536)\r\n"),
+        Ok(Outcome::Lookup(error)) => write!(host.console, "mmap: {error:?}\r\n"),
         Err(error) => write!(host.console, "mmap failed: {error:?}\r\n"),
     }
 }

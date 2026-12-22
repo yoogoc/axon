@@ -3,7 +3,7 @@ use alloc::string::String;
 use axon_vfsd::{BlockDevice, Ext4Error, Ext4Fs, Namespace, NodeKind, ResolveError, ResolvedPath};
 use core::{fmt::Write, ops::ControlFlow};
 
-const ROOT_DEVICE: &str = "dev.blk.0";
+pub(crate) const ROOT_DEVICE: &str = "dev.blk.0";
 
 pub fn offset_path(arg: &str) -> Option<(u64, &str)> {
     let Some(args) = arg.strip_prefix("-o ") else {

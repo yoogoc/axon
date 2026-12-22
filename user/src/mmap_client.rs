@@ -10,6 +10,14 @@ use axon_rt::{axi::Slot, executor::Runtime, ipc};
 use axon_sys::OwnedHandle;
 
 #[allow(dead_code)]
+mod fs {
+    include!(concat!(env!("OUT_DIR"), "/axon_fs_filesystem.rs"));
+}
+#[allow(dead_code)]
+mod dir {
+    include!(concat!(env!("OUT_DIR"), "/axon_fs_directory.rs"));
+}
+#[allow(dead_code)]
 mod node {
     include!(concat!(env!("OUT_DIR"), "/axon_fs_node.rs"));
 }
@@ -54,14 +62,24 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     {
         return Err(Status::PROTOCOL_MISMATCH);
     }
-    let offset = request.payload.try_into().map(u64::from_le_bytes);
+    let (offset, path) = request
+        .payload
+        .split_at_checked(8)
+        .ok_or(Status::PROTOCOL_MISMATCH)?;
+    let offset = u64::from_le_bytes(offset.try_into().unwrap());
+    let path = core::str::from_utf8(path).map_err(|_| Status::INVALID_ARGS)?;
     let mut take = || request.take_handle().ok_or(Status::BAD_STATE);
     let scope = take()?;
     let region = take()?;
     let slot = take()?;
     let report = take()?;
     drop(request);
-    check_slot(&slot, node::PROTOCOL_ID)?;
+    check_slot(&slot, fs::PROTOCOL_ID)?;
+    // SAFETY: retain the private budget and root VMAR until process exit.
+    let scope = scope.into_raw();
+    let region = region.into_raw();
+    unsafe { HEAP.init(scope, region)? };
+    let path = alloc::string::String::from(path);
     if report.try_clone().err() != Some(Status::ACCESS_DENIED)
         || unsafe { axon_sys::obj_koid(report.as_handle()) } != Err(Status::ACCESS_DENIED)
     {
@@ -76,12 +94,11 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
         ..Default::default()
     };
     let status = ipc::reply_recv(bootstrap, Some((ack, &[])), &mut frame, Instant(0)).err();
-    let (count, checksum) = match (status, offset) {
-        (Some(Status::TIMED_OUT), Ok(offset)) => {
-            exercise(scope, region, slot, offset).unwrap_or_default()
-        }
-        _ => (0, 0),
-    };
+    if status != Some(Status::TIMED_OUT) {
+        return Err(Status::BAD_STATE);
+    }
+    let (count, checksum) = exercise(scope, region, slot, offset, path)
+        .unwrap_or_else(|error| (0, error.as_raw() as u64));
     let mut body = [0; 16];
     body[..8].copy_from_slice(&count.to_le_bytes());
     body[8..].copy_from_slice(&checksum.to_le_bytes());
@@ -97,21 +114,74 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     unsafe { axon_sys::ipc_send(report.as_handle(), lo, hi, body.as_ptr() as u64) }
 }
 
+fn attached<E>(
+    packet: Packet<Result<HandleIndex, E>, OwnedHandle>,
+    protocol: u64,
+) -> Result<OwnedHandle, Status> {
+    if packet.body.map_err(|_| Status::NOT_FOUND)? != HandleIndex(0) {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    let [slot] = packet
+        .handles
+        .try_into()
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    check_slot(&slot, protocol)?;
+    Ok(slot)
+}
+
+async fn discover(
+    reactor: axon_rt::executor::Reactor,
+    slot: OwnedHandle,
+    path: alloc::string::String,
+) -> Result<OwnedHandle, Status> {
+    let filesystem = fs::FilesystemClient {
+        slot: Slot::new(reactor.clone(), slot),
+    };
+    let mount = |device, read_only| {
+        filesystem.mount_resources(Packet {
+            body: fs::MountRequest { device, read_only },
+            handles: Vec::new(),
+        })
+    };
+    for (device, read_only, error) in [
+        (None, false, fs::FsError::PermissionDenied),
+        (Some("dev.blk.1".into()), true, fs::FsError::NotFound),
+    ] {
+        let rejected = mount(device, read_only)
+            .await
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        if !rejected.handles.is_empty() || rejected.body != Err(error) {
+            return Err(Status::BAD_STATE);
+        }
+    }
+    let root = mount(None, true)
+        .await
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    let directory = dir::DirectoryClient {
+        slot: Slot::new(reactor, attached(root, dir::PROTOCOL_ID)?),
+    };
+    let node = directory
+        .lookup_resources(Packet {
+            body: dir::LookupRequest { name: path },
+            handles: Vec::new(),
+        })
+        .await
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    attached(node, node::PROTOCOL_ID)
+}
+
 fn exercise(
-    scope: OwnedHandle,
-    region: OwnedHandle,
+    scope: Handle,
+    region: Handle,
     slot: OwnedHandle,
     offset: u64,
+    path: alloc::string::String,
 ) -> Result<(u64, u64), Status> {
+    let mut runtime = Runtime::new(scope)?;
+    let slot = runtime.block_on(discover(runtime.reactor(), slot, path))??;
     if !offset.is_multiple_of(PAGE) {
         return Err(Status::INVALID_ARGS);
     }
-    // SAFETY: init transferred the private heap scope and this process's root
-    // VMAR. Retain both entries until exit, beyond all runtime allocations.
-    let scope = scope.into_raw();
-    let region = region.into_raw();
-    unsafe { HEAP.init(scope, region)? };
-    let mut runtime = Runtime::new(scope)?;
     let client = NodeClient {
         slot: Slot::new(runtime.reactor(), slot),
     };
