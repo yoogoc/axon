@@ -1,0 +1,71 @@
+#![no_std]
+
+/// Virtio-mmio v2 register offsets used by the transport handshake.
+pub mod mmio {
+    pub const MAGIC_VALUE: usize = 0x000;
+    pub const VERSION: usize = 0x004;
+    pub const DEVICE_ID: usize = 0x008;
+    pub const VENDOR_ID: usize = 0x00c;
+    pub const DEVICE_FEATURES: usize = 0x010;
+    pub const DEVICE_FEATURES_SEL: usize = 0x014;
+    pub const DRIVER_FEATURES: usize = 0x020;
+    pub const DRIVER_FEATURES_SEL: usize = 0x024;
+    pub const QUEUE_SEL: usize = 0x030;
+    pub const QUEUE_NUM_MAX: usize = 0x034;
+    pub const QUEUE_NUM: usize = 0x038;
+    pub const QUEUE_READY: usize = 0x044;
+    pub const QUEUE_NOTIFY: usize = 0x050;
+    pub const INTERRUPT_STATUS: usize = 0x060;
+    pub const INTERRUPT_ACK: usize = 0x064;
+    pub const STATUS: usize = 0x070;
+    pub const QUEUE_DESC_LOW: usize = 0x080;
+    pub const QUEUE_DESC_HIGH: usize = 0x084;
+    pub const QUEUE_DRIVER_LOW: usize = 0x090;
+    pub const QUEUE_DRIVER_HIGH: usize = 0x094;
+    pub const QUEUE_DEVICE_LOW: usize = 0x0a0;
+    pub const QUEUE_DEVICE_HIGH: usize = 0x0a4;
+    pub const CONFIG: usize = 0x100;
+    pub const MAGIC: u32 = 0x7472_6976;
+    pub const VERSION_2: u32 = 2;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { InvalidMagic, UnsupportedVersion, NoDevice, QueueUnavailable, InvalidQueueSize }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceInfo { pub device_id: u32, pub vendor_id: u32 }
+
+pub trait RegisterIo {
+    fn read32(&self, offset: usize) -> u32;
+    fn write32(&mut self, offset: usize, value: u32);
+}
+
+pub struct Transport<R> { io: R, info: DeviceInfo }
+impl<R: RegisterIo> Transport<R> {
+    pub fn new(io: R) -> Result<Self, Error> {
+        if io.read32(mmio::MAGIC_VALUE) != mmio::MAGIC { return Err(Error::InvalidMagic); }
+        if io.read32(mmio::VERSION) != mmio::VERSION_2 { return Err(Error::UnsupportedVersion); }
+        let device_id = io.read32(mmio::DEVICE_ID);
+        if device_id == 0 { return Err(Error::NoDevice); }
+        Ok(Self { info: DeviceInfo { device_id, vendor_id: io.read32(mmio::VENDOR_ID) }, io })
+    }
+    pub fn info(&self) -> DeviceInfo { self.info }
+    pub fn select_queue(&mut self, index: u32, size: u32) -> Result<(), Error> {
+        self.io.write32(mmio::QUEUE_SEL, index);
+        let max = self.io.read32(mmio::QUEUE_NUM_MAX);
+        if max == 0 { return Err(Error::QueueUnavailable); }
+        if size == 0 || size > max || !size.is_power_of_two() { return Err(Error::InvalidQueueSize); }
+        self.io.write32(mmio::QUEUE_NUM, size);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Fake { regs: [u32; 64] }
+    impl Fake { fn new(id: u32) -> Self { let mut f = Self { regs: [0; 64] }; f.regs[0] = mmio::MAGIC; f.regs[1] = 2; f.regs[2] = id; f.regs[3] = 7; f.regs[0x34 / 4] = 8; f } }
+    impl RegisterIo for Fake { fn read32(&self, o: usize) -> u32 { self.regs[o / 4] } fn write32(&mut self, o: usize, v: u32) { self.regs[o / 4] = v; } }
+    #[test] fn validates_handshake() { assert_eq!(Transport::new(Fake::new(2)).unwrap().info().device_id, 2); assert!(matches!(Transport::new(Fake::new(0)), Err(Error::NoDevice))); }
+    #[test] fn configures_power_of_two_queue() { let mut t = Transport::new(Fake::new(2)).unwrap(); assert!(t.select_queue(0, 8).is_ok()); assert_eq!(t.select_queue(0, 3), Err(Error::InvalidQueueSize)); }
+}
