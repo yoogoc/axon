@@ -98,6 +98,17 @@ impl Bus {
         drained
     }
 
+    pub fn poll_all(&mut self, topic: &str) -> Result<Vec<Event>, Error> {
+        if !self
+            .subscriptions
+            .iter()
+            .any(|subscription| subscription.topic == topic)
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(self.drain_topic(topic))
+    }
+
     pub fn len(&self) -> usize {
         self.events.len()
     }
@@ -159,6 +170,24 @@ mod tests {
         assert_eq!(bus.drain_topic("a").len(), 2);
         assert_eq!(bus.len(), 1);
         assert_eq!(bus.drain_topic("b")[0].data, [2; 16]);
+    }
+
+    #[test]
+    fn poll_all_drains_subscribed_topic() {
+        let mut bus = Bus::new(3);
+        bus.subscribe("log", Mode::Broadcast);
+        bus.publish(Event {
+            topic: "log",
+            data: [1; 16],
+        })
+        .unwrap();
+        bus.publish(Event {
+            topic: "log",
+            data: [2; 16],
+        })
+        .unwrap();
+        assert_eq!(bus.poll_all("log").unwrap().len(), 2);
+        assert!(bus.is_empty());
     }
 
     #[test]
