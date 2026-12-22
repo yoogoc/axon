@@ -200,6 +200,7 @@ dependencies = [
  "axon-boot",
  "axon-journald",
  "axon-netd",
+ "axon-plugin",
  "axon-realmd",
  "axon-rt",
  "axon-sys",

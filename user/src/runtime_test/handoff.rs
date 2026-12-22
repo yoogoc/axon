@@ -1,45 +1,44 @@
 //! Boot-only Instance provider. The other end of this Slot is utest-runner,
 //! so request and reply transfers must cross two distinct handle tables.
-use alloc::{vec, vec::Vec};
+use alloc::{rc::Rc, vec};
 use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME, signals};
-use axon_axi::{message::HandleIndex, rpc::Packet};
+use axon_axi::message::HandleIndex;
+use axon_plugin::{
+    Ctx, Error, Plugin,
+    lifecycle::{Instance, Owned, State, wire::*},
+};
 use axon_rt::{
-    executor::{Endpoint, Runtime},
+    executor::{Reactor, Runtime},
     ipc,
 };
 use axon_sys::OwnedHandle;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
-#[allow(dead_code)]
-mod lifecycle {
-    include!(concat!(env!("OUT_DIR"), "/axon_lifecycle_instance.rs"));
-}
-use lifecycle::*;
-
-type Owned<T> = Packet<T, OwnedHandle>;
-fn plain<T>(body: T) -> Owned<T> {
-    Packet {
-        body,
-        handles: Vec::new(),
+struct TestPlugin;
+impl Plugin for TestPlugin {
+    type Config = u32;
+    async fn apply(ctx: &Ctx, config: u32) -> Result<(), Error> {
+        if config != 42 || *ctx.config::<u32>()? != config {
+            return Err(Error::InvalidConfig);
+        }
+        ctx.spawn(core::future::pending())
     }
 }
 
-#[derive(Default)]
-struct Provider(RefCell<Option<Owned<Handoff>>>);
-impl InstanceResourceServer<OwnedHandle> for Provider {
-    async fn apply(&self, _: Owned<ApplyRequest>) -> Owned<ApplyResponse> {
-        plain(Err(LifecycleError::Unsupported))
-    }
-    async fn dispose(&self, _: Owned<DisposeRequest>) -> Owned<DisposeResponse> {
-        plain(Err(LifecycleError::Unsupported))
-    }
-    async fn health(&self, _: Owned<HealthRequest>) -> Owned<HealthResponse> {
-        plain(Health::Healthy)
-    }
-    async fn import_state(&self, request: Owned<ImportStateRequest>) -> Owned<ImportStateResponse> {
-        let snapshot = request.body.snapshot;
-        if self.0.borrow().is_some() || snapshot.handles != [HandleIndex(1), HandleIndex(0)] {
-            return plain(Err(LifecycleError::InvalidState));
+struct Provider(RefCell<Option<Owned<Handoff>>>, Reactor);
+impl State for Provider {
+    async fn import(&self, ctx: &Ctx, request: Owned<Handoff>) -> ImportStateResponse {
+        self.1
+            .sleep(100_000)
+            .await
+            .map_err(|_| LifecycleError::Timeout)?;
+        let snapshot = &request.body;
+        if self.0.borrow().is_some()
+            || snapshot.handles != [HandleIndex(1), HandleIndex(0)]
+            || ctx.config::<u32>() != Ok(&42)
+            || snapshot.version >= 16
+        {
+            return Err(LifecycleError::InvalidState);
         }
         for (i, index) in snapshot.handles.iter().enumerate() {
             let vmo = request.handles[index.0 as usize].as_handle();
@@ -53,24 +52,19 @@ impl InstanceResourceServer<OwnedHandle> for Provider {
                     || axon_sys::vmo_write(vmo, 0, (!expected).to_le_bytes().as_ptr() as u64, 4)
                         .is_err()
                 {
-                    return plain(Err(LifecycleError::InvalidState));
+                    return Err(LifecycleError::InvalidState);
                 }
             }
         }
-        self.0.replace(Some(Packet {
-            body: snapshot,
-            handles: request.handles,
-        }));
-        plain(Ok(()))
+        self.0.replace(Some(request));
+        Ok(())
     }
-    async fn export_state(&self, _: Owned<ExportStateRequest>) -> Owned<ExportStateResponse> {
-        match self.0.take() {
-            Some(saved) => Packet {
-                body: Ok(saved.body),
-                handles: saved.handles,
-            },
-            None => plain(Err(LifecycleError::InvalidState)),
-        }
+    async fn export(&self, _: &Ctx) -> Result<Owned<Handoff>, LifecycleError> {
+        self.1
+            .sleep(100_000)
+            .await
+            .map_err(|_| LifecycleError::Timeout)?;
+        self.0.take().ok_or(LifecycleError::InvalidState)
     }
 }
 
@@ -110,27 +104,25 @@ pub(crate) fn serve(
         return Err(Status::PROTOCOL_MISMATCH);
     }
     drop(ack);
-    let provider = &Provider::default();
-    let service = Endpoint::new(&reactor, &endpoint, 1)?;
-    let timer = &reactor;
-    let server = service.serve_resources(|req| async move {
-        timer.sleep(100_000).await?;
-        dispatch_resources(
-            provider,
-            req.header.protocol,
-            req.header.method,
-            Packet {
-                body: req.payload,
-                handles: req.handles,
-            },
-        )
-        .await
-        .map_err(|_| Status::PROTOCOL_MISMATCH)
-    });
+    let ctx = Ctx::new(&[]);
+    let cleaned = Rc::new(Cell::new(false));
+    let done = cleaned.clone();
+    let timer = reactor.clone();
+    ctx.effect_async(move || async move {
+        done.set(timer.sleep(100_000).await.is_ok());
+    })
+    .map_err(|_| Status::BAD_STATE)?;
+    let provider = Provider(RefCell::new(None), reactor.clone());
+    let instance = Instance::<TestPlugin, _>::new(ctx, provider, reactor.clone());
     runtime.block_on(reactor.timeout(async {
         axon_rt::select! {
-            result = server => result.and(Err(Status::BAD_STATE)),
+            result = instance.serve(&endpoint) => result.and(Err(Status::BAD_STATE)),
             ready = reactor.wait_signals(&completion, signals::READABLE) => ready.map(|_| ()),
         }
-    }, deadline))?.flatten()
+    }, deadline))?.flatten()?;
+    if !cleaned.get() {
+        return Err(Status::BAD_STATE);
+    }
+    axon_rt::println!("axon-plugin: Instance apply, health, VMO handoff and async dispose passed");
+    Ok(())
 }

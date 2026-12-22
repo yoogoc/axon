@@ -51,6 +51,24 @@ pub fn run(report: Handle) -> Result<(), Status> {
     let create = || unsafe { axon_sys::vmo_create(scope, 4096).map(|h| OwnedHandle::from_raw(h)) };
     let originals = [create()?, create()?];
     runtime.block_on(async {
+        use axon_axi::Message;
+        let apply = |config| {
+            client.apply(ApplyRequest {
+                config: Bytes(config),
+            })
+        };
+        let health = || client.health(HealthRequest {});
+        let dispose = |deadline_ns| client.dispose(DisposeRequest { deadline_ns });
+        let config = 42u32.encode().map_err(|_| Status::INVALID_ARGS)?;
+        if health().await != Ok(Health::Starting)
+            || apply(vec![42]).await != Ok(Err(LifecycleError::InvalidConfig))
+            || apply(config.clone()).await != Ok(Ok(()))
+            || apply(config).await != Ok(Err(LifecycleError::InvalidState))
+            || dispose(0).await != Ok(Err(LifecycleError::Timeout))
+            || health().await != Ok(Health::Healthy)
+        {
+            return Err(Status::BAD_STATE);
+        }
         for version in 0..16u32 {
             for (i, vmo) in originals.iter().enumerate() {
                 let word = (version * 2 + i as u32).to_le_bytes();
@@ -112,6 +130,15 @@ pub fn run(report: Handle) -> Result<(), Status> {
                     }
                 }
             }
+        }
+        let deadline = unsafe { axon_sys::clock_get()? }
+            .0
+            .saturating_add(1_000_000_000);
+        if dispose(deadline).await != Ok(Ok(()))
+            || !matches!(health().await, Ok(Health::Failed { .. }))
+            || dispose(deadline).await != Ok(Err(LifecycleError::InvalidState))
+        {
+            return Err(Status::BAD_STATE);
         }
         Ok(())
     })?
