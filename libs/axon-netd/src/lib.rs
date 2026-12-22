@@ -26,6 +26,7 @@ pub struct Interface {
     pub prefix: u8,
     pub up: bool,
 }
+#[derive(Default)]
 pub struct RoutingTable {
     interfaces: Vec<Interface>,
 }

@@ -33,6 +33,7 @@ pub struct Socket {
     pub remote: Option<Endpoint>,
     pub state: SocketState,
 }
+#[derive(Default)]
 pub struct SocketTable {
     sockets: Vec<Socket>,
 }

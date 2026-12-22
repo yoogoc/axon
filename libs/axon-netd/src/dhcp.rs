@@ -60,6 +60,11 @@ pub struct DhcpClient {
     attempts: u8,
     offers: Vec<DhcpLease>,
 }
+impl Default for DhcpClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl DhcpClient {
     pub const fn new() -> Self {
         Self {

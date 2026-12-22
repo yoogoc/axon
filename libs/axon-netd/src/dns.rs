@@ -8,6 +8,7 @@ pub struct DnsRecord {
     pub ttl: u32,
 }
 
+#[derive(Default)]
 pub struct Resolver {
     records: Vec<DnsRecord>,
 }
