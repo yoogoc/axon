@@ -104,9 +104,8 @@ impl<const N: usize> SplitQueue<N> {
 
 
     pub fn complete(&mut self, element: UsedElement) -> Result<Descriptor, Error> {
-        if element.id as usize >= N { return Err(Error::QueueUnavailable); }
+        if element.id as usize >= N || self.used_len == N { return Err(Error::QueueUnavailable); }
         let descriptor = self.descriptors[element.id as usize].take().ok_or(Error::QueueUnavailable)?;
-        if self.used_len == N { return Err(Error::QueueUnavailable); }
         self.used[self.used_len] = Some(element);
         self.used_len += 1;
         Ok(descriptor)
