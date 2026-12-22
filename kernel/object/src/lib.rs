@@ -8,6 +8,7 @@ extern crate alloc;
 
 pub mod capability;
 pub mod channel;
+pub mod dma_pin;
 pub mod effect;
 pub mod endpoint;
 pub mod handle_table;
