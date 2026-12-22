@@ -140,7 +140,22 @@ impl TypeExpr {
         }
     }
 
-    /// Encode one fixed-width value, returning the variable tail separately.
+    /// Encode one fixed-width value. Variable-length values use an 8-byte
+    /// descriptor in the fixed section; their tail is supplied by the caller.
+    pub fn encode_wire(&self, value: &[u8]) -> Result<Vec<u8>, ParseError> {
+        let size = self.wire_size().ok_or(ParseError {
+            position: Position { line: 1, column: 1 },
+            kind: ErrorKind::UnexpectedToken,
+        })?;
+        if value.len() != size {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        Ok(value.to_vec())
+    }
+
     /// Decode one fixed-width value, rejecting truncated or oversized input.
     pub fn decode_wire(&self, fixed: &[u8]) -> Result<Vec<u8>, ParseError> {
         let size = self.wire_size().ok_or(ParseError {
@@ -1121,6 +1136,14 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn wire_encoder_and_decoder_validate_fixed_width_values() {
+        let ty = parse_type("u32").unwrap();
+        assert_eq!(ty.encode_wire(&[1; 8]).unwrap(), vec![1; 8]);
+        assert!(ty.encode_wire(&[1, 2]).is_err());
+        assert_eq!(ty.decode_wire(&[4; 8]).unwrap(), vec![4; 8]);
+    }
+
     #[test]
     fn parser_retains_generic_and_array_types() {
         let document =
