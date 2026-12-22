@@ -183,8 +183,20 @@ fn minimal(release: bool) -> Result<()> {
 }
 
 fn launch(options: &qemu::Options) -> Result<(Terminal, ChildGuard, String)> {
+    launch_with_monitor(options, false)
+}
+
+fn launch_with_monitor(
+    options: &qemu::Options,
+    monitor: bool,
+) -> Result<(Terminal, ChildGuard, String)> {
+    let mut command = qemu::command(options)?;
+    if monitor {
+        // Test-only HMP on the private stdio mux, never a listening network socket.
+        command.args(["-mon", "chardev=terminal,mode=readline"]);
+    }
     let mut child = ChildGuard(
-        qemu::command(options)?
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?,
@@ -232,10 +244,44 @@ fn launch(options: &qemu::Options) -> Result<(Terminal, ChildGuard, String)> {
     Ok((term, child, boot))
 }
 
+fn check_carrier(term: &mut Terminal) -> Result<()> {
+    for (mode, state) in [("off", "false"), ("on", "true")] {
+        // The stdio mux cycles virtconsole -> HMP -> PL011 -> virtconsole.
+        term.input.write_all(b"\x01c")?;
+        term.expect("(qemu) ", TIMEOUT)?;
+        write!(term.input, "set_link lan {mode}\r")?;
+        let response = term.expect("(qemu) ", TIMEOUT)?;
+        if response.lines().count() != 1 || !response.contains(&format!("set_link lan {mode}")) {
+            return Err(format!("set_link failed: {response:?}").into());
+        }
+        term.input.write_all(b"\x01c\x01c\r")?;
+        term.expect("ash> ", TIMEOUT)?;
+        for key in ["dev.net.0", "net"] {
+            let actual = term.command(&format!("call {key} link_up {{}}"))?;
+            if actual != state {
+                return Err(format!("{key} carrier after {mode}: {actual:?}").into());
+            }
+        }
+    }
+    let events = term.command("events")?;
+    let links: Vec<_> = events
+        .lines()
+        .filter(|line| line.starts_with("net/"))
+        .collect();
+    if links != ["net/link-up eth0", "net/link-down eth0", "net/link-up eth0"] {
+        return Err(format!("wrong carrier transitions: {links:?}").into());
+    }
+    println!("CARRIER PASS: live link up/down/up, one callback per transition");
+    Ok(())
+}
+
 fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
     options.echo_port = std::num::NonZeroU16::new(addr.port());
-    let (mut term, child, boot) = launch(options)?;
+    let (mut term, child, boot) = launch_with_monitor(options, records == 8)?;
+    if records == 8 {
+        check_carrier(&mut term)?;
+    }
     for marker in [
         "init: profile server",
         "realmd: AXI profile planned 11 services",
