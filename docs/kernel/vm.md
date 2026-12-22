@@ -112,7 +112,13 @@ EL0 异常接线和跨 CPU 激活/失效验收仍待后续实现。
 嵌套层数成正比的调用栈。`unmap` 允许空洞并保留子 VMAR 的预留区；其后应通过
 对应子 VMAR 重用空洞，父 VMAR 仍不能覆盖子预留区。`protect` 要求整个范围都有
 映射，遇到空洞返回 NOT_FOUND，整个操作不生效。W^X、用户映射和原缓存属性必须
-保持合法；当前为可信内核接口，用户 handle/rights 检查随 syscall 接线。
+保持合法。`vmar_map` 的 FIXED 偏移相对 VMAR 起点；该调用要求 VMAR 有 `MAP`，
+并从同一次 VMO handle 查找取得对象和授权。每个用户映射都可读，故至少要求
+`MAP | READ`，可写或可执行还分别要求 `WRITE` 或 `EXEC`。DMA RAM 始终不可执行。
+映射组保存授权上限而不是初始页权限或 handle 数字；关闭 handle、部分解映射和
+分片都不会扩大上限。`vmar_protect` 在改动任何 PTE 前逐组检查，越权时整段返回
+`ACCESS_DENIED`。`vmo_clone` 为新对象保留来源 grant（包括到期时间），不会因
+私有 CoW 而恢复已被去掉的权限。
 
 范围操作将原区间拆成最多三个片段，保留正确的 VMO 偏移。每个新片段获得不复用
 的缺页身份；在途缺页即使准备好了页，也不能越过拆分或降权发布旧 PTE。映射组
@@ -257,9 +263,18 @@ VMO 子范围偏移计算物理页，仍经过映射身份和 VMO 生命周期�
 `supply_page(offset, request_id, bytes)` 只接受原始 pager VMO、页对齐偏移、完整一页
 数据及匹配的在途编号。填入新 RAM 后才发布到共享基底，已有页不能覆盖；分配失败
 保留请求和原有账目，pager 可以重试。Scope 在准备过程中关闭时返回 BAD_STATE，
-未发布页正常释放。koid/编号用于关联响应，不是用户供页权限；handle/rights 检查和
-用户内存复制随 syscall 分发实现。当前内核入口按单页完成，未实现预读、脏页回写
-或 M2 的文件 pager 协议。
+未发布页正常释放。`pager_create` 绑定本地 Port，`vmo_create_paged` 创建的源以工厂
+koid 为 key。`obj_koid` 要求 `INSPECT`；koid 和编号只用于路由，不是供页权限。
+`vmo_supply`、`vmo_fail`、`vmo_prefetch` 均要求 `WRITE` 且只能操作原始源。过期
+或重复回复返回 `NOT_FOUND`。失败页永久返回 `INVALID_ADDRESS`；预读只填未认领的
+空洞，不能覆盖已有页、失败页或抢走在途请求。只读 ext4 的普通读取以两个 16 KiB
+窗口缓存文件页，完整页未命中后最多预读同一窗口内的下一页。尚未实现脏页回写。
+
+`vmo_pager_view` 要求同 Scope 的源持有 `MANAGE | READ | MAP`，按非空、页对齐的
+范围导出独立 `READ | MAP | TRANSFER` 视图，只共享供页基底，不包含源的私有写入。
+视图从零开始寻址，请求仍携带原始源 koid 和偏移。用户态源和视图由 Scope 弱登记，
+不依赖 Scope 结束才回收。关闭视图 handle 不会关闭供页通道；最后一个源 handle
+关闭后唤醒等待者，未供页返回 `PEER_CLOSED`，现存映射仍可读已经供给的页。
 
 原始 VMO 及全部非空 CoW 后代共享独立的 pager 基底。供页后基底不可变，任何 VMO
 首次写该页都会在自己的 Scope 分配私有页，沿用已有影子层和 PTE 失效协议。切片
