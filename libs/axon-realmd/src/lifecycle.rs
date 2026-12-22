@@ -334,6 +334,23 @@ impl<B: LifecycleBackend> Realm<B> {
         Some(&self.nodes.get(&realm)?.name)
     }
 
+    /// Resolve from a management root, never through a parent or service alias.
+    /// Both `/` and relative paths are scoped to `root`.
+    pub fn resolve_path(&self, root: RealmId, path: &str) -> Option<RealmId> {
+        self.name(root)?;
+        let path = path.strip_prefix('/').unwrap_or(path);
+        if path.is_empty() {
+            return Some(root);
+        }
+        path.split('/').try_fold(root, |parent, name| {
+            if matches!(name, "" | "." | "..") {
+                return None;
+            }
+            self.realms()
+                .find(|&id| self.parent(id) == Some(parent) && self.name(id) == Some(name))
+        })
+    }
+
     /// Declaration IDs survive replacement and subtree compaction. They are
     /// distinct from generation numbers, Scope koids and capability handles.
     pub fn instances_in(&self, realm: RealmId) -> impl Iterator<Item = (u64, Instance)> + '_ {

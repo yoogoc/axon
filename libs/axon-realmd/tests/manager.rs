@@ -89,6 +89,28 @@ fn subtree_authority_hides_ancestors_and_siblings_and_revokes_descendants_first(
 }
 
 #[test]
+fn paths_are_relative_to_the_management_root_and_rechecked_after_disposal() {
+    let mut tree = Realm::from_plan(&RealmPlan::build(SERVICES).unwrap());
+    let server = Manager::new(&mut tree, ROOT, &|_| {});
+    let team = ready(server.create_child_realm(create(0, "team"))).unwrap();
+    let job = ready(server.create_child_realm(create(team, "job"))).unwrap();
+    ready(server.create_child_realm(create(0, "job"))).unwrap();
+    let team = tree.resolve_path(ROOT, "/team").unwrap();
+    let leaf = tree.resolve_path(team, "/job").unwrap();
+    assert_eq!(leaf.as_u64(), job);
+    assert_eq!(tree.resolve_path(team, "/"), Some(team));
+    assert_eq!(tree.resolve_path(ROOT, "team/job"), Some(leaf));
+    assert_ne!(tree.resolve_path(ROOT, "/job"), Some(leaf));
+    for path in ["../job", "//job", "job/", "./job", "/team/job", "fs"] {
+        assert_eq!(tree.resolve_path(team, path), None);
+    }
+    tree.dispose_realm(team).unwrap();
+    assert_eq!(tree.resolve_path(team, "/"), None);
+    assert_eq!(tree.resolve_path(ROOT, "/team/job"), None);
+    assert!(tree.resolve_path(ROOT, "/job").is_some());
+}
+
+#[test]
 fn generated_dispatch_observes_live_state_and_stable_ids_after_compaction() {
     let mut tree = Realm::from_plan(&RealmPlan::build(SERVICES).unwrap());
     let first = tree.create_child_realm(ROOT, SERVICES, PlanOnly).unwrap();
