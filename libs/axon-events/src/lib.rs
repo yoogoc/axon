@@ -109,6 +109,12 @@ impl Bus {
         Ok(self.drain_topic(topic))
     }
 
+    pub fn clear(&mut self) -> usize {
+        let count = self.events.len();
+        self.events.clear();
+        count
+    }
+
     pub fn len(&self) -> usize {
         self.events.len()
     }
@@ -187,6 +193,18 @@ mod tests {
         })
         .unwrap();
         assert_eq!(bus.poll_all("log").unwrap().len(), 2);
+        assert!(bus.is_empty());
+    }
+
+    #[test]
+    fn clear_returns_removed_event_count() {
+        let mut bus = Bus::new(2);
+        bus.publish(Event {
+            topic: "log",
+            data: [0; 16],
+        })
+        .unwrap();
+        assert_eq!(bus.clear(), 1);
         assert!(bus.is_empty());
     }
 
