@@ -288,6 +288,74 @@ impl TypeExpr {
         Ok(values)
     }
 
+    /// Encode an option as a presence tag followed by its fixed-width payload.
+    pub fn encode_option(value: Option<&[u8]>, width: usize) -> Result<Vec<u8>, ParseError> {
+        let mut output = Vec::with_capacity(width + 4);
+        output.extend_from_slice(&(value.is_some() as u32).to_le_bytes());
+        if let Some(value) = value {
+            if value.len() != width {
+                return Err(ParseError {
+                    position: Position { line: 1, column: 1 },
+                    kind: ErrorKind::UnexpectedToken,
+                });
+            }
+            output.extend_from_slice(value);
+        } else {
+            output.resize(width + 4, 0);
+        }
+        Ok(output)
+    }
+
+    /// Decode an option presence tag and fixed-width payload.
+    pub fn decode_option(encoded: &[u8], width: usize) -> Result<Option<Vec<u8>>, ParseError> {
+        if encoded.len() != width + 4 {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        match u32::from_le_bytes(encoded[..4].try_into().unwrap()) {
+            0 => Ok(None),
+            1 => Ok(Some(encoded[4..].to_vec())),
+            _ => Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            }),
+        }
+    }
+
+    /// Encode a Result with a tag (`0` = Ok, `1` = Err) and fixed payload.
+    pub fn encode_result(ok: bool, value: &[u8], width: usize) -> Result<Vec<u8>, ParseError> {
+        if value.len() != width {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        let mut output = Vec::with_capacity(width + 4);
+        output.extend_from_slice(&(ok as u32).to_le_bytes());
+        output.extend_from_slice(value);
+        Ok(output)
+    }
+
+    /// Decode a tagged Result payload.
+    pub fn decode_result(encoded: &[u8], width: usize) -> Result<(bool, Vec<u8>), ParseError> {
+        if encoded.len() != width + 4 {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        let tag = u32::from_le_bytes(encoded[..4].try_into().unwrap());
+        if tag > 1 {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        Ok((tag == 0, encoded[4..].to_vec()))
+    }
+
     /// Encode a handle-table index as a little-endian 32-bit value.
     pub fn encode_handle_index(index: u32) -> [u8; 4] {
         index.to_le_bytes()
@@ -1431,6 +1499,21 @@ mod tests {
         assert_eq!(
             TypeExpr::decode_struct(&fields, &encoded).unwrap(),
             vec![vec![1; 8], vec![2; 8]]
+        );
+    }
+
+    #[test]
+    fn option_and_result_wire_tags_round_trip() {
+        assert_eq!(
+            TypeExpr::decode_option(&TypeExpr::encode_option(None, 8).unwrap(), 8).unwrap(),
+            None
+        );
+        let some = TypeExpr::encode_option(Some(&[7; 8]), 8).unwrap();
+        assert_eq!(TypeExpr::decode_option(&some, 8).unwrap(), Some(vec![7; 8]));
+        let result = TypeExpr::encode_result(false, &[9; 8], 8).unwrap();
+        assert_eq!(
+            TypeExpr::decode_result(&result, 8).unwrap(),
+            (true, vec![9; 8])
         );
     }
 
