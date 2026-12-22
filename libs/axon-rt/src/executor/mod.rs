@@ -18,7 +18,9 @@ use core::{
 };
 
 mod reactor;
+mod select;
 pub use reactor::{PendingCall, Reactor, Runtime};
+pub use select::{Either, select};
 
 const MAX_TASKS: usize = 64;
 

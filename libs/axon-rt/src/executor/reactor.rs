@@ -7,8 +7,8 @@ use axon_abi::{Handle, Instant, MsgHeader, PacketKind, PortPacket, Status, ipc::
 use axon_sys::OwnedHandle;
 use core::{
     cell::RefCell,
-    future::{Future, poll_fn},
-    pin::{Pin, pin},
+    future::Future,
+    pin::Pin,
     task::{Context, Poll, Waker},
 };
 
@@ -201,18 +201,10 @@ impl Reactor {
         future: F,
         deadline: Instant,
     ) -> Result<F::Output, Status> {
-        let mut future = pin!(future);
-        let mut timer = pin!(self.sleep_until(deadline));
-        poll_fn(|cx| {
-            if let Poll::Ready(value) = future.as_mut().poll(cx) {
-                return Poll::Ready(Ok(value));
-            }
-            timer
-                .as_mut()
-                .poll(cx)
-                .map(|result| result.and(Err(Status::TIMED_OUT)))
-        })
-        .await
+        crate::select! {
+            value = future => Ok(value),
+            result = self.sleep_until(deadline) => result.and(Err(Status::TIMED_OUT)),
+        }
     }
 
     pub fn submit(
