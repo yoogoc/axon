@@ -137,7 +137,7 @@ fn driver_memory(
     // physical-address query is delegated to init or its children. Keeping the
     // VMO in the root Scope pins the pages independently of the driver's VMAR.
     let pages = Vmo::anonymous(root, DriverMemory::DMA_SIZE, RamFrames)?;
-    let mut physical = [0; 6];
+    let mut physical = [0; DriverMemory::PAGES];
     for (i, addr) in physical.iter_mut().enumerate() {
         *addr = pages.commit_page(i as u64 * DriverMemory::PAGE)?.address();
     }

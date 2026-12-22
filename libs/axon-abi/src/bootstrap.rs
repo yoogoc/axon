@@ -98,33 +98,31 @@ impl Bootstrap {
 pub struct DriverMemory {
     pub mmio: u64,
     pub dma: u64,
-    pub physical: [u64; 6],
+    pub physical: [u64; Self::PAGES],
 }
 
 impl DriverMemory {
-    pub const HEADER: MsgHeader = MsgHeader {
-        method: 1,
-        ..Bootstrap::HEADER
-    };
     pub const MMIO_SIZE: u64 = 0x4000;
     pub const PAGE: u64 = 4096;
-    pub const DMA_SIZE: u64 = 6 * Self::PAGE;
+    // Two disks, console RX/TX, network RX/TX and the persistent RNG.
+    pub const PAGES: usize = 7;
+    pub const DMA_SIZE: u64 = Self::PAGES as u64 * Self::PAGE;
+    const WORDS: usize = Self::PAGES + 2;
+    const LEN: usize = Self::WORDS * 8;
 
-    pub fn words(self) -> [u64; 8] {
-        let mut words = [0; 8];
+    fn words(self) -> [u64; Self::WORDS] {
+        let mut words = [0; Self::WORDS];
         words[0] = self.mmio;
         words[1] = self.dma;
         words[2..].copy_from_slice(&self.physical);
         words
     }
 
-    pub fn decode(msg: RegisterMessage) -> Result<Self, Status> {
-        let [mmio, dma, physical @ ..] = msg.words;
-        if msg.header != Self::HEADER
-            || msg
-                .words
-                .iter()
-                .any(|&addr| addr == 0 || addr % Self::PAGE != 0)
+    fn decode(words: [u64; Self::WORDS]) -> Result<Self, Status> {
+        let [mmio, dma, physical @ ..] = words;
+        if words
+            .iter()
+            .any(|&addr| addr == 0 || addr % Self::PAGE != 0)
             || mmio.checked_add(Self::MMIO_SIZE).is_none()
             || dma.checked_add(Self::DMA_SIZE).is_none()
             || (mmio < dma + Self::DMA_SIZE && dma < mmio + Self::MMIO_SIZE)
@@ -154,17 +152,17 @@ pub struct VirtioLayout {
 impl VirtioLayout {
     pub const STRIDE: u64 = 512;
     pub const LEN: usize = 72;
-    /// Single buffered message: the existing eight memory words plus layout.
+    /// Single buffered message. Method 2 carried only six DMA frames.
     pub const HEADER: MsgHeader = MsgHeader {
-        method: 2,
-        len: DriverMemory::HEADER.len + Self::LEN as u32,
+        method: 3,
+        len: (DriverMemory::LEN + Self::LEN) as u32,
         ..Bootstrap::HEADER
     };
     pub fn pack(self, memory: DriverMemory, body: &mut [u8]) -> Result<(), Status> {
         if body.len() != Self::HEADER.len as usize {
             return Err(Status::INVALID_ARGS);
         }
-        let (words, layout) = body.split_at_mut(64);
+        let (words, layout) = body.split_at_mut(DriverMemory::LEN);
         for (dst, value) in words.as_chunks_mut::<8>().0.iter_mut().zip(memory.words()) {
             *dst = value.to_le_bytes();
         }
@@ -175,9 +173,10 @@ impl VirtioLayout {
         if header != Self::HEADER || body.len() != header.len as usize {
             return Err(Status::INVALID_ARGS);
         }
-        let (words, layout) = body.split_at(64);
-        let record = RegisterMessage::new(DriverMemory::HEADER, words)?;
-        Ok((DriverMemory::decode(record)?, Self::decode(layout)?))
+        let (memory, layout) = body.split_at(DriverMemory::LEN);
+        let chunks = memory.as_chunks::<8>().0;
+        let words = core::array::from_fn(|i| u64::from_le_bytes(chunks[i]));
+        Ok((DriverMemory::decode(words)?, Self::decode(layout)?))
     }
     fn encode(self) -> [u8; Self::LEN] {
         let mut body = [0; Self::LEN];
@@ -221,7 +220,7 @@ fn layout_requires_one_distinct_spi_per_transport() {
     let mem = DriverMemory {
         mmio: 0x10000,
         dma: 0x20000,
-        physical: [4096, 8192, 12288, 16384, 20480, 24576],
+        physical: [4096, 8192, 12288, 16384, 20480, 24576, 28672],
     };
     let mut frame = [0; VirtioLayout::HEADER.len as usize];
     layout.pack(mem, &mut frame).unwrap();
@@ -229,7 +228,23 @@ fn layout_requires_one_distinct_spi_per_transport() {
         VirtioLayout::unpack(VirtioLayout::HEADER, &frame),
         Ok((mem, layout))
     );
-    assert!(VirtioLayout::unpack(DriverMemory::HEADER, &frame).is_err());
+    let old = MsgHeader {
+        method: 2,
+        len: 136,
+        ..VirtioLayout::HEADER
+    };
+    assert!(VirtioLayout::unpack(old, &frame[..136]).is_err());
+    assert!(
+        VirtioLayout::unpack(
+            MsgHeader {
+                method: 2,
+                ..VirtioLayout::HEADER
+            },
+            &frame
+        )
+        .is_err()
+    );
+    assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &frame[..136]).is_err());
     assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &frame[..64]).is_err());
     frame[0] = 1;
     assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &frame).is_err());
@@ -246,25 +261,24 @@ fn layout_requires_one_distinct_spi_per_transport() {
 
 #[test]
 fn driver_windows_cannot_alias_or_wrap() {
-    let mut msg = RegisterMessage {
-        header: DriverMemory::HEADER,
-        badge: 0,
-        words: [0x10000, 0x20000, 4096, 8192, 12288, 16384, 20480, 24576],
-    };
-    assert_eq!(DriverMemory::decode(msg).unwrap().words(), msg.words);
+    let words = [
+        0x10000, 0x20000, 4096, 8192, 12288, 16384, 20480, 24576, 28672,
+    ];
+    assert_eq!(DriverMemory::decode(words).unwrap().words(), words);
     for (i, value) in [
         (0, 0),
         (1, 0x11000),
+        (1, 0xa000), // only the seventh page overlaps MMIO
         (1, u64::MAX - 4095),
         (2, 1),
         (7, 4096),
+        (8, 24576),
+        (8, u64::MAX - 4095),
     ] {
-        let mut bad = msg;
-        bad.words[i] = value;
+        let mut bad = words;
+        bad[i] = value;
         assert_eq!(DriverMemory::decode(bad), Err(Status::INVALID_ARGS));
     }
-    msg.header.method = 0;
-    assert_eq!(DriverMemory::decode(msg), Err(Status::INVALID_ARGS));
 }
 
 #[test]
