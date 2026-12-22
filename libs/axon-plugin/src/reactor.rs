@@ -6,6 +6,7 @@ use crate::Error;
 pub struct Event {
     pub key: u64,
     pub kind: EventKind,
+    pub data: [u64; 4],
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
@@ -154,12 +155,14 @@ mod tests {
             .push(Event {
                 key: 1,
                 kind: EventKind::Readable,
+                data: [0; 4],
             })
             .unwrap();
         reactor
             .push(Event {
                 key: 7,
                 kind: EventKind::Reply,
+                data: [0; 4],
             })
             .unwrap();
         assert!(reactor.has_reply(7));
@@ -167,14 +170,16 @@ mod tests {
             reactor.pop_reply(7),
             Some(Event {
                 key: 7,
-                kind: EventKind::Reply
+                kind: EventKind::Reply,
+                data: [0; 4],
             })
         );
         assert_eq!(
             reactor.pop(),
             Some(Event {
                 key: 1,
-                kind: EventKind::Readable
+                kind: EventKind::Readable,
+                data: [0; 4],
             })
         );
         assert!(!reactor.has_reply(7));
@@ -186,12 +191,14 @@ mod tests {
             .push(Event {
                 key: 1,
                 kind: EventKind::Reply,
+                data: [0; 4],
             })
             .unwrap();
         reactor
             .push(Event {
                 key: 2,
                 kind: EventKind::Closed,
+                data: [0; 4],
             })
             .unwrap();
         assert_eq!(reactor.clear(), 2);
@@ -205,18 +212,21 @@ mod tests {
             .push(Event {
                 key: 1,
                 kind: EventKind::Readable,
+                data: [0; 4],
             })
             .unwrap();
         reactor
             .push(Event {
                 key: 2,
                 kind: EventKind::Reply,
+                data: [0; 4],
             })
             .unwrap();
         assert_eq!(
             reactor.push(Event {
                 key: 3,
-                kind: EventKind::Closed
+                kind: EventKind::Closed,
+                data: [0; 4],
             }),
             Err(Error::AtCapacity)
         );
@@ -227,12 +237,14 @@ mod tests {
             .push(Event {
                 key: 7,
                 kind: EventKind::Writable,
+                data: [0; 4],
             })
             .unwrap();
         reactor
             .push(Event {
                 key: 8,
                 kind: EventKind::Closed,
+                data: [0; 4],
             })
             .unwrap();
         let mut seen = [0; 2];
@@ -249,6 +261,7 @@ mod tests {
             .push(Event {
                 key: 9,
                 kind: EventKind::Readable,
+                data: [0; 4],
             })
             .unwrap();
         let mut handled = 0;
@@ -259,17 +272,20 @@ mod tests {
             .push(Event {
                 key: 6,
                 kind: EventKind::Readable,
+                data: [0; 4],
             })
             .unwrap();
         assert_eq!(
             reactor.extend([
                 Event {
                     key: 4,
-                    kind: EventKind::Reply
+                    kind: EventKind::Reply,
+                    data: [0; 4],
                 },
                 Event {
                     key: 5,
-                    kind: EventKind::Closed
+                    kind: EventKind::Closed,
+                    data: [0; 4],
                 }
             ]),
             Err(Error::AtCapacity)

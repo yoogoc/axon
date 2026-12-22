@@ -41,6 +41,7 @@ impl PortAdapter {
         Ok(Event {
             key: packet.key,
             kind,
+            data: packet.data,
         })
     }
     pub fn push_packets<I: IntoIterator<Item = PortPacket>>(
@@ -136,6 +137,7 @@ mod tests {
         let fallback = Event {
             key: 99,
             kind: EventKind::Closed,
+            data: [0; 4],
         };
         assert_eq!(adapter.wait_or(fallback), fallback);
         adapter.push_packet(PortPacket::user(7, [0; 4])).unwrap();
@@ -149,7 +151,8 @@ mod tests {
             adapter.pop_event(),
             Some(Event {
                 key: 17,
-                kind: EventKind::Reply
+                kind: EventKind::Reply,
+                data: [1, 2, 3, 4],
             })
         );
     }
