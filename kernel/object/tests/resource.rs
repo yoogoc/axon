@@ -46,6 +46,68 @@ fn recovered(owner: Scope<TestAllocator>, backend: TestAllocator) {
     assert_eq!(backend.stats().0.free_pages, backend.stats().0.total_pages);
 }
 #[test]
+fn dma_requires_a_live_typed_grant_and_is_not_an_mmio_aperture() {
+    use axon_object::resource::DmaResource;
+    let backend = TestAllocator::new();
+    let scope = owner(&backend);
+    let dma = DmaResource::bootstrap(&scope).unwrap();
+    let mmio = MmioResource::bootstrap(&scope, 4096..8192).unwrap();
+    assert_eq!(dma.kind(), mmio.kind());
+    let now = Instant(0);
+    let grant = |rights, expiry| {
+        CapTree::new(
+            &scope,
+            dma.clone(),
+            Grant {
+                badge: 0,
+                rights,
+                expiry,
+            },
+            now,
+        )
+        .unwrap()
+    };
+    let live = grant(Rights::ALL, None);
+    let read = grant(Rights::READ, None);
+    let expires = grant(Rights::MANAGE, Some(Instant(5)));
+    let wrong = authority(&scope, mmio.clone(), Rights::ALL, None);
+    assert_eq!(DmaResource::authorize(live.root(), now), Ok(dma.koid()));
+    assert_eq!(
+        DmaResource::authorize(read.root(), now),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        DmaResource::authorize(expires.root(), Instant(4)),
+        Ok(dma.koid())
+    );
+    assert_eq!(
+        DmaResource::authorize(expires.root(), Instant(5)),
+        Err(Status::BAD_HANDLE)
+    );
+    assert_eq!(
+        DmaResource::authorize(wrong.root(), now),
+        Err(Status::BAD_HANDLE)
+    );
+    assert_eq!(
+        mmio.authorize(live.root(), now, &mmio.range()),
+        Err(Status::BAD_HANDLE)
+    );
+    CapNode::revoke(live.root(), now).unwrap();
+    assert_eq!(
+        DmaResource::authorize(live.root(), now),
+        Err(Status::BAD_HANDLE)
+    );
+    backend.fail(true);
+    scope.begin_dispose();
+    assert_eq!(
+        DmaResource::authorize(expires.root(), now),
+        Err(Status::BAD_HANDLE)
+    );
+    drop((dma, mmio, live, read, expires, wrong));
+    recovered(scope, backend);
+}
+
+#[test]
 fn exact_authority_rights_expiry_and_bounds_precede_new_resources() {
     let backend = TestAllocator::new();
     let scope = owner(&backend);

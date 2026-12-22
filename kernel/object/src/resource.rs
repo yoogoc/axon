@@ -1,4 +1,4 @@
-//! MMIO creation authority. Ranges describe devices, never owned RAM frames.
+//! Distinct MMIO aperture and DMA allocation authorities.
 use crate::{
     KernelObject, ObjectBase, ObjectHeader,
     capability::CapRef,
@@ -8,6 +8,38 @@ use axon_abi::{Instant, ObjKind, Rights, Status};
 use axon_hal::frame::PAGE_SIZE;
 use axon_kmem::accounted::BlockAllocator;
 use core::ops::Range;
+
+/// Privileged bootstrap authority for allocating and pinning DMA RAM. Unlike
+/// MMIO, grants no caller-selected address range. Never mint from a user call.
+pub struct DmaResource<A: BlockAllocator> {
+    budget: ScopeBudget<A>,
+    header: ObjectHeader<A>,
+}
+impl<A: BlockAllocator + Send + Sync + 'static> DmaResource<A> {
+    pub fn bootstrap(owner: &Scope<A>) -> Result<ScopedArc<Self, A>, Status> {
+        owner.create_object(ObjKind::Resource, |header| {
+            Ok(Self {
+                budget: owner.budget(),
+                header,
+            })
+        })
+    }
+
+    /// Use one capability snapshot for both the concrete type and identity.
+    /// A different DMA issuer cannot pin RAM allocated with this authority.
+    pub fn authorize(authority: &CapRef<A>, now: Instant) -> Result<axon_abi::Koid, Status> {
+        authority.check(now, Rights::MANAGE)?;
+        let object: &dyn core::any::Any = authority.object().as_ref();
+        let resource = object.downcast_ref::<Self>().ok_or(Status::BAD_HANDLE)?;
+        resource.budget.check_active()?;
+        Ok(resource.koid())
+    }
+}
+impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for DmaResource<A> {
+    fn base(&self) -> &ObjectBase {
+        self.header.base()
+    }
+}
 
 /// Kernel bootstrap creates roots from trusted platform MMIO apertures. User
 /// operations may only narrow an existing resource with MANAGE authority.
