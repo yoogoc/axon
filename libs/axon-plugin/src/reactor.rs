@@ -61,16 +61,22 @@ impl Reactor {
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
+    pub fn dispatch_one(&mut self, mut handler: impl FnMut(Event)) -> bool {
+        let Some(event) = self.pop() else {
+            return false;
+        };
+        handler(event);
+        true
+    }
+
     pub fn dispatch(&mut self, mut handler: impl FnMut(Event)) -> usize {
         let mut count = 0;
-        while let Some(event) = self.pop() {
-            handler(event);
+        while self.dispatch_one(&mut handler) {
             count += 1;
         }
         count
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
