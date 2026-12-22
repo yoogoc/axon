@@ -18,11 +18,13 @@ fn main() {
     println!("cargo:rerun-if-changed=../../axi/axon.dev.axi");
     let document = axon_axi::parse_and_validate(include_str!("../../axi/axon.dev.axi")).unwrap();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    fs::write(
-        out.join("Manager.rs"),
-        document.generate_rust("Manager").unwrap(),
-    )
-    .unwrap();
+    for protocol in ["Manager", "Entropy"] {
+        fs::write(
+            out.join(format!("{protocol}.rs")),
+            document.generate_rust(protocol).unwrap(),
+        )
+        .unwrap();
+    }
 
     println!("cargo:rerun-if-changed=drivers");
     let drivers = driver_manifest::compile([
