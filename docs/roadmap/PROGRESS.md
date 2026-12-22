@@ -1489,6 +1489,10 @@
 - **T2.7 / T2.9**：`a5d0b59`、`624ad90` 在构建期编译四个可信驱动的 TOML 匹配表，guest 仅领取匹配的 MMIO transport。`b464427`、`00e8fa4` 为只读 ext4 根引入每设备 LRU（含 scratch 最多 24 KiB），journal 仍直接读写。devmgr 11 项、vfsd 38 项宿主测试及 Linux 真实 1 / 2 / 4 KiB 块镜像测试通过。`f9a5588` 将单核、四核 boot 串口判定加入 CI；本地两种配置均正常退出，未触发远端 Actions。
 - **T2.2 / T2.5**：`cb952ca`、`6b4c22f` 生成独立 AXI 载荷与依赖，八种系统事件均与动态 codec 逐字节一致。`0e9978d` 限制这些名称只能由持有对应 Broker 的宿主通过活跃会话发布，普通客户端即使提供合法载荷也不能伪造或持久化。
 - **T2.8 / T2.10**：`6007733` 从实际 DMA 队列取得根盘序列号，ash 的 `call dev.blk.0 get_id {}` 返回 `"AXON-ROOT-01"`。`a2299a0`、`b7407cb` 使用协商后的 STATUS 及配置代数读取 MAC 和链路；断链时阻止帧 I/O，保留租约到期处理。virtio / netd 共 29 项宿主测试、minimal 和七次 server 原生启动通过。
+- **T2.5 / T2.12**：`61bb099`、`86a96c0` 通过同进程私有 Subscriber Slot 接收八种系统通知，ash `events [domain/name]` 显示最近 32 条回调。冷启动只公告最终绑定与激活状态，换绑保持声明 ID；运行时补丁完成提交并回复后才通知，拒绝、撤销和重放不产生 `patch/applied`。退出时按逆依赖序移除。尚未覆盖任意插件异常和中间生命周期状态。
+- **T2.5 / T2.10**：`321fc66` 仅在测试进程的 stdio 复用器启用 QEMU HMP。`set_link lan off/on` 后 `dev.net.0` 与 `net` 的 `link_up` 均依次返回 false、true，收到且仅收到初始 up、down、up，恢复后新连接完整回显 5888 字节。
+- **T2.8 / T2.13**：`0395fbf` 将可信驱动握手升级为 method 3、144 字节、七个独立预留页，拒绝旧帧和地址别名；并非通用 DMA 授权。`e601f80`、`ea992c0`、`e9d7065`、`0c6fa99` 保留给 netd 提供种子的真实 RNG 队列，发布 `dev.rng.0`。boot 自测仍只探测一次。宿主验证短完成累积、异常长度、超时后禁止复用与 DMA 缓冲擦除。minimal（10 项）与 server（12 项）核对设备和 Sysgraph 声明 ID、跨环回绕读取、0/510 字节边界、511 和 `u32::MAX` 拒绝以及完整 Scope 不变。两种 profile 共 24 次调用，测试日志不输出样本。一次 minimal 和七次 server 均 `stage=11 status=0 exit=0`，移除通知数与 Slot 数一致，临时层未改变 journal 字节。
+- **回归**：`0c6fa99` 工作区 835 项通过；格式、工作区与 AArch64 内核及用户态严格 Clippy、架构检查（63 个核心文件）、AXI 对 main 基线均通过。内核 debug、release、SMP4 各 72/72；故障注入 73 通过，仅 `framework::injected_failure` 失败，`after_failure` 通过且退出码 1。boot 单核和四核均有 9 次跨进程 Bus 回调、16 次双 VMO handoff、`stage=9 status=0 exit=0` 与 UTEST PASS。
 - **仍待交付**：驱动与 ash 同进程，DMA 使用引导预留页，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、DMA 授权、文件 pager、文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
