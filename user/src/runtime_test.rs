@@ -65,19 +65,17 @@ pub fn run(parent: Handle) -> Result<(), Status> {
         return Err(Status::BAD_STATE);
     }
     drop(reply);
-    let limit = Instant(
-        unsafe { axon_sys::clock_get()? }
-            .0
-            .saturating_add(2_000_000_000),
-    );
+    // Both suites perform their own 128-cancellation stress loop. Give each
+    // the same independent watchdog; admission has a separate 2 ms deadline.
+    let limit = || -> Result<Instant, Status> {
+        let now = unsafe { axon_sys::clock_get()? };
+        Ok(Instant(now.0.saturating_add(2_000_000_000)))
+    };
     runtime
-        .block_on(reactor.timeout(
-            async {
-                objects(parent, &reactor, &unanswered).await?;
-                typed::run(parent, &reactor).await
-            },
-            limit,
-        ))?
+        .block_on(reactor.timeout(objects(parent, &reactor, &unanswered), limit()?))?
+        .flatten()?;
+    runtime
+        .block_on(reactor.timeout(typed::run(parent, &reactor), limit()?))?
         .flatten()
 }
 
