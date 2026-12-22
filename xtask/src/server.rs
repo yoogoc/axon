@@ -235,6 +235,38 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
 }
 
 fn check_event(term: &mut Terminal, prefix: &str) -> Result<()> {
+    use axon_axi::{Message, message::Bytes};
+    use axon_realmd::events::bus::Event;
+    let expected = Event {
+        realm: 0,
+        name: "ash/checkpoint".into(),
+        durable: true,
+        payload: Bytes(vec![0, 255, 1]),
+    }
+    .encode()
+    .map_err(|_| "event encoding failed")?;
+    let rows = term.command(
+        r#"call journal query {"filter":{"realm":0,"scope":null,"kind":"DurableEvent"},"range":{"first_seq":0,"limit":4}}"#,
+    )?;
+    use axon_realmd::journal::wire::{EventKind, QueryResponse};
+    let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.journal.axi"))
+        .map_err(|_| "invalid journal schema")?;
+    let body = axon_axi::dynamic::encode(
+        &doc,
+        "Journal",
+        "query",
+        axon_axi::dynamic::Part::Return,
+        &rows,
+    )
+    .map_err(|_| format!("bad query JSON: {rows}"))?;
+    let entries = QueryResponse::decode(&body)
+        .map_err(|_| "bad query wire data")?
+        .map_err(|e| format!("journal query failed: {e:?}"))?;
+    if !matches!(entries.as_slice(), [entry] if entry.seq == 1 && entry.realm == 0 && entry.scope != 0
+        && entry.kind == EventKind::DurableEvent && entry.payload.0 == expected)
+    {
+        return Err(format!("wrong persisted AXI event: {rows}").into());
+    }
     let reply = term.command("journal query event")?;
     if reply.lines().count() != 1
         || !reply.starts_with(prefix)
@@ -258,6 +290,15 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
     if term.command("pwd")? != "/" {
         return Err("failed to restore ash root".into());
     }
+    term.check("slot describe journal", "axon.journal.Journal@1")?;
+    term.check(
+        r#"call journal query {"filter":{"realm":1,"scope":null,"kind":null},"range":{"first_seq":0,"limit":1}}"#,
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
+    term.check(
+        r#"call journal append {"entry":{"seq":0,"time":0,"realm":0,"scope":3,"kind":"PatchApplied","payload":[]}}"#,
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
     echo(addr)?;
     term.check("cat /etc/motd", "Welcome to Axon")?;
     term.check("cat /missing", "NotFound")?;
