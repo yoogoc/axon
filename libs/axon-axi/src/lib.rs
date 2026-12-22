@@ -356,6 +356,34 @@ impl TypeExpr {
         Ok((tag == 0, encoded[4..].to_vec()))
     }
 
+    /// Encode an enum tag and fixed-width payload.
+    pub fn encode_enum(tag: u32, payload: &[u8], width: usize) -> Result<Vec<u8>, ParseError> {
+        if payload.len() != width {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        let mut output = Vec::with_capacity(width + 4);
+        output.extend_from_slice(&tag.to_le_bytes());
+        output.extend_from_slice(payload);
+        Ok(output)
+    }
+
+    /// Decode an enum tag and fixed-width payload.
+    pub fn decode_enum(encoded: &[u8], width: usize) -> Result<(u32, Vec<u8>), ParseError> {
+        if encoded.len() != width + 4 {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        Ok((
+            u32::from_le_bytes(encoded[..4].try_into().unwrap()),
+            encoded[4..].to_vec(),
+        ))
+    }
+
     /// Encode a handle-table index as a little-endian 32-bit value.
     pub fn encode_handle_index(index: u32) -> [u8; 4] {
         index.to_le_bytes()
@@ -1515,6 +1543,13 @@ mod tests {
             TypeExpr::decode_result(&result, 8).unwrap(),
             (true, vec![9; 8])
         );
+    }
+
+    #[test]
+    fn enum_wire_tag_and_payload_round_trip() {
+        let encoded = TypeExpr::encode_enum(3, &[5; 8], 8).unwrap();
+        assert_eq!(TypeExpr::decode_enum(&encoded, 8).unwrap(), (3, vec![5; 8]));
+        assert!(TypeExpr::encode_enum(1, &[0; 4], 8).is_err());
     }
 
     #[test]
