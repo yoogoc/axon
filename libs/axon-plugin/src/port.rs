@@ -1,4 +1,29 @@
 use axon_abi::{PacketKind, PortPacket};
+use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+pub struct ReplyFuture<'a> {
+    adapter: &'a mut PortAdapter,
+    key: u64,
+}
+impl<'a> ReplyFuture<'a> {
+    pub fn new(adapter: &'a mut PortAdapter, key: u64) -> Self {
+        Self { adapter, key }
+    }
+}
+impl Future for ReplyFuture<'_> {
+    type Output = Result<Event, Error>;
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let key = self.key;
+        match self.adapter.wait_for(key) {
+            Some(event) => Poll::Ready(Ok(event)),
+            None => Poll::Pending,
+        }
+    }
+}
 
 use crate::{
     Error,
@@ -60,6 +85,10 @@ impl PortAdapter {
     pub fn pop_event(&mut self) -> Option<Event> {
         self.reactor.pop()
     }
+    pub fn reply(&mut self, key: u64) -> ReplyFuture<'_> {
+        ReplyFuture::new(self, key)
+    }
+
     pub fn wait_for(&mut self, key: u64) -> Option<Event> {
         self.reactor.take_reply(key)
     }
@@ -123,6 +152,18 @@ mod tests {
         assert_eq!(result, Err(Error::Unsupported));
         assert!(adapter.is_empty());
     }
+    #[test]
+    fn reply_future_is_ready_for_queued_reply() {
+        let mut adapter = PortAdapter::new(1).unwrap();
+        adapter.push_reply(7, [0; 4]).unwrap();
+        let mut future = adapter.reply(7);
+        let mut executor = crate::executor::Executor::new();
+        assert_eq!(
+            executor.block_on(async { Pin::new(&mut future).await.unwrap().key }),
+            7
+        );
+    }
+
     #[test]
     fn adapter_reports_pending_capacity() {
         let mut adapter = PortAdapter::new(2).unwrap();
