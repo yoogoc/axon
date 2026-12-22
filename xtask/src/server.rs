@@ -865,6 +865,49 @@ fn check_file_pager(term: &mut Terminal) -> Result<()> {
     println!(
         "PAGER PASS: ext4 page-in, alias hits, truncation, EOF and stable Scope across evictions"
     );
+    check_mmap(term)
+}
+
+fn check_mmap(term: &mut Terminal) -> Result<()> {
+    term.check("mmap /etc", "NotFile")?;
+    term.check("mmap /etc/motd/..", "NotDirectory")?;
+    term.check("mmap /missing", "NotFound")?;
+    term.check("mmap -o 1 /pages.txt", "invalid range")?;
+    term.check("mmap -o 20480 /pages.txt", "invalid range")?;
+    let mut pages = (b'A'..=b'D')
+        .flat_map(|byte| std::iter::repeat_n(byte, 4096))
+        .collect::<Vec<_>>();
+    pages.extend_from_slice(b"tail\n");
+    let mut baseline = None;
+    for (cmd, offset, file) in [
+        ("mmap /pages.txt", 0, pages.as_slice()),
+        ("mmap -o 4096 /./pages.txt", 4096, pages.as_slice()),
+        ("mmap -o 16384 /pages.txt", 16384, pages.as_slice()),
+        ("mmap /etc/motd", 0, b"Welcome to Axon\n".as_slice()),
+        ("mmap /pages.txt", 0, pages.as_slice()),
+    ] {
+        let bytes = &file[offset..];
+        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+        });
+        let expected = format!(
+            "mmap offset={offset} bytes={} faults={} fnv1a={hash:016x} readonly=ok eof=ok",
+            bytes.len(),
+            bytes.len().div_ceil(4096)
+        );
+        let actual = term.command(cmd)?;
+        if actual != expected {
+            return Err(format!("{cmd}: expected {expected:?}, got {actual:?}").into());
+        }
+        let after = term.command("realm scope")?;
+        if !after.starts_with("children=")
+            || baseline.get_or_insert_with(|| after.clone()) != &after
+        {
+            return Err(format!("mmap scope drift: {baseline:?} -> {after}").into());
+        }
+    }
+    term.check("pager", "ext4 supplied=32 prefetched=1 hits=5")?;
+    println!("MMAP PASS: EL0 Node views, CPU faults, grant checks, EOF padding and stable Scope");
     Ok(())
 }
 
