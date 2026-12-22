@@ -170,9 +170,11 @@ enum Phase<A: BlockAllocator> {
     Delivered,
     Replied(Message<A>),
 }
+type Target<A> = ScopedWeak<dyn ReplyTarget<A>, A>;
 struct State<A: BlockAllocator> {
     sequence: u64,
-    completion: Option<ScopedWeak<dyn ReplyTarget<A>, A>>,
+    completion: Option<Target<A>>,
+    deferred: Vec<(u64, Target<A>), ScopeAllocator<A>>,
     phase: Phase<A>,
     closed: bool,
 }
@@ -226,6 +228,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Endpoint<A> {
                     state: SpinLock::new(State {
                         sequence: 0,
                         completion: None,
+                        deferred: Vec::new_in(owner.allocator()),
                         phase: Phase::Idle,
                         closed: false,
                     }),
@@ -422,8 +425,15 @@ impl<A: BlockAllocator> Endpoint<A> {
         let rx = self.receivers.close();
         let tx = self.callers.close();
         let completion = state.completion.take();
+        let empty = Vec::new_in(state.deferred.allocator().clone());
+        let deferred = core::mem::replace(&mut state.deferred, empty);
         drop(state);
         self.ports.close(level);
+        for (_, target) in deferred {
+            if let Some(target) = target.upgrade() {
+                target.finish(Err(Status::PEER_CLOSED));
+            }
+        }
         drop(discarded);
         if let Some(target) = completion.and_then(|weak| weak.upgrade()) {
             target.finish(Err(Status::PEER_CLOSED));
@@ -464,10 +474,16 @@ impl<A: BlockAllocator> Call<A> {
         }
     }
 }
+impl<A: BlockAllocator> State<A> {
+    fn take_deferred(&mut self, sequence: u64) -> Option<Target<A>> {
+        let i = self.deferred.iter().position(|(id, _)| *id == sequence)?;
+        Some(self.deferred.swap_remove(i).1)
+    }
+}
 impl<A: BlockAllocator> Drop for Call<A> {
     fn drop(&mut self) {
         let mut state = self.endpoint.state.lock();
-        if state.sequence != self.sequence {
+        if state.take_deferred(self.sequence).is_some() || state.sequence != self.sequence {
             return;
         }
         let discarded = (
@@ -486,6 +502,28 @@ impl<A: BlockAllocator> Drop for Call<A> {
     }
 }
 impl<A: BlockAllocator> Reply<A> {
+    /// A Port-backed caller already owns independent completion storage. Move
+    /// that association out of the rendezvous so a later call can be delivered.
+    /// Synchronous callers still use Phase::Replied and retain backpressure.
+    pub fn defer(&self) -> Result<(), Status> {
+        let mut state = self.endpoint.state.lock();
+        if state.sequence != self.sequence || !matches!(state.phase, Phase::Delivered) {
+            return Err(Status::CANCELED);
+        }
+        if state.completion.is_some() {
+            if state.deferred.len() >= 64 {
+                return Err(Status::NO_RESOURCES);
+            }
+            state
+                .deferred
+                .try_reserve(1)
+                .map_err(|_| Status::NO_MEMORY)?;
+            let target = state.completion.take().unwrap();
+            state.deferred.push((self.sequence, target));
+            state.phase = Phase::Idle;
+        }
+        Ok(())
+    }
     pub fn take_next(&mut self, protocol: u32) -> Result<(Route<A>, u64), Status> {
         let state = self.endpoint.state.lock();
         if state.sequence != self.sequence || !matches!(state.phase, Phase::Delivered) {
@@ -504,12 +542,18 @@ impl<A: BlockAllocator> Reply<A> {
         self.send_directed(message).map(|_| ())
     }
     pub fn send_directed(self, message: Message<A>) -> Result<Option<u64>, Status> {
-        let mut state = self.endpoint.state.lock();
-        if state.sequence != self.sequence || !matches!(state.phase, Phase::Delivered) {
-            return Err(Status::CANCELED);
-        }
         if message.header.flags & MsgHeader::ONEWAY != 0 {
             return Err(Status::INVALID_ARGS);
+        }
+        let mut state = self.endpoint.state.lock();
+        if let Some(completion) = state.take_deferred(self.sequence) {
+            drop(state);
+            let target = completion.upgrade().ok_or(Status::CANCELED)?;
+            target.finish(Ok(message));
+            return Ok(None);
+        }
+        if state.sequence != self.sequence || !matches!(state.phase, Phase::Delivered) {
+            return Err(Status::CANCELED);
         }
         if let Some(completion) = state.completion.take() {
             // Free the rendezvous before notifying; the caller may not collect
@@ -529,6 +573,13 @@ impl<A: BlockAllocator> Reply<A> {
 impl<A: BlockAllocator> Drop for Reply<A> {
     fn drop(&mut self) {
         let mut state = self.endpoint.state.lock();
+        if let Some(completion) = state.take_deferred(self.sequence) {
+            drop(state);
+            if let Some(target) = completion.upgrade() {
+                target.finish(Err(Status::CANCELED));
+            }
+            return;
+        }
         if state.sequence != self.sequence || !matches!(state.phase, Phase::Delivered) {
             return;
         }

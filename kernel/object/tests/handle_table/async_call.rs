@@ -120,6 +120,61 @@ fn failed_submission_rolls_back_and_close_cancels_exact_port_entry() {
 }
 
 #[test]
+fn deferred_replies_finish_out_of_order_cancel_independently_and_close() {
+    let backend = TestAllocator::new();
+    let owner = scope(&backend, 12);
+    {
+        let table = Table::new(&owner, 2).unwrap();
+        let ep = Endpoint::new(&owner).unwrap();
+        let port = Port::new(&owner, 5).unwrap();
+        let dest = publish(&owner, &table, ep.clone());
+        let handle = publish(&owner, &table, port.clone());
+        let other = table.duplicate(&owner, handle, NOW).unwrap();
+        let receive = |h, key| {
+            table
+                .ipc_call_async(&owner, dest, msg(), h, key, NOW)
+                .unwrap();
+            Endpoint::receive(&ep).unwrap().reply.unwrap()
+        };
+        let first = receive(handle, 1);
+        backend.fail(true);
+        assert_eq!(first.defer(), Err(Status::NO_MEMORY));
+        backend.fail(false);
+        first.defer().unwrap();
+        let canceled = receive(other, 2);
+        canceled.defer().unwrap();
+        let third = receive(handle, 3);
+        third.defer().unwrap();
+        table.close(other).unwrap();
+        assert_eq!(canceled.send(msg()), Err(Status::CANCELED));
+        let abandoned = receive(handle, 4);
+        abandoned.defer().unwrap();
+        let last = receive(handle, 5);
+        last.defer().unwrap();
+        third.send(msg()).unwrap();
+        drop(abandoned);
+        first.send(msg()).unwrap();
+        table.close(dest).unwrap();
+        assert_eq!(last.send(msg()), Err(Status::CANCELED));
+        for (key, expected) in [
+            (3, Ok(())),
+            (4, Err(Status::CANCELED)),
+            (1, Ok(())),
+            (5, Err(Status::PEER_CLOSED)),
+        ] {
+            let packet = port.try_recv().unwrap();
+            assert_eq!(packet.key, key);
+            assert_eq!(
+                table.ipc_take_reply(handle, packet.data[0], NOW, |_| Ok(())),
+                expected
+            );
+        }
+        assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    }
+    reclaimed(&backend, owner);
+}
+
+#[test]
 fn slot_rebind_preserves_pending_route_and_releases_it_on_reply() {
     let backend = TestAllocator::new();
     let owner = scope(&backend, 12);
