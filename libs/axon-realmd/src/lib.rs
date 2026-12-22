@@ -3,8 +3,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 mod lifecycle;
 pub use lifecycle::{
-    HandoffBackend, Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, RestartLimits,
-    RestartStatus, ServiceChange, Stage,
+    HandoffBackend, Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, RealmId,
+    ResolvedService, RestartLimits, RestartStatus, ServiceChange, Stage,
 };
 pub mod patch;
 pub mod profile;
@@ -44,6 +44,15 @@ impl RealmPlan {
         services: &[Service],
         cycle: &mut Vec<&'static str>,
     ) -> Result<Self, Error> {
+        Self::build_scoped(services, cycle, &|_| false)
+    }
+
+    // Ancestors are already ordered and cannot import from their descendants.
+    fn build_scoped(
+        services: &[Service],
+        cycle: &mut Vec<&'static str>,
+        inherited: &impl Fn(&str) -> bool,
+    ) -> Result<Self, Error> {
         cycle.clear();
         for (index, service) in services.iter().enumerate() {
             if services[..index].iter().any(|s| s.name == service.name) {
@@ -52,7 +61,7 @@ impl RealmPlan {
         }
         let mut order = Vec::new();
         for service in services {
-            visit(*service, services, &mut order, cycle)?;
+            visit(*service, services, &mut order, cycle, inherited)?;
         }
         Ok(Self { order })
     }
@@ -106,12 +115,21 @@ impl Realm {
 
 impl<B: LifecycleBackend> Realm<B> {
     pub fn apply_patch(&mut self, patch: Patch) -> Result<(), Error> {
+        self.apply_patch_in(RealmId::ROOT, patch)
+    }
+
+    pub fn apply_patch_in(&mut self, realm: RealmId, patch: Patch) -> Result<(), Error> {
         if patch.enabled {
-            self.start(patch.service)?;
-            self.resume_pending()
+            self.start_in(realm, patch.service)?;
         } else {
-            self.stop(patch.service)
+            self.stop_in(realm, patch.service)?;
+            // A removal can unblock suspended consumers only if a parent
+            // publication becomes visible through the removed shadow.
+            if self.resolve(realm, patch.service).is_none() {
+                return Ok(());
+            }
         }
+        self.resume_subtree(realm)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +150,7 @@ fn visit(
     services: &[Service],
     order: &mut Vec<Service>,
     path: &mut Vec<&'static str>,
+    inherited: &impl Fn(&str) -> bool,
 ) -> Result<(), Error> {
     if order.iter().any(|s| s.name == service.name) {
         return Ok(());
@@ -146,11 +165,12 @@ fn visit(
         if key.starts_with('?') {
             continue;
         }
-        let Some(dependency) = services.iter().find(|s| s.name == key) else {
+        if let Some(dependency) = services.iter().find(|s| s.name == key) {
+            visit(*dependency, services, order, path, inherited)?;
+        } else if !inherited(key) {
             path.clear();
             return Err(Error::MissingDependency);
-        };
-        visit(*dependency, services, order, path)?;
+        }
     }
     path.pop();
     order.push(service);

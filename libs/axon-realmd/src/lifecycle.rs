@@ -1,5 +1,22 @@
 use crate::{Error, RealmPlan, RestartPolicy, Service};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+
+/// Stable within one tree. Disposing a subtree never recycles its IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RealmId(u64);
+
+impl RealmId {
+    pub const ROOT: Self = Self(0);
+}
+
+/// A live publication, including the realm that owns the borrowed slot.
+#[derive(Debug)]
+pub struct ResolvedService<'a, S> {
+    pub realm: RealmId,
+    pub instance: Instance,
+    pub slot: &'a S,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lifecycle {
@@ -70,8 +87,10 @@ pub trait LifecycleBackend {
     /// its successor. Drain outstanding calls; queue deferred reclamation if
     /// necessary. This ownership transfer must not fail after publication.
     fn dispose(&mut self, provider: Self::Provider);
-    /// Forward optional dependency notifications to a live consumer. This
-    /// callback observes committed changes; it cannot veto publication.
+    /// Forward visible changes to a live optional consumer. A switch between
+    /// two realms' slots also sends `Rebound` to required consumers so they
+    /// can refresh the handle. The slot may belong to an ancestor. These
+    /// notifications observe committed changes and cannot veto publication.
     fn service_changed(
         &mut self,
         _consumer: &Self::Provider,
@@ -160,6 +179,10 @@ impl Supervisor {
 }
 
 struct Entry<B: LifecycleBackend> {
+    realm: RealmId,
+    // Only an explicit removal unmasks an ancestor. A failed, pending or
+    // crashed restricted provider must not grant access to a wider slot.
+    removed: bool,
     instance: Instance,
     dependencies: &'static [&'static str],
     slot: B::Slot,
@@ -169,9 +192,20 @@ struct Entry<B: LifecycleBackend> {
     supervisor: Supervisor,
 }
 
-pub struct Realm<B: LifecycleBackend = PlanOnly> {
-    entries: Vec<Entry<B>>,
+struct Node<B> {
+    parent: Option<RealmId>,
+    services: BTreeMap<&'static str, usize>,
     backend: B,
+}
+
+/// A root realm and its descendants. Each node owns its own backend, so
+/// identical service keys can have distinct slots and provider scopes.
+pub struct Realm<B: LifecycleBackend = PlanOnly> {
+    // Parents precede children, and each node is in local plan order. This is
+    // a topological order because dependencies never point down the tree.
+    entries: Vec<Entry<B>>,
+    nodes: BTreeMap<RealmId, Node<B>>,
+    next_id: u64,
 }
 
 impl Realm {
@@ -181,13 +215,62 @@ impl Realm {
 }
 
 impl<B: LifecycleBackend> Realm<B> {
-    pub fn with_backend(plan: &RealmPlan, mut backend: B) -> Result<Self, Error> {
+    pub fn with_backend(plan: &RealmPlan, backend: B) -> Result<Self, Error> {
+        let mut tree = Self {
+            entries: Vec::new(),
+            nodes: BTreeMap::new(),
+            next_id: 0,
+        };
+        tree.insert_node(None, plan, backend)?;
+        Ok(tree)
+    }
+
+    /// Plan local services against declared ancestors. Slots are allocated
+    /// before insertion; startup is separate, just like `with_backend`.
+    pub fn create_child_realm(
+        &mut self,
+        parent: RealmId,
+        services: &[Service],
+        backend: B,
+    ) -> Result<RealmId, Error> {
+        self.create_child_realm_with_cycle(parent, services, backend, &mut Vec::new())
+    }
+
+    pub fn create_child_realm_with_cycle(
+        &mut self,
+        parent: RealmId,
+        services: &[Service],
+        backend: B,
+        cycle: &mut Vec<&'static str>,
+    ) -> Result<RealmId, Error> {
+        if !self.nodes.contains_key(&parent) {
+            cycle.clear();
+            return Err(Error::MissingDependency);
+        }
+        let plan = RealmPlan::build_scoped(services, cycle, &|key| {
+            self.declarations(parent, key).next().is_some()
+        })?;
+        self.insert_node(Some(parent), &plan, backend)
+    }
+
+    fn insert_node(
+        &mut self,
+        parent: Option<RealmId>,
+        plan: &RealmPlan,
+        mut backend: B,
+    ) -> Result<RealmId, Error> {
+        let realm = RealmId(self.next_id);
+        let next_id = self.next_id.checked_add(1).ok_or(Error::CounterOverflow)?;
         let mut entries = Vec::with_capacity(plan.len());
+        let mut services = BTreeMap::new();
         for &Service { name, dependencies } in &plan.order {
             let slot = backend
                 .create_slot(name)
                 .map_err(|e| Stage::CreateSlot.error(e))?;
+            services.insert(name, self.entries.len() + entries.len());
             entries.push(Entry {
+                realm,
+                removed: false,
                 instance: Instance {
                     service: name,
                     lifecycle: Lifecycle::Pending,
@@ -201,18 +284,109 @@ impl<B: LifecycleBackend> Realm<B> {
                 supervisor: Supervisor::default(),
             });
         }
-        Ok(Self { entries, backend })
+        self.entries.extend(entries);
+        self.nodes.insert(
+            realm,
+            Node {
+                parent,
+                services,
+                backend,
+            },
+        );
+        self.next_id = next_id;
+        Ok(realm)
     }
 
-    fn index(&self, service: &str) -> Result<usize, Error> {
-        self.entries
-            .iter()
-            .position(|e| e.instance.service == service)
+    pub fn parent(&self, realm: RealmId) -> Option<RealmId> {
+        self.nodes.get(&realm)?.parent
+    }
+
+    pub fn realms(&self) -> impl ExactSizeIterator<Item = RealmId> + '_ {
+        self.nodes.keys().copied()
+    }
+
+    /// Drop the entire subtree, consumers before providers. Drop the tree
+    /// itself to dispose the root. IDs of surviving siblings stay valid.
+    pub fn dispose_realm(&mut self, realm: RealmId) -> Result<(), Error> {
+        if realm == RealmId::ROOT {
+            return Err(Error::InvalidState);
+        }
+        if !self.nodes.contains_key(&realm) {
+            return Err(Error::MissingDependency);
+        }
+        let mut removed = BTreeSet::from([realm]);
+        for (&id, node) in self.nodes.range(realm..) {
+            if node.parent.is_some_and(|p| removed.contains(&p)) {
+                removed.insert(id);
+            }
+        }
+        for index in (0..self.entries.len()).rev() {
+            if removed.contains(&self.entries[index].realm) {
+                self.dispose(index);
+            }
+        }
+        self.entries.retain(|entry| !removed.contains(&entry.realm));
+        for id in removed.into_iter().rev() {
+            self.nodes.remove(&id);
+        }
+        // Compaction changes internal indices, never the client-facing slots.
+        for (index, entry) in self.entries.iter().enumerate() {
+            let node = self.nodes.get_mut(&entry.realm).unwrap();
+            node.services.insert(entry.instance.service, index);
+        }
+        Ok(())
+    }
+
+    fn ancestors(&self, realm: RealmId) -> impl Iterator<Item = RealmId> {
+        let start = self.nodes.contains_key(&realm).then_some(realm);
+        core::iter::successors(start, |&id| self.parent(id))
+    }
+
+    fn local(&self, realm: RealmId, service: &str) -> Result<usize, Error> {
+        self.nodes
+            .get(&realm)
+            .and_then(|node| node.services.get(service))
+            .copied()
             .ok_or(Error::MissingDependency)
     }
 
+    fn index(&self, service: &str) -> Result<usize, Error> {
+        self.local(RealmId::ROOT, service)
+    }
+
+    fn declarations<'a>(
+        &'a self,
+        realm: RealmId,
+        service: &'a str,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.ancestors(realm)
+            .filter_map(move |id| self.nodes[&id].services.get(service).copied())
+    }
+
+    fn active(&self, realm: RealmId, service: &str) -> Option<usize> {
+        self.declarations(realm, service)
+            .find(|&index| !self.entries[index].removed)
+            .filter(|&index| self.entries[index].instance.lifecycle == Lifecycle::Active)
+    }
+
+    /// Look up an active service, nearest declaration first. Only explicit
+    /// removal reveals a parent; pending and failed shadows fail closed.
+    pub fn resolve(&self, realm: RealmId, service: &str) -> Option<ResolvedService<'_, B::Slot>> {
+        let entry = &self.entries[self.active(realm, service)?];
+        Some(ResolvedService {
+            realm: entry.realm,
+            instance: entry.instance,
+            slot: &entry.slot,
+        })
+    }
+
+    /// Local state, including pending and explicitly removed declarations.
+    pub fn get_in(&self, realm: RealmId, service: &str) -> Option<Instance> {
+        Some(self.entries[self.local(realm, service).ok()?].instance)
+    }
+
     pub fn get(&self, service: &str) -> Option<Instance> {
-        Some(self.entries[self.index(service).ok()?].instance)
+        self.get_in(RealmId::ROOT, service)
     }
 
     pub fn slot(&self, service: &str) -> Option<&B::Slot> {
@@ -227,18 +401,29 @@ impl<B: LifecycleBackend> Realm<B> {
     }
 
     pub fn instances(&self) -> impl ExactSizeIterator<Item = Instance> + '_ {
-        self.entries.iter().map(|entry| entry.instance)
+        let root_count = self.nodes[&RealmId::ROOT].services.len();
+        self.entries[..root_count]
+            .iter()
+            .map(|entry| entry.instance)
     }
 
+    /// Start the entire tree in parent-first dependency order.
     pub fn start_all(&mut self) -> Result<(), Error> {
         for index in 0..self.entries.len() {
-            self.start(self.entries[index].instance.service)?;
+            if self.entries[index].provider.is_none() {
+                self.publish(index, false)?;
+            }
         }
         Ok(())
     }
 
     pub fn start(&mut self, service: &str) -> Result<(), Error> {
-        let index = self.index(service)?;
+        self.start_in(RealmId::ROOT, service)
+    }
+
+    /// Lifecycle operations never follow a lookup into a parent realm.
+    pub fn start_in(&mut self, realm: RealmId, service: &str) -> Result<(), Error> {
+        let index = self.local(realm, service)?;
         if self.entries[index].provider.is_some() {
             return Ok(());
         }
@@ -278,7 +463,11 @@ impl<B: LifecycleBackend> Realm<B> {
 
     /// Stateless replacement, without reloading consumers or counting a crash.
     pub fn replace(&mut self, service: &str) -> Result<(), Error> {
-        let index = self.index(service)?;
+        self.replace_in(RealmId::ROOT, service)
+    }
+
+    pub fn replace_in(&mut self, realm: RealmId, service: &str) -> Result<(), Error> {
+        let index = self.local(realm, service)?;
         if self.entries[index].provider.is_none() {
             return Err(Error::InvalidState);
         }
@@ -305,7 +494,10 @@ impl<B: LifecycleBackend> Realm<B> {
         if !self.ready(index) {
             return Err(Error::MissingDependency);
         }
+        let entry = &self.entries[index];
+        let before = self.active(entry.realm, entry.instance.service);
         let entry = &mut self.entries[index];
+        let backend = &mut self.nodes.get_mut(&entry.realm).unwrap().backend;
         let mut candidate = entry.instance;
         candidate.generation = candidate
             .generation
@@ -318,13 +510,12 @@ impl<B: LifecycleBackend> Realm<B> {
                 .ok_or(Error::CounterOverflow)?;
         }
         candidate.lifecycle = Lifecycle::Loading;
-        let result = self
-            .backend
+        let result = backend
             .apply(candidate)
             .map_err(|e| Stage::Apply.error(e))
             .and_then(|mut new| {
-                if let Err(error) = bind(&mut self.backend, entry, &mut new) {
-                    self.backend.dispose(new);
+                if let Err(error) = bind(backend, entry, &mut new) {
+                    backend.dispose(new);
                     return Err(error);
                 }
                 Ok(new)
@@ -334,27 +525,19 @@ impl<B: LifecycleBackend> Realm<B> {
                 candidate.lifecycle = Lifecycle::Active;
                 entry.instance = candidate;
                 entry.suspended = false;
-                let change = if let Some(old) = entry.provider.replace(new) {
-                    self.backend.dispose(old);
-                    ServiceChange::Rebound
-                } else {
-                    ServiceChange::Added
-                };
-                self.notify_optional(index, change);
+                entry.removed = false;
+                if let Some(old) = entry.provider.replace(new) {
+                    backend.dispose(old);
+                }
+                self.notify_change(index, before, Some(index));
                 // A newly applied consumer may have missed earlier publications.
-                let entry = &self.entries[index];
-                for dependency in entry.dependencies {
+                let realm = self.entries[index].realm;
+                for dependency in self.entries[index].dependencies {
                     if let Some(key) = dependency.strip_prefix('?')
-                        && let Ok(provider) = self.index(key)
+                        && let Some(provider) = self.active(realm, key)
                         && provider != index
-                        && self.entries[provider].provider.is_some()
                     {
-                        self.backend.service_changed(
-                            entry.provider.as_ref().unwrap(),
-                            self.entries[provider].instance.service,
-                            &self.entries[provider].slot,
-                            ServiceChange::Added,
-                        );
+                        self.notify(index, provider, ServiceChange::Added);
                     }
                 }
                 Ok(())
@@ -369,43 +552,73 @@ impl<B: LifecycleBackend> Realm<B> {
     }
 
     fn ready(&self, index: usize) -> bool {
-        self.entries[index].dependencies.iter().all(|key| {
-            key.starts_with('?')
-                || self
-                    .get(key)
-                    .is_some_and(|s| s.lifecycle == Lifecycle::Active)
-        })
+        let entry = &self.entries[index];
+        entry
+            .dependencies
+            .iter()
+            .all(|key| key.starts_with('?') || self.active(entry.realm, key).is_some())
     }
 
-    fn notify_optional(&mut self, index: usize, change: ServiceChange) {
-        let service = &self.entries[index];
-        for consumer in &self.entries {
-            if let Some(provider) = &consumer.provider
+    fn notify(&mut self, consumer: usize, provider: usize, change: ServiceChange) {
+        let consumer = &self.entries[consumer];
+        let service = &self.entries[provider];
+        self.nodes
+            .get_mut(&consumer.realm)
+            .unwrap()
+            .backend
+            .service_changed(
+                consumer.provider.as_ref().unwrap(),
+                service.instance.service,
+                &service.slot,
+                change,
+            );
+    }
+
+    /// Descendants see the same transition as the owner unless a nearer
+    /// declaration shadows it. On removal, consider the old declaration too.
+    fn notify_change(&mut self, index: usize, before: Option<usize>, after: Option<usize>) {
+        let (provider, change) = match (before, after) {
+            (None, None) => return,
+            (None, Some(new)) => (new, ServiceChange::Added),
+            (Some(old), None) => (old, ServiceChange::Removed),
+            (Some(_), Some(new)) => (new, ServiceChange::Rebound),
+        };
+        let key = self.entries[index].instance.service;
+        let switched_slot = change == ServiceChange::Rebound && before != after;
+        for next in 0..self.entries.len() {
+            let consumer = &self.entries[next];
+            if consumer.instance.lifecycle == Lifecycle::Active
                 && consumer
                     .dependencies
                     .iter()
-                    .any(|key| key.strip_prefix('?') == Some(service.instance.service))
+                    .any(|dep| dep.strip_prefix('?') == Some(key) || (switched_slot && *dep == key))
+                && self
+                    .declarations(consumer.realm, key)
+                    .find(|&i| i == index || !self.entries[i].removed)
+                    == Some(index)
             {
-                self.backend.service_changed(
-                    provider,
-                    service.instance.service,
-                    &service.slot,
-                    change,
-                );
+                self.notify(next, provider, change);
             }
         }
     }
 
-    /// Mark the transitive required closure in topological order, then stop
-    /// consumers before their providers. Never wake an explicitly stopped one.
     pub fn stop(&mut self, service: &str) -> Result<(), Error> {
-        let index = self.index(service)?;
+        self.stop_in(RealmId::ROOT, service)
+    }
+
+    /// Remove the local binding. Consumers switch to an active ancestor if
+    /// possible, otherwise required consumers suspend in reverse DAG order.
+    pub fn stop_in(&mut self, realm: RealmId, service: &str) -> Result<(), Error> {
+        let index = self.local(realm, service)?;
         self.entries[index].supervisor = Supervisor::default();
-        self.withdraw(index);
+        if !self.entries[index].removed {
+            self.withdraw(index, true);
+        }
         Ok(())
     }
 
-    fn withdraw(&mut self, index: usize) {
+    fn withdraw(&mut self, index: usize, remove: bool) {
+        self.entries[index].removed = remove;
         self.entries[index].suspended = false;
         self.entries[index].instance.lifecycle = Lifecycle::Disposing;
         for next in index + 1..self.entries.len() {
@@ -421,9 +634,9 @@ impl<B: LifecycleBackend> Realm<B> {
                 if self.entries[next].suspended {
                     self.entries[next].instance.lifecycle = Lifecycle::Pending;
                 }
-                if published {
-                    self.notify_optional(next, ServiceChange::Removed);
-                }
+                let entry = &self.entries[next];
+                let fallback = self.active(entry.realm, entry.instance.service);
+                self.notify_change(next, published.then_some(next), fallback);
             }
         }
     }
@@ -431,8 +644,16 @@ impl<B: LifecycleBackend> Realm<B> {
     /// Reconcile only consumers suspended by a removal; a failed load is
     /// reported without pretending earlier committed bindings rolled back.
     pub fn resume_pending(&mut self) -> Result<(), Error> {
+        self.resume_subtree(RealmId::ROOT)
+    }
+
+    pub(crate) fn resume_subtree(&mut self, realm: RealmId) -> Result<(), Error> {
         for index in 0..self.entries.len() {
-            if self.entries[index].suspended && self.ready(index) {
+            let entry = &self.entries[index];
+            if entry.suspended
+                && self.ancestors(entry.realm).any(|id| id == realm)
+                && self.ready(index)
+            {
                 self.publish(index, false)?;
             }
         }
@@ -443,7 +664,11 @@ impl<B: LifecycleBackend> Realm<B> {
         let entry = &mut self.entries[index];
         entry.instance.lifecycle = Lifecycle::Disposing;
         if let Some(provider) = entry.provider.take() {
-            self.backend.dispose(provider);
+            self.nodes
+                .get_mut(&entry.realm)
+                .unwrap()
+                .backend
+                .dispose(provider);
         }
         entry.instance.lifecycle = Lifecycle::Disposed;
     }
@@ -472,7 +697,7 @@ impl<B: LifecycleBackend> Realm<B> {
     }
 
     fn record_exit(&mut self, index: usize, failure: bool) {
-        self.withdraw(index);
+        self.withdraw(index, false);
         if failure {
             self.entries[index].instance.lifecycle = Lifecycle::Failed;
         }
