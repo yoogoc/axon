@@ -47,16 +47,21 @@ impl PendingReplies {
         self.keys.remove(index);
         true
     }
+    pub fn cancel_all(&mut self) -> usize {
+        let count = self.keys.len();
+        self.keys.clear();
+        count
+    }
+
     pub fn contains(&self, key: u64) -> bool {
         self.keys.contains(&key)
     }
-
     pub fn len(&self) -> usize {
         self.keys.len()
     }
 }
 
-/// it packets without exposing mutable executor internals.
+/// Bounded event queue owned by one executor.
 pub struct Reactor {
     queue: VecDeque<Event>,
     capacity: usize,
@@ -148,6 +153,19 @@ impl Reactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_replies_complete_and_cancel_without_reusing_keys() {
+        let mut pending = PendingReplies::new(2).unwrap();
+        pending.register(4).unwrap();
+        pending.register(9).unwrap();
+        assert!(pending.contains(4));
+        assert!(!pending.complete(7));
+        assert!(pending.complete(4));
+        assert!(!pending.contains(4));
+        assert_eq!(pending.cancel_all(), 1);
+        assert_eq!(pending.len(), 0);
+    }
+
     #[test]
     fn keyed_reply_lookup_does_not_consume_other_events() {
         let mut reactor = Reactor::new(3).unwrap();
