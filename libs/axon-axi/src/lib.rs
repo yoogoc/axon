@@ -410,6 +410,22 @@ impl TypeExpr {
         ))
     }
 
+    /// Decode an enum payload only when its tag is within the declared variant count.
+    pub fn decode_enum_checked(
+        encoded: &[u8],
+        width: usize,
+        variants: usize,
+    ) -> Result<(u32, Vec<u8>), ParseError> {
+        let (tag, payload) = Self::decode_enum(encoded, width)?;
+        if (tag as usize) >= variants {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        Ok((tag, payload))
+    }
+
     /// Encode a handle-table index as a little-endian 32-bit value.
     pub fn encode_handle_index(index: u32) -> [u8; 4] {
         index.to_le_bytes()
@@ -1593,6 +1609,13 @@ mod tests {
                 .unwrap()
                 .contains("/// ping docs")
         );
+    }
+
+    #[test]
+    fn enum_wire_rejects_unknown_variant_tags() {
+        let encoded = TypeExpr::encode_enum(2, &[0; 8], 8).unwrap();
+        assert!(TypeExpr::decode_enum_checked(&encoded, 8, 2).is_err());
+        assert_eq!(TypeExpr::decode_enum_checked(&encoded, 8, 3).unwrap().0, 2);
     }
 
     #[test]
