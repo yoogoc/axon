@@ -7,6 +7,12 @@ use alloc::rc::Rc;
 use axon_plugin::{Ctx, Error, Plugin};
 use core::{cell::Cell, future::poll_fn, task::Poll};
 
+#[axon_plugin::plugin(
+    name = "demo-instance",
+    manifest = "demo-instance/plugin.toml",
+    inject = [],
+    provide = []
+)]
 struct Demo;
 impl Plugin for Demo {
     type Config = u64;
