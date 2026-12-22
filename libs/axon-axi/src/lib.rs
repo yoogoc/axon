@@ -230,22 +230,16 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
             continue;
         }
         consume(&mut lexer, b'{')?;
+        if kind == "enum" {
+            let variants = parse_enum_variants(&mut lexer)?;
+            consume(&mut lexer, b'}')?;
+            types.push(TypeDecl::Enum { name, variants });
+            skip_ws(&mut lexer);
+            continue;
+        }
         let fields = parse_fields(&mut lexer)?;
         consume(&mut lexer, b'}')?;
-        if kind == "struct" {
-            types.push(TypeDecl::Struct { name, fields });
-        } else {
-            types.push(TypeDecl::Enum {
-                name,
-                variants: fields
-                    .into_iter()
-                    .map(|field| Variant {
-                        name: field.name,
-                        fields: Vec::new(),
-                    })
-                    .collect(),
-            });
-        }
+        types.push(TypeDecl::Struct { name, fields });
         skip_ws(&mut lexer);
     }
     let mut protocols = Vec::new();
@@ -369,6 +363,62 @@ fn parse_version(l: &mut Lexer<'_>) -> Result<u16, ParseError> {
 fn starts_with(l: &Lexer<'_>, word: &str) -> bool {
     l.source[l.offset..].starts_with(word)
 }
+fn parse_enum_variants(l: &mut Lexer<'_>) -> Result<Vec<Variant>, ParseError> {
+    let mut variants = Vec::new();
+    loop {
+        skip_ws(l);
+        if peek(l) == Some(b'}') {
+            break;
+        }
+        let position = l.position();
+        let name = word(l, position)?.into();
+        skip_ws(l);
+        let fields = if peek(l) == Some(b'(') {
+            l.advance();
+            let fields = parse_fields_until(l, b')')?;
+            consume(l, b')')?;
+            fields
+        } else if peek(l) == Some(b'{') {
+            l.advance();
+            let fields = parse_fields_until(l, b'}')?;
+            consume(l, b'}')?;
+            fields
+        } else {
+            Vec::new()
+        };
+        variants.push(Variant { name, fields });
+        skip_ws(l);
+        if peek(l) == Some(b',') {
+            l.advance();
+        } else if peek(l) != Some(b'}') {
+            consume(l, b';')?;
+        }
+    }
+    Ok(variants)
+}
+fn parse_fields_until(l: &mut Lexer<'_>, end: u8) -> Result<Vec<Field>, ParseError> {
+    let mut fields = Vec::new();
+    loop {
+        skip_ws(l);
+        if peek(l) == Some(end) {
+            break;
+        }
+        let position = l.position();
+        let name = word(l, position)?.into();
+        skip_ws(l);
+        consume(l, b':')?;
+        skip_ws(l);
+        let ty = word(l, l.position())?.into();
+        fields.push(Field { name, ty });
+        skip_ws(l);
+        if peek(l) == Some(b',') {
+            l.advance();
+        } else {
+            break;
+        }
+    }
+    Ok(fields)
+}
 fn parse_fields(l: &mut Lexer<'_>) -> Result<Vec<Field>, ParseError> {
     let mut fields = Vec::new();
     loop {
@@ -408,9 +458,7 @@ fn parse_fields(l: &mut Lexer<'_>) -> Result<Vec<Field>, ParseError> {
         };
         fields.push(Field { name, ty });
         skip_ws(l);
-        if peek(l) == Some(b',') {
-            l.advance();
-        } else if peek(l) == Some(b';') {
+        if peek(l) == Some(b',') || peek(l) == Some(b';') {
             l.advance();
         } else if peek(l) != Some(b'}') {
             consume(l, b';')?;
@@ -418,6 +466,7 @@ fn parse_fields(l: &mut Lexer<'_>) -> Result<Vec<Field>, ParseError> {
     }
     Ok(fields)
 }
+
 fn parse_doc_comment(l: &mut Lexer<'_>) -> Option<String> {
     skip_ws(l);
     if !l.source[l.offset..].starts_with("///") {
@@ -708,6 +757,29 @@ mod tests {
                 ],
                 array_len: None,
             }
+        );
+    }
+    #[test]
+    fn parser_retains_enum_variant_payloads() {
+        let document = parse("package net; enum Ip { V4(ip: bytes), Empty }").unwrap();
+        assert_eq!(
+            document.types,
+            vec![TypeDecl::Enum {
+                name: "Ip".into(),
+                variants: vec![
+                    Variant {
+                        name: "V4".into(),
+                        fields: vec![Field {
+                            name: "ip".into(),
+                            ty: "bytes".into()
+                        }]
+                    },
+                    Variant {
+                        name: "Empty".into(),
+                        fields: Vec::new()
+                    }
+                ]
+            }]
         );
     }
     #[test]
