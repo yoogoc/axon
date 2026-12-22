@@ -110,6 +110,24 @@ fn ambiguous_flush_or_write_poison_the_writer_until_recovery() {
     }
 }
 #[test]
+fn scans_stop_at_the_requested_match_and_propagate_visitor_errors() {
+    let mut v = Volume::open_or_create(Disk::blank()).unwrap();
+    for _ in 0..6 {
+        v.append(ENTRY).unwrap();
+    }
+    let mut seen = vec![];
+    v.scan(2, |seq, _| {
+        seen.push(seq);
+        Ok(seq != 3)
+    })
+    .unwrap();
+    assert_eq!(seen, [2, 3]);
+    assert_eq!(v.scan(0, |_, _| Err(Error::Invalid)), Err(Error::Invalid));
+    v.query(0, 0, None, |_, _| panic!("empty query")).unwrap();
+    v.scan(u64::MAX, |_, _| panic!("beyond end")).unwrap();
+}
+
+#[test]
 fn full_log_cannot_overwrite_committed_records() {
     let mut v = Volume::open_or_create(Disk::blank()).unwrap();
     assert_eq!(

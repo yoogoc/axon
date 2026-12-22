@@ -180,20 +180,34 @@ impl<D: Device> Volume<D> {
         kind: Option<u16>,
         mut visit: impl FnMut(u64, Record<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let mut left = limit;
+        self.scan(
+            if limit == 0 { self.count } else { first },
+            |seq, record| {
+                if kind.is_none_or(|k| k == record.kind) {
+                    visit(seq, record)?;
+                    left -= 1;
+                }
+                Ok(left != 0)
+            },
+        )
+    }
+
+    /// Visit records in sequence order until the visitor returns false. A
+    /// filtered page need not read the rest of the device once it is full.
+    pub fn scan(
+        &mut self,
+        first: u64,
+        mut visit: impl FnMut(u64, Record<'_>) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
         if self.uncertain {
             return Err(Error::Uncertain);
         }
-        let mut left = limit;
         let mut sector = [0; 512];
         for seq in first..self.count {
-            if left == 0 {
-                break;
-            }
             self.device.read(seq + 1, &mut sector)?;
-            let record = decode(&sector, seq)?;
-            if kind.is_none_or(|k| k == record.kind) {
-                visit(seq, record)?;
-                left -= 1;
+            if !visit(seq, decode(&sector, seq)?)? {
+                break;
             }
         }
         Ok(())
