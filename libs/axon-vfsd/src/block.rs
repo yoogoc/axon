@@ -51,6 +51,7 @@ impl BlockDevice for &[u8] {
     }
 }
 
+/// Legacy static block model. Use [`BlockLru`] for read-through device I/O.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Block {
     pub device: u64,
@@ -97,6 +98,73 @@ impl BlockCache {
         self.blocks.is_empty()
     }
 }
+
+struct Slot {
+    number: Option<u64>,
+    data: Vec<u8>,
+}
+
+/// Read-through LRU for one stable, read-only device. Owning the device binds
+/// every block number to that device; unmounting discards all cached bytes.
+pub struct BlockLru<D> {
+    device: D,
+    // Slot zero is scratch, followed by unused, then live slots from LRU to MRU.
+    slots: Vec<Slot>,
+}
+
+impl<D: BlockDevice> BlockLru<D> {
+    /// Payload budget including the scratch block, excluding slot metadata.
+    pub const MAX_BYTES: usize = 24 * 1024;
+
+    /// Reserve all buffers up front. A capacity of zero disables retention.
+    /// Returns `OutOfBounds` for over-budget requests and `Io` if allocation fails.
+    pub fn new(device: D, block_size: usize, capacity: usize) -> Result<Self, BlockError> {
+        if block_size == 0 || !block_size.is_multiple_of(SECTOR_SIZE) {
+            return Err(BlockError::Unaligned);
+        }
+        // Leave room for scratch without overflowing on arbitrary inputs.
+        if capacity >= Self::MAX_BYTES / block_size {
+            return Err(BlockError::OutOfBounds);
+        }
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(capacity + 1)
+            .map_err(|_| BlockError::Io)?;
+        for _ in 0..=capacity {
+            let mut data = Vec::new();
+            data.try_reserve_exact(block_size)
+                .map_err(|_| BlockError::Io)?;
+            data.resize(block_size, 0);
+            slots.push(Slot { number: None, data });
+        }
+        Ok(Self { device, slots })
+    }
+
+    pub fn into_device(self) -> D {
+        self.device
+    }
+
+    pub fn read(&mut self, number: u64) -> Result<&[u8], BlockError> {
+        let (scratch, live) = self.slots.split_first_mut().unwrap();
+        let sectors = (scratch.data.len() / SECTOR_SIZE) as u64;
+        if number >= self.device.sector_count() / sectors {
+            return Err(BlockError::OutOfBounds);
+        }
+        if let Some(index) = live.iter().position(|slot| slot.number == Some(number)) {
+            live[index..].rotate_left(1);
+        } else {
+            // Even a partial failed read leaves every live slot and its rank intact.
+            self.device
+                .read_sectors(number * sectors, &mut scratch.data)?;
+            scratch.number = Some(number);
+            // Promote scratch to MRU; the oldest slot becomes the next scratch.
+            // Only Vec handles move, not the block payloads.
+            self.slots.rotate_left(1);
+        }
+        Ok(&self.slots.last().unwrap().data)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +183,84 @@ mod tests {
         );
         for n in [2, u64::MAX] {
             assert_eq!(disk.read_sectors(n, &mut out), Err(BlockError::OutOfBounds));
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingDisk {
+        reads: Vec<u64>,
+        fail_once: Option<u64>,
+    }
+
+    impl BlockDevice for CountingDisk {
+        fn sector_count(&self) -> u64 {
+            9
+        }
+        fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError> {
+            self.reads.push(sector);
+            if self.fail_once == Some(sector) {
+                self.fail_once = None;
+                out[0] = 0xff;
+                return Err(BlockError::Io);
+            }
+            out.fill(sector as u8);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hits_promote_blocks_and_misses_evict_the_least_recent() {
+        let mut cache = BlockLru::new(CountingDisk::default(), 1024, 2).unwrap();
+        for number in [0, 1, 0, 2, 0, 1] {
+            assert_eq!(cache.read(number).unwrap(), &[(number * 2) as u8; 1024]);
+        }
+        assert_eq!(cache.into_device().reads, [0, 2, 4, 2]);
+    }
+
+    #[test]
+    fn failed_fill_preserves_cached_bytes_and_retries_the_miss() {
+        let disk = CountingDisk {
+            fail_once: Some(1),
+            ..Default::default()
+        };
+        let mut cache = BlockLru::new(disk, SECTOR_SIZE, 1).unwrap();
+        assert_eq!(cache.read(0).unwrap()[0], 0);
+        assert_eq!(cache.read(1), Err(BlockError::Io));
+        assert_eq!(cache.read(0).unwrap()[0], 0);
+        assert_eq!(cache.read(1).unwrap(), &[1; SECTOR_SIZE]);
+        assert_eq!(cache.read(1).unwrap()[0], 1);
+        assert_eq!(cache.into_device().reads, [0, 1, 1]);
+    }
+
+    #[test]
+    fn enforces_budget_and_complete_block_bounds_even_without_retention() {
+        let new = |size, capacity| BlockLru::new(CountingDisk::default(), size, capacity);
+        for size in [0, SECTOR_SIZE + 1] {
+            assert_eq!(new(size, 1).err(), Some(BlockError::Unaligned));
+        }
+        assert!(new(4096, 5).is_ok());
+        for (size, capacity) in [(4096, 6), (32768, 0), (SECTOR_SIZE, usize::MAX)] {
+            assert_eq!(new(size, capacity).err(), Some(BlockError::OutOfBounds));
+        }
+        let mut cache = new(1024, 0).unwrap();
+        for number in [4, u64::MAX] {
+            assert_eq!(cache.read(number), Err(BlockError::OutOfBounds));
+        }
+        for _ in 0..2 {
+            assert_eq!(cache.read(3).unwrap()[0], 6);
+        }
+        assert_eq!(cache.into_device().reads, [6, 6]);
+    }
+
+    #[test]
+    fn identical_block_numbers_on_different_devices_never_alias() {
+        let a = [1; SECTOR_SIZE];
+        let b = [2; SECTOR_SIZE];
+        let mut first = BlockLru::new(a.as_slice(), SECTOR_SIZE, 1).unwrap();
+        let mut second = BlockLru::new(b.as_slice(), SECTOR_SIZE, 1).unwrap();
+        for _ in 0..2 {
+            assert_eq!(first.read(0).unwrap(), &a);
+            assert_eq!(second.read(0).unwrap(), &b);
         }
     }
 
