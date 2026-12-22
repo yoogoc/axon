@@ -77,8 +77,19 @@ pub(crate) fn serve(
 ) -> Result<(), Status> {
     let mut runtime = Runtime::new(parent)?;
     let reactor = runtime.reactor();
-    // SAFETY: pass a subordinate controller, the child's own VMAR and one
-    // client Slot. The provider and original report entry remain in init.
+    let scope = axon_plugin::PluginScope::new(
+        parent,
+        axon_abi::scope_info::Quota {
+            kernel_bytes: 256 << 10,
+            objects: 8,
+            handles: 8,
+            phys_pages: 0,
+        },
+    )?;
+    let controller = scope.controller().as_handle();
+    // SAFETY: the runner supervises only the test plugin. It never receives
+    // the controller for init or the sibling Instance service.
+    let resource = unsafe { OwnedHandle::from_raw(axon_sys::notify_create(controller)?) };
     let (endpoint, completion, bootstrap) = unsafe {
         let endpoint = OwnedHandle::from_raw(axon_sys::endpoint_create(
             parent,
@@ -87,9 +98,13 @@ pub(crate) fn serve(
         let slot = OwnedHandle::from_raw(axon_sys::slot_create(parent, 79, PROTOCOL_ID)?);
         axon_sys::slot_rebind(slot.as_handle(), endpoint.as_handle())?;
         let completion = OwnedHandle::from_raw(axon_sys::handle_dup(report)?);
-        let scope = OwnedHandle::from_raw(axon_sys::scope_create(child, 1 << 20, 32, 24, 80)?);
+        let heap = OwnedHandle::from_raw(axon_sys::scope_create(child, 1 << 20, 32, 24, 80)?);
         let vmar = OwnedHandle::from_raw(axon_sys::handle_dup(region)?);
-        (endpoint, completion, [scope, vmar, slot])
+        (
+            endpoint,
+            completion,
+            [heap, vmar, slot, scope.controller().try_clone()?],
+        )
     };
     let mut frame = vec![0; MAX_FRAME];
     let ack = ipc::call_with_handles(
@@ -114,12 +129,58 @@ pub(crate) fn serve(
     .map_err(|_| Status::BAD_STATE)?;
     let provider = Provider(RefCell::new(None), reactor.clone());
     let instance = Instance::<TestPlugin, _>::new(ctx, provider, reactor.clone());
-    runtime.block_on(reactor.timeout(async {
-        axon_rt::select! {
-            result = instance.serve(&endpoint) => result.and(Err(Status::BAD_STATE)),
-            ready = reactor.wait_signals(&completion, signals::READABLE) => ready.map(|_| ()),
+    let mut sibling = axon_plugin::Host::<TestPlugin>::new(&[], 42);
+    let drained = Rc::new(Cell::new(false));
+    let flag = drained.clone();
+    let timer = reactor.clone();
+    let handle = resource.as_handle();
+    sibling
+        .context()
+        .effect_async(move || async move {
+            use axon_abi::scope_info::{ScopeState, disposal_flags as flags};
+            if timer.sleep(100_000).await.is_ok()
+                && let Ok(info) = super::scope_info(controller)
+            {
+                flag.set(
+                    info.state == ScopeState::Disposing
+                        && info.disposal_flags
+                            & (flags::ACKNOWLEDGED | flags::FORCED | flags::NOTIFIED)
+                            == flags::NOTIFIED
+                        && unsafe { axon_sys::notify_signal(handle, 1) }.is_ok(),
+                );
+            }
+        })
+        .map_err(|_| Status::BAD_STATE)?;
+    let supervise = async {
+        sibling
+            .take_apply_future()
+            .unwrap()
+            .await
+            .map_err(|_| Status::BAD_STATE)?;
+        scope.supervise(&reactor, &mut sibling).await?;
+        if !drained.get()
+            || unsafe { axon_sys::notify_signal(resource.as_handle(), 1) }
+                != Err(Status::BAD_HANDLE)
+        {
+            return Err(Status::BAD_STATE);
         }
-    }, deadline))?.flatten()?;
+        axon_rt::println!("axon-plugin: async cleanup before Scope ACK, kernel capability revoked");
+        reactor
+            .wait_signals(&completion, signals::READABLE)
+            .await
+            .map(|_| ())
+    };
+    runtime
+        .block_on(reactor.timeout(
+            async {
+                axon_rt::select! {
+                    result = instance.serve(&endpoint) => result.and(Err(Status::BAD_STATE)),
+                    result = supervise => result,
+                }
+            },
+            deadline,
+        ))?
+        .flatten()?;
     if !cleaned.get() {
         return Err(Status::BAD_STATE);
     }
