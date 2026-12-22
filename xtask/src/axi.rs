@@ -47,11 +47,6 @@ mod tests {
         let current = dir.join("current.idl");
         fs::write(&base, "package p @1; protocol S { ping(); }").unwrap();
         fs::write(&current, "package p @1; protocol S { ping(); extra(); }").unwrap();
-        let args = vec![
-            current.to_string_lossy().into_owned(),
-            "--baseline".into(),
-            base.to_string_lossy().into_owned(),
-        ];
         let markdown = dir.join("schema.md");
         let json = dir.join("schema.json");
         let args = vec![
