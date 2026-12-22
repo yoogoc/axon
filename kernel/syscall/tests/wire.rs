@@ -454,9 +454,9 @@ impl Handler for Backend {
         self.operation("dup", handle)?;
         Ok(Handle::from_raw(u32::MAX))
     }
-    fn handle_restrict(&mut self, handle: Handle, _: u32) -> Result<Handle, Status> {
+    fn handle_restrict(&mut self, handle: Handle, rights: u32) -> Result<Handle, Status> {
         self.operation("restrict", handle)?;
-        Ok(Handle::from_raw(5))
+        Ok(Handle::from_raw(rights))
     }
     fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
         self.operation("revoke", handle)
@@ -501,6 +501,33 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
         assert_eq!(call.args, [handle.as_raw() as u64, 0, 0, 0, 0, 0, 0, 0]);
     }
 }
+#[test]
+fn restriction_rejects_truncation_of_either_argument_before_dispatch() {
+    let mut backend = Backend::default();
+    let handle = Handle::from_raw(0xfedc_ba98);
+    let rights = (Rights::WRITE | Rights::TRANSFER | Rights::INSPECT).bits();
+    let call = request::handle_restrict(handle, rights);
+    assert_eq!(
+        call.args,
+        [0xfedc_ba98, u64::from(rights), 0, 0, 0, 0, 0, 0]
+    );
+    for i in [0, 1] {
+        let mut bad = call;
+        bad.args[i] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    let reply = dispatch(&mut backend, call);
+    assert_eq!(
+        response::handle_restrict(reply),
+        Ok(Handle::from_raw(rights))
+    );
+    assert_eq!(reply.registers[2..], [0; 6]);
+    assert_eq!(backend.calls, [("restrict", handle)]);
+}
+
 #[test]
 fn asynchronous_ipc_keeps_full_width_keys_and_rejects_high_handle_bits() {
     let mut backend = Backend::default();
