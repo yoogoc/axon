@@ -71,6 +71,10 @@ impl<'a> ServiceKey<'a> {
 
 pub trait Server<P: ?Sized> {
     fn service(&self) -> ServiceKey<'static>;
+    fn dispatch(&self, request: &[u8]) -> Result<Vec<u8>, Error> {
+        let _ = request;
+        Err(Error::Unsupported)
+    }
 }
 
 impl<P: ?Sized> Server<P> for Client<P> {
@@ -171,6 +175,16 @@ impl Ctx {
             return Err(Error::AlreadyRegistered);
         }
         Err(Error::NotFound)
+    }
+    pub fn dispatch_server<P: ?Sized, S: Server<P>>(
+        &self,
+        server: &S,
+        request: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        if self.is_disposed() {
+            return Err(Error::Disposed);
+        }
+        server.dispatch(request)
     }
     pub fn provide_server<P: ?Sized, S: Server<P> + 'static>(
         &self,
