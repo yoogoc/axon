@@ -48,52 +48,72 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
     };
     let package = expect_package(&mut lexer)?;
     skip_ws(&mut lexer);
-    if lexer.source.as_bytes().get(lexer.offset) == Some(&b';') {
-        lexer.offset += 1;
-        lexer.column += 1;
-    }
+    consume(&mut lexer, b';')?;
     skip_ws(&mut lexer);
     let mut protocols = Vec::new();
     while lexer.offset < source.len() {
-        let start = Position {
-            line: lexer.line,
-            column: lexer.column,
-        };
-        if take_word(&mut lexer) != Some("protocol") {
-            return Err(ParseError {
-                position: start,
-                kind: ErrorKind::UnexpectedToken,
+        let start = lexer.position();
+        expect_word(&mut lexer, "protocol", start)?;
+        skip_ws(&mut lexer);
+        let name_position = lexer.position();
+        let name = word(&mut lexer, name_position)?.into();
+        skip_ws(&mut lexer);
+        consume(&mut lexer, b'{')?;
+        let mut methods = Vec::new();
+        loop {
+            skip_ws(&mut lexer);
+            if peek(&lexer) == Some(b'}') {
+                lexer.advance();
+                break;
+            }
+            let method_start = lexer.position();
+            let method_name = word(&mut lexer, method_start)?.into();
+            skip_ws(&mut lexer);
+            consume(&mut lexer, b'(')?;
+            let mut arguments = Vec::new();
+            skip_ws(&mut lexer);
+            if peek(&lexer) != Some(b')') {
+                loop {
+                    let field_start = lexer.position();
+                    let field_name = word(&mut lexer, field_start)?.into();
+                    skip_ws(&mut lexer);
+                    consume(&mut lexer, b':')?;
+                    skip_ws(&mut lexer);
+                    let ty_position = lexer.position();
+                    let ty = word(&mut lexer, ty_position)?.into();
+                    arguments.push(Field {
+                        name: field_name,
+                        ty,
+                    });
+                    skip_ws(&mut lexer);
+                    if peek(&lexer) == Some(b',') {
+                        lexer.advance();
+                        skip_ws(&mut lexer);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            consume(&mut lexer, b')')?;
+            skip_ws(&mut lexer);
+            let result = if peek(&lexer) == Some(b'-') {
+                lexer.advance();
+                consume(&mut lexer, b'>')?;
+                skip_ws(&mut lexer);
+                let result_position = lexer.position();
+                Some(word(&mut lexer, result_position)?.into())
+            } else {
+                None
+            };
+            skip_ws(&mut lexer);
+            consume(&mut lexer, b';')?;
+            methods.push(Method {
+                name: method_name,
+                arguments,
+                result,
             });
         }
-        skip_ws(&mut lexer);
-        let name = take_word(&mut lexer)
-            .ok_or(ParseError {
-                position: start,
-                kind: ErrorKind::UnexpectedEnd,
-            })?
-            .into();
-        skip_ws(&mut lexer);
-        if lexer.source.as_bytes().get(lexer.offset) != Some(&b'{') {
-            return Err(ParseError {
-                position: start,
-                kind: ErrorKind::UnexpectedToken,
-            });
-        }
-        lexer.offset += 1;
-        lexer.column += 1;
-        skip_ws(&mut lexer);
-        if lexer.source.as_bytes().get(lexer.offset) != Some(&b'}') {
-            return Err(ParseError {
-                position: start,
-                kind: ErrorKind::UnexpectedToken,
-            });
-        }
-        lexer.offset += 1;
-        lexer.column += 1;
-        protocols.push(Protocol {
-            name,
-            methods: Vec::new(),
-        });
+        protocols.push(Protocol { name, methods });
         skip_ws(&mut lexer);
     }
     Ok(Document { package, protocols })
@@ -105,65 +125,91 @@ struct Lexer<'a> {
     line: usize,
     column: usize,
 }
-fn expect_package(lexer: &mut Lexer<'_>) -> Result<String, ParseError> {
-    skip_ws(lexer);
-    let start = Position {
-        line: lexer.line,
-        column: lexer.column,
-    };
-    let word = take_word(lexer).ok_or(ParseError {
-        position: start,
-        kind: ErrorKind::UnexpectedEnd,
-    })?;
-    if word != "package" {
-        return Err(ParseError {
-            position: start,
-            kind: ErrorKind::UnexpectedToken,
-        });
+impl Lexer<'_> {
+    fn position(&self) -> Position {
+        Position {
+            line: self.line,
+            column: self.column,
+        }
     }
-    skip_ws(lexer);
-    let name = take_word(lexer).ok_or(ParseError {
-        position: start,
-        kind: ErrorKind::UnexpectedEnd,
-    })?;
-    skip_ws(lexer);
-    if lexer.source.as_bytes().get(lexer.offset) != Some(&b';') {
-        return Err(ParseError {
-            position: Position {
-                line: lexer.line,
-                column: lexer.column,
+    fn advance(&mut self) {
+        if self.offset < self.source.len() {
+            self.offset += 1;
+            self.column += 1;
+        }
+    }
+}
+fn expect_package(l: &mut Lexer<'_>) -> Result<String, ParseError> {
+    skip_ws(l);
+    let p = l.position();
+    expect_word(l, "package", p)?;
+    skip_ws(l);
+    Ok(word(l, l.position())?.into())
+}
+fn expect_word(l: &mut Lexer<'_>, expected: &str, p: Position) -> Result<(), ParseError> {
+    if word(l, p)? == expected {
+        Ok(())
+    } else {
+        Err(ParseError {
+            position: p,
+            kind: ErrorKind::UnexpectedToken,
+        })
+    }
+}
+fn word<'a>(l: &mut Lexer<'a>, p: Position) -> Result<&'a str, ParseError> {
+    let start = l.offset;
+    while let Some(&b) = l.source.as_bytes().get(l.offset) {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+            l.advance();
+        } else {
+            break;
+        }
+    }
+    if start == l.offset {
+        Err(ParseError {
+            position: p,
+            kind: if start == l.source.len() {
+                ErrorKind::UnexpectedEnd
+            } else {
+                ErrorKind::UnexpectedToken
             },
-            kind: ErrorKind::UnexpectedToken,
-        });
+        })
+    } else {
+        Ok(&l.source[start..l.offset])
     }
-    Ok(name.into())
+}
+fn consume(l: &mut Lexer<'_>, expected: u8) -> Result<(), ParseError> {
+    if peek(l) == Some(expected) {
+        l.advance();
+        Ok(())
+    } else {
+        Err(ParseError {
+            position: l.position(),
+            kind: if l.offset == l.source.len() {
+                ErrorKind::UnexpectedEnd
+            } else {
+                ErrorKind::UnexpectedToken
+            },
+        })
+    }
+}
+fn peek(l: &Lexer<'_>) -> Option<u8> {
+    l.source.as_bytes().get(l.offset).copied()
 }
 fn skip_ws(l: &mut Lexer<'_>) {
-    while let Some(&b) = l.source.as_bytes().get(l.offset) {
+    while let Some(b) = peek(l) {
         if b.is_ascii_whitespace() {
-            l.offset += 1;
             if b == b'\n' {
                 l.line += 1;
                 l.column = 1;
+                l.offset += 1;
             } else {
-                l.column += 1;
+                l.advance();
             }
         } else {
             break;
         }
     }
-}
-fn take_word<'a>(l: &mut Lexer<'a>) -> Option<&'a str> {
-    let start = l.offset;
-    while let Some(&b) = l.source.as_bytes().get(l.offset) {
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
-            l.offset += 1;
-            l.column += 1;
-        } else {
-            break;
-        }
-    }
-    (l.offset > start).then(|| &l.source[start..l.offset])
 }
 
 #[cfg(test)]
@@ -171,17 +217,42 @@ mod tests {
     use super::*;
     use alloc::vec;
     #[test]
-    fn package_parser_reports_position() {
+    fn parser_retains_protocol_methods_and_fields() {
         assert_eq!(
-            parse("package net.core; protocol Socket {}"),
+            parse(
+                "package axon.net; protocol Socket { connect(addr: SocketAddr, timeout_ms: u32) -> Result; local_addr(); }"
+            ),
             Ok(Document {
-                package: "net.core".into(),
+                package: "axon.net".into(),
                 protocols: vec![Protocol {
                     name: "Socket".into(),
-                    methods: Vec::new()
+                    methods: vec![
+                        Method {
+                            name: "connect".into(),
+                            arguments: vec![
+                                Field {
+                                    name: "addr".into(),
+                                    ty: "SocketAddr".into()
+                                },
+                                Field {
+                                    name: "timeout_ms".into(),
+                                    ty: "u32".into()
+                                }
+                            ],
+                            result: Some("Result".into())
+                        },
+                        Method {
+                            name: "local_addr".into(),
+                            arguments: Vec::new(),
+                            result: None
+                        }
+                    ]
                 }]
             })
         );
+    }
+    #[test]
+    fn package_parser_reports_position() {
         let e = parse("pack").unwrap_err();
         assert_eq!(e.position, Position { line: 1, column: 1 });
     }
