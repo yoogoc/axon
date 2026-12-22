@@ -2,6 +2,7 @@
 extern crate alloc;
 use alloc::{
     string::{String, ToString},
+    vec,
     vec::Vec,
 };
 
@@ -92,6 +93,23 @@ impl TypeExpr {
             }),
             _ => None,
         }
+    }
+
+    /// Encode one fixed-width value, returning the variable tail separately.
+    pub fn encode_wire(&self, value: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ParseError> {
+        let size = self.wire_size().ok_or(ParseError {
+            position: Position { line: 1, column: 1 },
+            kind: ErrorKind::UnexpectedToken,
+        })?;
+        if value.len() > size {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        let mut fixed = vec![0; size];
+        fixed[..value.len()].copy_from_slice(value);
+        Ok((fixed, Vec::new()))
     }
 }
 
