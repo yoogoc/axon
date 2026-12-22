@@ -52,9 +52,21 @@ impl Terminal {
     }
 
     fn command(&mut self, command: &str) -> Result<String> {
-        write!(self.input, "{command}\r")?;
+        // QEMU's stdio mux has a small input FIFO. Use the editor's echo as
+        // flow control and never execute a truncated (possibly mutating) line.
+        for bytes in command.as_bytes().chunks(16) {
+            let chunk = std::str::from_utf8(bytes)?;
+            self.input.write_all(bytes)?;
+            let extra = self.expect(chunk, TIMEOUT)?;
+            if !extra.is_empty() {
+                return Err(format!("unexpected input before {chunk:?}: {extra:?}").into());
+            }
+        }
+        self.input.write_all(b"\r")?;
         let response = self.expect("ash> ", TIMEOUT)?;
-        let (_, body) = response.split_once('\n').ok_or("missing command echo")?;
+        let body = response
+            .strip_prefix("\r\n")
+            .ok_or("missing command newline")?;
         Ok(body.trim_end().to_owned())
     }
 
