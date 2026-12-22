@@ -36,6 +36,15 @@ pub struct PortPacket {
     pub data: [u64; 4],
 }
 impl PortPacket {
+    pub const fn reply(key: u64, data: [u64; 4]) -> Self {
+        Self {
+            key,
+            kind: PacketKind::Reply,
+            signals: 0,
+            data,
+        }
+    }
+
     pub const fn user(key: u64, data: [u64; 4]) -> Self {
         Self {
             key,
@@ -57,6 +66,7 @@ mod tests {
         assert_eq!(offset_of!(PortPacket, kind), 8);
         assert_eq!(offset_of!(PortPacket, signals), 16);
         assert_eq!(offset_of!(PortPacket, data), 24);
+        assert_eq!(PortPacket::reply(7, [1; 4]).kind, PacketKind::Reply);
         for raw in 1..=8 {
             assert_eq!(PacketKind::from_raw(raw).unwrap() as u64, raw);
         }
