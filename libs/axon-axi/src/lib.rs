@@ -35,6 +35,22 @@ pub struct MethodSchema {
     pub annotations: Vec<Annotation>,
 }
 
+fn json_escape(value: &str) -> String {
+    let mut escaped = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'"' => escaped.push_str("\\\""),
+            b'\\' => escaped.push_str("\\\\"),
+            b'\n' => escaped.push_str("\\n"),
+            b'\r' => escaped.push_str("\\r"),
+            b'\t' => escaped.push_str("\\t"),
+            byte if byte < 0x20 => escaped.push_str(&format!("\\u{:04x}", byte)),
+            byte => escaped.push(byte as char),
+        }
+    }
+    escaped
+}
+
 impl Document {
     pub fn describe_id(&self, id: u64) -> Option<ProtocolSchema> {
         self.protocols
@@ -96,25 +112,30 @@ impl Document {
         let schema = self.describe(protocol)?;
         let mut output = format!(
             "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"{}\",\"protocol_id\":{},\"methods\":[",
-            schema.protocol, schema.id
+            json_escape(&schema.protocol),
+            schema.id
         );
         for (index, method) in schema.methods.iter().enumerate() {
             if index != 0 {
                 output.push(',');
             }
-            output.push_str(&format!("{{\"name\":\"{}\",\"arguments\":[", method.name));
+            output.push_str(&format!(
+                "{{\"name\":\"{}\",\"arguments\":[",
+                json_escape(&method.name)
+            ));
             for (field_index, field) in method.arguments.iter().enumerate() {
                 if field_index != 0 {
                     output.push(',');
                 }
                 output.push_str(&format!(
                     "{{\"name\":\"{}\",\"type\":\"{}\"}}",
-                    field.name, field.ty
+                    json_escape(&field.name),
+                    json_escape(&field.ty)
                 ));
             }
             output.push_str("]");
             if let Some(result) = &method.result {
-                output.push_str(&format!(",\"result\":\"{}\"", result));
+                output.push_str(&format!(",\"result\":\"{}\"", json_escape(result)));
             }
             output.push('}');
         }
@@ -1550,6 +1571,12 @@ mod tests {
         let encoded = TypeExpr::encode_enum(3, &[5; 8], 8).unwrap();
         assert_eq!(TypeExpr::decode_enum(&encoded, 8).unwrap(), (3, vec![5; 8]));
         assert!(TypeExpr::encode_enum(1, &[0; 4], 8).is_err());
+    }
+
+    #[test]
+    fn json_schema_escapes_string_fields() {
+        assert_eq!(json_escape("a\"b"), "a\\\"b");
+        assert_eq!(json_escape("line\n"), "line\\n");
     }
 
     #[test]
