@@ -181,7 +181,7 @@ fn minimal(release: bool) -> Result<()> {
     {
         return Err("wrong minimal composition".into());
     }
-    term.check("cat /etc/motd", "Welcome to Axon")?;
+    check_file_pager(&mut term)?;
     check_devices(&mut term, &boot, false)?;
     term.check("slot describe net", "slot: not found")?;
     term.check("slot describe dev.net.0", "slot: not found")?;
@@ -806,7 +806,68 @@ fn check_graph(term: &mut Terminal, parent: u64) -> Result<()> {
     Ok(())
 }
 
+fn check_file_pager(term: &mut Terminal) -> Result<()> {
+    let stats = |term: &mut Terminal, supplied: usize, hits: usize| -> Result<()> {
+        let actual = term.command("pager")?;
+        if actual != format!("ext4 supplied={supplied} hits={hits}") {
+            return Err(format!(
+                "unexpected pager counters: {actual} (expected {supplied}, {hits})"
+            )
+            .into());
+        }
+        Ok(())
+    };
+    stats(term, 1, 0)?;
+    term.check("cat /etc/motd", "Welcome to Axon")?;
+    term.check("cat /etc", "NotFile")?;
+    term.check("cat /etc/motd/..", "NotDirectory")?;
+    if !term.command("cat -o 16389 /pages.txt")?.is_empty()
+        || !term
+            .command("cat -o 18446744073709551615 /pages.txt")?
+            .is_empty()
+    {
+        return Err("read past ext4 EOF".into());
+    }
+    stats(term, 1, 1)?;
+    let expected = format!(
+        "{}{}\r\n[truncated at 8192 bytes]",
+        "A".repeat(4096),
+        "B".repeat(4096)
+    );
+    for (cmd, hits) in [("cat /pages.txt", 1), ("cat /./pages.txt", 4)] {
+        if term.command(cmd)? != expected {
+            return Err("ext4 pager returned wrong page or truncation boundary".into());
+        }
+        stats(term, 4, hits)?;
+    }
+    if term.command("cat -o 16381 /pages.txt")? != "DDDtail" {
+        return Err("incorrect cross-window read or EOF padding".into());
+    }
+    stats(term, 6, 4)?;
+    let mut baseline = None;
+    for round in 1..=9 {
+        // Three windows compete for two slots. End each round with the same
+        // two resident pages and compare all root Scope counters after warmup.
+        term.check("cat /etc/motd", "Welcome to Axon")?;
+        if term.command("cat -o 16381 /pages.txt")? != "DDDtail" {
+            return Err("wrong data after file pager eviction".into());
+        }
+        stats(term, 6 + 3 * round, 4)?;
+        let after = term.command("realm scope")?;
+        if !after.starts_with("children=")
+            || baseline.get_or_insert_with(|| after.clone()) != &after
+        {
+            return Err(format!("file pager scope drift: {baseline:?} -> {after}").into());
+        }
+    }
+    println!(
+        "PAGER PASS: ext4 page-in, alias hits, truncation, EOF and stable Scope across evictions"
+    );
+    Ok(())
+}
+
 fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
+    check_file_pager(term)?;
     check_realms(term)?;
     term.check("mount", "dev.blk.0 on / type ext4 (ro)")?;
     term.check("ls /etc", "motd")?;

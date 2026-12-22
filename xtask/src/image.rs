@@ -170,6 +170,13 @@ fn prepare_root() -> Result<(), Box<dyn std::error::Error>> {
     }
     let greeting = b"Welcome to Axon\n";
     fs::write(root.join("etc/motd"), greeting)?;
+    // Four distinct pages and a short final page across the pager window.
+    let mut pages = Vec::new();
+    for byte in b'A'..=b'D' {
+        pages.extend(std::iter::repeat_n(byte, 4096));
+    }
+    pages.extend_from_slice(b"tail\n");
+    fs::write(root.join("pages.txt"), pages)?;
     fs::write(
         root.join("SHA256SUMS"),
         format!("{:x}  etc/motd\n", Sha256::digest(greeting)),
