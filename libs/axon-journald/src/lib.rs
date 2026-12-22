@@ -1,6 +1,8 @@
 #![no_std]
 extern crate alloc;
 use alloc::vec::Vec;
+pub mod segment;
+pub use segment::{Segment, SegmentStore};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry { pub seq: u64, pub time: u64, pub realm: u64, pub kind: u16, pub payload: &'static [u8] }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
