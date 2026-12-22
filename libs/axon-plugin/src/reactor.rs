@@ -1,4 +1,4 @@
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::collections::VecDeque;
 
 use crate::Error;
 
@@ -38,14 +38,18 @@ impl Reactor {
         self.queue.push_back(event);
         Ok(())
     }
-    pub fn extend<I: IntoIterator<Item = Event>>(&mut self, events: I) -> Result<usize, Error> {
-        let capacity = self.capacity;
-        let incoming: Vec<Event> = events.into_iter().collect();
-        if incoming.len() > capacity.saturating_sub(self.queue.len()) {
+    pub fn extend<I: IntoIterator<Item = Event>>(&mut self, events: I) -> Result<usize, Error>
+    where
+        I::IntoIter: ExactSizeIterator,
+    {
+        let mut incoming = events.into_iter();
+        let count = incoming.len();
+        if count > self.capacity.saturating_sub(self.queue.len()) {
             return Err(Error::AtCapacity);
         }
-        self.queue.extend(incoming.iter().copied());
-        Ok(incoming.len())
+        self.queue.extend(&mut incoming);
+        debug_assert_eq!(incoming.len(), 0);
+        Ok(count)
     }
 
     pub fn pop(&mut self) -> Option<Event> {
