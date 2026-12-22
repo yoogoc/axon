@@ -1,12 +1,14 @@
 //! The first process hosts the trusted MMIO drivers. Only realmd retains
 //! MANAGE rights to their stable slots and per-generation scope controllers.
 use crate::{console::Console, devices::Devices, disk::Disk, files::Files, network::Nic};
-use alloc::vec::Vec;
+use alloc::{rc::Rc, vec::Vec};
 use axon_abi::{Handle, Instant, Status};
 use axon_netd::stack::Stack;
+use axon_realmd::events::{Broker, Session, bus::BusError, durable::VolumeJournal};
 use axon_realmd::{Instance, LifecycleBackend, Profile, Realm, RealmPlan, Service};
 use axon_sys::OwnedHandle;
 use axon_vfsd::BlockDevice;
+use core::cell::RefCell;
 use core::fmt::{self, Write};
 
 pub struct Schema {
@@ -43,6 +45,7 @@ const STORAGE: &[Schema] = &[
     schema!("fs", &["dev.blk.0"], "axon.fs", "Filesystem"),
     schema!("dev.blk.0", &[], "axon.dev", "Block"),
     schema!("dev.console.0", &[], "axon.dev", "Console"),
+    schema!("events", &["dev.blk.0"], "axon.events", "Bus"),
 ];
 const NETWORK: &[Schema] = &[
     schema!("net", &["dev.net.0"], "axon.net", "Interface"),
@@ -59,7 +62,8 @@ pub fn schema(name: &str) -> Option<&'static Schema> {
 pub struct Services {
     pub runtime: axon_rt::executor::Runtime,
     pub files: Files<Disk>,
-    pub journal: axon_journald::volume::Volume<crate::disk::JournalDisk>,
+    pub journal: Rc<RefCell<axon_journald::volume::Volume<crate::disk::JournalDisk>>>,
+    pub events: Session<axon_rt::executor::Reactor, VolumeJournal<crate::disk::JournalDisk>>,
     pub patches: axon_realmd::patch::PatchLayers,
     pub console: Console,
     pub network: Option<Stack<Nic>>,
@@ -135,6 +139,14 @@ impl LifecycleBackend for Host {
     }
 }
 
+fn scope_info(scope: Handle) -> Result<axon_abi::scope_info::ScopeInfo, Status> {
+    use axon_abi::scope_info::ScopeInfo;
+    let mut bytes = [0; ScopeInfo::BYTE_LEN];
+    // SAFETY: scope is the boot controller; the output is a complete record.
+    unsafe { axon_sys::scope_info(scope, bytes.as_mut_ptr() as u64, bytes.len() as u64)? };
+    ScopeInfo::from_bytes(&bytes)
+}
+
 impl Services {
     pub fn start(
         scope: Handle,
@@ -157,6 +169,8 @@ impl Services {
         let mut realm = Realm::with_backend(&plan, Host { scope }).map_err(failure)?;
         let (mut disk, mut nic, mut console, mut files, mut network) =
             (None, None, None, None, None);
+        let runtime = axon_rt::executor::Runtime::new(scope)?;
+        let mut bus = None;
         let mut sectors = 0;
         for &key in plan.iter() {
             match key {
@@ -167,6 +181,21 @@ impl Services {
                 }
                 "fs" => files = Some(Files::new(disk.take().ok_or(Status::BAD_STATE)?.mount()?)),
                 "dev.console.0" => console = Some(Console::open(devices)?),
+                "events" => {
+                    // The boot disk must have claimed the first block device.
+                    let journal = Rc::new(RefCell::new(crate::disk::JournalDisk::open(devices)?));
+                    let owner = scope_info(scope)?.koid.as_raw();
+                    let sink = VolumeJournal::new(journal.clone(), owner, || {
+                        // SAFETY: no pointer arguments.
+                        unsafe { axon_sys::clock_get() }
+                            .map(|t| t.0)
+                            .map_err(|_| BusError::Disconnected)
+                    });
+                    let session = Broker::new(runtime.reactor(), sink)
+                        .session(axon_realmd::RealmId::ROOT)
+                        .map_err(|_| Status::BAD_STATE)?;
+                    bus = Some((journal, session));
+                }
                 "dev.net.0" => nic = Some(Nic::open(devices)?),
                 "net" => network = Some(nic.take().ok_or(Status::BAD_STATE)?.configure(seed)?),
                 _ => return Err(Status::NOT_SUPPORTED),
@@ -179,13 +208,15 @@ impl Services {
             realm.slot("fs").ok_or(Status::NOT_FOUND)?,
             counter_image,
         )?;
+        let (journal, events) = bus.ok_or(Status::BAD_STATE)?;
         Ok(Self {
-            runtime: axon_rt::executor::Runtime::new(scope)?,
+            runtime,
             scope,
             counter,
             net_client,
             files: files.ok_or(Status::BAD_STATE)?,
-            journal: crate::disk::JournalDisk::open(devices)?,
+            journal,
+            events,
             patches: Default::default(),
             console: console.ok_or(Status::BAD_STATE)?,
             network,
@@ -208,13 +239,7 @@ impl Services {
     }
 
     pub fn scope_info(&self) -> Result<axon_abi::scope_info::ScopeInfo, Status> {
-        use axon_abi::scope_info::ScopeInfo;
-        let mut bytes = [0; ScopeInfo::BYTE_LEN];
-        // SAFETY: scope is the boot controller; the output is a complete record.
-        unsafe {
-            axon_sys::scope_info(self.scope, bytes.as_mut_ptr() as u64, bytes.len() as u64)?;
-        }
-        ScopeInfo::from_bytes(&bytes)
+        scope_info(self.scope)
     }
 
     pub fn inspect(&mut self, cmd: &str, args: &str) -> fmt::Result {

@@ -100,7 +100,10 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
         let mut host = services::Services::start(scope, profile, &mut devices, seed, counter)?;
         host.replay_patches()?;
-        axon_rt::println!("journald: replayed {} records", host.journal.count());
+        axon_rt::println!(
+            "journald: replayed {} records",
+            host.journal.borrow().count()
+        );
         host.console
             .send(b"Axon ash v0. Type help for commands.\r\n")?;
         *stage = axon_abi::bootstrap::Bootstrap::SERVICE_READY;

@@ -12,7 +12,7 @@ use core::fmt::{self, Write};
 
 impl Services {
     pub fn replay_patches(&mut self) -> Result<(), Status> {
-        let layers = recover(&mut self.journal).map_err(|_| Status::BAD_STATE)?;
+        let layers = recover(&mut self.journal.borrow_mut()).map_err(|_| Status::BAD_STATE)?;
         // Do not launch superseded providers or run historical side effects.
         let view = layers.effective();
         if view.net.is_some() {
@@ -75,8 +75,9 @@ impl Services {
         }
         // Start an added process before persisting, but defer destroying a
         // removed one until success so an abort preserves the old count.
-        let mut persist = || {
+        let persist = || {
             self.journal
+                .borrow_mut()
                 .append(Record {
                     time,
                     realm: DISK_ROOT,
@@ -143,7 +144,11 @@ impl Services {
                     return write!(
                         out,
                         "seq={seq} event name={} bytes={} time={} realm={} scope={}\r\n",
-                        event.name, event.payload.0.len(), record.time, record.realm, record.scope
+                        event.name,
+                        event.payload.0.len(),
+                        record.time,
+                        record.realm,
+                        record.scope
                     )
                     .map_err(|_| Io::Io);
                 }
@@ -159,12 +164,15 @@ impl Services {
             )
             .map_err(|_| Io::Io)
         };
+        let mut journal = self.journal.borrow_mut();
         let result = match args {
-            "tail" => self.journal.tail(16, show),
-            "query apply" => self.journal.query(0, 32, Some(APPLY), show),
-            "query revert" => self.journal.query(0, 32, Some(REVERT), show),
-            "query event" => self.journal.query(0, 32, Some(DURABLE_EVENT), show),
-            _ => return out.write_str("usage: journal tail | journal query apply|revert|event\r\n"),
+            "tail" => journal.tail(16, show),
+            "query apply" => journal.query(0, 32, Some(APPLY), show),
+            "query revert" => journal.query(0, 32, Some(REVERT), show),
+            "query event" => journal.query(0, 32, Some(DURABLE_EVENT), show),
+            _ => {
+                return out.write_str("usage: journal tail | journal query apply|revert|event\r\n");
+            }
         };
         if let Err(e) = result {
             write!(out, "journal: {e:?}\r\n")?;

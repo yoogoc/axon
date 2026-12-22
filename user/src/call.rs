@@ -83,15 +83,35 @@ impl Services {
         // Always consume the implicit reply, including provider-side errors.
         let encoded = if request.header == header && args.decode(request.payload).is_ok() {
             let operation = &protocol.methods[request.header.method as usize];
-            self.dispatch(key, &operation.name, request.payload)
-                .and_then(|json| result.encode(&json).map_err(|_| Status::PROTOCOL_MISMATCH))
-                .and_then(|bytes| {
-                    if bytes.len() <= IPC_BUFFER_BYTES {
-                        Ok(bytes)
-                    } else {
-                        Err(Status::NO_RESOURCES)
+            let response = if key == "events" {
+                let packet = axon_axi::rpc::Packet {
+                    body: request.payload.to_vec(),
+                    handles: vec![],
+                };
+                let dispatch = axon_realmd::events::bus::dispatch_resources(
+                    &self.events,
+                    header.protocol,
+                    header.method,
+                    packet,
+                );
+                self.runtime.block_on(dispatch).and_then(|reply| {
+                    let reply = reply.map_err(|_| Status::PROTOCOL_MISMATCH)?;
+                    if !reply.handles.is_empty() {
+                        return Err(Status::NOT_SUPPORTED);
                     }
+                    Ok(reply.body)
                 })
+            } else {
+                self.dispatch(key, &operation.name, request.payload)
+                    .and_then(|json| result.encode(&json).map_err(|_| Status::PROTOCOL_MISMATCH))
+            };
+            response.and_then(|bytes| {
+                if bytes.len() <= IPC_BUFFER_BYTES {
+                    Ok(bytes)
+                } else {
+                    Err(Status::NO_RESOURCES)
+                }
+            })
         } else {
             Err(Status::PROTOCOL_MISMATCH)
         };
