@@ -2,7 +2,9 @@
 extern crate alloc;
 
 pub mod dynamic;
+pub mod message;
 use alloc::{format, string::String, vec::Vec};
+pub use message::Message;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
