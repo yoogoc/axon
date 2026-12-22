@@ -398,7 +398,8 @@ impl<H: Handler> Handler for Running<'_, H> {
         self.vmos.create_paged(self.owner, pager, size, RamFrames)
     }
     fn vmo_prefetch(&mut self, vmo: Handle, offset: u64, buffer: u64) -> Result<(), Status> {
-        self.vmos.prefetch(vmo, offset, buffer, &mut self.scope_memory)
+        self.vmos
+            .prefetch(vmo, offset, buffer, &mut self.scope_memory)
     }
     fn vmo_fail(&mut self, vmo: Handle, offset: u64, request: u64) -> Result<(), Status> {
         self.vmos.fail(vmo, offset, request)

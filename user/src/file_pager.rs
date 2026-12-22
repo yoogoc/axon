@@ -28,6 +28,7 @@ pub struct FilePager {
     key: u64,
     port: OwnedHandle,
     pub supplied: u64,
+    pub prefetched: u64,
     pub hits: u64,
 }
 
@@ -48,6 +49,7 @@ impl FilePager {
             key,
             port,
             supplied: 0,
+            prefetched: 0,
             hits: 0,
         })
     }
@@ -75,6 +77,20 @@ impl FilePager {
             vmo,
             koid,
         })
+    }
+
+    fn load<D: BlockDevice>(
+        &mut self,
+        root: &mut Ext4Fs<D>,
+        file: Inode,
+        offset: u64,
+    ) -> Result<(), Ext4Error> {
+        self.scratch.fill(0);
+        let expected = (file.size - offset).min(PAGE) as usize;
+        if root.read_at(file.number, offset, &mut self.scratch)? != expected {
+            return Err(IO);
+        }
+        Ok(())
     }
 
     fn read_page<D: BlockDevice>(
@@ -113,18 +129,11 @@ impl FilePager {
             return Err(IO);
         }
         let disk_offset = window.start + page;
-        let expected = (file.size - disk_offset).min(PAGE) as usize;
-        self.scratch.fill(0);
-        let result = root
-            .read_at(file.number, disk_offset, &mut self.scratch)
-            .and_then(|n| {
-                if n != expected {
-                    return Err(IO);
-                }
-                // SAFETY: scratch is a full initialized page, including EOF padding.
-                unsafe { axon_sys::vmo_supply(vmo, page, token, self.scratch.as_ptr() as u64) }
-                    .map_err(|_| IO)
-            });
+        let result = self.load(root, file, disk_offset).and_then(|()| {
+            // SAFETY: scratch is a full initialized page, including EOF padding.
+            unsafe { axon_sys::vmo_supply(vmo, page, token, self.scratch.as_ptr() as u64) }
+                .map_err(|_| IO)
+        });
         if let Err(error) = result {
             // Never leave a consumed request pending. The caller also drops
             // this window, allowing a subsequent open to retry the device.
@@ -132,7 +141,18 @@ impl FilePager {
             return Err(error);
         }
         self.supplied = self.supplied.saturating_add(1);
-        read().map_err(|_| IO)
+        read().map_err(|_| IO)?;
+        // Read ahead at most one page after a full sequential miss. Never
+        // allocate another window or fail the completed read for speculation.
+        let next = page + PAGE;
+        if out.len() == PAGE as usize && next < WINDOW && next < file.size - window.start
+            && self.load(root, file, window.start + next).is_ok()
+            // SAFETY: load initialized the entire page, including the EOF tail.
+            && unsafe { axon_sys::vmo_prefetch(vmo, next, self.scratch.as_ptr() as u64) }.is_ok()
+        {
+            self.prefetched = self.prefetched.saturating_add(1);
+        }
+        Ok(())
     }
 }
 

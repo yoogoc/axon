@@ -807,17 +807,18 @@ fn check_graph(term: &mut Terminal, parent: u64) -> Result<()> {
 }
 
 fn check_file_pager(term: &mut Terminal) -> Result<()> {
-    let stats = |term: &mut Terminal, supplied: usize, hits: usize| -> Result<()> {
-        let actual = term.command("pager")?;
-        if actual != format!("ext4 supplied={supplied} hits={hits}") {
-            return Err(format!(
-                "unexpected pager counters: {actual} (expected {supplied}, {hits})"
-            )
-            .into());
-        }
-        Ok(())
-    };
-    stats(term, 1, 0)?;
+    let stats =
+        |term: &mut Terminal, supplied: usize, prefetched: usize, hits: usize| -> Result<()> {
+            let actual = term.command("pager")?;
+            let expected = format!("ext4 supplied={supplied} prefetched={prefetched} hits={hits}");
+            if actual != expected {
+                return Err(
+                    format!("unexpected pager counters: {actual} (expected {expected})").into(),
+                );
+            }
+            Ok(())
+        };
+    stats(term, 1, 0, 0)?;
     term.check("cat /etc/motd", "Welcome to Axon")?;
     term.check("cat /etc", "NotFile")?;
     term.check("cat /etc/motd/..", "NotDirectory")?;
@@ -828,22 +829,23 @@ fn check_file_pager(term: &mut Terminal) -> Result<()> {
     {
         return Err("read past ext4 EOF".into());
     }
-    stats(term, 1, 1)?;
+    stats(term, 1, 0, 1)?;
     let expected = format!(
         "{}{}\r\n[truncated at 8192 bytes]",
         "A".repeat(4096),
         "B".repeat(4096)
     );
-    for (cmd, hits) in [("cat /pages.txt", 1), ("cat /./pages.txt", 4)] {
+    // Demand pages A and C. B is read ahead and consumed without a packet.
+    for (cmd, hits) in [("cat /pages.txt", 2), ("cat /./pages.txt", 5)] {
         if term.command(cmd)? != expected {
             return Err("ext4 pager returned wrong page or truncation boundary".into());
         }
-        stats(term, 4, hits)?;
+        stats(term, 3, 1, hits)?;
     }
     if term.command("cat -o 16381 /pages.txt")? != "DDDtail" {
         return Err("incorrect cross-window read or EOF padding".into());
     }
-    stats(term, 6, 4)?;
+    stats(term, 5, 1, 5)?;
     let mut baseline = None;
     for round in 1..=9 {
         // Three windows compete for two slots. End each round with the same
@@ -852,7 +854,7 @@ fn check_file_pager(term: &mut Terminal) -> Result<()> {
         if term.command("cat -o 16381 /pages.txt")? != "DDDtail" {
             return Err("wrong data after file pager eviction".into());
         }
-        stats(term, 6 + 3 * round, 4)?;
+        stats(term, 5 + 3 * round, 1, 5)?;
         let after = term.command("realm scope")?;
         if !after.starts_with("children=")
             || baseline.get_or_insert_with(|| after.clone()) != &after

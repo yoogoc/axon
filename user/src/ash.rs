@@ -32,7 +32,7 @@ pub fn run(mut host: Services, kvd: &[u8]) -> Result<(), Status> {
                 "pager" if arg.is_empty() => {
                     use core::fmt::Write;
                     let pager = &host.files.reader;
-                    write!(host.console, "ext4 supplied={} hits={}\r\n", pager.supplied, pager.hits).map_err(|_| Status::BAD_STATE)?;
+                    write!(host.console, "ext4 supplied={} prefetched={} hits={}\r\n", pager.supplied, pager.prefetched, pager.hits).map_err(|_| Status::BAD_STATE)?;
                 }
                 "realm" if arg == "kvd stress" => crate::kvd::command(&mut host, kvd).map_err(|_| Status::BAD_STATE)?,
                 "patch" => host.patch(arg.trim()).map_err(|_| Status::BAD_STATE)?,
