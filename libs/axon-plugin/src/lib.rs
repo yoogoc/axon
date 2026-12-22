@@ -5,6 +5,7 @@ use alloc::boxed::Box;
 use core::{future::Future, pin::Pin};
 pub mod executor;
 pub mod join;
+pub mod port;
 pub mod reactor;
 
 /// A plugin's lifecycle contract. The host owns the returned future and may
