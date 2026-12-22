@@ -22,9 +22,16 @@ use node::*;
 pub const PROTOCOL: u64 = node::PROTOCOL_ID;
 const PAGE: u64 = 4096;
 
+// Published Channel objects persist in their owner's journal. Unmap first,
+// then close the sole controller to reclaim the page before the next open.
+struct StreamLease {
+    mapping: MappedChannel,
+    _scope: OwnedHandle,
+}
+
 #[derive(Default)]
 pub struct ReadStream {
-    channel: Option<MappedChannel>,
+    channel: Option<StreamLease>,
     pending: bool,
     pub transferred: u64,
 }
@@ -37,17 +44,26 @@ impl ReadStream {
         let layout = file_stream::layout().map_err(io)?;
         // SAFETY: own each new end once. Init retains its root VMAR throughout
         // the session; both ends access the page via atomic Channel operations.
-        let (server, client) = unsafe {
-            let (a, b) =
-                axon_sys::chan_create(group, layout.entries().into(), layout.entry_size() as u64)
-                    .map_err(|_| FsError::NoSpace)?;
-            (OwnedHandle::from_raw(a), OwnedHandle::from_raw(b))
+        let (scope, server, client) = unsafe {
+            let scope = OwnedHandle::from_raw(
+                axon_sys::scope_create(group, 128 << 10, 8, 0, 1).map_err(|_| FsError::NoSpace)?,
+            );
+            let (a, b) = axon_sys::chan_create(
+                scope.as_handle(),
+                layout.entries().into(),
+                layout.entry_size() as u64,
+            )
+            .map_err(|_| FsError::NoSpace)?;
+            (scope, OwnedHandle::from_raw(a), OwnedHandle::from_raw(b))
         };
         let grant = client
             .restrict(Rights::MAP | Rights::WAIT | Rights::SIGNAL | Rights::TRANSFER)
             .map_err(io)?;
-        self.channel =
-            Some(unsafe { MappedChannel::map(region, server, layout, Side::A) }.map_err(io)?);
+        let mapping = unsafe { MappedChannel::map(region, server, layout, Side::A) }.map_err(io)?;
+        self.channel = Some(StreamLease {
+            mapping,
+            _scope: scope,
+        });
         Ok(grant)
     }
 
@@ -57,7 +73,7 @@ impl ReadStream {
         };
         // A concurrent open can consume the doorbell too. Preserve readiness
         // until the service tick and retire the mapping before re-opening.
-        match unsafe { axon_sys::chan_take(channel.end().as_handle()) } {
+        match unsafe { axon_sys::chan_take(channel.mapping.end().as_handle()) } {
             Ok(bits) if bits & signals::PEER_CLOSED != 0 => {
                 self.channel = None;
                 self.pending = false;
@@ -140,7 +156,9 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
             transferred,
             ..
         } = &mut *stream;
-        let Some(end) = channel else { return Ok(()) };
+        let Some(StreamLease { mapping: end, .. }) = channel else {
+            return Ok(());
+        };
         let mut ring = end.ring_buffer()?;
         let mut entry = [0; size_of::<Entry>()];
         let mut published = false;

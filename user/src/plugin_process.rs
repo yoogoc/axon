@@ -81,7 +81,13 @@ impl PluginProcess {
         // SAFETY: the child has a fresh address space. Adopt every new handle
         // once; closing the controller on early return disposes partial loads.
         unsafe {
-            let pages = if needs_bootstrap { 256 } else { 128 };
+            let pages = match startup {
+                Startup::Provider => 128,
+                Startup::Instance => 256,
+                // Keep one page of the command's 256 in the Channel owner's
+                // Scope. The backing is charged there on first access by either end.
+                Startup::Client { .. } => 255,
+            };
             let (process, region, scope) =
                 axon_sys::proc_create(parent, 4 << 20, 64, 32, pages, name, len)?;
             let scope = OwnedHandle::from_raw(scope);
