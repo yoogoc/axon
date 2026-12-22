@@ -3,8 +3,11 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+pub mod manager;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Device {
+    /// Unique device path, exposed verbatim by `axon.dev.Manager@1`.
     pub name: &'static str,
     pub compatible: &'static str,
     pub irq: Option<u32>,
@@ -14,11 +17,18 @@ pub enum Error {
     Duplicate,
     NotFound,
     Capacity,
+    InvalidInstance,
+    BindingMismatch,
+}
+
+struct Entry {
+    device: Device,
+    driver_instance: Option<u64>,
 }
 
 pub struct DeviceTree {
     capacity: usize,
-    devices: Vec<Device>,
+    devices: Vec<Entry>,
 }
 impl DeviceTree {
     pub fn new(capacity: usize) -> Self {
@@ -27,24 +37,61 @@ impl DeviceTree {
             devices: Vec::new(),
         }
     }
-    pub fn enumerate(&mut self, device: Device) -> Result<(), Error> {
-        if self
-            .devices
+    fn index(&self, path: &str) -> Result<usize, Error> {
+        self.devices
             .iter()
-            .any(|existing| existing.name == device.name)
-        {
+            .position(|entry| entry.device.name == path)
+            .ok_or(Error::NotFound)
+    }
+
+    pub fn enumerate(&mut self, device: Device) -> Result<(), Error> {
+        if self.index(device.name).is_ok() {
             return Err(Error::Duplicate);
         }
         if self.devices.len() == self.capacity {
             return Err(Error::Capacity);
         }
-        self.devices.push(device);
+        self.devices.push(Entry {
+            device,
+            driver_instance: None,
+        });
         Ok(())
     }
+
+    /// Record a successful driver start using the Realm instance ID, not the
+    /// transport's device ID. Each device and instance can be bound only once.
+    pub fn bind_driver(&mut self, path: &str, instance: u64) -> Result<(), Error> {
+        let index = self.index(path)?;
+        if instance == 0 {
+            return Err(Error::InvalidInstance);
+        }
+        if self.devices[index].driver_instance.is_some()
+            || self
+                .devices
+                .iter()
+                .any(|entry| entry.driver_instance == Some(instance))
+        {
+            return Err(Error::Duplicate);
+        }
+        self.devices[index].driver_instance = Some(instance);
+        Ok(())
+    }
+
+    /// A late teardown for a different instance must not clear a new binding.
+    pub fn unbind_driver(&mut self, path: &str, instance: u64) -> Result<(), Error> {
+        let index = self.index(path)?;
+        let binding = &mut self.devices[index].driver_instance;
+        if *binding != Some(instance) {
+            return Err(Error::BindingMismatch);
+        }
+        *binding = None;
+        Ok(())
+    }
+
     pub fn find_compatible(&self, compatible: &str) -> Option<Device> {
         self.devices
             .iter()
-            .copied()
+            .map(|entry| entry.device)
             .find(|device| device.compatible == compatible)
     }
     pub fn len(&self) -> usize {
@@ -63,11 +110,7 @@ pub struct Resource {
 
 impl DeviceTree {
     pub fn assign_resource(&self, name: &str, resource: Resource) -> Result<Resource, Error> {
-        let _device = self
-            .devices
-            .iter()
-            .find(|device| device.name == name)
-            .ok_or(Error::NotFound)?;
+        self.index(name)?;
         if resource.length == 0 {
             return Err(Error::Capacity);
         }
