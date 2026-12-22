@@ -8,6 +8,7 @@ use axon_abi::{
     ipc::{MAX_DEFERRED_REPLIES, MAX_FRAME},
     signals::{PEER_CLOSED, READABLE},
 };
+use axon_axi::rpc::Packet;
 use axon_sys::OwnedHandle;
 use core::{
     future::{Future, poll_fn},
@@ -35,16 +36,26 @@ impl Drop for Reply {
     }
 }
 impl Reply {
-    fn send(mut self, request: MsgHeader, bytes: &[u8]) -> Result<(), Status> {
-        let [lo, hi] = MsgHeader {
+    fn send(
+        mut self,
+        request: MsgHeader,
+        response: Packet<Vec<u8>, OwnedHandle>,
+    ) -> Result<(), Status> {
+        let Packet { body, handles } = response;
+        let header = MsgHeader {
             protocol: request.protocol,
             method: request.method,
-            len: bytes.len().try_into().map_err(|_| Status::INVALID_ARGS)?,
+            len: body.len().try_into().map_err(|_| Status::INVALID_ARGS)?,
             ..Default::default()
-        }
-        .words()?;
-        // SAFETY: valid exact-length payload with no appended handle table.
-        match unsafe { axon_sys::ipc_finish_reply(self.0, lo, hi, bytes.as_ptr() as u64) } {
+        };
+        let result = if handles.is_empty() {
+            let [lo, hi] = header.words()?;
+            // SAFETY: valid exact-length payload with no appended handle table.
+            unsafe { axon_sys::ipc_finish_reply(self.0, lo, hi, body.as_ptr() as u64) }
+        } else {
+            ipc::finish_reply_with_handles(self.0, header, &body, handles)
+        };
+        match result {
             Ok(()) | Err(Status::CANCELED) => {
                 self.0 = 0;
                 Ok(())
@@ -113,6 +124,27 @@ impl<'a> Endpoint<'a> {
     where
         F: Future<Output = Result<Vec<u8>, Status>>,
     {
+        self.serve_resources(|request| {
+            let work = handler(request);
+            async move {
+                Ok(Packet {
+                    body: work.await?,
+                    handles: Vec::new(),
+                })
+            }
+        })
+        .await
+    }
+
+    /// Like `serve`, with an owned reply table. A one-way call drops any
+    /// returned attachments locally rather than publishing them.
+    pub async fn serve_resources<F>(
+        &self,
+        mut handler: impl FnMut(Request) -> F,
+    ) -> Result<(), Status>
+    where
+        F: Future<Output = Result<Packet<Vec<u8>, OwnedHandle>, Status>>,
+    {
         let mut buffer = vec![0; MAX_FRAME];
         let mut tasks = Vec::with_capacity(self.limit);
         loop {
@@ -141,9 +173,9 @@ impl<'a> Endpoint<'a> {
                     let header = request.header;
                     let work = handler(request);
                     tasks.push(Box::pin(async move {
-                        let bytes = work.await?;
+                        let response = work.await?;
                         if let Some(reply) = reply {
-                            reply.send(header, &bytes)?;
+                            reply.send(header, response)?;
                         }
                         Ok::<(), Status>(())
                     }));

@@ -93,6 +93,24 @@ pub fn call_async_with_handles(
     Ok(pending)
 }
 
+/// Publish a saved reply with a nonempty attachment table. On success the
+/// kernel owns cleanup until delivery; a failed call consumes the arguments
+/// too. As with byte replies, cancel a still-live token on validation failure.
+pub fn finish_reply_with_handles(
+    token: u64,
+    header: MsgHeader,
+    payload: &[u8],
+    handles: impl IntoIterator<Item = OwnedHandle>,
+) -> Result<(), Status> {
+    let mut bytes = [0; IPC_BUFFER_BYTES + MAX_HANDLES * 4];
+    let ([lo, hi], pending) = pack(header, payload, handles, &mut bytes)?;
+    // SAFETY: the complete message is borrowed only for the snapshot. The
+    // kernel takes responsibility for uncollected generations on publication.
+    unsafe { crate::ipc_finish_reply(token, lo, hi, bytes.as_ptr() as u64)? };
+    core::mem::forget(pending);
+    Ok(())
+}
+
 pub struct Frame<'a> {
     pub badge: u64,
     pub header: MsgHeader,
