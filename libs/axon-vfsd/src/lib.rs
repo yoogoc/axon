@@ -36,8 +36,10 @@ impl Namespace {
         if !path.starts_with('/') { return Err(Error::InvalidPath); }
         self.mounts.iter().copied().filter(|m| path == m.path || m.path == "/" || path.starts_with(m.path) && path.as_bytes().get(m.path.len()) == Some(&b'/')).max_by_key(|m| m.path.len()).ok_or(Error::NotFound)
     }
-    pub fn len(&self) -> usize { self.mounts.len() }
+    pub fn is_empty(&self) -> bool { self.mounts.is_empty() }
 }
+
+impl Default for Namespace { fn default() -> Self { Self::new() } }
 
 #[cfg(test)]
 mod tests {
