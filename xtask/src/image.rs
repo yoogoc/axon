@@ -38,12 +38,14 @@ pub fn prepare(
     let init = fs::read(bin.join("init"))?;
     let fuzz = fs::read(bin.join("fuzz"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
+    let instance = fs::read(bin.join("demo-instance"))?;
     let counter = fs::read(bin.join("demo-counter"))?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
     for (name, bytes) in [
         ("init", &init),
         ("utest-runner", &runner),
         ("fuzz", &fuzz),
+        ("demo-instance", &instance),
         ("demo-counter", &counter),
         ("demo-kvd", &kvd),
     ] {
@@ -58,6 +60,7 @@ pub fn prepare(
         ("init", &init),
         ("utest-runner", &runner),
         ("fuzz", &fuzz),
+        ("demo-instance", &instance),
         ("demo-counter", &counter),
         ("demo-kvd", &kvd),
         ("profile", &profile_manifest),

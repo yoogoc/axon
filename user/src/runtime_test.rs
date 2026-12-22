@@ -5,6 +5,7 @@ use axon_rt::{executor::Runtime, ipc};
 use axon_sys::OwnedHandle;
 
 pub(super) mod handoff;
+pub(super) mod process;
 mod typed;
 
 pub fn run(parent: Handle) -> Result<(), Status> {
