@@ -85,6 +85,19 @@ impl Bus {
             }
         }
     }
+    pub fn drain_topic(&mut self, topic: &str) -> Vec<Event> {
+        let mut drained = Vec::new();
+        let mut index = 0;
+        while index < self.events.len() {
+            if self.events[index].topic == topic {
+                drained.push(self.events.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        drained
+    }
+
     pub fn len(&self) -> usize {
         self.events.len()
     }
@@ -123,6 +136,29 @@ mod tests {
         assert!(bus.unsubscribe("log"));
         assert_eq!(bus.subscriber_count("log"), 0);
         assert!(!bus.unsubscribe("log"));
+    }
+
+    #[test]
+    fn drain_topic_preserves_other_topic_events() {
+        let mut bus = Bus::new(4);
+        bus.publish(Event {
+            topic: "a",
+            data: [1; 16],
+        })
+        .unwrap();
+        bus.publish(Event {
+            topic: "b",
+            data: [2; 16],
+        })
+        .unwrap();
+        bus.publish(Event {
+            topic: "a",
+            data: [3; 16],
+        })
+        .unwrap();
+        assert_eq!(bus.drain_topic("a").len(), 2);
+        assert_eq!(bus.len(), 1);
+        assert_eq!(bus.drain_topic("b")[0].data, [2; 16]);
     }
 
     #[test]
