@@ -8,6 +8,7 @@ license.workspace = true
 axon-abi = { path = "../axon-abi" }
 axon-axi = { path = "../axon-axi" }
 axon-events = { path = "../axon-events" }
+axon-plugin-macros = { path = "../axon-plugin-macros" }
 axon-rt = { path = "../axon-rt" }
 axon-sys = { path = "../axon-sys" }
 

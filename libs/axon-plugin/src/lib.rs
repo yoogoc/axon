@@ -3,6 +3,7 @@
 extern crate alloc;
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use axon_axi::Message;
+pub use axon_plugin_macros::plugin;
 use core::any::Any;
 use core::cell::Cell;
 mod effects;

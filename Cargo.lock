@@ -133,8 +133,20 @@ dependencies = [
  "axon-abi",
  "axon-axi",
  "axon-events",
+ "axon-plugin-macros",
  "axon-rt",
  "axon-sys",
+]
+
+[[package]]
+name = "axon-plugin-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "syn 2.0.119",
+ "toml",
 ]
 
 [[package]]
