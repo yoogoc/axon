@@ -1,7 +1,14 @@
 #![no_std]
+//! The original [`Bus`] is a fixed-payload polling queue. For asynchronous,
+//! typed, Realm-scoped callbacks use the independent [`local`] dispatcher.
 extern crate alloc;
 
 use alloc::vec::Vec;
+
+pub mod local;
+pub use local::{
+    Dispatch, DispatchError, Dispatcher, Event as TypedEvent, Next, Realm, SubscriptionHandle, Task,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
