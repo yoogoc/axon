@@ -3,6 +3,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 pub mod buffer;
 pub mod flush;
+pub mod memory_sink;
+pub use memory_sink::MemorySink;
 pub mod codec;
 pub mod segment;
 pub use segment::{Segment, SegmentStore};
