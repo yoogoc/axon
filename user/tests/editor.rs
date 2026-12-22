@@ -68,6 +68,52 @@ fn full_line_rejects_more_input_but_remains_editable() {
 }
 
 #[test]
+fn browsing_restores_the_draft_and_its_cursor() {
+    let mut editor = Editor::new();
+    let mut output = String::new();
+    feed(&mut editor, b"first\rsecond\r ac\x1b[D", &mut output);
+    output.clear();
+    feed(
+        &mut editor,
+        b"\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B\x1b[B",
+        &mut output,
+    );
+    assert_eq!(
+        output,
+        concat!(
+            "\rash> second\x1b[K\rash> first\x1b[K",
+            "\rash> second\x1b[K\rash>  ac\x1b[K\x1b[1D"
+        )
+    );
+    assert_eq!(feed(&mut editor, b"b\r", &mut output), [" abc"]);
+}
+
+#[test]
+fn recalled_lines_are_copies_and_blank_or_repeated_commands_are_skipped() {
+    let mut editor = Editor::new();
+    let mut output = String::new();
+    feed(&mut editor, b"one\rtwo\rtwo\r\r  \r", &mut output);
+    assert_eq!(feed(&mut editor, b"\x1b[A\x1b[A!\r", &mut output), ["one!"]);
+    assert_eq!(
+        feed(&mut editor, b"\x1b[A\x1b[A\x1b[A\r", &mut output),
+        ["one"]
+    );
+}
+
+#[test]
+fn history_evicts_the_oldest_entry() {
+    let mut editor = Editor::new();
+    let mut output = String::new();
+    for n in 0..20 {
+        feed(&mut editor, format!("{n}\r").as_bytes(), &mut output);
+    }
+    for _ in 0..20 {
+        feed(&mut editor, b"\x1b[A", &mut output);
+    }
+    assert_eq!(feed(&mut editor, b"\r", &mut output), ["4"]);
+}
+
+#[test]
 fn propagates_terminal_errors() {
     struct Broken;
     impl core::fmt::Write for Broken {
