@@ -1,15 +1,28 @@
 use alloc::sync::Arc;
 use core::future::Future;
+use core::task::{Context, Poll, Waker};
 
 use crate::{Error, executor::Executor};
 
 /// A task's completion result, observed without blocking the reactor.
 pub struct JoinHandle<T> {
     result: Arc<core::cell::RefCell<Option<T>>>,
+    waker: Arc<core::cell::RefCell<Option<Waker>>>,
 }
 impl<T> JoinHandle<T> {
     pub fn try_take(&self) -> Option<T> {
         self.result.borrow_mut().take()
+    }
+}
+impl<T> Future for JoinHandle<T> {
+    type Output = T;
+    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        if let Some(value) = self.result.borrow_mut().take() {
+            Poll::Ready(value)
+        } else {
+            *self.waker.borrow_mut() = Some(cx.waker().clone());
+            Poll::Pending
+        }
     }
 }
 
@@ -25,11 +38,17 @@ impl SpawnExt for Executor {
         future: F,
     ) -> Result<JoinHandle<T>, Error> {
         let result = Arc::new(core::cell::RefCell::new(None));
+        let waker: Arc<core::cell::RefCell<Option<Waker>>> =
+            Arc::new(core::cell::RefCell::new(None));
         let output = result.clone();
+        let output_waker = waker.clone();
         self.spawn(async move {
             *output.borrow_mut() = Some(future.await);
+            if let Some(waker) = output_waker.borrow_mut().take() {
+                waker.wake();
+            }
         })?;
-        Ok(JoinHandle { result })
+        Ok(JoinHandle { result, waker })
     }
 }
 #[cfg(test)]
