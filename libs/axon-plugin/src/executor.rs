@@ -64,6 +64,12 @@ impl Executor {
         }
         total
     }
+    pub fn cancel_all(&mut self) -> usize {
+        let count = self.tasks.len();
+        self.tasks.clear();
+        count
+    }
+
     pub fn len(&self) -> usize {
         self.tasks.len()
     }
