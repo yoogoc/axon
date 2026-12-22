@@ -63,11 +63,23 @@ impl Options {
     }
 }
 
-fn network_arg(profile: Profile) -> &'static str {
+fn add_devices(command: &mut Command, profile: Profile) {
+    // The PCI ESP is firmware-only. Guest drivers use modern MMIO transports.
+    command.args([
+        "-global",
+        "virtio-mmio.force-legacy=false",
+        "-device",
+        "virtio-rng-device",
+    ]);
     if profile == Profile::Server {
-        "nic,model=virtio"
+        command.args([
+            "-netdev",
+            "user,id=lan",
+            "-device",
+            "virtio-net-device,netdev=lan",
+        ]);
     } else {
-        "none"
+        command.args(["-nic", "none"]);
     }
 }
 
@@ -117,14 +129,11 @@ pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>>
             "-monitor",
             "none",
             "-no-reboot",
-            // The server profile exposes the emulated NIC; boot/minimal stay
-            // offline so their device set remains deterministic.
-            "-net",
-            network_arg(options.profile),
             // edk2 otherwise waits five seconds before its default boot entry.
             "-boot",
             "menu=on,splash-time=0",
         ]);
+    add_devices(&mut command, options.profile);
     if options.gdb {
         command.args(["-s", "-S"]);
     }
@@ -154,9 +163,19 @@ mod tests {
     }
     #[test]
     fn profile_network_selection() {
-        assert_eq!(super::network_arg(Profile::Boot), "none");
-        assert_eq!(super::network_arg(Profile::Minimal), "none");
-        assert_eq!(super::network_arg(Profile::Server), "nic,model=virtio");
+        for profile in [Profile::Boot, Profile::Minimal, Profile::Server] {
+            let mut command = std::process::Command::new("qemu-system-aarch64");
+            super::add_devices(&mut command, profile);
+            let has = |value: &str| command.get_args().any(|arg| arg == value);
+            assert!(has("virtio-mmio.force-legacy=false"));
+            assert!(has("virtio-rng-device"));
+            assert_eq!(
+                has("virtio-net-device,netdev=lan"),
+                profile == Profile::Server
+            );
+            assert_eq!(has("user,id=lan"), profile == Profile::Server);
+            assert_eq!(has("none"), profile != Profile::Server);
+        }
     }
     #[test]
     fn gdb_always_uses_tcg_regardless_of_argument_order() {
