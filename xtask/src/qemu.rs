@@ -87,6 +87,14 @@ impl Options {
     }
 }
 
+fn network_arg(profile: Profile) -> &'static str {
+    if profile == Profile::Server {
+        "nic,model=virtio"
+    } else {
+        "none"
+    }
+}
+
 pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>> {
     let firmware = env::var_os("AXON_EDK2")
         .map(PathBuf::from)
@@ -133,8 +141,10 @@ pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>>
             "-monitor",
             "none",
             "-no-reboot",
+            // The server profile exposes the emulated NIC; boot/minimal stay
+            // offline so their device set remains deterministic.
             "-net",
-            "none",
+            network_arg(options.profile),
             // edk2 otherwise waits five seconds before its default boot entry.
             "-boot",
             "menu=on,splash-time=0",
@@ -159,6 +169,12 @@ mod tests {
     }
     fn parse(args: &[&str]) -> Result<Options, Box<dyn std::error::Error>> {
         Options::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+    #[test]
+    fn profile_network_selection() {
+        assert_eq!(super::network_arg(Profile::Boot), "none");
+        assert_eq!(super::network_arg(Profile::Minimal), "none");
+        assert_eq!(super::network_arg(Profile::Server), "nic,model=virtio");
     }
     #[test]
     fn gdb_always_uses_tcg_regardless_of_argument_order() {
