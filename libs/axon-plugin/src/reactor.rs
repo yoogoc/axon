@@ -52,6 +52,14 @@ impl Reactor {
         Ok(count)
     }
 
+    pub fn pop_reply(&mut self, key: u64) -> Option<Event> {
+        let index = self
+            .queue
+            .iter()
+            .position(|event| event.key == key && event.kind == EventKind::Reply)?;
+        self.queue.remove(index)
+    }
+
     pub fn pop(&mut self) -> Option<Event> {
         self.queue.pop_front()
     }
