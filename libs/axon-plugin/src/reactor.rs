@@ -46,11 +46,10 @@ impl PendingReplies {
         self.keys.remove(index);
         true
     }
-    pub fn cancel_all(&mut self) -> usize {
-        let count = self.keys.len();
-        self.keys.clear();
-        count
+    pub fn contains(&self, key: u64) -> bool {
+        self.keys.contains(&key)
     }
+
     pub fn len(&self) -> usize {
         self.keys.len()
     }
