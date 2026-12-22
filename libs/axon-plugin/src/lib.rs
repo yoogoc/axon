@@ -101,6 +101,12 @@ impl<P: ?Sized> Client<P> {
     pub fn is_available(&self, ctx: &Ctx) -> bool {
         !ctx.is_disposed() && ctx.try_get(self.service.0).is_some()
     }
+    pub fn call_ready(&self, ctx: &Ctx, request: &[u8]) -> Result<Vec<u8>, Error> {
+        if !self.is_available(ctx) || request.is_empty() {
+            return Err(Error::NotFound);
+        }
+        Err(Error::Unsupported)
+    }
 }
 
 /// by realmd in the next slice; this type deliberately exposes no fake service
