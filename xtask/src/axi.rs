@@ -153,38 +153,58 @@ pub fn check(args: &[String]) -> Result<(), Error> {
         [flag, reference] if flag == "--baseline" => return check_tree(Path::new("."), Some(reference)),
         [flag] if flag == "--validate-only" => return check_tree(Path::new("."), None),
         [current, flag, _, ..] if !current.starts_with("--") && flag == "--baseline" => {}
-        _ => return Err("usage: cargo xtask axi-check --baseline <git-ref> | --validate-only | <current.idl> --baseline <baseline.idl> [--markdown <out>] [--json <out>] [--rust <out>]".into()),
+        _ => return Err("usage: cargo xtask axi-check --baseline <git-ref> | --validate-only | <current.idl> --baseline <baseline.idl> [--protocol <name>] [--import <file.axi>]... [--markdown <out>] [--json <out>] [--rust <out>]".into()),
     }
     let baseline = parse(&fs::read_to_string(&args[2])?, &args[2])?;
     let current = parse(&fs::read_to_string(&args[0])?, &args[0])?;
     compare(&baseline, &current, &args[0])?;
-    let mut index = 3;
-    while index < args.len() {
-        let flag = args[index].as_str();
-        let output = args.get(index + 1).ok_or("missing output path")?;
-        let protocol = current.protocols.first().ok_or("schema has no protocols")?;
-        match flag {
-            "--markdown" => fs::write(
-                output,
-                current
-                    .to_markdown(&protocol.name)
-                    .ok_or("unknown protocol")?,
-            )?,
-            "--json" => fs::write(
-                output,
-                current
-                    .to_json_schema(&protocol.name)
-                    .ok_or("unknown protocol")?,
-            )?,
-            "--rust" => fs::write(
-                output,
-                current
-                    .generate_rust(&protocol.name)
-                    .ok_or("unknown protocol")?,
-            )?,
-            _ => return Err("unknown axi-check option".into()),
+    if args.len() == 3 {
+        return Ok(());
+    }
+    let mut selected = None;
+    let mut imports: Vec<Document> = Vec::new();
+    let mut outputs = Vec::new();
+    for pair in args[3..].chunks(2) {
+        let [flag, value] = pair else {
+            return Err("missing axi-check option value".into());
+        };
+        match flag.as_str() {
+            "--protocol" if selected.is_none() => selected = Some(value.as_str()),
+            "--import" => {
+                let doc = parse(&fs::read_to_string(value)?, value)?;
+                if imports.iter().any(|other| {
+                    other.package == doc.package && other.package_version == doc.package_version
+                }) {
+                    return Err(format!("duplicate AXI import: {value}").into());
+                }
+                imports.push(doc);
+            }
+            "--markdown" | "--json" | "--rust" => outputs.push((flag.as_str(), value)),
+            _ => return Err(format!("invalid axi-check option: {flag}").into()),
         }
-        index += 2;
+    }
+    let protocol = match selected {
+        Some(name) => current
+            .protocols
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("unknown protocol: {name}"))?,
+        None => current.protocols.first().ok_or("schema has no protocols")?,
+    };
+    let imports: Vec<_> = imports.iter().collect();
+    for (flag, output) in outputs {
+        let name = &protocol.name;
+        let text = match flag {
+            "--markdown" => current.to_markdown(name).ok_or("unknown protocol")?,
+            "--json" => current
+                .json_schema_with_imports(name, &imports)
+                .map_err(|e| format!("{name}: cannot resolve JSON schema: {e:?}"))?,
+            "--rust" => current
+                .generate_rust(name)
+                .ok_or("cannot generate Rust bindings")?,
+            _ => unreachable!(),
+        };
+        fs::write(output, text)?;
     }
     Ok(())
 }
@@ -305,6 +325,46 @@ mod tests {
                 .to_string()
                 .contains("HEAD:axi/nested dir/one.axi")
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn selects_nonfirst_protocol_and_resolves_explicit_imports_before_writing() {
+        let dir = std::env::temp_dir().join(format!("axon-axi-select-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("current.axi");
+        let import = dir.join("types.axi");
+        let out = dir.join("api.json");
+        fs::write(
+            &source,
+            "package p; import q @2; protocol A {} protocol B { get() -> q.Data; }",
+        )
+        .unwrap();
+        fs::write(&import, "package q @2; struct Data { n: i32 }").unwrap();
+        let mut args = vec![
+            source.display().to_string(),
+            "--baseline".into(),
+            source.display().to_string(),
+            "--json".into(),
+            out.display().to_string(),
+            "--protocol".into(),
+            "B".into(),
+        ];
+        assert!(
+            check(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("UnknownType")
+        );
+        assert!(!out.exists());
+        args.extend(["--import".into(), import.display().to_string()]);
+        check(&args).unwrap();
+        let catalog = fs::read_to_string(&out).unwrap();
+        assert!(catalog.contains(r#""title":"B""#));
+        assert!(catalog.contains(r#""minimum":-2147483648"#));
+        args[6] = "Missing".into();
+        assert!(check(&args).is_err());
+        assert_eq!(fs::read_to_string(&out).unwrap(), catalog);
         fs::remove_dir_all(dir).unwrap();
     }
 
