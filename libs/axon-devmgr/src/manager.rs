@@ -25,7 +25,7 @@ impl<'a> Manager<'a> {
             .checked_sub(slots.next_multiple_of(8))
             .ok_or(Error::Capacity)?;
         for entry in &tree.devices {
-            for text in [entry.device.name, entry.device.compatible] {
+            for text in [entry.path.as_str(), entry.compatible] {
                 remaining = remaining
                     .checked_sub(text.len().next_multiple_of(8))
                     .ok_or(Error::Capacity)?;
@@ -37,8 +37,8 @@ impl<'a> Manager<'a> {
 
 fn describe(entry: &Entry) -> wire::Device {
     wire::Device {
-        path: entry.device.name.into(),
-        compatible: entry.device.compatible.into(),
+        path: entry.path.clone(),
+        compatible: entry.compatible.into(),
         driver_instance: entry.driver_instance,
     }
 }

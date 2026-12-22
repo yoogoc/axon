@@ -6,9 +6,9 @@ use alloc::vec::Vec;
 pub mod manager;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Device {
+pub struct Device<'a> {
     /// Unique device path, exposed verbatim by `axon.dev.Manager@1`.
-    pub name: &'static str,
+    pub name: &'a str,
     pub compatible: &'static str,
     pub irq: Option<u32>,
 }
@@ -22,7 +22,9 @@ pub enum Error {
 }
 
 struct Entry {
-    device: Device,
+    path: alloc::string::String,
+    compatible: &'static str,
+    irq: Option<u32>,
     driver_instance: Option<u64>,
 }
 
@@ -40,7 +42,7 @@ impl DeviceTree {
     fn index(&self, path: &str) -> Result<usize, Error> {
         self.devices
             .iter()
-            .position(|entry| entry.device.name == path)
+            .position(|entry| entry.path == path)
             .ok_or(Error::NotFound)
     }
 
@@ -52,7 +54,9 @@ impl DeviceTree {
             return Err(Error::Capacity);
         }
         self.devices.push(Entry {
-            device,
+            path: device.name.into(),
+            compatible: device.compatible,
+            irq: device.irq,
             driver_instance: None,
         });
         Ok(())
@@ -88,11 +92,16 @@ impl DeviceTree {
         Ok(())
     }
 
-    pub fn find_compatible(&self, compatible: &str) -> Option<Device> {
-        self.devices
+    pub fn find_compatible(&self, compatible: &str) -> Option<Device<'_>> {
+        let entry = self
+            .devices
             .iter()
-            .map(|entry| entry.device)
-            .find(|device| device.compatible == compatible)
+            .find(|entry| entry.compatible == compatible)?;
+        Some(Device {
+            name: &entry.path,
+            compatible: entry.compatible,
+            irq: entry.irq,
+        })
     }
     pub fn len(&self) -> usize {
         self.devices.len()
