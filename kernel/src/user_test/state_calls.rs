@@ -720,6 +720,10 @@ mod pager;
 pub fn pager_test() {
     check(pager::case);
 }
+mod vmar;
+pub fn vmar_test() {
+    check(vmar::case);
+}
 mod vmo_create;
 pub fn vmo_create_test() {
     check(vmo_create::case);
