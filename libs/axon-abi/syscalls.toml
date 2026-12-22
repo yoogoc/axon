@@ -448,4 +448,14 @@ name = "ipc_call_async"
 args = [{ name = "slot", type = "handle" }, { name = "header_lo", type = "u64" }, { name = "header_hi", type = "u64" }, { name = "payload", type = "u64" }, { name = "port", type = "handle" }, { name = "key", type = "u64" }]
 returns = []
 rights = [{ arg = "slot", flags = ["WRITE"] }, { arg = "port", flags = ["WRITE"] }]
-errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED", "SHOULD_WAIT", "PROTOCOL_MISMATCH"]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED", "SHOULD_WAIT", "PROTOCOL_MISMATCH", "ALREADY_EXISTS", "CANCELED"]
+
+# Consume one Reply packet's data[0] on the original Port entry. Copy the
+# synchronous reply frame only if it fits. (output, capacity) = (0, 0) discards.
+[[syscall]]
+number = 51
+name = "ipc_take_reply"
+args = [{ name = "port", type = "handle" }, { name = "token", type = "u64" }, { name = "output", type = "u64" }, { name = "capacity", type = "u64" }]
+returns = []
+rights = [{ arg = "port", flags = ["WAIT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED", "SHOULD_WAIT", "NOT_FOUND", "CANCELED"]

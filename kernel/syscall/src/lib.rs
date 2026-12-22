@@ -5,6 +5,7 @@
 //! supplies operations and checks authority against its live handle table.
 mod basic;
 pub use basic::Basic;
+pub mod ipc;
 mod thread;
 pub use thread::{ThreadCalls, UserMemory};
 mod process;

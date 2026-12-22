@@ -163,14 +163,43 @@ impl<H: Handler> Handler for Running<'_, H> {
     }
     fn ipc_call_async(
         &mut self,
-        _slot: Handle,
-        _lo: u64,
-        _hi: u64,
-        _payload: u64,
-        _port: Handle,
-        _key: u64,
+        slot: Handle,
+        lo: u64,
+        hi: u64,
+        payload: u64,
+        port: Handle,
+        key: u64,
     ) -> Result<(), Status> {
-        Err(Status::NOT_SUPPORTED)
+        let header = axon_abi::MsgHeader::from_words([lo, hi])?;
+        if header.flags & axon_abi::MsgHeader::ONEWAY != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let message = super::ipc::snapshot(
+            self.owner,
+            self.table,
+            &mut self.scope_memory,
+            header,
+            payload,
+        )?;
+        self.table
+            .ipc_call_async(self.owner, slot, message, port, key, crate::time::now())
+    }
+    fn ipc_take_reply(
+        &mut self,
+        port: Handle,
+        token: u64,
+        output: u64,
+        capacity: u64,
+    ) -> Result<(), Status> {
+        axon_syscall::ipc::take_reply(
+            self.owner,
+            self.table,
+            &mut self.scope_memory,
+            port,
+            token,
+            (output, capacity),
+            crate::time::now,
+        )
     }
     fn ipc_reply_recv(
         &mut self,

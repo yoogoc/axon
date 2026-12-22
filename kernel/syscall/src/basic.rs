@@ -188,14 +188,39 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     }
     fn ipc_call_async(
         &mut self,
-        _: Handle,
+        slot: Handle,
+        lo: u64,
+        hi: u64,
         _: u64,
-        _: u64,
-        _: u64,
-        _: Handle,
-        _: u64,
+        port: Handle,
+        key: u64,
     ) -> Result<(), Status> {
-        Err(Status::NOT_SUPPORTED)
+        let header = axon_abi::MsgHeader::from_words([lo, hi])?;
+        if header.flags & axon_abi::MsgHeader::ONEWAY != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        // Basic has no user address space. Native dispatch snapshots payloads.
+        if header.len != 0 || header.handles != 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let message = axon_object::endpoint::Message::new(header, &[])?;
+        self.table
+            .ipc_call_async(self.owner, slot, message, port, key, (self.clock)())
+    }
+    fn ipc_take_reply(
+        &mut self,
+        port: Handle,
+        token: u64,
+        output: u64,
+        capacity: u64,
+    ) -> Result<(), Status> {
+        self.table.ipc_take_reply(port, token, (self.clock)(), |_| {
+            if (output, capacity) == (0, 0) {
+                Ok(())
+            } else {
+                Err(Status::NOT_SUPPORTED)
+            }
+        })
     }
     fn ipc_reply_recv(
         &mut self,

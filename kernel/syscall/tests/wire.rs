@@ -79,6 +79,9 @@ impl Handler for Backend {
     ) -> Result<(), Status> {
         self.operation("ipc_call_async", slot)
     }
+    fn ipc_take_reply(&mut self, port: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        self.operation("ipc_take_reply", port)
+    }
     fn ipc_reply_recv(
         &mut self,
         endpoint: Handle,
@@ -380,9 +383,41 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
     }
 }
 #[test]
+fn asynchronous_ipc_keeps_full_width_keys_and_rejects_high_handle_bits() {
+    let mut backend = Backend::default();
+    let slot = Handle::from_raw(3);
+    let port = Handle::from_raw(5);
+    let submit = request::ipc_call_async(slot, 7, 1, 0x1000, port, u64::MAX);
+    let take = request::ipc_take_reply(port, u64::MAX, 0x2000, 77);
+    assert_eq!(submit.args, [3, 7, 1, 0x1000, 5, u64::MAX, 0, 0]);
+    assert_eq!(take.args, [5, u64::MAX, 0x2000, 77, 0, 0, 0, 0]);
+    for (mut bad, index) in [(submit, 0), (submit, 4), (take, 0)] {
+        bad.args[index] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert!(backend.calls.is_empty());
+    assert_eq!(
+        response::ipc_call_async(dispatch(&mut backend, submit)),
+        Ok(())
+    );
+    backend.error = Some(Status::NOT_FOUND);
+    assert_eq!(
+        response::ipc_take_reply(dispatch(&mut backend, take)),
+        Err(Status::NOT_FOUND)
+    );
+    assert_eq!(
+        backend.calls,
+        [("ipc_call_async", slot), ("ipc_take_reply", port)]
+    );
+}
+
+#[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [51, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [52, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -512,14 +547,20 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::CHAN_RING,
             number::CHAN_TAKE,
             number::DEBUGLOG_WRITE,
+            number::IPC_CALL_ASYNC,
+            number::IPC_TAKE_REPLY,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-            46, 47, 48, 49
+            46, 47, 48, 49, 50, 51
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 51);
+    assert_eq!(syscall::CALLS.len(), 52);
+    assert_eq!(syscall::CALLS[50].rights[0].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[50].rights[1].argument, 4);
+    assert_eq!(syscall::CALLS[50].rights[1].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[51].rights[0].rights, Rights::WAIT);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));

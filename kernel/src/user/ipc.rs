@@ -68,34 +68,14 @@ impl Wake for ThreadWake {
         crate::sched::wake(self.0);
     }
 }
-/// Wire fallback: handle words immediately follow the payload, little endian.
 pub(super) fn snapshot(
     owner: &super::Scope<SlabAllocator>,
     table: &ScopedArc<HandleTable<SlabAllocator>, SlabAllocator>,
     memory: &mut Memory<'_>,
-    mut header: MsgHeader,
+    header: MsgHeader,
     payload: u64,
 ) -> Result<Message<SlabAllocator>, Status> {
-    header.validate()?;
-    let count = header.handles as usize;
-    header.handles = 0;
-    header.flags &= !MsgHeader::HAS_HANDLES;
-    let message = Message::snapshot(owner, header, |data| memory.read(payload, data))?;
-    if count == 0 {
-        return Ok(message);
-    }
-    let mut bytes = [0; axon_abi::ipc::MAX_HANDLES * 4];
-    memory.read(
-        payload
-            .checked_add(header.len as u64)
-            .ok_or(Status::INVALID_ADDRESS)?,
-        &mut bytes[..count * 4],
-    )?;
-    let mut handles = [Handle::INVALID; axon_abi::ipc::MAX_HANDLES];
-    for (slot, raw) in handles.iter_mut().zip(bytes.as_chunks::<4>().0).take(count) {
-        *slot = Handle::from_raw(u32::from_le_bytes(*raw));
-    }
-    message.attach(owner, table, &handles[..count], crate::time::now())
+    axon_syscall::ipc::snapshot(owner, table, memory, header, payload, crate::time::now)
 }
 impl Request {
     #[allow(clippy::too_many_arguments)]
@@ -210,18 +190,9 @@ impl Request {
     ) -> Result<(), Status> {
         let output_address = self.output;
         let (message, badge, reply) = self.exchange(runner, state, slot, false)?;
-        let [lo, hi] = message.header().words()?;
-        let mut header = [0u8; 24];
-        for (bytes, word) in header
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip([badge, lo, hi])
-        {
-            bytes.copy_from_slice(&word.to_le_bytes());
-        }
+        let header = axon_syscall::ipc::prefix(message.header(), badge)?;
         let payload = output_address
-            .checked_add(24)
+            .checked_add(header.len() as u64)
             .ok_or(Status::INVALID_ADDRESS)?;
         for (address, bytes) in [(payload, message.bytes()), (output_address, &header[..])] {
             if bytes.is_empty() {

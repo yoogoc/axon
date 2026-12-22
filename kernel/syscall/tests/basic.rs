@@ -65,6 +65,74 @@ fn empty(backend: &TestAllocator) {
     assert_eq!(backend.owners(), 1);
 }
 #[test]
+fn async_reply_copyout_retries_without_reissuing_the_request() {
+    use axon_abi::{MsgHeader, ipc::FRAME_PREFIX};
+    use axon_object::{ObjectRef, port::Port};
+    use axon_syscall::{UserMemory, ipc};
+    struct Memory([u8; 128]);
+    impl UserMemory for Memory {
+        fn read(&mut self, address: u64, out: &mut [u8]) -> Result<(), Status> {
+            let at = address as usize;
+            out.copy_from_slice(&self.0[at..at + out.len()]);
+            Ok(())
+        }
+        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Status> {
+            let at = address as usize;
+            self.0
+                .get_mut(at..at + bytes.len())
+                .ok_or(Status::INVALID_ADDRESS)?
+                .copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+    let backend = TestAllocator::new();
+    let owner = root_scope(&backend, 8);
+    {
+        let table = owner.allocate_arc(Table::new(&owner, 2).unwrap()).unwrap();
+        let now = || Instant(1);
+        let publish = |object: ObjectRef<TestAllocator>| {
+            let grant = Grant {
+                rights: Rights::ALL,
+                expiry: None,
+                badge: 41,
+            };
+            let cap = CapTree::new(&owner, object, grant, now()).unwrap();
+            table.insert_cap(&owner, cap.root(), now()).unwrap()
+        };
+        let ep = Endpoint::new(&owner).unwrap();
+        let port = Port::new(&owner, 1).unwrap();
+        let handle = publish(port.clone());
+        let header = MsgHeader {
+            len: 80,
+            method: 3,
+            ..Default::default()
+        };
+        let mut memory = Memory([42; 128]);
+        let message = ipc::snapshot(&owner, &table, &mut memory, header, 8, now).unwrap();
+        memory.0.fill(0);
+        table
+            .ipc_call_async(&owner, publish(ep.clone()), message, handle, 17, now())
+            .unwrap();
+        let request = Endpoint::receive(&ep).unwrap();
+        request.reply.unwrap().send(request.message).unwrap();
+        let token = port.try_recv().unwrap().data[0];
+        let mut take =
+            |output| ipc::take_reply(&owner, &table, &mut memory, handle, token, output, now);
+        assert_eq!(take((8, 103)), Err(Status::NO_RESOURCES));
+        assert_eq!(take((64, 104)), Err(Status::INVALID_ADDRESS));
+        assert_eq!(take((8, 104)), Ok(()));
+        assert_eq!(take((0, 0)), Err(Status::NOT_FOUND));
+        assert_eq!(
+            &memory.0[8..8 + FRAME_PREFIX],
+            &ipc::prefix(header, 0).unwrap()
+        );
+        assert_eq!(&memory.0[8 + FRAME_PREFIX..112], &[42; 80]);
+    }
+    reclaim(owner);
+    empty(&backend);
+}
+
+#[test]
 fn ipc_send_enqueues_one_way_message_and_validates_protocol() {
     let backend = TestAllocator::new();
     let owner = root_scope(&backend, 8);
