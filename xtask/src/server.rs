@@ -277,7 +277,27 @@ fn check_event(term: &mut Terminal, prefix: &str) -> Result<()> {
     Ok(())
 }
 
+fn graph_snapshot(term: &mut Terminal) -> Result<axon_realmd::sysgraph::wire::SnapshotResponse> {
+    use axon_axi::{
+        Message,
+        dynamic::{Codec, Part},
+    };
+    let rows = term.command(r#"call sysgraph snapshot {"root":0}"#)?;
+    let graph = axon_axi::parse_and_validate(include_str!("../../axi/axon.sysgraph.axi"))
+        .map_err(|_| "bad Graph schema")?;
+    let realm = axon_axi::parse_and_validate(include_str!("../../axi/axon.realm.axi"))
+        .map_err(|_| "bad Realm schema")?;
+    let codec = Codec::new(&graph, &[&realm], "Graph", "snapshot", Part::Return)
+        .map_err(|_| "bad Graph import")?;
+    let body = codec
+        .encode(&rows)
+        .map_err(|_| format!("invalid graph: {rows}"))?;
+    axon_realmd::sysgraph::wire::SnapshotResponse::decode(&body)
+        .map_err(|_| "invalid graph response".into())
+}
+
 fn check_realms(term: &mut Terminal) -> Result<()> {
+    term.check("slot describe sysgraph", "axon.sysgraph.Graph@1")?;
     term.check("slot describe realm", "axon.realm.Manager@1")?;
     let describe = r#"call realm describe {"realm":0}"#;
     let root = term.command(describe)?;
@@ -318,6 +338,73 @@ fn check_realms(term: &mut Terminal) -> Result<()> {
     let after = term.command("realm scope")?;
     if after != baseline || term.command(describe)? != root {
         return Err(format!("Realm tree or Scope drift: {baseline} -> {after}").into());
+    }
+    // The first large JSON snapshot faults in pages of ash's lazy heap VMO.
+    // Compare identical full graph workloads after that high-water mark.
+    check_graph(term, 3)?;
+    let baseline = term.command("realm scope")?;
+    for team in [5, 7, 9] {
+        check_graph(term, team)?;
+        let after = term.command("realm scope")?;
+        if after != baseline {
+            return Err(format!("graph Scope drift: {baseline} -> {after}").into());
+        }
+    }
+    Ok(())
+}
+
+fn check_graph(term: &mut Terminal, parent: u64) -> Result<()> {
+    term.check(
+        r#"call realm create_child_realm {"parent":0,"name":"team"}"#,
+        &format!(r#"{{"Ok":{parent}}}"#),
+    )?;
+    let child = parent + 1;
+    term.check(
+        &format!(r#"call realm create_child_realm {{"parent":{parent},"name":"job"}}"#),
+        &format!(r#"{{"Ok":{child}}}"#),
+    )?;
+    let rows = graph_snapshot(term)?;
+    let [host, team, job] = rows.as_slice() else {
+        return Err("incomplete Realm snapshot".into());
+    };
+    let scopes: std::collections::BTreeSet<_> = rows
+        .iter()
+        .flat_map(|r| r.scopes.iter().map(|s| s.id))
+        .collect();
+    if host.realm.id != 0
+        || team.realm.id != parent
+        || job.realm.id != child
+        || job.realm.parent != Some(parent)
+        || host.bindings.len() != host.realm.instances.len()
+        || host.scopes.len() != host.bindings.len() + 1
+        || !host.scopes[0].dma
+        || host.scopes[1..].iter().any(|s| s.dma)
+        || scopes.contains(&0)
+        || scopes.len() != host.scopes.len() + 2
+        || !matches!(team.scopes.as_slice(), [s] if !s.dma && s.memory_limit == 512 << 10 && s.handle_limit == 16)
+        || !matches!(job.scopes.as_slice(), [s] if !s.dma && s.memory_limit == 256 << 10 && s.handle_limit == 8)
+        || host.bindings.iter().any(|b| {
+            !host
+                .realm
+                .instances
+                .iter()
+                .any(|i| i.id == b.provider && i.name == b.key)
+        })
+    {
+        return Err(format!("wrong Realm tree or Scope limits: {rows:?}").into());
+    }
+    let inherited = &format!(r#"call sysgraph describe_slot {{"realm":{child},"key":"fs"}}"#);
+    if term.command(inherited)?
+        != term.command(r#"call sysgraph describe_slot {"realm":0,"key":"fs"}"#)?
+    {
+        return Err("inherited fs binding mismatch".into());
+    }
+    term.check(
+        &format!(r#"call realm dispose_realm {{"realm":{parent}}}"#),
+        r#"{"Ok":null}"#,
+    )?;
+    if term.command(inherited)? != "null" || graph_snapshot(term)? != rows[..1] {
+        return Err("stale Realm in graph after recursive disposal".into());
     }
     Ok(())
 }
@@ -376,7 +463,20 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
     term.check(r#"call fs statfs {"extra":1}"#, "call: Status(-1)")?;
     term.check("call fs absent {}", "call: Status(-10)")?;
     let stats = term.command("call fs statfs {}")?;
+    let fs_binding = r#"call sysgraph describe_slot {"realm":0,"key":"fs"}"#;
+    let bare = term.command(fs_binding)?;
+    if !bare.ends_with(r#""interceptors":[]}"#) {
+        return Err("expected bare fs Slot".into());
+    }
     term.check("realm counter on", "fs counter on calls=0")?;
+    let active = term.command(fs_binding)?;
+    let id = active
+        .strip_prefix(bare.trim_end_matches("]}"))
+        .and_then(|s| s.strip_suffix("]}"))
+        .and_then(|s| s.parse::<std::num::NonZeroU64>().ok());
+    if id.is_none() {
+        return Err(format!("wrong interceptor chain: {active}").into());
+    }
     for _ in 0..8 {
         if term.command("call fs statfs {}")? != stats {
             return Err("interception changed fs response".into());
@@ -386,6 +486,9 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
     term.check("call net link_up {}", "true")?;
     term.check("realm counter status", "fs counter on calls=9 ")?;
     term.check("realm counter off", "fs counter off")?;
+    if term.command(fs_binding)? != bare {
+        return Err("stale fs interceptor".into());
+    }
     if term.command("call fs statfs {}")? != stats {
         return Err("detach changed fs response".into());
     }
