@@ -12,16 +12,9 @@ use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus};
 use axon_sys::OwnedHandle;
 use core::fmt::{self, Write};
 
-const NAME: &str = "demo-counter";
+use crate::plugin_process::deadline;
 
-pub fn deadline() -> Result<Instant, Status> {
-    // SAFETY: no pointer arguments.
-    Ok(Instant(
-        unsafe { axon_sys::clock_get()? }
-            .0
-            .saturating_add(2_000_000_000),
-    ))
-}
+const NAME: &str = "demo-counter";
 
 struct Process {
     process: crate::plugin_process::PluginProcess,

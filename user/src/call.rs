@@ -80,7 +80,7 @@ impl Services {
         // An out-of-process interceptor must run and forward through NEXT
         // before the colocated provider can receive, then relay its reply.
         let deadline = if key == "fs" && self.counter.active() {
-            crate::counter::deadline()?
+            crate::plugin_process::deadline()?
         } else {
             Instant(0)
         };

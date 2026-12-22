@@ -4,6 +4,15 @@ use axon_abi::{Handle, Instant, Status};
 use axon_boot::elf::Elf;
 use axon_sys::OwnedHandle;
 
+pub fn deadline() -> Result<Instant, Status> {
+    // SAFETY: no pointer arguments.
+    Ok(Instant(
+        unsafe { axon_sys::clock_get()? }
+            .0
+            .saturating_add(2_000_000_000),
+    ))
+}
+
 pub struct PluginProcess {
     pub endpoint: OwnedHandle,
     pub exceptions: OwnedHandle,
