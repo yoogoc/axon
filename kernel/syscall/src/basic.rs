@@ -183,8 +183,33 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     ) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
-    fn ipc_send(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
-        Err(Status::BAD_STATE)
+    fn ipc_send(
+        &mut self,
+        endpoint: Handle,
+        header_lo: u64,
+        header_hi: u64,
+        payload: u64,
+    ) -> Result<(), Status> {
+        let now = (self.clock)();
+        let endpoint = self
+            .table
+            .lookup_object::<axon_object::endpoint::Endpoint<A>>(
+                endpoint,
+                now,
+                axon_abi::Rights::WRITE,
+            )?;
+        let header = axon_abi::MsgHeader::from_words([header_lo, header_hi])?;
+        if header.flags & axon_abi::MsgHeader::ONEWAY == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        if header.handles != 0 || header.len != 0 || payload != 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        if header.protocol != endpoint.protocol() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let message = axon_object::endpoint::Message::new(header, &[])?;
+        axon_object::endpoint::Endpoint::submit(&endpoint, 0, message).map(|_| ())
     }
     fn slot_intercept(
         &mut self,
