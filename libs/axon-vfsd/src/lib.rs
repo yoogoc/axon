@@ -1,6 +1,8 @@
 #![no_std]
 extern crate alloc;
 use alloc::vec::Vec;
+pub mod node;
+pub use node::{Error as NodeError, Node, NodeKind, Tree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { NotFound, AlreadyMounted, InvalidPath }
