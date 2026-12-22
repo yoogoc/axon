@@ -55,6 +55,12 @@ impl Reactor {
     pub fn pop(&mut self) -> Option<Event> {
         self.queue.pop_front()
     }
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn remaining(&self) -> usize {
+        self.capacity - self.queue.len()
+    }
     pub fn len(&self) -> usize {
         self.queue.len()
     }
