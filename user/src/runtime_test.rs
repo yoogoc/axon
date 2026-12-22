@@ -51,6 +51,121 @@ pub fn run(parent: Handle) -> Result<(), Status> {
     if reply.header != header || reply.payload != b"c" {
         return Err(Status::BAD_STATE);
     }
+    drop(reply);
+    let limit = Instant(
+        unsafe { axon_sys::clock_get()? }
+            .0
+            .saturating_add(2_000_000_000),
+    );
+    runtime
+        .block_on(reactor.timeout(objects(parent, &reactor, &unanswered), limit))?
+        .flatten()
+}
+
+fn scope_info(scope: Handle) -> Result<axon_abi::scope_info::ScopeInfo, Status> {
+    use axon_abi::scope_info::ScopeInfo;
+    let mut bytes = [0; ScopeInfo::BYTE_LEN];
+    unsafe { axon_sys::scope_info(scope, bytes.as_mut_ptr() as u64, bytes.len() as u64)? };
+    ScopeInfo::from_bytes(&bytes)
+}
+
+async fn objects(
+    parent: Handle,
+    reactor: &axon_rt::executor::Reactor,
+    endpoint: &OwnedHandle,
+) -> Result<(), Status> {
+    use axon_abi::signals::{PEER_CHANGED, PEER_CLOSED, READABLE};
+    // SAFETY: the test owns each new handle and keeps both Channel ends local.
+    let (scope, note, tx, rx, slot) = unsafe {
+        let scope = OwnedHandle::from_raw(axon_sys::scope_create(parent, 256 << 10, 24, 12, 4)?);
+        let owner = scope.as_handle();
+        let note = OwnedHandle::from_raw(axon_sys::notify_create(owner)?);
+        let slot = OwnedHandle::from_raw(axon_sys::slot_create(owner, 77, 1)?);
+        let (a, b) = axon_sys::chan_create(owner, 8, 8)?;
+        (
+            scope,
+            note,
+            OwnedHandle::from_raw(a),
+            OwnedHandle::from_raw(b),
+            slot,
+        )
+    };
+    // Warm up the source binding vector. Each losing wait must actually unbind,
+    // not just forget its key in the userspace registry.
+    let cancel = || async {
+        axon_rt::select! {
+            _ = reactor.notification(&note, 4) => Err(Status::BAD_STATE),
+            _ = core::future::ready(()) => Ok(()),
+        }
+    };
+    cancel().await?;
+    let baseline = scope_info(scope.as_handle())?;
+    for _ in 0..128 {
+        cancel().await?;
+    }
+    if scope_info(scope.as_handle())? != baseline {
+        return Err(Status::BAD_STATE);
+    }
+    // The publisher runs after both waits have armed, then stays pending.
+    let publish = async {
+        unsafe { axon_sys::notify_signal(note.as_handle(), 0x84)? };
+        core::future::pending::<Result<u64, Status>>().await
+    };
+    let bits = axon_rt::select! {
+        bits = reactor.notification(&note, 4) => bits,
+        _ = reactor.channel(&rx) => Err(Status::BAD_STATE),
+        result = publish => result,
+    }?;
+    if bits != 4 || reactor.notification(&note, 0xff).await? != 0x80 {
+        return Err(Status::BAD_STATE);
+    }
+    let ring = async {
+        unsafe { axon_sys::chan_ring(tx.as_handle())? };
+        core::future::pending::<Result<u64, Status>>().await
+    };
+    let bits = axon_rt::select! {
+        bits = reactor.channel(&rx) => bits,
+        result = ring => result,
+    }?;
+    if bits != READABLE {
+        return Err(Status::BAD_STATE);
+    }
+    let closed = axon_rt::select! {
+        bits = reactor.channel(&rx) => bits,
+        _ = async { drop(tx); core::future::pending::<()>().await } => Err(Status::BAD_STATE),
+    }?;
+    if closed != PEER_CLOSED {
+        return Err(Status::BAD_STATE);
+    }
+    unsafe { axon_sys::slot_rebind(slot.as_handle(), endpoint.as_handle())? };
+    if reactor.notification(&slot, PEER_CHANGED).await? != PEER_CHANGED
+        || unsafe { axon_sys::notify_take(slot.as_handle(), PEER_CHANGED) }
+            != Err(Status::SHOULD_WAIT)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    let header = MsgHeader {
+        protocol: 1,
+        len: 1,
+        ..Default::default()
+    };
+    let pending = reactor.submit(slot.as_handle(), header, b"d")?;
+    if reactor
+        .wait_signals(endpoint, READABLE | PEER_CLOSED)
+        .await?
+        != READABLE
+    {
+        return Err(Status::BAD_STATE);
+    }
+    serve(endpoint.as_handle(), header, b'd')?;
+    let mut output = [0; MAX_FRAME];
+    let reply = pending.receive(&mut output).await?;
+    if reply.payload != b"d" {
+        return Err(Status::BAD_STATE);
+    }
+    axon_rt::println!(
+        "axon-rt: select, 128 unbinds, Notification, Channel close, Slot and Endpoint passed"
+    );
     Ok(())
 }
 
