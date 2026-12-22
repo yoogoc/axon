@@ -2,6 +2,7 @@
 
 extern crate alloc;
 use alloc::boxed::Box;
+use core::cell::Cell;
 use core::{future::Future, pin::Pin};
 pub mod executor;
 pub mod join;
@@ -40,10 +41,14 @@ impl<'a> ServiceKey<'a> {
 /// implementation or unbounded allocation.
 pub struct Ctx {
     services: &'static [ServiceKey<'static>],
+    disposed: Cell<bool>,
 }
 impl Ctx {
     pub const fn new(services: &'static [ServiceKey<'static>]) -> Self {
-        Self { services }
+        Self {
+            services,
+            disposed: Cell::new(false),
+        }
     }
     pub fn try_get(&self, key: &str) -> Option<ServiceKey<'static>> {
         if key.is_empty() {
@@ -53,6 +58,12 @@ impl Ctx {
             .iter()
             .copied()
             .find(|service| service.0 == key)
+    }
+    pub fn dispose(&self) {
+        self.disposed.set(true);
+    }
+    pub fn is_disposed(&self) -> bool {
+        self.disposed.get()
     }
     pub const fn service_count(&self) -> usize {
         self.services.len()
@@ -74,5 +85,8 @@ mod tests {
         assert_eq!(ctx.try_get(""), None);
         assert_eq!(ctx.service_count(), 2);
         assert_eq!(ctx.get("missing"), Err(Error::NotFound));
+        assert!(!ctx.is_disposed());
+        ctx.dispose();
+        assert!(ctx.is_disposed());
     }
 }
