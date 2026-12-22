@@ -179,7 +179,18 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
             report: &report,
         };
         if matches!(case, Case::Channel) {
-            return channel_case(&mut client, target, read_only, channel_pc);
+            let cap = CapTree::new(
+                &caller.scope,
+                caller.root_vmar.clone(),
+                grant(Rights::MAP),
+                crate::time::now(),
+            )
+            .map_err(|_| "channel root cap")?;
+            let region = resources
+                .handles
+                .insert_cap(&caller.scope, cap.root(), crate::time::now())
+                .map_err(|_| "channel root handle")?;
+            return channel_case(&mut client, target, read_only, channel_pc, region);
         }
         if matches!(case, Case::Slot) {
             return slot_case(&mut client, target, ping_pc, pong_pc, server_pc, filter_pc);
@@ -888,8 +899,17 @@ fn slot_case(
 }
 
 #[inline(never)]
-fn channel_case(client: &mut Client<'_>, target: Handle, read_only: Handle, pc: u64) -> Result {
+fn channel_case(
+    client: &mut Client<'_>,
+    target: Handle,
+    read_only: Handle,
+    pc: u64,
+    region: Handle,
+) -> Result {
     use axon_abi::signals;
+    const WRITABLE: u64 = 1;
+    const EXECUTABLE: u64 = 2;
+    let before = client.created.root_vmar.vmar_info();
     client.invoke(calls::chan_create(read_only, 8, 8), Status::ACCESS_DENIED)?;
     client.invoke(calls::chan_create(target, 3, 8), Status::INVALID_ARGS)?;
     let p = client.start(calls::chan_create(target, 8, 8))?;
@@ -954,5 +974,22 @@ fn channel_case(client: &mut Client<'_>, target: Handle, read_only: Handle, pc: 
             return Err("channel bits");
         }
     }
-    client.invoke(calls::chan_ring(b), Status::PEER_CLOSED)
+    client.invoke(calls::chan_ring(b), Status::PEER_CLOSED)?;
+    client.invoke(calls::handle_close(b), Status::OK)?;
+    for addr in addresses {
+        client.invoke(calls::vmar_protect(region, addr, 4096, 0), Status::OK)?;
+        client.invoke(
+            calls::vmar_protect(region, addr, 4096, EXECUTABLE),
+            Status::ACCESS_DENIED,
+        )?;
+        client.invoke(
+            calls::vmar_protect(region, addr, 4096, WRITABLE),
+            Status::OK,
+        )?;
+        client.invoke(calls::vmar_unmap(region, addr, 4096), Status::OK)?;
+    }
+    if client.created.root_vmar.vmar_info() != before {
+        return Err("channel mapping leak");
+    }
+    Ok(())
 }
