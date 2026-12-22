@@ -26,40 +26,94 @@ impl PluginProcess {
         name: &str,
         protocol: u32,
     ) -> Result<Self, Status> {
+        Self::start(parent, image, name, protocol.into(), false)
+    }
+
+    pub fn instance(parent: Handle, image: &Elf<'_>, name: &str) -> Result<Self, Status> {
+        Self::start(
+            parent,
+            image,
+            name,
+            axon_plugin::lifecycle::wire::PROTOCOL_ID,
+            true,
+        )
+    }
+
+    fn start(
+        parent: Handle,
+        image: &Elf<'_>,
+        name: &str,
+        protocol: u64,
+        lifecycle: bool,
+    ) -> Result<Self, Status> {
         let len = name.len() as u64;
         let name = name.as_ptr() as u64;
         // SAFETY: the child has a fresh address space. Adopt every new handle
         // once; closing the controller on early return disposes partial loads.
         unsafe {
+            let pages = if lifecycle { 256 } else { 128 };
             let (process, region, scope) =
-                axon_sys::proc_create(parent, 4 << 20, 64, 32, 128, name, len)?;
+                axon_sys::proc_create(parent, 4 << 20, 64, 32, pages, name, len)?;
             let scope = OwnedHandle::from_raw(scope);
             let process = OwnedHandle::from_raw(process);
             let region = OwnedHandle::from_raw(region);
             let (entry, sp) = axon_rt::loader::load(scope.as_handle(), region.as_handle(), image)?;
             let thread =
                 OwnedHandle::from_raw(axon_sys::thread_create(process.as_handle(), name, len)?);
-            let endpoint = OwnedHandle::from_raw(axon_sys::endpoint_create(
-                scope.as_handle(),
-                protocol.into(),
-            )?);
+            let create = || {
+                axon_sys::endpoint_create(scope.as_handle(), protocol as u32 as u64)
+                    .map(|h| OwnedHandle::from_raw(h))
+            };
+            let endpoint = create()?;
             let exceptions = OwnedHandle::from_raw(axon_sys::port_create(scope.as_handle(), 2)?);
             axon_sys::proc_bind_exception_port(process.as_handle(), exceptions.as_handle())?;
-            let send = endpoint.try_clone()?;
+            let bootstrap = if lifecycle { Some(create()?) } else { None };
+            let send = bootstrap.as_ref().unwrap_or(&endpoint).try_clone()?;
             axon_sys::proc_start(
                 process.as_handle(),
                 thread.as_handle(),
                 entry,
                 sp,
-                protocol.into(),
+                protocol,
                 send.as_handle(),
             )?;
             let _ = send.into_raw();
+            if let Some(bootstrap) = bootstrap {
+                let budget = OwnedHandle::from_raw(axon_sys::scope_create(
+                    scope.as_handle(),
+                    1 << 20,
+                    16,
+                    12,
+                    80,
+                )?);
+                axon_plugin::process::bootstrap(
+                    &bootstrap,
+                    budget,
+                    region,
+                    endpoint.try_clone()?,
+                    deadline()?,
+                )?;
+            }
             Ok(Self {
                 endpoint,
                 exceptions,
                 scope,
             })
+        }
+    }
+
+    /// This control route has the lifetime of one generation, unlike a
+    /// published service Slot. Charge it and its change notifier to the child.
+    pub fn instance_slot(&self) -> Result<OwnedHandle, Status> {
+        // SAFETY: the process controller and its endpoint are live throughout.
+        unsafe {
+            let slot = OwnedHandle::from_raw(axon_sys::slot_create(
+                self.scope.as_handle(),
+                80,
+                axon_plugin::lifecycle::wire::PROTOCOL_ID,
+            )?);
+            axon_sys::slot_rebind(slot.as_handle(), self.endpoint.as_handle())?;
+            Ok(slot)
         }
     }
 
