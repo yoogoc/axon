@@ -6,6 +6,7 @@ mod console;
 mod devices;
 mod disk;
 mod editor;
+mod files;
 mod network;
 #[global_allocator]
 static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();

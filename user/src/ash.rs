@@ -12,9 +12,10 @@ use axon_vfsd::Ext4Fs;
 
 pub fn run(
     mut console: Console,
-    _root: Ext4Fs<Disk>,
+    root: Ext4Fs<Disk>,
     mut network: Option<Stack<Nic>>,
 ) -> Result<(), Status> {
+    let mut files = crate::files::Files::new(root);
     let mut editor = Editor::new();
     let mut input = [0; INPUT];
     console.send(b"ash> ")?;
@@ -34,10 +35,17 @@ pub fn run(
             else {
                 continue;
             };
-            match line.trim() {
+            let line = line.trim();
+            let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
+            match cmd {
                 "" => {}
-                "help" => console.send(b"help  exit\r\n")?,
-                "exit" => return Ok(()),
+                "help" => {
+                    console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\n")?
+                }
+                "ls" | "cat" | "cd" | "pwd" | "mount" => files
+                    .command(cmd, arg.trim(), &mut console)
+                    .map_err(|_| Status::BAD_STATE)?,
+                "exit" if arg.is_empty() => return Ok(()),
                 _ => console.send(b"ash: unknown command\r\n")?,
             }
             console.send(b"ash> ")?;
