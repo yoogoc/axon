@@ -118,5 +118,25 @@ mod tests {
         );
         assert_eq!(seen, [7, 8]);
         assert_eq!(reactor.dispatch(|_| {}), 0);
+        reactor
+            .push(Event {
+                key: 6,
+                kind: EventKind::Readable,
+            })
+            .unwrap();
+        assert_eq!(
+            reactor.extend([
+                Event {
+                    key: 4,
+                    kind: EventKind::Reply
+                },
+                Event {
+                    key: 5,
+                    kind: EventKind::Closed
+                }
+            ]),
+            Err(Error::AtCapacity)
+        );
+        assert_eq!(reactor.pop().unwrap().key, 6);
     }
 }
