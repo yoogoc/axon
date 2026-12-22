@@ -132,10 +132,25 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     }
     fn port_wait(
         &mut self,
-        _: Handle,
+        port: Handle,
         _: Instant,
     ) -> Result<(u64, u64, u64, u64, u64, u64, u64), Status> {
-        Err(Status::BAD_STATE)
+        let now = (self.clock)();
+        let port = self.table.lookup_object::<axon_object::port::Port<A>>(
+            port,
+            now,
+            axon_abi::Rights::WAIT,
+        )?;
+        let packet = port.try_recv()?;
+        Ok((
+            packet.key,
+            packet.kind as u64,
+            packet.signals,
+            packet.data[0],
+            packet.data[1],
+            packet.data[2],
+            packet.data[3],
+        ))
     }
     fn ipc_call(
         &mut self,
