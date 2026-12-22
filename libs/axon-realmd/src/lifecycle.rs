@@ -47,6 +47,13 @@ impl Stage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceChange {
+    Added,
+    Removed,
+    Rebound,
+}
+
 /// Operations on owned realm slots and per-generation provider scopes. Errors
 /// preserve the backend's raw status. Handles need not be Copy or Clone.
 pub trait LifecycleBackend {
@@ -63,6 +70,16 @@ pub trait LifecycleBackend {
     /// its successor. Drain outstanding calls; queue deferred reclamation if
     /// necessary. This ownership transfer must not fail after publication.
     fn dispose(&mut self, provider: Self::Provider);
+    /// Forward optional dependency notifications to a live consumer. This
+    /// callback observes committed changes; it cannot veto publication.
+    fn service_changed(
+        &mut self,
+        _consumer: &Self::Provider,
+        _service: &'static str,
+        _slot: &Self::Slot,
+        _change: ServiceChange,
+    ) {
+    }
 }
 
 /// State transfer for live providers. A snapshot may be an owned VMO handle;
@@ -102,6 +119,8 @@ struct Entry<B: LifecycleBackend> {
     dependencies: &'static [&'static str],
     slot: B::Slot,
     provider: Option<B::Provider>,
+    /// A previously active consumer waiting for required services to return.
+    suspended: bool,
 }
 
 pub struct Realm<B: LifecycleBackend = PlanOnly> {
@@ -132,6 +151,7 @@ impl<B: LifecycleBackend> Realm<B> {
                 dependencies,
                 slot,
                 provider: None,
+                suspended: false,
             });
         }
         Ok(Self { entries, backend })
@@ -195,12 +215,8 @@ impl<B: LifecycleBackend> Realm<B> {
         restart: bool,
         bind: impl FnOnce(&mut B, &Entry<B>, &mut B::Provider) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        for &key in self.entries[index].dependencies {
-            if !key.starts_with('?')
-                && self.get(key).map(|s| s.lifecycle) != Some(Lifecycle::Active)
-            {
-                return Err(Error::MissingDependency);
-            }
+        if !self.ready(index) {
+            return Err(Error::MissingDependency);
         }
         let entry = &mut self.entries[index];
         let mut candidate = entry.instance;
@@ -230,8 +246,29 @@ impl<B: LifecycleBackend> Realm<B> {
             Ok(new) => {
                 candidate.lifecycle = Lifecycle::Active;
                 entry.instance = candidate;
-                if let Some(old) = entry.provider.replace(new) {
+                entry.suspended = false;
+                let change = if let Some(old) = entry.provider.replace(new) {
                     self.backend.dispose(old);
+                    ServiceChange::Rebound
+                } else {
+                    ServiceChange::Added
+                };
+                self.notify_optional(index, change);
+                // A newly applied consumer may have missed earlier publications.
+                let entry = &self.entries[index];
+                for dependency in entry.dependencies {
+                    if let Some(key) = dependency.strip_prefix('?')
+                        && let Ok(provider) = self.index(key)
+                        && provider != index
+                        && self.entries[provider].provider.is_some()
+                    {
+                        self.backend.service_changed(
+                            entry.provider.as_ref().unwrap(),
+                            self.entries[provider].instance.service,
+                            &self.entries[provider].slot,
+                            ServiceChange::Added,
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -244,9 +281,69 @@ impl<B: LifecycleBackend> Realm<B> {
         }
     }
 
+    fn ready(&self, index: usize) -> bool {
+        self.entries[index].dependencies.iter().all(|key| {
+            key.starts_with('?')
+                || self
+                    .get(key)
+                    .is_some_and(|s| s.lifecycle == Lifecycle::Active)
+        })
+    }
+
+    fn notify_optional(&mut self, index: usize, change: ServiceChange) {
+        let service = &self.entries[index];
+        for consumer in &self.entries {
+            if let Some(provider) = &consumer.provider
+                && consumer
+                    .dependencies
+                    .iter()
+                    .any(|key| key.strip_prefix('?') == Some(service.instance.service))
+            {
+                self.backend.service_changed(
+                    provider,
+                    service.instance.service,
+                    &service.slot,
+                    change,
+                );
+            }
+        }
+    }
+
+    /// Mark the transitive required closure in topological order, then stop
+    /// consumers before their providers. Never wake an explicitly stopped one.
     pub fn stop(&mut self, service: &str) -> Result<(), Error> {
         let index = self.index(service)?;
-        self.dispose(index);
+        self.entries[index].suspended = false;
+        self.entries[index].instance.lifecycle = Lifecycle::Disposing;
+        for next in index + 1..self.entries.len() {
+            if self.entries[next].provider.is_some() && !self.ready(next) {
+                self.entries[next].instance.lifecycle = Lifecycle::Disposing;
+                self.entries[next].suspended = true;
+            }
+        }
+        for next in (index..self.entries.len()).rev() {
+            if self.entries[next].instance.lifecycle == Lifecycle::Disposing {
+                let published = self.entries[next].provider.is_some();
+                self.dispose(next);
+                if self.entries[next].suspended {
+                    self.entries[next].instance.lifecycle = Lifecycle::Pending;
+                }
+                if published {
+                    self.notify_optional(next, ServiceChange::Removed);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile only consumers suspended by a removal; a failed load is
+    /// reported without pretending earlier committed bindings rolled back.
+    pub fn resume_pending(&mut self) -> Result<(), Error> {
+        for index in 0..self.entries.len() {
+            if self.entries[index].suspended && self.ready(index) {
+                self.publish(index, false)?;
+            }
+        }
         Ok(())
     }
 

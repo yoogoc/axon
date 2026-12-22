@@ -1,7 +1,8 @@
 //! Host transport for exercising the real Realm transaction with independent
 //! demo-kvd instances. Only the transport owns the admission gate and storage.
 use axon_realmd::{
-    Error, HandoffBackend, Instance, Lifecycle, LifecycleBackend, Realm, RealmPlan, Service, Stage,
+    Error, HandoffBackend, Instance, Lifecycle, LifecycleBackend, Patch, Realm, RealmPlan, Service,
+    ServiceChange, Stage,
 };
 use std::collections::BTreeMap;
 use std::sync::mpsc;
@@ -26,6 +27,7 @@ struct Route {
     waiting: usize,
     disposed: Vec<u64>,
     resumes: usize,
+    events: Vec<(&'static str, ServiceChange)>,
 }
 
 #[derive(Default)]
@@ -126,6 +128,18 @@ impl LifecycleBackend for Host {
         Ok(())
     }
 
+    fn service_changed(
+        &mut self,
+        consumer: &Self::Provider,
+        service: &'static str,
+        slot: &Self::Slot,
+        change: ServiceChange,
+    ) {
+        assert!(Arc::ptr_eq(slot, &self.slots[service]));
+        let mut route = self.slots[consumer.instance.service].route.lock().unwrap();
+        route.events.push((service, change));
+    }
+
     fn dispose(&mut self, provider: Self::Provider) {
         let slot = &self.slots[provider.instance.service];
         let mut route = slot.route.lock().unwrap();
@@ -220,6 +234,74 @@ fn demo_kvd_migrates_only_live_providers() {
     realm.stop(KV).unwrap();
     assert_eq!(realm.replace_with_handoff(KV), Err(Error::InvalidState));
     assert!(slot.route.lock().unwrap().bound.is_none());
+}
+
+#[test]
+fn removal_suspends_only_required_consumers_and_notifies_optional_ones() {
+    let plan = RealmPlan::build(&[
+        Service {
+            name: "monitor",
+            dependencies: &["?demo-kvd"],
+        },
+        Service {
+            name: "leaf",
+            dependencies: &["client"],
+        },
+        Service {
+            name: "client",
+            dependencies: &[KV],
+        },
+        Service {
+            name: KV,
+            dependencies: &[],
+        },
+        Service {
+            name: "disabled",
+            dependencies: &[KV],
+        },
+    ])
+    .unwrap();
+    let mut realm = Realm::with_backend(&plan, Host::default()).unwrap();
+    realm.start_all().unwrap();
+    realm.stop("disabled").unwrap();
+    let monitor = realm.get("monitor");
+    realm.replace_with_handoff(KV).unwrap();
+    realm
+        .apply_patch(Patch {
+            service: KV,
+            enabled: false,
+        })
+        .unwrap();
+    for name in ["leaf", "client"] {
+        assert_eq!(realm.get(name).unwrap().lifecycle, Lifecycle::Pending);
+        assert_eq!(
+            realm.slot(name).unwrap().route.lock().unwrap().disposed,
+            [1]
+        );
+    }
+    assert_eq!(realm.get("monitor"), monitor);
+    realm
+        .apply_patch(Patch {
+            service: KV,
+            enabled: true,
+        })
+        .unwrap();
+    assert_eq!(
+        realm.get("disabled").unwrap().lifecycle,
+        Lifecycle::Disposed
+    );
+    assert_eq!(realm.get("client").unwrap().generation, 2);
+    assert_eq!(realm.get("leaf").unwrap().generation, 2);
+    assert_eq!(realm.get("monitor"), monitor);
+    assert_eq!(
+        realm.slot("monitor").unwrap().route.lock().unwrap().events,
+        [
+            (KV, ServiceChange::Added),
+            (KV, ServiceChange::Rebound),
+            (KV, ServiceChange::Removed),
+            (KV, ServiceChange::Added),
+        ]
+    );
 }
 
 #[test]

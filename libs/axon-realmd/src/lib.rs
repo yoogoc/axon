@@ -2,7 +2,9 @@
 extern crate alloc;
 use alloc::vec::Vec;
 mod lifecycle;
-pub use lifecycle::{HandoffBackend, Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, Stage};
+pub use lifecycle::{
+    HandoffBackend, Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, ServiceChange, Stage,
+};
 pub mod profile;
 pub mod profile_loader;
 pub use profile::{Bundle, Profile, ProfileSet};
@@ -102,7 +104,8 @@ impl Realm {
 impl<B: LifecycleBackend> Realm<B> {
     pub fn apply_patch(&mut self, patch: Patch) -> Result<(), Error> {
         if patch.enabled {
-            self.start(patch.service)
+            self.start(patch.service)?;
+            self.resume_pending()
         } else {
             self.stop(patch.service)
         }
