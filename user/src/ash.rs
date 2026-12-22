@@ -2,7 +2,7 @@
 use crate::{console::INPUT, devices::now_ms, editor::Editor, services::Services};
 use axon_abi::Status;
 
-pub fn run(mut host: Services, kvd: &[u8]) -> Result<(), Status> {
+pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
     let mut editor = Editor::new();
     let mut input = [0; INPUT];
     host.console.send(b"ash> ")?;
@@ -27,8 +27,9 @@ pub fn run(mut host: Services, kvd: &[u8]) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
-                    host.console.send(b"help  ls [path]  cat [-o offset] path  cd [path]  pwd  mount  pager  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\ncall --approve realm apply_patch|revert_patch <json>\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\n")?
+                    host.console.send(b"help  ls [path]  cat [-o offset] path  mmap [-o offset] path  cd [path]  pwd  mount  pager  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\ncall --approve realm apply_patch|revert_patch <json>\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\n")?
                 }
+                "mmap" => crate::mmap::command(&mut host, mmap, arg.trim()).map_err(|_| Status::BAD_STATE)?,
                 "pager" if arg.is_empty() => {
                     use core::fmt::Write;
                     let pager = &host.files.reader;

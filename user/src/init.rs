@@ -8,11 +8,13 @@ mod counter;
 mod devices;
 mod disk;
 mod editor;
+mod file_node;
 mod file_pager;
 mod files;
 mod kv_wire;
 mod kvd;
 mod logging;
+mod mmap;
 mod network;
 mod notifications;
 mod patches;
@@ -121,7 +123,11 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             .send(b"Axon ash v0. Type help for commands.\r\n")?;
         *stage = axon_abi::bootstrap::Bootstrap::SERVICE_READY;
         report(record.completion, *stage, Status::OK);
-        return ash::run(host, fs.get("demo-kvd").ok_or(Status::NOT_FOUND)?);
+        return ash::run(
+            host,
+            fs.get("demo-kvd").ok_or(Status::NOT_FOUND)?,
+            fs.get("mmap-client").ok_or(Status::NOT_FOUND)?,
+        );
     }
     // The self-test profile has no persistent driver host.
     devices::Rng::open(&mut devices)?.seed()?;

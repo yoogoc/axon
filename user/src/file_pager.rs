@@ -1,6 +1,6 @@
-//! A private Port serves the read-only root. Only one page request can be
-//! outstanding: the cooperative host issues a nonblocking VMO read, services
-//! the packet synchronously and retries, never faulting on its own mapping.
+//! Each pager has a private Port. The read cache requests pages with a
+//! nonblocking VMO read; mapped files use a separate source per open and
+//! service faults from another process. The host never faults on itself.
 use crate::files::FileReader;
 use alloc::vec::Vec;
 use axon_abi::{Handle, Instant, PacketKind, Status};
@@ -65,14 +65,17 @@ impl FilePager {
         if self.windows.len() == WINDOWS {
             self.windows.remove(0);
         }
-        let size = (file.size - start).min(WINDOW);
-        // SAFETY: no pointers. Only this cache owns the newly created entry.
+        self.source(file.number, start, (file.size - start).min(WINDOW))
+    }
+
+    fn source(&self, number: u32, start: u64, size: u64) -> Result<Window, Status> {
+        // SAFETY: no pointers. Only this pager owns the newly created entry.
         let vmo = unsafe {
             OwnedHandle::from_raw(axon_sys::vmo_create_paged(self.factory.as_handle(), size)?)
         };
         let koid = unsafe { axon_sys::obj_koid(vmo.as_handle())? };
         Ok(Window {
-            number: file.number,
+            number,
             start,
             vmo,
             koid,
@@ -91,6 +94,46 @@ impl FilePager {
             return Err(IO);
         }
         Ok(())
+    }
+
+    fn serve<D: BlockDevice>(
+        &mut self,
+        root: &mut Ext4Fs<D>,
+        file: Inode,
+        window: &Window,
+        expected: Option<u64>,
+    ) -> Result<Option<u64>, Ext4Error> {
+        // SAFETY: only this pager consumes its private Port.
+        let (key, kind, signals, object, page, size, token) =
+            match unsafe { axon_sys::port_wait(self.port.as_handle(), Instant(0)) } {
+                Err(Status::TIMED_OUT) => return Ok(None),
+                result => result.map_err(|_| IO)?,
+            };
+        if key != self.key
+            || PacketKind::from_raw(kind) != Some(PacketKind::PageRequest)
+            || signals != 0
+            || object != window.koid
+            || !page.is_multiple_of(PAGE)
+            || page >= file.size.saturating_sub(window.start)
+            || expected.is_some_and(|pos| pos != page)
+            || size != PAGE
+            || token == 0
+        {
+            return Err(IO);
+        }
+        let vmo = window.vmo.as_handle();
+        let disk_offset = window.start + page;
+        let result = self.load(root, file, disk_offset).and_then(|()| {
+            // SAFETY: scratch is a full initialized page, including EOF padding.
+            unsafe { axon_sys::vmo_supply(vmo, page, token, self.scratch.as_ptr() as u64) }
+                .map_err(|_| IO)
+        });
+        if let Err(error) = result {
+            unsafe { axon_sys::vmo_fail(vmo, page, token) }.map_err(|_| IO)?;
+            return Err(error);
+        }
+        self.supplied = self.supplied.saturating_add(1);
+        Ok(Some(disk_offset))
     }
 
     fn read_page<D: BlockDevice>(
@@ -116,31 +159,10 @@ impl FilePager {
         }
         // The kernel publishes the request before returning SHOULD_WAIT. Do
         // not park the console/network thread if the packet is absent.
-        let (key, kind, signals, object, page, size, token) =
-            unsafe { axon_sys::port_wait(self.port.as_handle(), Instant(0)) }.map_err(|_| IO)?;
-        if key != self.key
-            || PacketKind::from_raw(kind) != Some(PacketKind::PageRequest)
-            || signals != 0
-            || object != window.koid
-            || page != pos / PAGE * PAGE
-            || size != PAGE
-            || token == 0
-        {
+        let page = pos / PAGE * PAGE;
+        if self.serve(root, file, window, Some(page))?.is_none() {
             return Err(IO);
         }
-        let disk_offset = window.start + page;
-        let result = self.load(root, file, disk_offset).and_then(|()| {
-            // SAFETY: scratch is a full initialized page, including EOF padding.
-            unsafe { axon_sys::vmo_supply(vmo, page, token, self.scratch.as_ptr() as u64) }
-                .map_err(|_| IO)
-        });
-        if let Err(error) = result {
-            // Never leave a consumed request pending. The caller also drops
-            // this window, allowing a subsequent open to retry the device.
-            unsafe { axon_sys::vmo_fail(vmo, page, token) }.map_err(|_| IO)?;
-            return Err(error);
-        }
-        self.supplied = self.supplied.saturating_add(1);
         read().map_err(|_| IO)?;
         // Read ahead at most one page after a full sequential miss. Never
         // allocate another window or fail the completed read for speculation.
@@ -153,6 +175,33 @@ impl FilePager {
             self.prefetched = self.prefetched.saturating_add(1);
         }
         Ok(())
+    }
+}
+
+/// The open file owns a sparse source independently of the read cache's MRU.
+pub struct MappedFile {
+    window: Window,
+    file: Inode,
+    pager: FilePager,
+}
+
+impl MappedFile {
+    pub fn open(scope: Handle, file: Inode) -> Result<Self, Status> {
+        let pager = FilePager::new(scope)?;
+        let window = pager.source(file.number, 0, file.size)?;
+        Ok(Self {
+            window,
+            file,
+            pager,
+        })
+    }
+
+    pub fn source(&self) -> Handle {
+        self.window.vmo.as_handle()
+    }
+
+    pub fn poll<D: BlockDevice>(&mut self, root: &mut Ext4Fs<D>) -> Result<Option<u64>, Ext4Error> {
+        self.pager.serve(root, self.file, &self.window, None)
     }
 }
 
