@@ -8,6 +8,11 @@ pub struct RealmId(u64);
 
 impl RealmId {
     pub const ROOT: Self = Self(0);
+
+    /// Wire identifier within this Realm tree. Not proof of membership.
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
 }
 
 /// A live publication, including the realm that owns the borrowed slot.

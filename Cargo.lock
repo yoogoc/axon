@@ -163,6 +163,12 @@ dependencies = [
 [[package]]
 name = "axon-realmd"
 version = "0.1.0"
+dependencies = [
+ "axon-abi",
+ "axon-axi",
+ "axon-rt",
+ "axon-sys",
+]
 
 [[package]]
 name = "axon-rt"
