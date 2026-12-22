@@ -9,7 +9,24 @@ pub fn prepare(
     cmdline: &str,
     profile: super::qemu::Profile,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    prepare_with_patch(release, cmdline, profile, None)
+}
+
+pub fn prepare_with_patch(
+    release: bool,
+    cmdline: &str,
+    profile: super::qemu::Profile,
+    patch: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let realm_patch = crate::bundles::compile(profile)?;
+    let startup = patch
+        .map(|path| {
+            let source =
+                fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            crate::bundles::startup(profile, &realm_patch, &source)
+                .map_err(|e| format!("{}: {e}", path.display()))
+        })
+        .transpose()?;
     // Keep user linker flags and build products separate from the kernel.
     let status = Command::new("rustup")
         .args([
@@ -59,7 +76,7 @@ pub fn prepare(
     let profile_manifest = profile.manifest();
     let instance_manifest =
         crate::manifest::compile(include_str!("../../user/demo-instance/plugin.toml"))?;
-    let archive_bytes = crate::bootfs::pack(&mut [
+    let mut entries: Vec<(&str, &[u8])> = vec![
         ("init", &init),
         ("utest-runner", &runner),
         ("fuzz", &fuzz),
@@ -69,7 +86,11 @@ pub fn prepare(
         ("profile", &profile_manifest),
         ("realm.patch", &realm_patch),
         ("demo-instance.manifest", &instance_manifest),
-    ])?;
+    ];
+    if let Some(bytes) = startup.as_deref() {
+        entries.push(("startup.patch", bytes));
+    }
+    let archive_bytes = crate::bootfs::pack(&mut entries)?;
     let cache = Path::new("target/limine");
     fs::create_dir_all(cache)?;
     let archive = cache.join(format!("limine-{VERSION}.tar.gz"));

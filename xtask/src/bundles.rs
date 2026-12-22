@@ -47,6 +47,63 @@ fn bundle(source: &str) -> Result<Vec<Operation>> {
         .collect()
 }
 
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Override {
+    Replace { replace: Add },
+    Intercept { intercept: Add },
+    Unintercept { unintercept: Add },
+}
+
+pub fn startup(profile: Profile, base: &[u8], source: &str) -> Result<Vec<u8>> {
+    use axon_realmd::{Realm, RealmId, builtin::FS_COUNTER};
+    let plan = builtin::load(profile, base).map_err(|e| format!("invalid base: {e:?}"))?;
+    let root = Realm::from_plan(&plan);
+    let mut operations = Vec::new();
+    for item in serde_yaml_ng::from_str::<Vec<Override>>(source)? {
+        let op = match item {
+            Override::Replace {
+                replace: Add { key, plugin },
+            } => {
+                let instance = root
+                    .declaration_id(RealmId::ROOT, &key)
+                    .ok_or_else(|| format!("missing {key}"))?;
+                let schema = builtin::schema(&key).ok_or("missing builtin")?;
+                if plugin != schema.plugin {
+                    return Err(format!("{plugin} cannot provide {key}").into());
+                }
+                Operation::Replace {
+                    instance,
+                    manifest: schema.manifest(),
+                }
+            }
+            Override::Intercept {
+                intercept: Add { key, plugin },
+            } if plugin == "@axon/demo-counter" => Operation::Intercept {
+                key,
+                instance: FS_COUNTER,
+            },
+            Override::Unintercept {
+                unintercept: Add { key, plugin },
+            } if plugin == "@axon/demo-counter" => Operation::Unintercept {
+                key,
+                instance: FS_COUNTER,
+            },
+            _ => return Err("unsupported interceptor".into()),
+        };
+        operations.push(op);
+    }
+    let bytes = Patch {
+        layer: "startup".into(),
+        operations,
+    }
+    .encode_with_handles(0)
+    .map_err(|e| format!("startup encoding: {e:?}"))?;
+    builtin::Overrides::startup(&plan, &bytes)
+        .map_err(|e| format!("invalid startup patch: {e:?}"))?;
+    Ok(bytes)
+}
+
 pub fn compile(profile: Profile) -> Result<Vec<u8>> {
     let source = match profile {
         Profile::Boot => include_str!("../../profiles/boot"),
@@ -91,6 +148,89 @@ pub fn compile(profile: Profile) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ON: &str = "- intercept: {key: fs, plugin: '@axon/demo-counter'}";
+    const OFF: &str = "- unintercept: {key: fs, plugin: '@axon/demo-counter'}";
+    const NET: &str = "- replace: {key: net, plugin: '@axon/netd'}";
+
+    #[test]
+    fn startup_shadows_runtime_commits_and_reverts_without_owning_a_journal_id() {
+        use axon_realmd::{
+            builtin::{NetSource, Overrides},
+            patch::{Action::*, PatchLayers, encode_patch},
+        };
+        let p = Profile::Server;
+        let base = compile(p).unwrap();
+        let plan = builtin::load(p, &base).unwrap();
+        let bytes = startup(p, &base, &format!("{NET}\n{OFF}")).unwrap();
+        let top = Overrides::startup(&plan, &bytes).unwrap();
+        let mut layers = PatchLayers::default();
+        let shadow = top.resolve(layers.effective());
+        assert_eq!(shadow.net, Some(NetSource::Startup));
+        assert!(!shadow.fs_counter);
+        let record = encode_patch(u64::MAX, &[ReplaceNet, SetFsCounter(true)]).unwrap();
+        let change = layers.apply(&record).unwrap();
+        assert_eq!(top.resolve(change.next()), shadow);
+        change.commit();
+        let visible = Overrides::default().resolve(layers.effective());
+        assert!(visible.fs_counter);
+        assert_eq!(visible.net, Some(NetSource::Runtime(u64::MAX)));
+        let revert = layers.revert(u64::MAX).unwrap();
+        assert_eq!(top.resolve(revert.next()), shadow);
+        revert.commit();
+        assert_eq!(layers.ids().count(), 0);
+    }
+
+    #[test]
+    fn startup_rejects_unknown_authority_conflicts_and_forged_wire_targets() {
+        let p = Profile::Server;
+        let base = compile(p).unwrap();
+        let plan = builtin::load(p, &base).unwrap();
+        for bad in [
+            "[]",
+            "- replace: {key: net, plugin: '@axon/vfsd'}",
+            "- replace: {key: fs, plugin: '@axon/vfsd'}",
+            "- replace: {key: net, plugin: '@axon/netd', config: {}}",
+            "- intercept: {key: net, plugin: '@axon/demo-counter'}",
+            "- intercept: {key: fs, plugin: '../foo'}",
+            "- remove: {key: fs}",
+            "- intercept: {key: fs, plugin: '@axon/demo-counter'}\n  replace: {key: net, plugin: '@axon/netd'}",
+            &format!("{NET}\n{NET}"),
+            &format!("{ON}\n{OFF}"),
+        ] {
+            assert!(startup(p, &base, bad).is_err(), "{bad}");
+        }
+        let minimal = compile(Profile::Minimal).unwrap();
+        assert!(startup(Profile::Minimal, &minimal, ON).is_ok());
+        assert!(startup(Profile::Minimal, &minimal, NET).is_err());
+        assert!(startup(Profile::Boot, &compile(Profile::Boot).unwrap(), ON).is_err());
+        let bytes = startup(p, &base, &format!("{ON}\n{NET}")).unwrap();
+        let original = Patch::decode(&bytes).unwrap();
+        let reject = |patch: Patch| {
+            assert!(builtin::Overrides::startup(&plan, &patch.encode().unwrap()).is_err())
+        };
+        let mut patch = original.clone();
+        patch.layer = "runtime".into();
+        reject(patch);
+        let mut patch = original.clone();
+        patch.operations[0] = Operation::Intercept {
+            key: "fs".into(),
+            instance: 1,
+        };
+        reject(patch);
+        let mut patch = original.clone();
+        let Operation::Replace { instance, .. } = &mut patch.operations[1] else {
+            unreachable!()
+        };
+        *instance = 0;
+        reject(patch);
+        let mut patch = original;
+        let Operation::Replace { manifest, .. } = &mut patch.operations[1] else {
+            unreachable!()
+        };
+        manifest.injects.clear();
+        reject(patch);
+    }
 
     #[test]
     fn selected_bundles_pack_and_resolve_before_consumers() {

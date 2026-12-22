@@ -1,0 +1,3 @@
+# Interpose the isolated counter on fs and replace netd for this boot only.
+- intercept: { key: fs, plugin: "@axon/demo-counter" }
+- replace: { key: net, plugin: "@axon/netd" }

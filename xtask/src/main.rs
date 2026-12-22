@@ -44,6 +44,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 qemu::Profile::Boot
             };
+            let patch = if let Some(index) = run_args.iter().position(|arg| arg == "--patch") {
+                let path = run_args.get(index + 1).filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or("--patch requires a YAML path")?.clone();
+                run_args.drain(index..=index + 1);
+                Some(path)
+            } else {
+                None
+            };
             let mut options = qemu::Options::parse(&run_args)?;
             options.profile = profile;
             if profile != qemu::Profile::Boot && !run_args.iter().any(|arg| arg == "--cmdline") {
@@ -51,7 +59,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 options.cmdline = "log=info".into();
             }
             build(options.release)?;
-            image::prepare(options.release, &options.cmdline, profile)?;
+            image::prepare_with_patch(options.release, &options.cmdline, profile, patch.as_deref().map(Path::new))?;
             if profile != qemu::Profile::Boot {
                 let path = format!("target/axon-{}.journal", profile.name());
                 journal::provision(&path, false)?;
@@ -76,7 +84,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("symbolize") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => symbolize::run(args.len() == 2)?,
-        _ => return Err("usage: cargo xtask build [--release] | run [--profile boot|minimal|server] [--echo-port PORT] [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test-server [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | manifest <plugin.toml> <output> | clean".into()),
+        _ => return Err("usage: cargo xtask build [--release] | run [--profile boot|minimal|server] [--patch file.yml] [--echo-port PORT] [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test-server [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | manifest <plugin.toml> <output> | clean".into()),
     }
     Ok(())
 }
