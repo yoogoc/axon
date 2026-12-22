@@ -352,16 +352,7 @@ impl TypeExpr {
 
     /// Encode a Result with a tag (`0` = Ok, `1` = Err) and fixed payload.
     pub fn encode_result(ok: bool, value: &[u8], width: usize) -> Result<Vec<u8>, ParseError> {
-        if value.len() != width {
-            return Err(ParseError {
-                position: Position { line: 1, column: 1 },
-                kind: ErrorKind::UnexpectedToken,
-            });
-        }
-        let mut output = Vec::with_capacity(width + 4);
-        output.extend_from_slice(&(ok as u32).to_le_bytes());
-        output.extend_from_slice(value);
-        Ok(output)
+        Self::encode_enum(u32::from(!ok), value, width)
     }
 
     /// Decode a tagged Result payload.
@@ -1617,11 +1608,11 @@ mod tests {
         );
         let some = TypeExpr::encode_option(Some(&[7; 8]), 8).unwrap();
         assert_eq!(TypeExpr::decode_option(&some, 8).unwrap(), Some(vec![7; 8]));
-        let result = TypeExpr::encode_result(false, &[9; 8], 8).unwrap();
-        assert_eq!(
-            TypeExpr::decode_result(&result, 8).unwrap(),
-            (true, vec![9; 8])
-        );
+        for (ok, tag) in [(true, 0u32), (false, 1)] {
+            let result = TypeExpr::encode_result(ok, &[9; 8], 8).unwrap();
+            assert_eq!(&result[..4], &tag.to_le_bytes());
+            assert_eq!(TypeExpr::decode_result(&result, 8).unwrap(), (ok, vec![9; 8]));
+        }
     }
 
     #[test]
