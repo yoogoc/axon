@@ -127,7 +127,16 @@ mod tests {
             2
         );
         assert_eq!(seen, [7, 8]);
-        assert_eq!(reactor.dispatch(|_| {}), 0);
+        reactor
+            .push(Event {
+                key: 9,
+                kind: EventKind::Readable,
+            })
+            .unwrap();
+        let mut handled = 0;
+        assert!(reactor.dispatch_one(|event| handled = event.key));
+        assert_eq!(handled, 9);
+        assert!(!reactor.dispatch_one(|_| {}));
         reactor
             .push(Event {
                 key: 6,
