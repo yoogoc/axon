@@ -1,0 +1,29 @@
+#![no_std]
+extern crate alloc;
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { NotFound, AlreadyMounted, InvalidPath }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mount { pub path: &'static str, pub filesystem: &'static str, pub read_only: bool }
+pub struct Namespace { mounts: Vec<Mount> }
+impl Namespace {
+    pub const fn new() -> Self { Self { mounts: Vec::new() } }
+    pub fn mount(&mut self, mount: Mount) -> Result<(), Error> {
+        if !mount.path.starts_with('/') || mount.path.len() > 1 && mount.path.ends_with('/') { return Err(Error::InvalidPath); }
+        if self.mounts.iter().any(|m| m.path == mount.path) { return Err(Error::AlreadyMounted); }
+        self.mounts.push(mount); Ok(())
+    }
+    pub fn resolve(&self, path: &str) -> Result<Mount, Error> {
+        if !path.starts_with('/') { return Err(Error::InvalidPath); }
+        self.mounts.iter().copied().filter(|m| path == m.path || m.path == "/" || path.starts_with(m.path) && path.as_bytes().get(m.path.len()) == Some(&b'/')).max_by_key(|m| m.path.len()).ok_or(Error::NotFound)
+    }
+    pub fn len(&self) -> usize { self.mounts.len() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn resolves_longest_mount_prefix() { let mut ns = Namespace::new(); ns.mount(Mount { path: "/", filesystem: "tmpfs", read_only: false }).unwrap(); ns.mount(Mount { path: "/data", filesystem: "ext4", read_only: true }).unwrap(); assert_eq!(ns.resolve("/data/file").unwrap().filesystem, "ext4"); assert_eq!(ns.resolve("/tmp").unwrap().filesystem, "tmpfs"); }
+    #[test] fn rejects_duplicate_and_invalid_mounts() { let mut ns = Namespace::new(); ns.mount(Mount { path: "tmp", filesystem: "tmpfs", read_only: false }).unwrap_err(); ns.mount(Mount { path: "/", filesystem: "tmpfs", read_only: false }).unwrap(); assert_eq!(ns.mount(Mount { path: "/", filesystem: "tmpfs", read_only: false }), Err(Error::AlreadyMounted)); }
+}
