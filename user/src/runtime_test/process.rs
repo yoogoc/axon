@@ -48,8 +48,24 @@ fn generation(
     result
 }
 
-pub(crate) fn run(parent: Handle, bytes: &[u8]) -> Result<(), Status> {
+pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
+    use axon_realmd::manager::wire::{Manifest, RestartPolicy};
+    let bytes = fs.get("demo-instance.manifest").ok_or(Status::NOT_FOUND)?;
+    let manifest = Manifest::decode_with_handles(bytes, 0).map_err(|_| Status::INVALID_ARGS)?;
+    // This fixture owns only a lifecycle endpoint. Do not silently accept a
+    // different executable or declarations the launcher cannot honor.
+    if manifest.name != "demo-instance"
+        || manifest.plugin != "demo-instance"
+        || !manifest.injects.is_empty()
+        || !manifest.provides.is_empty()
+        || !manifest.config.0.is_empty()
+        || manifest.restart != RestartPolicy::Never
+    {
+        return Err(Status::INVALID_ARGS);
+    }
+    let bytes = fs.get(&manifest.plugin).ok_or(Status::NOT_FOUND)?;
     let image = Elf::parse(bytes, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
+    axon_rt::println!("realmd: loaded AXI Manifest for {}", manifest.name);
     let mut runtime = Runtime::new(parent)?;
     generation(parent, &image, &mut runtime, 1)?;
     let baseline = super::scope_info(parent)?;

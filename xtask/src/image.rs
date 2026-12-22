@@ -56,6 +56,8 @@ pub fn prepare(
         prepare_root()?;
     }
     let profile_manifest = profile.manifest();
+    let instance_manifest =
+        crate::manifest::compile(include_str!("../../user/demo-instance/plugin.toml"))?;
     let archive_bytes = crate::bootfs::pack(&mut [
         ("init", &init),
         ("utest-runner", &runner),
@@ -64,6 +66,7 @@ pub fn prepare(
         ("demo-counter", &counter),
         ("demo-kvd", &kvd),
         ("profile", &profile_manifest),
+        ("demo-instance.manifest", &instance_manifest),
     ])?;
     let cache = Path::new("target/limine");
     fs::create_dir_all(cache)?;

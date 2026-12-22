@@ -111,7 +111,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         return ash::run(host, fs.get("demo-kvd").ok_or(Status::NOT_FOUND)?);
     }
     runtime_test::run(scope)?;
-    runtime_test::process::run(scope, fs.get("demo-instance").ok_or(Status::NOT_FOUND)?)?;
+    runtime_test::process::run(scope, &fs)?;
     axon_rt::println!("axon-rt: shared Port, timeout cancellation and join passed");
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
         .map_err(|_| Status::INVALID_ARGS)?;
