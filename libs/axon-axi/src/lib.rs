@@ -90,6 +90,17 @@ pub enum ErrorKind {
 }
 
 pub fn validate(document: &Document) -> Result<(), ParseError> {
+    for (index, left) in document.imports.iter().enumerate() {
+        if document.imports[index + 1..]
+            .iter()
+            .any(|right| right.path == left.path)
+        {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::DuplicateDeclaration,
+            });
+        }
+    }
     for declaration in &document.types {
         let fields = match declaration {
             TypeDecl::Struct { fields, .. } => fields,
