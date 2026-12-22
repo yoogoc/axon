@@ -69,6 +69,16 @@ impl<'a> ServiceKey<'a> {
     }
 }
 
+pub trait Server<P: ?Sized> {
+    fn service(&self) -> ServiceKey<'static>;
+}
+
+impl<P: ?Sized> Server<P> for Client<P> {
+    fn service(&self) -> ServiceKey<'static> {
+        self.service()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Client<P: ?Sized> {
     service: ServiceKey<'static>,
