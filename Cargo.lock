@@ -38,6 +38,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-axi"
+version = "0.1.0"
+
+[[package]]
 name = "axon-boot"
 version = "0.1.0"
 dependencies = [
