@@ -58,7 +58,8 @@ impl PortAdapter {
             PacketKind::Signal => EventKind::Readable,
             PacketKind::PeerClosed => EventKind::Closed,
             PacketKind::Reply => EventKind::Reply,
-            PacketKind::Timer | PacketKind::User => EventKind::Reply,
+            PacketKind::Timer => EventKind::Timer,
+            PacketKind::User => EventKind::User,
             PacketKind::Irq | PacketKind::PageRequest | PacketKind::Exception => {
                 return Err(Error::Unsupported);
             }

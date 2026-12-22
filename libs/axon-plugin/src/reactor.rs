@@ -13,6 +13,8 @@ pub enum EventKind {
     Readable,
     Writable,
     Closed,
+    Timer,
+    User,
     Reply,
 }
 
