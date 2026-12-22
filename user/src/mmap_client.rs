@@ -2,6 +2,8 @@
 #![no_main]
 //! Exercise a Node pager view from a separate, short-lived EL0 process.
 extern crate alloc;
+mod file_stream;
+mod stream_client;
 
 use alloc::vec::Vec;
 use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME};
@@ -236,6 +238,14 @@ fn exercise(
     let (length, view) = runtime.block_on(request_view(&client, offset))??;
     let hash = checksum(region, view, length)?;
     runtime.block_on(check_reads(&client, offset, length, hash))??;
+    runtime.block_on(alloc::boxed::Box::pin(stream_client::check(
+        &client,
+        runtime.reactor(),
+        region,
+        offset,
+        length,
+        hash,
+    )))??;
     Ok((length, hash))
 }
 

@@ -135,6 +135,7 @@ fn run(
         || file.size.checked_sub(offset) != Some(bytes)
         || faults != bytes.div_ceil(PAGE)
         || session.supplied() != expected_supplies
+        || session.streamed() != bytes
     {
         return Err(Status::BAD_STATE);
     }
@@ -165,7 +166,7 @@ pub fn command(host: &mut Services, image: &[u8], arg: &str) -> fmt::Result {
             hash,
         }) => write!(
             host.console,
-            "mmap offset={offset} bytes={bytes} faults={faults} fnv1a={hash:016x} readonly=ok eof=ok\r\n"
+            "mmap offset={offset} bytes={bytes} faults={faults} fnv1a={hash:016x} readonly=ok eof=ok stream=ok\r\n"
         ),
         Ok(Outcome::InvalidRange) => host
             .console

@@ -213,6 +213,11 @@ impl<'a> Session<'a> {
         let open = self.open.get().ok_or(Status::BAD_STATE)?;
         self.file_node(open).reply(req).await
     }
+    pub fn streamed(&self) -> u64 {
+        self.open
+            .get()
+            .map_or(0, |open| open.stream.borrow().transferred)
+    }
     fn file_node<'b>(
         &'b self,
         open: &'b Open,

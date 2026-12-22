@@ -933,7 +933,7 @@ fn check_mmap(term: &mut Terminal) -> Result<()> {
             (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
         });
         let expected = format!(
-            "mmap offset={offset} bytes={} faults={} fnv1a={hash:016x} readonly=ok eof=ok",
+            "mmap offset={offset} bytes={} faults={} fnv1a={hash:016x} readonly=ok eof=ok stream=ok",
             bytes.len(),
             bytes.len().div_ceil(4096)
         );
@@ -951,6 +951,7 @@ fn check_mmap(term: &mut Terminal) -> Result<()> {
     term.check("pager", "ext4 supplied=32 prefetched=1 hits=5")?;
     println!("MMAP PASS: EL0 Node views, CPU faults, grant checks, EOF padding and stable Scope");
     println!("NODE READ PASS: AXI short reads match mapped bytes, cold page and EOF verified");
+    println!("STREAM PASS: restricted Channel, full rings, bounded FIFO reads, EOF and reopen");
     println!("READDIR PASS: EL0 root batches match single-entry cookies through EOF");
     Ok(())
 }
