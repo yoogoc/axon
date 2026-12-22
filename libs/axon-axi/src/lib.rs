@@ -84,6 +84,87 @@ pub enum ErrorKind {
     UnexpectedToken,
 }
 
+pub fn parse_type(source: &str) -> Result<TypeExpr, ParseError> {
+    let mut lexer = Lexer {
+        source,
+        offset: 0,
+        line: 1,
+        column: 1,
+    };
+    let ty = parse_type_expr(&mut lexer)?;
+    skip_ws(&mut lexer);
+    if lexer.offset != source.len() {
+        return Err(ParseError {
+            position: lexer.position(),
+            kind: ErrorKind::UnexpectedToken,
+        });
+    }
+    Ok(ty)
+}
+
+fn parse_type_expr(l: &mut Lexer<'_>) -> Result<TypeExpr, ParseError> {
+    skip_ws(l);
+    if peek(l) == Some(b'[') {
+        l.advance();
+        let element = parse_type_expr(l)?;
+        skip_ws(l);
+        consume(l, b';')?;
+        skip_ws(l);
+        let position = l.position();
+        let length = word(l, position)?.parse().map_err(|_| ParseError {
+            position,
+            kind: ErrorKind::UnexpectedToken,
+        })?;
+        skip_ws(l);
+        consume(l, b']')?;
+        return Ok(TypeExpr {
+            name: element.name,
+            arguments: element.arguments,
+            array_len: Some(length),
+        });
+    }
+    let position = l.position();
+    let name = type_word(l, position)?.into();
+    let mut arguments = Vec::new();
+    skip_ws(l);
+    if peek(l) == Some(b'<') {
+        l.advance();
+        loop {
+            arguments.push(parse_type_expr(l)?);
+            skip_ws(l);
+            if peek(l) == Some(b',') {
+                l.advance();
+            } else {
+                break;
+            }
+        }
+        consume(l, b'>')?;
+    }
+    Ok(TypeExpr {
+        name,
+        arguments,
+        array_len: None,
+    })
+}
+fn type_word<'a>(l: &mut Lexer<'a>, p: Position) -> Result<&'a str, ParseError> {
+    let start = l.offset;
+    while let Some(byte) = peek(l) {
+        if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.' {
+            l.advance();
+        } else {
+            break;
+        }
+    }
+    if start == l.offset {
+        Err(ParseError {
+            position: p,
+            kind: ErrorKind::UnexpectedToken,
+        })
+    } else {
+        Ok(&l.source[start..l.offset])
+    }
+}
+
 pub fn parse(source: &str) -> Result<Document, ParseError> {
     let mut lexer = Lexer {
         source,
@@ -310,7 +391,20 @@ fn parse_fields(l: &mut Lexer<'_>) -> Result<Vec<Field>, ParseError> {
             }
             l.source[start..l.offset].into()
         } else {
-            word(l, l.position())?.into()
+            let start = l.offset;
+            while let Some(byte) = peek(l) {
+                if byte.is_ascii_alphanumeric()
+                    || byte == b'_'
+                    || byte == b'.'
+                    || byte == b'<'
+                    || byte == b'>'
+                {
+                    l.advance();
+                } else {
+                    break;
+                }
+            }
+            l.source[start..l.offset].into()
         };
         fields.push(Field { name, ty });
         skip_ws(l);
@@ -432,14 +526,7 @@ fn expect_word(l: &mut Lexer<'_>, expected: &str, p: Position) -> Result<(), Par
 fn word<'a>(l: &mut Lexer<'a>, p: Position) -> Result<&'a str, ParseError> {
     let start = l.offset;
     while let Some(&b) = l.source.as_bytes().get(l.offset) {
-        if b.is_ascii_alphanumeric()
-            || b == b'_'
-            || b == b'.'
-            || b == b'<'
-            || b == b'>'
-            || b == b'['
-            || b == b']'
-        {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
             l.advance();
         } else {
             break;
@@ -595,6 +682,32 @@ mod tests {
         assert_eq!(
             document.protocols[0].methods[0].docs.as_deref(),
             Some("opens a stream")
+        );
+    }
+    #[test]
+    fn parser_builds_structured_type_expressions() {
+        assert_eq!(
+            parse_type("Result<vec<string>, [u8; 4]>").unwrap(),
+            TypeExpr {
+                name: "Result".into(),
+                arguments: vec![
+                    TypeExpr {
+                        name: "vec".into(),
+                        arguments: vec![TypeExpr {
+                            name: "string".into(),
+                            arguments: Vec::new(),
+                            array_len: None
+                        }],
+                        array_len: None
+                    },
+                    TypeExpr {
+                        name: "u8".into(),
+                        arguments: Vec::new(),
+                        array_len: Some(4)
+                    },
+                ],
+                array_len: None,
+            }
         );
     }
     #[test]
