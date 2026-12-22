@@ -76,6 +76,45 @@ fn region(node: FdtNode<'_, '_>, index: usize) -> Result<Region, &'static str> {
     Ok(region)
 }
 
+/// QEMU virt packs eight 512-byte transports into each MMIO page. Grant a
+/// page only if the entire platform window is described by enabled nodes.
+pub fn virtio_window(fdt: &Fdt<'_>) -> Result<Region, &'static str> {
+    const BASE: usize = 0x0a00_0000;
+    const STRIDE: usize = 0x200;
+    let mut slots = 0u32;
+    for node in fdt.all_nodes().filter(|node| {
+        node.compatible()
+            .is_some_and(|c| c.all().any(|s| s == "virtio,mmio"))
+    }) {
+        if node
+            .property("status")
+            .is_some_and(|s| !matches!(s.as_str(), Some("ok" | "okay")))
+        {
+            continue;
+        }
+        let reg = region(node, 0)?;
+        let offset = reg
+            .base
+            .checked_sub(BASE)
+            .ok_or("unexpected virtio address")?;
+        if reg.size != STRIDE || offset % STRIDE != 0 || offset / STRIDE >= 32 {
+            return Err("invalid virtio transport");
+        }
+        let slot = 1 << (offset / STRIDE);
+        if slots & slot != 0 {
+            return Err("duplicate virtio transport");
+        }
+        slots |= slot;
+    }
+    if slots != u32::MAX {
+        return Err("incomplete virtio window");
+    }
+    Ok(Region {
+        base: BASE,
+        size: 32 * STRIDE,
+    })
+}
+
 pub fn parse<'a>(fdt: &Fdt<'a>) -> Result<Devices<'a>, &'static str> {
     let gic = compatible(fdt, "arm,gic-v3")?;
     let timer = compatible(fdt, "arm,armv8-timer")?;

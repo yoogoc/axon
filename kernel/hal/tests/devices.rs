@@ -28,6 +28,22 @@ fn discovers_qemu_devices_from_real_dtb() {
 }
 
 #[test]
+fn virtio_grant_requires_a_complete_mmio_window() {
+    for bytes in [DTB, include_bytes!("fixtures/qemu-uefi.dtb").as_slice()] {
+        let tree = fdt::Fdt::new(bytes).unwrap();
+        let window = devices::virtio_window(&tree).unwrap();
+        assert_eq!((window.base, window.size), (0x0a00_0000, 0x4000));
+        let mut blob = bytes.to_vec();
+        let pos = blob
+            .windows(12)
+            .position(|w| w == b"virtio,mmio\0")
+            .unwrap();
+        blob[pos] = b'x';
+        assert!(devices::virtio_window(&fdt::Fdt::new(&blob).unwrap()).is_err());
+    }
+}
+
+#[test]
 fn rejects_missing_interrupt_controller() {
     let mut blob = DTB.to_vec();
     let pos = blob.windows(11).position(|w| w == b"arm,gic-v3\0").unwrap();
