@@ -9,6 +9,8 @@ mod devices;
 mod disk;
 mod editor;
 mod files;
+mod kv_wire;
+mod kvd;
 mod network;
 mod patches;
 mod plugin_process;
@@ -102,7 +104,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             .send(b"Axon ash v0. Type help for commands.\r\n")?;
         *stage = axon_abi::bootstrap::Bootstrap::SERVICE_READY;
         report(record.completion, *stage, Status::OK);
-        return ash::run(host);
+        return ash::run(host, fs.get("demo-kvd").ok_or(Status::NOT_FOUND)?);
     }
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
         .map_err(|_| Status::INVALID_ARGS)?;
