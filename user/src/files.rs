@@ -5,6 +5,11 @@ use core::{fmt::Write, ops::ControlFlow};
 
 const ROOT_DEVICE: &str = "dev.blk.0";
 
+/// Five hot blocks plus scratch use at most 24 KiB of payload on the 256 KiB heap.
+pub fn mount_root<D: BlockDevice>(device: D) -> Result<Ext4Fs<D>, Ext4Error> {
+    Ext4Fs::mount_cached(device, 5)
+}
+
 pub struct Files<D> {
     pub root: Ext4Fs<D>,
     pub namespace: Namespace,

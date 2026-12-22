@@ -2,8 +2,8 @@
 //! Use [`Ext4Fs::mount`] for disks; [`Reader`] is the older in-memory model.
 //! This is not an integrity verifier: metadata checksums are not authenticated.
 
-use crate::{BlockDevice, BlockError, SECTOR_SIZE};
-use alloc::{vec, vec::Vec};
+use crate::{BlockDevice, BlockError, BlockLru, SECTOR_SIZE};
+use alloc::vec::Vec;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidSuperblock,
@@ -142,15 +142,20 @@ impl Layout {
 
 pub const ROOT_INODE: u32 = 2;
 
-/// A mounted filesystem uses one reusable block buffer, not a copy of the disk.
+/// A mounted filesystem owns its device and any retained filesystem blocks.
 pub struct Ext4Fs<D> {
-    device: D,
+    blocks: BlockLru<D>,
     layout: Layout,
-    data: Vec<u8>,
 }
 
 impl<D: BlockDevice> Ext4Fs<D> {
-    pub fn mount(mut device: D) -> Result<Self, Error> {
+    /// Mount with just one reusable scratch buffer.
+    pub fn mount(device: D) -> Result<Self, Error> {
+        Self::mount_cached(device, 0)
+    }
+
+    /// Retain up to `capacity` filesystem blocks in addition to scratch.
+    pub fn mount_cached(mut device: D, capacity: usize) -> Result<Self, Error> {
         let sectors = device.sector_count();
         if sectors < 4 {
             return Err(Error::InvalidSuperblock);
@@ -158,12 +163,9 @@ impl<D: BlockDevice> Ext4Fs<D> {
         let mut raw = [0; 1024];
         device.read_sectors(2, &mut raw).map_err(Error::Device)?;
         let layout = Layout::parse(&raw, sectors)?;
-        let data = vec![0; layout.sb.block_size as usize];
-        let mut fs = Self {
-            device,
-            layout,
-            data,
-        };
+        let blocks = BlockLru::new(device, layout.sb.block_size as usize, capacity)
+            .map_err(Error::Device)?;
+        let mut fs = Self { blocks, layout };
         let root = fs.directory_inode(ROOT_INODE)?;
         fs.map_block(&root, 0)?.ok_or(Error::CorruptDirectory)?;
         Ok(fs)
@@ -183,7 +185,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn into_device(self) -> D {
-        self.device
+        self.blocks.into_device()
     }
 
     pub(crate) fn block_count(&self) -> u64 {
@@ -194,12 +196,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         if number >= self.layout.blocks {
             return Err(Error::Device(BlockError::OutOfBounds));
         }
-        // Mount bounded blocks by the number of complete device blocks.
-        let sector = number * (self.data.len() / SECTOR_SIZE) as u64;
-        self.device
-            .read_sectors(sector, &mut self.data)
-            .map_err(Error::Device)?;
-        Ok(&self.data)
+        self.blocks.read(number).map_err(Error::Device)
     }
 
     pub(crate) fn inode_bytes(&mut self, number: u32) -> Result<&[u8], Error> {
@@ -209,7 +206,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         let group = (number - 1) / self.layout.inodes_per_group;
         let index = (number - 1) % self.layout.inodes_per_group;
         let size = self.layout.descriptor_size;
-        let per_block = self.data.len() / size;
+        let per_block = self.layout.sb.block_size as usize / size;
         let offset = group as usize % per_block * size;
         let block = self.layout.descriptors + group as u64 / per_block as u64;
         let desc = &self.block(block)?[offset..offset + size];
@@ -219,7 +216,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         }
         // FLEX_BG permits inode tables outside their own block group.
         let size = self.layout.inode_size;
-        let per_block = self.data.len() / size;
+        let per_block = self.layout.sb.block_size as usize / size;
         let table_blocks = self.layout.inodes_per_group as u64 / per_block as u64;
         if table == 0
             || table

@@ -104,7 +104,8 @@ fn reads_mke2fs_images_with_real_sector_io() {
             .unwrap();
         assert!(matches!(check.status.code(), Some(0 | 1)), "{check:?}");
         let mut disk = Disk(File::open(&image).unwrap());
-        let mut fs = Ext4Fs::mount(&mut disk).unwrap();
+        // Exercise the root mount's bounded LRU across all ext4 block sizes.
+        let mut fs = Ext4Fs::mount_cached(&mut disk, 5).unwrap();
         assert_eq!(fs.superblock().block_size, size);
         let stats = fs.statfs();
         assert_eq!(stats.block_size, size);

@@ -158,6 +158,46 @@ fn namespace_follows_disk_links_from_the_realm_root_and_keeps_raw_names() {
 mod files;
 
 #[test]
+fn server_root_reuses_metadata_and_file_blocks() {
+    struct Disk<'a> {
+        bytes: &'a [u8],
+        reads: Vec<u64>,
+    }
+    impl BlockDevice for Disk<'_> {
+        fn sector_count(&self) -> u64 {
+            self.bytes.sector_count()
+        }
+        fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError> {
+            self.reads.push(sector);
+            self.bytes.read_sectors(sector, out)
+        }
+    }
+
+    let mut bytes = image();
+    dirent(&mut bytes, 6 * B, 12, B, b"file");
+    put32(&mut bytes, FILE + 4, 3);
+    put16(&mut bytes, FILE + 42, 1);
+    extent(&mut bytes, FILE + 52, 0, 1, 9);
+    bytes[9 * B..9 * B + 3].copy_from_slice(b"abc");
+    let disk = Disk {
+        bytes: &bytes,
+        reads: Vec::new(),
+    };
+    let mut root = files::mount_root(disk).unwrap();
+    // Match the boot-time verification followed by reads via the server adapter.
+    let mut out = [0; 3];
+    assert_eq!(root.read_file("/file", 0, &mut out), Ok(3));
+    let mut server = files::Files::new(root);
+    for _ in 0..2 {
+        out.fill(0);
+        assert_eq!(server.read_file("/file", 0, &mut out), Ok(3));
+        assert_eq!(&out, b"abc");
+    }
+    // Superblock, descriptor, root inode, directory, file inode, data: once each.
+    assert_eq!(server.root.into_device().reads, [2, 4, 8, 12, 10, 18]);
+}
+
+#[test]
 fn server_walks_links_and_bind_mounts_before_applying_dotdot() {
     use crate::{Mount, ResolveError};
     use alloc::string::String;

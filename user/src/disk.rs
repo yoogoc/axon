@@ -31,7 +31,8 @@ impl Disk {
     }
 
     pub fn mount(self) -> Result<Ext4Fs<Self>, Status> {
-        let mut fs = Ext4Fs::mount(self).map_err(|e| {
+        // Only the stable read-only root gets an LRU. JournalDisk uses raw I/O.
+        let mut fs = crate::files::mount_root(self).map_err(|e| {
             axon_rt::println!("vfsd: mount failed: {e:?}");
             Status::BAD_STATE
         })?;
