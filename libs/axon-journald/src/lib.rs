@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 pub mod buffer;
 pub mod flush;
 pub mod memory_sink;
+pub mod boot_ring;
+pub use boot_ring::BootRing;
 pub use memory_sink::MemorySink;
 pub mod codec;
 pub mod segment;
