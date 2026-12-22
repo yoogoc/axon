@@ -277,7 +277,53 @@ fn check_event(term: &mut Terminal, prefix: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_realms(term: &mut Terminal) -> Result<()> {
+    term.check("slot describe realm", "axon.realm.Manager@1")?;
+    let describe = r#"call realm describe {"realm":0}"#;
+    let root = term.command(describe)?;
+    for key in ["fs", "journal", "events", "realm", "net"] {
+        if !root.contains(&format!(r#""name":"{key}","state":"Active""#)) {
+            return Err(format!("missing active {key}: {root}").into());
+        }
+    }
+    let baseline = term.command("realm scope")?;
+    term.check(
+        r#"call realm dispose_realm {"realm":0}"#,
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
+    let create = r#"call realm create_child_realm {"parent":0,"name":"team"}"#;
+    term.check(create, r#"{"Ok":1}"#)?;
+    if term.command("realm scope")? == baseline {
+        return Err("child Realm did not charge the parent Scope".into());
+    }
+    term.check(create, r#"{"Err":"AlreadyExists"}"#)?;
+    term.check(
+        r#"call realm create_child_realm {"parent":1,"name":"job"}"#,
+        r#"{"Ok":2}"#,
+    )?;
+    term.check(
+        r#"call realm list {"parent":0}"#,
+        r#"{"Ok":[{"id":1,"parent":0,"name":"team","instances":[]}]}"#,
+    )?;
+    term.check(
+        r#"call realm describe {"realm":2}"#,
+        r#"{"Ok":{"id":2,"parent":1,"name":"job","instances":[]}}"#,
+    )?;
+    term.check(r#"call realm dispose_realm {"realm":1}"#, r#"{"Ok":null}"#)?;
+    term.check(
+        r#"call realm describe {"realm":2}"#,
+        r#"{"Err":"NotFound"}"#,
+    )?;
+    term.check(r#"call realm list {"parent":0}"#, r#"{"Ok":[]}"#)?;
+    let after = term.command("realm scope")?;
+    if after != baseline || term.command(describe)? != root {
+        return Err(format!("Realm tree or Scope drift: {baseline} -> {after}").into());
+    }
+    Ok(())
+}
+
 fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
+    check_realms(term)?;
     term.check("mount", "dev.blk.0 on / type ext4 (ro)")?;
     term.check("ls /etc", "motd")?;
     term.command("cd /etc")?;
