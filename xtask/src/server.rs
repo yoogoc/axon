@@ -865,7 +865,49 @@ fn check_file_pager(term: &mut Terminal) -> Result<()> {
     println!(
         "PAGER PASS: ext4 page-in, alias hits, truncation, EOF and stable Scope across evictions"
     );
-    check_mmap(term)
+    check_mmap(term)?;
+    check_dentries(term)
+}
+
+fn check_dentries(term: &mut Terminal) -> Result<()> {
+    fn stats(term: &mut Terminal) -> Result<[u64; 3]> {
+        let text = term.command("dentries")?;
+        let mut fields = text.split_ascii_whitespace();
+        let mut result = [0; 3];
+        for (value, label) in result.iter_mut().zip(["hits=", "negative=", "evictions="]) {
+            *value = fields
+                .next()
+                .and_then(|s| s.strip_prefix(label))
+                .ok_or("invalid dentry stats")?
+                .parse()?;
+        }
+        Ok(result)
+    }
+    let before = stats(term)?;
+    term.check("mmap /./pages.txt", "fnv1a=245069af06b47aab")?;
+    let after = stats(term)?;
+    if after[0] != before[0] + 1 {
+        return Err("Directory.lookup did not reuse the pages.txt dentry".into());
+    }
+    let baseline = term.command("realm scope")?;
+    for i in 0..12 {
+        term.check(&format!("cat /absent-{i}"), "NotFound")?;
+    }
+    let full = stats(term)?;
+    if full[2] < after[2] + 4 {
+        return Err("missing dentry evictions".into());
+    }
+    term.check("mmap /absent-11", "NotFound")?;
+    let hit = stats(term)?;
+    if hit != [full[0], full[1] + 1, full[2]] {
+        return Err("missing shared negative dentry".into());
+    }
+    term.check("mmap /pages.txt", "fnv1a=245069af06b47aab")?;
+    if stats(term)? != [hit[0], hit[1], hit[2] + 1] || term.command("realm scope")? != baseline {
+        return Err("wrong dentry refill or Scope drift".into());
+    }
+    println!("DENTRY PASS: ash and EL0 share read-only hits, misses and bounded eviction");
+    Ok(())
 }
 
 fn check_mmap(term: &mut Terminal) -> Result<()> {
