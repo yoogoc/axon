@@ -5,6 +5,7 @@ fn main() {
     for (package, protocols) in [
         ("events", &["Bus", "Subscriber"][..]),
         ("journal", &["Journal"][..]),
+        ("realm", &["Manager"][..]),
     ] {
         let path = format!("../../axi/axon.{package}.axi");
         println!("cargo:rerun-if-changed={path}");

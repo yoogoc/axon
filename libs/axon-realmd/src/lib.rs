@@ -8,6 +8,7 @@ pub use lifecycle::{
 };
 pub mod events;
 pub mod journal;
+pub mod manager;
 pub mod patch;
 pub mod profile;
 pub mod profile_loader;
