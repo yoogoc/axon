@@ -25,6 +25,10 @@ pub enum TypeDecl {
         name: String,
         variants: Vec<Variant>,
     },
+    Resource {
+        name: String,
+        base: Option<String>,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
@@ -118,13 +122,31 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
         imports.push(Import { path, version });
     }
     let mut types = Vec::new();
-    while starts_with(&lexer, "struct") || starts_with(&lexer, "enum") {
+    while starts_with(&lexer, "struct")
+        || starts_with(&lexer, "enum")
+        || starts_with(&lexer, "resource")
+    {
         let kind_position = lexer.position();
         let kind = word(&mut lexer, kind_position)?;
         skip_ws(&mut lexer);
         let name_position = lexer.position();
         let name = word(&mut lexer, name_position)?.into();
         skip_ws(&mut lexer);
+        if kind == "resource" {
+            let base = if peek(&lexer) == Some(b':') {
+                lexer.advance();
+                skip_ws(&mut lexer);
+                let position = lexer.position();
+                Some(word(&mut lexer, position)?.into())
+            } else {
+                None
+            };
+            skip_ws(&mut lexer);
+            consume(&mut lexer, b';')?;
+            types.push(TypeDecl::Resource { name, base });
+            skip_ws(&mut lexer);
+            continue;
+        }
         consume(&mut lexer, b'{')?;
         let fields = parse_fields(&mut lexer)?;
         consume(&mut lexer, b'}')?;
@@ -532,6 +554,17 @@ mod tests {
                         ty: "[u8;4]".into()
                     }
                 ]
+            }]
+        );
+    }
+    #[test]
+    fn parser_retains_resource_declarations() {
+        let document = parse("package net; resource Stream : channel;").unwrap();
+        assert_eq!(
+            document.types,
+            vec![TypeDecl::Resource {
+                name: "Stream".into(),
+                base: Some("channel".into())
             }]
         );
     }
