@@ -161,3 +161,56 @@ fn dhcp_installs_address_and_route_then_restarts_after_expiry() {
     stack.poll(60_004);
     take_dhcp(&mut stack.adapter.device, DhcpMessageType::Discover);
 }
+
+#[test]
+fn echo_survives_backpressure_and_relistens_after_fin() {
+    let mut stack = acquire_lease();
+    let mut peer = Adapter::new(Nic::new(SERVER_MAC));
+    let mut iface = Interface::new(Config::new(SERVER_MAC.into()), &mut peer, Instant::ZERO);
+    iface.update_ip_addrs(|addrs| {
+        addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(SERVER, 24))).unwrap();
+    });
+    let mut sockets = SocketSet::new(Vec::new());
+    let data: Vec<u8> = (0..(3 * TCP_BUFFER_LEN + 37)).map(|i| i as u8).collect();
+    let mut client = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 1024]),
+        tcp::SocketBuffer::new(vec![0; data.len()]),
+    );
+    client.connect(iface.context(), (CLIENT, 7), 49152).unwrap();
+    let handle = sockets.add(client);
+    let mut received = Vec::new();
+    let mut sent = false;
+    let mut stalled = false;
+    for ms in 4..10_000 {
+        iface.poll(Instant::from_millis(ms), &mut peer, &mut sockets);
+        let client = sockets.get_mut::<tcp::Socket>(handle);
+        if client.can_send() && !sent {
+            assert_eq!(client.send_slice(&data).unwrap(), data.len());
+            client.close();
+            sent = true;
+        }
+        // Keep the client's small window closed until the echo socket has
+        // filled its TX buffer and must leave some received data unread.
+        let echo = stack.sockets.get::<tcp::Socket>(stack.echo);
+        stalled |= echo.can_recv() && !echo.can_send();
+        if stalled && client.can_recv() {
+            client
+                .recv(|bytes| {
+                    received.extend_from_slice(bytes);
+                    (bytes.len(), ())
+                })
+                .unwrap();
+        }
+        let nic = &mut stack.adapter.device;
+        nic.rx.append(&mut peer.device.tx);
+        stack.poll(ms);
+        peer.device.rx.append(&mut stack.adapter.device.tx);
+        if sent && stack.sockets.get::<tcp::Socket>(stack.echo).is_listening() {
+            break;
+        }
+    }
+    assert!(stalled);
+    assert_eq!(received.len(), data.len());
+    assert_eq!(received, data);
+    assert!(stack.sockets.get::<tcp::Socket>(stack.echo).is_listening());
+}
