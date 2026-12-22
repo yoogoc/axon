@@ -92,6 +92,25 @@ impl Reactor {
 mod tests {
     use super::*;
     #[test]
+    fn clear_returns_count_and_reopens_capacity() {
+        let mut reactor = Reactor::new(2).unwrap();
+        reactor
+            .push(Event {
+                key: 1,
+                kind: EventKind::Reply,
+            })
+            .unwrap();
+        reactor
+            .push(Event {
+                key: 2,
+                kind: EventKind::Closed,
+            })
+            .unwrap();
+        assert_eq!(reactor.clear(), 2);
+        assert!(reactor.is_empty());
+        assert_eq!(reactor.remaining(), 2);
+    }
+    #[test]
     fn reactor_is_fifo_and_bounded() {
         let mut reactor = Reactor::new(2).unwrap();
         reactor
