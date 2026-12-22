@@ -60,6 +60,9 @@ impl PortAdapter {
     pub fn pop_event(&mut self) -> Option<Event> {
         self.reactor.pop()
     }
+    pub fn wait_for(&mut self, key: u64) -> Option<Event> {
+        self.reactor.take_reply(key)
+    }
     pub fn wait(&mut self) -> Option<Event> {
         self.pop_event()
     }
@@ -127,6 +130,15 @@ mod tests {
         assert_eq!(adapter.capacity(), 2);
         adapter.push_packet(PortPacket::user(1, [0; 4])).unwrap();
         assert_eq!(adapter.pending(), 1);
+    }
+
+    #[test]
+    fn wait_for_selects_keyed_reply_without_consuming_other_events() {
+        let mut adapter = PortAdapter::new(2).unwrap();
+        adapter.push_reply(7, [1, 2, 3, 4]).unwrap();
+        adapter.push_packet(PortPacket::user(9, [0; 4])).unwrap();
+        assert_eq!(adapter.wait_for(7).unwrap().key, 7);
+        assert_eq!(adapter.wait().unwrap().key, 9);
     }
 
     #[test]
