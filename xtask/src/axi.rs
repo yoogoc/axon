@@ -193,6 +193,39 @@ pub fn check(args: &[String]) -> Result<(), Error> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn m2_schema_regressions_are_detected_beyond_the_first_protocol() {
+        for (source, protocol, method) in [
+            (include_str!("../../axi/axon.fs.axi"), "Directory", "lookup"),
+            (include_str!("../../axi/axon.net.axi"), "Resolver", "lookup"),
+            (
+                include_str!("../../axi/axon.realm.axi"),
+                "Manager",
+                "apply_patch",
+            ),
+        ] {
+            let baseline = parse_and_validate(source).unwrap();
+            let mut changed = baseline.clone();
+            let target = changed
+                .protocols
+                .iter_mut()
+                .find(|p| p.name == protocol)
+                .unwrap();
+            target.methods.retain(|m| m.name != method);
+            let error = compare(&baseline, &changed, &baseline.package).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("{protocol}.{method}")),
+                "{error}"
+            );
+            let extended = parse_and_validate(&format!(
+                "{source}\nprotocol Extension {{ status() -> bool; }}"
+            ))
+            .unwrap();
+            compare(&baseline, &extended, &baseline.package).unwrap();
+        }
+    }
+
     #[test]
     fn git_baseline_distinguishes_additions_changes_deletions_and_errors() {
         let dir = std::env::temp_dir().join(format!(
