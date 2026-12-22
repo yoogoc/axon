@@ -60,6 +60,11 @@ impl Reactor {
         self.queue.remove(index)
     }
 
+    pub fn has_reply(&self, key: u64) -> bool {
+        self.queue
+            .iter()
+            .any(|event| event.key == key && event.kind == EventKind::Reply)
+    }
     pub fn pop(&mut self) -> Option<Event> {
         self.queue.pop_front()
     }
