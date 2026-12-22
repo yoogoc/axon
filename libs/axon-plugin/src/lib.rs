@@ -6,6 +6,8 @@ use core::cell::{Cell, RefCell};
 use core::{future::Future, pin::Pin};
 pub mod executor;
 pub mod join;
+mod local;
+pub use local::Registry;
 pub mod port;
 pub mod reactor;
 
@@ -55,6 +57,7 @@ pub enum Error {
     AtCapacity,
     NotFound,
     InvalidKey,
+    ProtocolMismatch,
     Unsupported,
     Disposed,
 }
@@ -98,21 +101,24 @@ impl<P: ?Sized> Client<P> {
     pub const fn service(&self) -> ServiceKey<'static> {
         self.service
     }
+}
+impl<P: ?Sized + 'static> Client<P> {
     pub fn is_available(&self, ctx: &Ctx) -> bool {
-        !ctx.is_disposed() && ctx.try_get(self.service.0).is_some()
+        ctx.try_get(self.service.0).is_some() && ctx.registry.lookup::<P>(self.service).is_ok()
     }
     pub fn call_ready(&self, ctx: &Ctx, request: &[u8]) -> Result<Vec<u8>, Error> {
-        if !self.is_available(ctx) || request.is_empty() {
-            return Err(Error::NotFound);
-        }
-        Err(Error::Unsupported)
+        let key = ctx.get(self.service.0)?;
+        let dispatch = ctx.registry.lookup::<P>(key)?;
+        dispatch(request)
     }
 }
 
-/// by realmd in the next slice; this type deliberately exposes no fake service
-/// implementation or unbounded allocation.
+/// Realmd grants separate import and export lists; sharing a local host
+/// registry is not permission to resolve every installed service.
 pub struct Ctx {
     services: &'static [ServiceKey<'static>],
+    exports: &'static [ServiceKey<'static>],
+    registry: Registry,
     disposed: Cell<bool>,
     effects: RefCell<Vec<Effect>>,
 }
@@ -131,15 +137,24 @@ struct Effect {
     dispose: Option<Box<dyn FnOnce()>>,
 }
 impl Ctx {
-    pub const fn new(services: &'static [ServiceKey<'static>]) -> Self {
+    pub fn new(services: &'static [ServiceKey<'static>]) -> Self {
+        Self::colocated(Registry::new(), services, &[])
+    }
+    pub fn colocated(
+        registry: Registry,
+        services: &'static [ServiceKey<'static>],
+        exports: &'static [ServiceKey<'static>],
+    ) -> Self {
         Self {
             services,
+            exports,
+            registry,
             disposed: Cell::new(false),
             effects: RefCell::new(Vec::new()),
         }
     }
     pub fn try_get(&self, key: &str) -> Option<ServiceKey<'static>> {
-        if key.is_empty() {
+        if self.is_disposed() || key.is_empty() {
             return None;
         }
         self.services
@@ -180,10 +195,22 @@ impl Ctx {
         if self.is_disposed() {
             return Err(Error::Disposed);
         }
+        if key.is_empty() {
+            return Err(Error::InvalidKey);
+        }
         if self.try_get(key).is_some() {
             return Err(Error::AlreadyRegistered);
         }
-        Err(Error::NotFound)
+        let export = self
+            .exports
+            .iter()
+            .copied()
+            .find(|service| service.0 == key)
+            .ok_or(Error::NotFound)?;
+        if self.registry.bound(export) {
+            return Err(Error::AlreadyRegistered);
+        }
+        Ok(export)
     }
     pub fn dispatch_server<P: ?Sized, S: Server<P>>(
         &self,
@@ -195,7 +222,7 @@ impl Ctx {
         }
         server.dispatch(request)
     }
-    pub fn provide_server<P: ?Sized, S: Server<P> + 'static>(
+    pub fn provide_server<P: ?Sized + 'static, S: Server<P> + 'static>(
         &self,
         key: &'static str,
         server: S,
@@ -205,10 +232,20 @@ impl Ctx {
         if service.as_str() != registered.as_str() {
             return Err(Error::InvalidKey);
         }
-        self.effect(|| {})
+        // service() is plugin code and may have reentered disposal.
+        if self.is_disposed() {
+            return Err(Error::Disposed);
+        }
+        let remove = self
+            .registry
+            .bind::<P>(registered, move |bytes| server.dispatch(bytes))?;
+        self.effect(remove)
     }
 
     pub fn get(&self, key: &str) -> Result<ServiceKey<'static>, Error> {
+        if self.is_disposed() {
+            return Err(Error::Disposed);
+        }
         self.try_get(key).ok_or(Error::NotFound)
     }
     pub fn client<P: ?Sized>(&self, key: &str) -> Result<Client<P>, Error> {
