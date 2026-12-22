@@ -94,7 +94,9 @@
   由宿主测试入口按缺失结果/超时判失败。生产 panic 仍停止 CPU。
 - 日志在 `target/m0-*.log`，属可重建本地产物，不提交。
 
-## M1（实施中）
+## M1（已合并）
+
+- 合并：`967e349`（父提交 `cb8d886`、`4c9c179`）。下文的“尚未合并”指相应提交时的状态。
 
 - 分支：`codex/m1-kernel-core`，从已验收的 M0 merge commit `cb8d886` 创建。
 - T1.1 slab 引擎：实现 32–4096 字节八级独立缓存、16 KiB slab、位图槽位管理，
@@ -1450,6 +1452,15 @@
 - **四核实测**：`81dfffe` 的 `cargo xtask test --smp 4` 通过 72/72，独立验证迁移掩码 `0xf` 和 4 个未绑核线程同时占满在线核。`f94822a` 四核 release 普通启动通过，包括共享启动记录、运行时初始化和定时 futex 等待前后的 SIMD 寄存器比对。
 - 当前工作树 `cargo test --workspace`（nightly-2026-10-01）合计 459 通过；`cargo xtask check-arch` 通过 61 个核心源文件。
 
+## M2（实施中，尚未合并）
+
+- 分支：`codex/m2-plugin-framework`。以下是阶段性结果，不代表 M2 全部验收通过。
+- **T2.7–10、T2.12–13**：Windows + WSL、QEMU AArch64 TCG 实测 `cargo xtask run --profile server`。EL0 经 virtio-mmio DMA 读取 RNG，挂载只读 ext4，校验 `/etc/motd`，DHCPv4 取得 `10.0.2.15`。通过 virtio-console 执行 `ls`、`mount`、`cd /etc`、`pwd`、`cat motd`，验证错误路径 `NotDirectory`、`NotFound` 和 `exit` 正常关机。另在 release 版间隔 22 秒两次执行 `help`，确认服务不受启动超时限制；`--profile boot` 仍完成 `UTEST PASS`。
+- **可重复验证**：`13f29b9` 加入 `cargo xtask test-server`。实际启动 QEMU，检查挂载、DHCP、ash 文件读取和缺失文件，在两次独立的宿主 TCP 连接上各比对 5,888 字节，核对正常退出。需要 AAVMF、QEMU 和 `mke2fs`（Windows 默认经 WSL）；交互测试可用 `cargo xtask run --profile server --echo-port 17007`，仅转发主机回环端口到 guest TCP 7。
+- **T2.4**：宿主 demo-kvd 4 个并发客户端、64 次 handoff，最终核对 8,324 个键，零错误、零丢失。此项使用 `Realm` 的宿主后端，不是 EL0 Scope / VMO / Slot 联合验收。
+- **T2.2**：AXI 兼容性检查已接入 `.github/workflows/axi.yml`，本地检查与远端 CI 执行结果分开记录。尚未运行远端 Actions。
+- 此检查点驱动与 ash 同进程，DMA 走引导预留页，设备轮询。原生异步调用、完整 pager、插件隔离、热替换、截获、崩溃回收和持久补丁重放仍需继续实现和验证。
+
 ## 后续阶段
 
-M2–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
+M3–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
