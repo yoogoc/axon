@@ -113,6 +113,47 @@ fn directory() -> Vec<u8> {
 }
 
 #[test]
+fn namespace_follows_disk_links_from_the_realm_root_and_keeps_raw_names() {
+    use crate::{Mount, Namespace, NodeKind, PathSource, Tree};
+
+    let mut disk = directory();
+    dirent(&mut disk, 7 * B, 13, 16, b"link");
+    let link = FILE + 128;
+    put16(&mut disk, link, 0xa1ff);
+    put16(&mut disk, link + 26, 1);
+    put32(&mut disk, link + 4, 5);
+    disk[link + 40..link + 45].copy_from_slice(b"/file");
+    let mut ext4 = Ext4Fs::mount(disk.as_slice()).unwrap();
+    let mut tree = Tree::new();
+    let r = tree.root().id;
+    let file = tree.create(r, "file", NodeKind::File).unwrap();
+    tree.symlink(r, "in", "disk").unwrap();
+    let mut ns = Namespace::new();
+    ns.mount(Mount {
+        path: "/",
+        filesystem: "mem",
+        read_only: false,
+    })
+    .unwrap();
+    ns.mount(Mount {
+        path: "/disk",
+        filesystem: "ext4",
+        read_only: true,
+    })
+    .unwrap();
+    let sources: &mut [(&str, &mut dyn PathSource)] =
+        &mut [("mem", &mut tree), ("ext4", &mut ext4)];
+    let raw = ns.resolve_path(b"/in/\xff", sources).unwrap();
+    assert_eq!(raw.local_path, b"/\xff");
+    assert_eq!(raw.id, 12);
+    assert!(raw.mount.read_only);
+    let back = ns.resolve_path("/in/link", sources).unwrap();
+    assert_eq!(back.id, file.id);
+    assert_eq!(back.mount.filesystem, "mem");
+    assert!(!back.mount.read_only);
+}
+
+#[test]
 fn resolves_absolute_paths_and_limits_links_and_components() {
     let mut disk = directory();
     dirent(&mut disk, 7 * B, 13, 16, b"link");

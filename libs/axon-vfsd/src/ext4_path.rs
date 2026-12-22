@@ -1,8 +1,6 @@
+use crate::path::{MAX_LINKS, MAX_PATH, valid_absolute};
 use crate::{BlockDevice, Ext4Error as Error, Ext4Fs, Inode, ROOT_INODE};
 use alloc::{vec, vec::Vec};
-
-const MAX_PATH: usize = 4096;
-const MAX_LINKS: usize = 40;
 
 impl<D: BlockDevice> Ext4Fs<D> {
     /// Read a fast (in-inode) or extent-backed symlink without following it.
@@ -31,7 +29,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     /// `..` cannot escape the root, even with a forged on-disk parent entry.
     pub fn resolve_path(&mut self, path: impl AsRef<[u8]>) -> Result<Inode, Error> {
         let path = path.as_ref();
-        if !path.starts_with(b"/") || path.len() > MAX_PATH || path.contains(&0) {
+        if !valid_absolute(path) {
             return Err(Error::InvalidPath);
         }
         let mut pending = path.to_vec();

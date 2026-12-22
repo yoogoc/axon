@@ -1,6 +1,6 @@
 #![no_std]
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::collections::BTreeMap;
 pub mod block;
 pub mod cache;
 pub mod ext4;
@@ -12,6 +12,7 @@ mod ext4_path;
 mod ext4_tests;
 pub mod fat;
 pub mod node;
+mod path;
 pub mod tmpfs;
 pub use block::{Block, BlockCache, BlockDevice, BlockError, SECTOR_SIZE};
 pub use cache::{CacheError, Page, PageCache};
@@ -23,6 +24,7 @@ pub use ext4_extent::Extent;
 pub use ext4_inode::Inode;
 pub use fat::{FatEntry, FatFs};
 pub use node::{Error as NodeError, Node, NodeKind, Tree};
+pub use path::{PathSource, ResolveError, ResolvedPath};
 pub use tmpfs::{Error as TmpfsError, File, Tmpfs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,36 +39,89 @@ pub struct Mount {
     pub filesystem: &'static str,
     pub read_only: bool,
 }
+/// One Realm's view. Keys are canonical absolute paths, not filesystem names:
+/// multiple mount points may bind the same source with different access modes.
+#[derive(Clone)]
 pub struct Namespace {
-    mounts: Vec<Mount>,
+    mounts: BTreeMap<&'static [u8], Mount>,
 }
 impl Namespace {
     pub const fn new() -> Self {
-        Self { mounts: Vec::new() }
+        Self {
+            mounts: BTreeMap::new(),
+        }
     }
-    pub fn mount(&mut self, mount: Mount) -> Result<(), Error> {
-        if !mount.path.starts_with('/') || mount.path.len() > 1 && mount.path.ends_with('/') {
+
+    /// Snapshot the mount table for a child Realm, without copying file data.
+    pub fn inherit(&self) -> Self {
+        self.clone()
+    }
+
+    fn check_mount_path(path: &str) -> Result<(), Error> {
+        if path != "/"
+            && (!path::valid_absolute(path.as_bytes())
+                || path[1..]
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | "..") || part.len() > 255))
+        {
             return Err(Error::InvalidPath);
         }
-        if self.mounts.iter().any(|m| m.path == mount.path) {
-            return Err(Error::AlreadyMounted);
-        }
-        self.mounts.push(mount);
         Ok(())
     }
+
+    pub fn mount(&mut self, mount: Mount) -> Result<(), Error> {
+        Self::check_mount_path(mount.path)?;
+        if self.mounts.contains_key(mount.path.as_bytes()) {
+            return Err(Error::AlreadyMounted);
+        }
+        self.mounts.insert(mount.path.as_bytes(), mount);
+        Ok(())
+    }
+
+    /// Override exactly one existing binding (including `/`); leave nested
+    /// mounts in place. Like `mount`, this is a privileged table edit.
+    pub fn replace_mount(&mut self, mount: Mount) -> Result<(), Error> {
+        *self.exact_mut(mount.path)? = mount;
+        Ok(())
+    }
+
+    pub fn remount_read_only(&mut self, path: &str) -> Result<(), Error> {
+        self.exact_mut(path)?.read_only = true;
+        Ok(())
+    }
+
+    fn exact_mut(&mut self, path: &str) -> Result<&mut Mount, Error> {
+        Self::check_mount_path(path)?;
+        self.mounts.get_mut(path.as_bytes()).ok_or(Error::NotFound)
+    }
+
+    /// Lexical mount selection only. Use `resolve_path` to check existence,
+    /// follow links and determine the actual mount for an operation.
     pub fn resolve(&self, path: &str) -> Result<Mount, Error> {
-        if !path.starts_with('/') {
+        if !path::valid_absolute(path.as_bytes()) {
             return Err(Error::InvalidPath);
         }
+        let mut absolute = alloc::string::String::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => continue,
+                ".." => absolute.truncate(absolute.rfind('/').unwrap_or(0)),
+                _ if part.len() > 255 => return Err(Error::InvalidPath),
+                _ => {
+                    absolute.push('/');
+                    absolute.push_str(part);
+                }
+            }
+        }
+        while !absolute.is_empty() {
+            if let Some(mount) = self.mounts.get(absolute.as_bytes()) {
+                return Ok(*mount);
+            }
+            absolute.truncate(absolute.rfind('/').unwrap_or(0));
+        }
         self.mounts
-            .iter()
+            .get(b"/".as_slice())
             .copied()
-            .filter(|m| {
-                path == m.path
-                    || m.path == "/"
-                    || path.starts_with(m.path) && path.as_bytes().get(m.path.len()) == Some(&b'/')
-            })
-            .max_by_key(|m| m.path.len())
             .ok_or(Error::NotFound)
     }
     pub fn is_empty(&self) -> bool {
