@@ -13,18 +13,21 @@ pub struct Disk {
 }
 
 impl Disk {
-    pub fn mount(devices: &mut Devices) -> Result<Ext4Fs<Self>, Status> {
+    pub fn open(devices: &mut Devices) -> Result<Self, Status> {
         const READ_ONLY: u64 = 1 << 5;
         let mut device = devices.take(BLOCK_DEVICE_ID, 0, READ_ONLY)?;
         let queue = devices.queue(&mut device, 0)?;
         let sectors = u64::from(device.0.config32(0)) | (u64::from(device.0.config32(4)) << 32);
         device.0.driver_ready().map_err(|_| Status::BAD_STATE)?;
-        let disk = Self {
+        Ok(Self {
             device,
             queue,
             sectors,
-        };
-        let mut fs = Ext4Fs::mount(disk).map_err(|e| {
+        })
+    }
+
+    pub fn mount(self) -> Result<Ext4Fs<Self>, Status> {
+        let mut fs = Ext4Fs::mount(self).map_err(|e| {
             axon_rt::println!("vfsd: mount failed: {e:?}");
             Status::BAD_STATE
         })?;

@@ -22,7 +22,7 @@ pub struct Nic {
 }
 
 impl Nic {
-    pub fn configure(devices: &mut Devices, seed: u64) -> Result<Stack<Self>, Status> {
+    pub fn open(devices: &mut Devices) -> Result<Self, Status> {
         let mut device = devices.take(NET_DEVICE_ID, 1 << 5, 0)?; // VIRTIO_NET_F_MAC
         let mut rx = devices.queue(&mut device, 0)?;
         let tx = devices.queue(&mut device, 1)?;
@@ -35,17 +35,17 @@ impl Nic {
         device.0.driver_ready().map_err(|_| Status::BAD_STATE)?;
         rx.submit(&mut device.0, &[RECEIVE])
             .map_err(|_| Status::BAD_STATE)?;
+        Ok(Self {
+            device,
+            rx,
+            tx,
+            mac,
+        })
+    }
+
+    pub fn configure(self, seed: u64) -> Result<Stack<Self>, Status> {
         let start = now_ms()?;
-        let mut stack = Stack::new_with_seed(
-            Self {
-                device,
-                rx,
-                tx,
-                mac,
-            },
-            start,
-            seed,
-        );
+        let mut stack = Stack::new_with_seed(self, start, seed);
         loop {
             let now = now_ms()?;
             stack.poll(now);

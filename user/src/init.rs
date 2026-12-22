@@ -88,10 +88,10 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     let seed = devices.entropy()?;
     axon_rt::println!("devmgr: dev.rng.0 returned {} bytes", seed.len());
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
-        let root = disk::Disk::mount(&mut devices)?;
+        let root = disk::Disk::open(&mut devices)?.mount()?;
         let network = if profile == axon_realmd::Profile::Server {
             let seed = u64::from_le_bytes(seed[..8].try_into().unwrap());
-            Some(network::Nic::configure(&mut devices, seed)?)
+            Some(network::Nic::open(&mut devices)?.configure(seed)?)
         } else {
             None
         };
