@@ -198,6 +198,33 @@ fn server_root_reuses_metadata_and_file_blocks() {
 }
 
 #[test]
+fn server_reader_only_receives_resolved_root_inodes() {
+    #[derive(Default)]
+    struct Reads(Vec<(u32, u64, usize)>);
+    impl<D: BlockDevice> files::FileReader<D> for Reads {
+        fn read(
+            &mut self,
+            root: &mut Ext4Fs<D>,
+            number: u32,
+            offset: u64,
+            out: &mut [u8],
+        ) -> Result<usize, Error> {
+            self.0.push((number, offset, out.len()));
+            root.read_at(number, offset, out)
+        }
+    }
+    let disk = directory();
+    let root = files::mount_root(disk.as_slice()).unwrap();
+    let mut server = files::Files::new(root).with_reader(Reads::default());
+    let mut buf = [0; 8];
+    assert!(server.read_file("file/../file", 0, &mut buf).is_err());
+    assert!(server.read_file("missing", 0, &mut buf).is_err());
+    assert!(server.reader.0.is_empty());
+    assert_eq!(server.read_file("/./file", u64::MAX, &mut buf), Ok(0));
+    assert_eq!(server.reader.0, [(12, u64::MAX, 8)]);
+}
+
+#[test]
 fn server_walks_links_and_bind_mounts_before_applying_dotdot() {
     use crate::{Mount, ResolveError};
     use alloc::string::String;

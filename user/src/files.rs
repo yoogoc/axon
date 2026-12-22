@@ -10,9 +10,34 @@ pub fn mount_root<D: BlockDevice>(device: D) -> Result<Ext4Fs<D>, Ext4Error> {
     Ext4Fs::mount_cached(device, 5)
 }
 
-pub struct Files<D> {
+/// The reader only sees inodes resolved on this read-only root, never paths.
+pub trait FileReader<D: BlockDevice> {
+    fn read(
+        &mut self,
+        root: &mut Ext4Fs<D>,
+        number: u32,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Ext4Error>;
+}
+
+pub struct Direct;
+impl<D: BlockDevice> FileReader<D> for Direct {
+    fn read(
+        &mut self,
+        root: &mut Ext4Fs<D>,
+        number: u32,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Ext4Error> {
+        root.read_at(number, offset, out)
+    }
+}
+
+pub struct Files<D, R = Direct> {
     pub root: Ext4Fs<D>,
     pub namespace: Namespace,
+    pub reader: R,
     cwd: String,
 }
 
@@ -21,10 +46,22 @@ impl<D: BlockDevice> Files<D> {
         Self {
             root,
             namespace: Namespace::with_root(ROOT_DEVICE, true),
+            reader: Direct,
             cwd: String::from("/"),
         }
     }
 
+    pub fn with_reader<R: FileReader<D>>(self, reader: R) -> Files<D, R> {
+        Files {
+            root: self.root,
+            namespace: self.namespace,
+            cwd: self.cwd,
+            reader,
+        }
+    }
+}
+
+impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
     /// Only anchor the argument. Even `.` and trailing slashes require directory
     /// checks, and `..` must be interpreted after following links and mounts.
     pub fn path(&self, arg: &str) -> String {
@@ -59,7 +96,7 @@ impl<D: BlockDevice> Files<D> {
         out: &mut [u8],
     ) -> Result<usize, ResolveError> {
         let number = self.inode(arg)?;
-        Ok(self.root.read_at(number, offset, out)?)
+        Ok(self.reader.read(&mut self.root, number, offset, out)?)
     }
 
     fn cd(&mut self, arg: &str) -> Result<(), ResolveError> {
