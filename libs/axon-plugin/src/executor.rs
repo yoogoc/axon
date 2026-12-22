@@ -38,7 +38,7 @@ impl Executor {
         let mut i = 0;
         while i < self.tasks.len() {
             if self.tasks[i].as_mut().poll(&mut cx).is_ready() {
-                self.tasks.swap_remove(i);
+                drop(self.tasks.swap_remove(i));
                 completed += 1;
             } else {
                 i += 1;
