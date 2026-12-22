@@ -7,12 +7,14 @@ pub mod ext4;
 pub mod ext4_dir;
 pub mod ext4_extent;
 pub mod ext4_inode;
+#[cfg(test)]
+mod ext4_tests;
 pub mod fat;
 pub mod node;
 pub mod tmpfs;
 pub use block::{Block, BlockCache, BlockDevice, BlockError, SECTOR_SIZE};
 pub use cache::{CacheError, Page, PageCache};
-pub use ext4::{Error as Ext4Error, Reader as Ext4Reader, Superblock};
+pub use ext4::{Error as Ext4Error, Ext4Fs, ROOT_INODE, Reader as Ext4Reader, Superblock};
 pub use ext4_dir::DirEntry;
 pub use ext4_extent::Extent;
 pub use ext4_inode::Inode;

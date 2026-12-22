@@ -1,8 +1,22 @@
-extern crate alloc;
-use alloc::vec::Vec;
+//! Read-only ext4 for clean, extent-based filesystems with 1–4 KiB blocks.
+//! Use [`Ext4Fs::mount`] for disks; [`Reader`] is the older in-memory model.
+//! This is not an integrity verifier: metadata checksums are not authenticated.
+
+use crate::{BlockDevice, BlockError, SECTOR_SIZE};
+use alloc::{vec, vec::Vec};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidSuperblock,
+    UnsupportedFeature,
+    NeedsRecovery,
+    InvalidInode,
+    CorruptExtent,
+    CorruptDirectory,
+    InvalidPath,
+    NotDirectory,
+    NotFile,
+    TooManySymlinks,
+    Device(BlockError),
     NotFound,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +25,194 @@ pub struct Superblock {
     pub block_size: u32,
     pub inode_count: u32,
 }
+// All fixed offsets below are relative to a complete on-disk record. Check
+// variable record bounds before passing a slice to these helpers.
+pub(crate) fn le16(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
+pub(crate) fn le32(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+}
+
+struct Layout {
+    sb: Superblock,
+    blocks: u64,
+    descriptors: u64,
+    descriptor_size: usize,
+    inodes_per_group: u32,
+    inode_size: usize,
+}
+
+impl Layout {
+    fn parse(raw: &[u8; 1024], sectors: u64) -> Result<Self, Error> {
+        const FILETYPE: u32 = 0x2;
+        const RECOVER: u32 = 0x4;
+        const EXTENTS: u32 = 0x40;
+        const BIT64: u32 = 0x80;
+        const FLEX_BG: u32 = 0x200;
+        const CSUM_SEED: u32 = 0x2000;
+        const BIGALLOC: u32 = 0x200;
+        const ORPHAN_PRESENT: u32 = 0x10000;
+        let magic = le16(raw, 56);
+        if magic != Reader::MAGIC {
+            return Err(Error::InvalidSuperblock);
+        }
+        let incompat = le32(raw, 96);
+        let ro_compat = le32(raw, 100);
+        if le16(raw, 58) != 1 || incompat & RECOVER != 0 || ro_compat & ORPHAN_PRESENT != 0 {
+            return Err(Error::NeedsRecovery);
+        }
+        let log = le32(raw, 24);
+        if log > 2
+            || incompat & EXTENTS == 0
+            || incompat & !(FILETYPE | EXTENTS | BIT64 | FLEX_BG | CSUM_SEED) != 0
+            || ro_compat & BIGALLOC != 0
+        {
+            return Err(Error::UnsupportedFeature);
+        }
+        let block_size = 1024u32 << log;
+        let first = le32(raw, 20);
+        let per_group = le32(raw, 32);
+        let inode_count = le32(raw, 0);
+        let inodes_per_group = le32(raw, 40);
+        let inode_size = le16(raw, 88) as usize;
+        let mut blocks = le32(raw, 4) as u64;
+        let mut descriptor_size = 32;
+        if incompat & BIT64 != 0 {
+            blocks |= (le32(raw, 336) as u64) << 32;
+            descriptor_size = le16(raw, 254) as usize;
+            if descriptor_size < 64
+                || !descriptor_size.is_power_of_two()
+                || descriptor_size > block_size as usize
+            {
+                return Err(Error::InvalidSuperblock);
+            }
+        }
+        if first != u32::from(log == 0)
+            || blocks <= first as u64 + 1
+            || blocks > sectors / (block_size as u64 / SECTOR_SIZE as u64)
+            || per_group == 0
+            || per_group > block_size * 8
+            || inodes_per_group == 0
+            || inodes_per_group > block_size * 8
+            || inode_count < ROOT_INODE
+            || !inode_size.is_power_of_two()
+            || !(128..=block_size as usize).contains(&inode_size)
+            || !inodes_per_group.is_multiple_of(block_size / inode_size as u32)
+        {
+            return Err(Error::InvalidSuperblock);
+        }
+        let groups = (blocks - first as u64).div_ceil(per_group as u64);
+        let descriptors = first as u64 + 1;
+        let per_block = block_size as u64 / descriptor_size as u64;
+        if groups != inode_count.div_ceil(inodes_per_group) as u64
+            || groups.div_ceil(per_block) > blocks - descriptors
+        {
+            return Err(Error::InvalidSuperblock);
+        }
+        Ok(Self {
+            sb: Superblock {
+                magic,
+                block_size,
+                inode_count,
+            },
+            blocks,
+            descriptors,
+            descriptor_size,
+            inodes_per_group,
+            inode_size,
+        })
+    }
+}
+
+pub const ROOT_INODE: u32 = 2;
+
+/// A mounted filesystem uses one reusable block buffer, not a copy of the disk.
+pub struct Ext4Fs<D> {
+    device: D,
+    layout: Layout,
+    data: Vec<u8>,
+}
+
+impl<D: BlockDevice> Ext4Fs<D> {
+    pub fn mount(mut device: D) -> Result<Self, Error> {
+        let sectors = device.sector_count();
+        if sectors < 4 {
+            return Err(Error::InvalidSuperblock);
+        }
+        let mut raw = [0; 1024];
+        device.read_sectors(2, &mut raw).map_err(Error::Device)?;
+        let layout = Layout::parse(&raw, sectors)?;
+        let data = vec![0; layout.sb.block_size as usize];
+        let mut fs = Self {
+            device,
+            layout,
+            data,
+        };
+        if !fs.inode(ROOT_INODE)?.is_dir() {
+            return Err(Error::NotDirectory);
+        }
+        Ok(fs)
+    }
+
+    pub fn superblock(&self) -> Superblock {
+        self.layout.sb
+    }
+
+    pub fn into_device(self) -> D {
+        self.device
+    }
+
+    pub(crate) fn block_count(&self) -> u64 {
+        self.layout.blocks
+    }
+
+    pub(crate) fn block(&mut self, number: u64) -> Result<&[u8], Error> {
+        if number >= self.layout.blocks {
+            return Err(Error::Device(BlockError::OutOfBounds));
+        }
+        // Mount bounded blocks by the number of complete device blocks.
+        let sector = number * (self.data.len() / SECTOR_SIZE) as u64;
+        self.device
+            .read_sectors(sector, &mut self.data)
+            .map_err(Error::Device)?;
+        Ok(&self.data)
+    }
+
+    pub(crate) fn inode_bytes(&mut self, number: u32) -> Result<&[u8], Error> {
+        if number == 0 || number > self.layout.sb.inode_count {
+            return Err(Error::InvalidInode);
+        }
+        let group = (number - 1) / self.layout.inodes_per_group;
+        let index = (number - 1) % self.layout.inodes_per_group;
+        let size = self.layout.descriptor_size;
+        let per_block = self.data.len() / size;
+        let offset = group as usize % per_block * size;
+        let block = self.layout.descriptors + group as u64 / per_block as u64;
+        let desc = &self.block(block)?[offset..offset + size];
+        let mut table = le32(desc, 8) as u64;
+        if size >= 64 {
+            table |= (le32(desc, 40) as u64) << 32;
+        }
+        // FLEX_BG permits inode tables outside their own block group.
+        let size = self.layout.inode_size;
+        let per_block = self.data.len() / size;
+        let table_blocks = self.layout.inodes_per_group as u64 / per_block as u64;
+        if table == 0
+            || table
+                .checked_add(table_blocks)
+                .is_none_or(|end| end > self.block_count())
+        {
+            return Err(Error::InvalidInode);
+        }
+        let offset = index as usize % per_block * size;
+        let block = table + index as u64 / per_block as u64;
+        Ok(&self.block(block)?[offset..offset + size])
+    }
+}
+
+/// Legacy in-memory fixtures, not the on-disk format.
 pub struct Reader {
     superblock: Superblock,
     entries: Vec<(&'static str, &'static [u8])>,

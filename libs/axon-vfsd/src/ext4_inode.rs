@@ -1,10 +1,51 @@
-use crate::ext4::{Error, Reader};
+use crate::BlockDevice;
+use crate::ext4::{Error, Ext4Fs, Reader, le16, le32};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inode {
     pub number: u32,
     pub size: u64,
     pub mode: u16,
 }
+
+impl Inode {
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0xf000 == 0x4000
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.mode & 0xf000 == 0x8000
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.mode & 0xf000 == 0xa000
+    }
+}
+
+impl<D: BlockDevice> Ext4Fs<D> {
+    /// Read the inode table, not the advisory file type in a directory entry.
+    pub fn inode(&mut self, number: u32) -> Result<Inode, Error> {
+        let block_size = self.superblock().block_size;
+        let raw = self.inode_bytes(number)?;
+        let inode = Inode {
+            number,
+            mode: le16(raw, 0),
+            size: le32(raw, 4) as u64 | ((le32(raw, 108) as u64) << 32),
+        };
+        if inode.mode & 0xf000 == 0 || le16(raw, 26) == 0 || inode.size > (block_size as u64) << 32
+        {
+            return Err(Error::InvalidInode);
+        }
+        const EXTENTS: u32 = 0x80000;
+        const UNSUPPORTED: u32 = 0x4 | 0x800 | 0x100000 | 0x10000000 | 0x40000000; // compressed, encrypted, verity, inline, casefold
+        let flags = le32(raw, 32);
+        if flags & UNSUPPORTED != 0 || (inode.is_dir() || inode.is_file()) && flags & EXTENTS == 0 {
+            return Err(Error::UnsupportedFeature);
+        }
+        Ok(inode)
+    }
+}
+
 impl Reader {
     pub fn parse_inode(&self, input: &[u8]) -> Result<Inode, Error> {
         if input.len() < 14 {
