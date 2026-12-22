@@ -153,6 +153,7 @@ name = "axon-rt"
 version = "0.1.0"
 dependencies = [
  "axon-abi",
+ "axon-axi",
  "axon-boot",
  "axon-sys",
 ]

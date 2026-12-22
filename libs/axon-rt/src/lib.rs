@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub mod axi;
 pub mod channel;
 pub mod console;
 pub mod executor;
