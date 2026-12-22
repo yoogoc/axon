@@ -153,6 +153,20 @@ impl TypeExpr {
         Some((fixed, (tail + 7) & !7))
     }
 
+    /// Encode a handle-table index as a little-endian 32-bit value.
+    pub fn encode_handle_index(index: u32) -> [u8; 4] {
+        index.to_le_bytes()
+    }
+
+    /// Decode a handle-table index from the wire representation.
+    pub fn decode_handle_index(bytes: &[u8]) -> Result<u32, ParseError> {
+        let raw: [u8; 4] = bytes.try_into().map_err(|_| ParseError {
+            position: Position { line: 1, column: 1 },
+            kind: ErrorKind::UnexpectedToken,
+        })?;
+        Ok(u32::from_le_bytes(raw))
+    }
+
     /// Encode a variable value as an aligned `(offset, len)` descriptor plus tail.
     pub fn encode_value(&self, value: &[u8]) -> Result<Vec<u8>, ParseError> {
         let (fixed, tail) = self.wire_layout(value.len()).ok_or(ParseError {
@@ -1231,6 +1245,14 @@ mod tests {
         let baseline = parse_and_validate("package net; enum E { A, B }").unwrap();
         let current = parse_and_validate("package net; enum E { B, A }").unwrap();
         assert!(check_compatibility(&baseline, &current).is_err());
+    }
+
+    #[test]
+    fn handle_indices_use_little_endian_wire_encoding() {
+        let bytes = TypeExpr::encode_handle_index(0x1234_5678);
+        assert_eq!(bytes, [0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(TypeExpr::decode_handle_index(&bytes).unwrap(), 0x1234_5678);
+        assert!(TypeExpr::decode_handle_index(&bytes[..3]).is_err());
     }
 
     #[test]
