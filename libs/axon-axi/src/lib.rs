@@ -72,11 +72,35 @@ pub struct TypeExpr {
     pub arguments: Vec<TypeExpr>,
     pub array_len: Option<usize>,
 }
+impl TypeExpr {
+    /// Return the fixed-width slot size used by the AXI wire encoder.
+    pub fn wire_size(&self) -> Option<usize> {
+        match self.name.as_str() {
+            "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32"
+            | "f64" | "handle" | "string" | "bytes" | "vec" | "map" | "channel" | "slot" => Some(8),
+            "option" => self
+                .arguments
+                .first()
+                .and_then(Self::wire_size)
+                .map(|size| size + 4),
+            "Result" if self.arguments.len() == 2 => Some(4),
+            _ if self.array_len.is_some() => self.array_len.and_then(|len| {
+                self.arguments
+                    .first()
+                    .and_then(Self::wire_size)
+                    .map(|size| size * len)
+            }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Position {
     pub line: usize,
     pub column: usize,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParseError {
     pub position: Position,
