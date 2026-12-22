@@ -20,6 +20,9 @@ pub enum Error {
     InvalidData,
     InvalidId,
     InvalidOps,
+    Duplicate,
+    NotFound,
+    Full,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,10 +108,159 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+/// Journal kinds follow axon.journal.EventKind ordinal order. A revert stores
+/// the entire removed patch so replay also verifies its original contents.
+pub const APPLY: u16 = 0;
+pub const REVERT: u16 = 1;
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct PatchLayers(alloc::vec::Vec<PatchFile>);
+
+#[derive(Default, Debug, PartialEq, Eq, Copy, Clone)]
+pub struct Effective {
+    pub net: Option<u64>,
+    pub fs_counter: bool,
+}
+
+/// Exclusive borrow prevents committing a stale plan. Abort by dropping the
+/// transaction. No allocation is needed after journal publication.
+pub struct Change<'a> {
+    layers: &'a mut PatchLayers,
+    patch: PatchFile,
+    remove: Option<usize>,
+    next: Effective,
+}
+impl PatchLayers {
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().map(|p| p.id)
+    }
+    pub fn effective(&self) -> Effective {
+        Self::resolve(self.0.iter())
+    }
+    fn resolve<'a>(layers: impl Iterator<Item = &'a PatchFile>) -> Effective {
+        let mut view = Effective::default();
+        for layer in layers {
+            if layer.replace_net {
+                view.net = Some(layer.id);
+            }
+            if let Some(on) = layer.fs_counter {
+                view.fs_counter = on;
+            }
+        }
+        view
+    }
+    pub fn apply(&mut self, data: &[u8]) -> Result<Change<'_>, Error> {
+        let patch = PatchFile::decode(data)?;
+        if self.ids().any(|id| id == patch.id) {
+            return Err(Error::Duplicate);
+        }
+        self.0.try_reserve(1).map_err(|_| Error::Full)?;
+        let next = Self::resolve(self.0.iter().chain([&patch]));
+        Ok(Change {
+            layers: self,
+            patch,
+            remove: None,
+            next,
+        })
+    }
+    pub fn revert(&mut self, id: u64) -> Result<Change<'_>, Error> {
+        let i = self.ids().position(|n| n == id).ok_or(Error::NotFound)?;
+        let next = Self::resolve(self.0[..i].iter().chain(&self.0[i + 1..]));
+        Ok(Change {
+            patch: self.0[i],
+            layers: self,
+            remove: Some(i),
+            next,
+        })
+    }
+    pub fn replay(&mut self, kind: u16, data: &[u8]) -> Result<(), Error> {
+        match kind {
+            APPLY => self.apply(data)?.commit(),
+            REVERT => {
+                let patch = PatchFile::decode(data)?;
+                let change = self.revert(patch.id)?;
+                if change.patch != patch {
+                    return Err(Error::InvalidData);
+                }
+                change.commit();
+            }
+            _ => return Err(Error::InvalidOps),
+        }
+        Ok(())
+    }
+}
+impl Change<'_> {
+    pub fn next(&self) -> Effective {
+        self.next
+    }
+    pub fn record(&self) -> (u16, [u8; PATCH_LEN]) {
+        let mut ops = [Action::ReplaceNet; 2];
+        let mut n = usize::from(self.patch.replace_net);
+        if let Some(on) = self.patch.fs_counter {
+            ops[n] = Action::SetFsCounter(on);
+            n += 1;
+        }
+        let bytes = encode_patch(self.patch.id, &ops[..n]).expect("validated patch");
+        (if self.remove.is_some() { REVERT } else { APPLY }, bytes)
+    }
+    pub fn commit(self) {
+        if let Some(i) = self.remove {
+            self.layers.0.remove(i);
+        } else {
+            self.layers.0.push(self.patch);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Action::*;
     use super::*;
+
+    #[test]
+    fn shadowed_reverts_abort_and_replay() {
+        let a = encode_patch(1, &[SetFsCounter(true), ReplaceNet]).unwrap();
+        let b = encode_patch(2, &[SetFsCounter(false)]).unwrap();
+        let c = encode_patch(3, &[SetFsCounter(true)]).unwrap();
+        let mut live = PatchLayers::default();
+        let mut replay = PatchLayers::default();
+        assert_eq!(live.apply(&a).unwrap().next().net, Some(1));
+        assert_eq!(live.effective(), Effective::default());
+        for (kind, bytes) in [
+            (APPLY, a),
+            (APPLY, b),
+            (APPLY, c),
+            (REVERT, b),
+            (REVERT, c),
+            (REVERT, a),
+        ] {
+            let patch = PatchFile::decode(&bytes).unwrap();
+            let change = if kind == APPLY {
+                live.apply(&bytes)
+            } else {
+                live.revert(patch.id)
+            }
+            .unwrap();
+            assert_eq!(change.record(), (kind, bytes));
+            let expected = change.next();
+            change.commit();
+            replay.replay(kind, &bytes).unwrap();
+            assert_eq!(expected, live.effective());
+            assert_eq!(live, replay);
+            if kind == REVERT && bytes != a {
+                assert!(live.effective().fs_counter);
+            }
+            if kind == APPLY {
+                assert!(matches!(live.apply(&bytes), Err(Error::Duplicate)));
+            }
+        }
+        assert_eq!(live.effective(), Effective::default());
+        assert_eq!(live.replay(REVERT, &a), Err(Error::NotFound));
+        live.replay(APPLY, &a).unwrap();
+        let wrong = encode_patch(1, &[ReplaceNet]).unwrap();
+        assert_eq!(live.replay(REVERT, &wrong), Err(Error::InvalidData));
+        assert!(live.effective().fs_counter);
+    }
 
     #[test]
     fn canonical_checked_patch_files() {
