@@ -3,6 +3,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 pub mod socket;
 pub mod dns;
+pub mod dhcp;
+pub use dhcp::{DhcpClient, DhcpLease, DhcpState};
 pub use dns::{DnsRecord, Resolver};
 pub use socket::{Endpoint, Protocol, Socket, SocketError, SocketState, SocketTable};
 
