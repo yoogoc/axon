@@ -30,6 +30,7 @@ fn ident(name: &str) -> Option<String> {
 struct Generator<'a> {
     imports: &'a [&'a Document],
     emitted: BTreeSet<String>,
+    has_messages: bool,
     output: String,
 }
 
@@ -46,7 +47,13 @@ impl Generator<'_> {
             "option" => format!("core::option::Option<{}>", arg(0)?),
             "Result" => format!("core::result::Result<{}, {}>", arg(0)?, arg(1)?),
             "[]" => arg(0)?,
-            "handle" | "slot" | "channel" => "__wire::HandleIndex".into(),
+            "handle" | "slot" => "__wire::HandleIndex".into(),
+            "channel" => {
+                // Both directions carry messages, but only the index travels on this wire.
+                arg(0)?;
+                arg(1)?;
+                "__wire::HandleIndex".into()
+            }
             name => {
                 let (owner, local) = if let Some((pkg, local)) = name.rsplit_once('.') {
                     let import = doc.imports.iter().find(|i| i.path == pkg)?;
@@ -68,8 +75,12 @@ impl Generator<'_> {
                     if !self.emitted.insert(name.clone()) {
                         return None;
                     }
+                    self.has_messages |= !matches!(decl, TypeDecl::Resource { .. });
                     match decl {
-                        TypeDecl::Resource { .. } => {
+                        TypeDecl::Resource { base, .. } => {
+                            if let Some(base) = base {
+                                self.ty(owner, &parse_type(base).ok()?)?;
+                            }
                             writeln!(self.output, "pub type {name} = __wire::HandleIndex;").ok()?
                         }
                         TypeDecl::Struct { fields, .. } => {
@@ -251,18 +262,17 @@ pub(super) fn generate_types(
     let mut g = Generator {
         imports,
         emitted: BTreeSet::new(),
+        has_messages: false,
         output: String::from(
             "extern crate alloc;\nuse axon_axi as __axi;\nuse __axi::message as __wire;\n",
         ),
     };
-    let mut messages = false;
     for &name in names {
-        let decl = doc.types.iter().find(|decl| type_name(decl) == name)?;
-        messages |= !matches!(decl, TypeDecl::Resource { .. });
+        doc.types.iter().find(|decl| type_name(decl) == name)?;
         Codec::for_type(doc, imports, name).ok()?;
         g.ty(doc, &parse_type(name).ok()?)?;
     }
-    if messages {
+    if g.has_messages {
         g.output.push_str("use __axi::Message as __Message;\n");
     }
     Some(g.output)
@@ -273,6 +283,7 @@ pub(super) fn generate(doc: &Document, protocol: &str, imports: &[&Document]) ->
     let mut g = Generator {
         imports,
         emitted: BTreeSet::new(),
+        has_messages: false,
         output: String::from(
             "extern crate alloc;\nuse axon_axi::{self as __axi, Message as __Message, message as __wire, rpc::Packet as __Packet};\n",
         ),
