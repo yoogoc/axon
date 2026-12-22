@@ -45,11 +45,11 @@ impl<D: BlockDevice> Ext4Fs<D> {
                 || max == 0
                 || max > (node.len() - 12) / 12
                 || count > max
-                || count == 0 && depth != 0
+                || count == 0 && (depth != 0 || node.len() != inode.blocks.len())
             {
                 return Err(Error::CorruptExtent);
             }
-            let entries = node[12..12 + count * 12].chunks_exact(12);
+            let (entries, _) = node[12..12 + count * 12].as_chunks::<12>();
             let mut next = lower;
             if depth == 0 {
                 let mut result = None;

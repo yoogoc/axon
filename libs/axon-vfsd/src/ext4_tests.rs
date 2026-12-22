@@ -156,6 +156,24 @@ fn reads_indexed_extents_holes_unwritten_blocks_and_eof() {
 }
 
 #[test]
+fn rejects_empty_external_leaves_and_overlapping_extents() {
+    let mut disk = image();
+    put32(&mut disk, FILE + 4, 1);
+    put16(&mut disk, FILE + 42, 1);
+    put16(&mut disk, FILE + 46, 1);
+    put32(&mut disk, FILE + 56, 7);
+    put16(&mut disk, 7 * B, 0xf30a);
+    put16(&mut disk, 7 * B + 4, 84);
+    for count in [0, 2] {
+        put16(&mut disk, 7 * B + 2, count);
+        extent(&mut disk, 7 * B + 12, 0, 2, 9);
+        extent(&mut disk, 7 * B + 24, 1, 1, 11);
+        let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
+        assert_eq!(fs.read_at(12, 0, &mut [0]), Err(Error::CorruptExtent));
+    }
+}
+
+#[test]
 fn rejects_invalid_extent_headers_ranges_and_depth() {
     for (off, val) in [
         (0, 0),
