@@ -83,6 +83,33 @@ pub fn discard_reply(port: Handle, token: u64) -> Result<(), Status> {
     unsafe { axon_sys::ipc_take_reply(port, token, 0, 0) }
 }
 
+/// Synchronous two-way IPC, including an interceptor's one-shot NEXT route.
+pub fn call<'a>(
+    target: Handle,
+    header: MsgHeader,
+    payload: &[u8],
+    output: &'a mut [u8],
+    deadline: Instant,
+) -> Result<Frame<'a>, Status> {
+    if output.len() < MAX_FRAME {
+        return Err(Status::NO_RESOURCES);
+    }
+    let [lo, hi] = outbound(header, payload)?;
+    // SAFETY: the request does not transfer handles and the distinct output
+    // borrow covers the maximum reply including its capability suffix.
+    unsafe {
+        axon_sys::ipc_call(
+            target,
+            lo,
+            hi,
+            payload.as_ptr() as u64,
+            output.as_mut_ptr() as u64,
+            deadline,
+        )?;
+    }
+    frame(output)
+}
+
 /// Reply to this thread's previous request, if any, then receive the next.
 /// The deadline applies to the receive, not publication of the reply.
 pub fn reply_recv<'a>(
