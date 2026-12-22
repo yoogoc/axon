@@ -17,14 +17,14 @@ use lifecycle::*;
 pub fn run(report: Handle) -> Result<(), Status> {
     let mut frame = [0; MAX_FRAME];
     let mut request = ipc::reply_recv(report, None, &mut frame, Instant(u64::MAX))?;
-    if request.header.handles != 4 || !request.payload.is_empty() {
+    if request.header.handles != 5 || !request.payload.is_empty() {
         return Err(Status::PROTOCOL_MISMATCH);
     }
     let mut take = || request.take_handle().ok_or(Status::BAD_STATE);
     let scope = take()?.into_raw();
     let region = take()?.into_raw();
     let slot = take()?;
-    let sibling = take()?;
+    let siblings = [take()?, take()?];
     drop(request);
     if ipc::reply_recv(
         report,
@@ -73,31 +73,33 @@ pub fn run(report: Handle) -> Result<(), Status> {
         // Only this process blocks in disposal; init's shared Reactor must
         // service the sibling's notification, async effects and ACK.
         use axon_abi::scope_info::{ScopeInfo, ScopeState, disposal_flags as flags};
-        let mut bytes = [0; ScopeInfo::BYTE_LEN];
-        unsafe {
-            let deadline = Instant(axon_sys::clock_get()?.0.saturating_add(2_000_000_000));
-            axon_sys::scope_dispose(sibling.as_handle(), deadline)?;
-            axon_sys::scope_info(
-                sibling.as_handle(),
-                bytes.as_mut_ptr() as u64,
-                bytes.len() as u64,
-            )?;
-        }
-        let info = ScopeInfo::from_bytes(&bytes)?;
-        let graceful = flags::NOTIFIED | flags::ACKNOWLEDGED | flags::GRACE_COMPLETE;
-        if info.state != ScopeState::Disposed
-            || info.disposal_flags & (graceful | flags::FORCED) != graceful
-            || info.used != Default::default()
-            || info.delegated != Default::default()
-            || (
-                info.children,
-                info.quota_children,
-                info.pending_charges,
-                info.effects,
-            ) != (0, 0, 0, 0)
-            || health().await != Ok(Health::Healthy)
-        {
-            return Err(Status::BAD_STATE);
+        for sibling in siblings {
+            let mut bytes = [0; ScopeInfo::BYTE_LEN];
+            unsafe {
+                let deadline = Instant(axon_sys::clock_get()?.0.saturating_add(2_000_000_000));
+                axon_sys::scope_dispose(sibling.as_handle(), deadline)?;
+                axon_sys::scope_info(
+                    sibling.as_handle(),
+                    bytes.as_mut_ptr() as u64,
+                    bytes.len() as u64,
+                )?;
+            }
+            let info = ScopeInfo::from_bytes(&bytes)?;
+            let graceful = flags::NOTIFIED | flags::ACKNOWLEDGED | flags::GRACE_COMPLETE;
+            if info.state != ScopeState::Disposed
+                || info.disposal_flags & (graceful | flags::FORCED) != graceful
+                || info.used != Default::default()
+                || info.delegated != Default::default()
+                || (
+                    info.children,
+                    info.quota_children,
+                    info.pending_charges,
+                    info.effects,
+                ) != (0, 0, 0, 0)
+                || health().await != Ok(Health::Healthy)
+            {
+                return Err(Status::BAD_STATE);
+            }
         }
         for version in 0..16u32 {
             for (i, vmo) in originals.iter().enumerate() {

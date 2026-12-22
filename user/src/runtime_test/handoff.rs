@@ -77,18 +77,12 @@ pub(crate) fn serve(
 ) -> Result<(), Status> {
     let mut runtime = Runtime::new(parent)?;
     let reactor = runtime.reactor();
-    let scope = axon_plugin::PluginScope::new(
-        parent,
-        axon_abi::scope_info::Quota {
-            kernel_bytes: 256 << 10,
-            objects: 8,
-            handles: 8,
-            phys_pages: 0,
-        },
-    )?;
-    let controller = scope.controller().as_handle();
-    // SAFETY: the runner supervises only the test plugin. It never receives
-    // the controller for init or the sibling Instance service.
+    let mut pair = runtime
+        .block_on(reactor.timeout(super::colocated::Pair::start(parent), deadline))?
+        .flatten()?;
+    let controller = pair.first.controller().as_handle();
+    // SAFETY: the runner supervises only the two test plugins. It never
+    // receives the controller for init or the sibling Instance service.
     let resource = unsafe { OwnedHandle::from_raw(axon_sys::notify_create(controller)?) };
     let (endpoint, completion, bootstrap) = unsafe {
         let endpoint = OwnedHandle::from_raw(axon_sys::endpoint_create(
@@ -103,7 +97,13 @@ pub(crate) fn serve(
         (
             endpoint,
             completion,
-            [heap, vmar, slot, scope.controller().try_clone()?],
+            [
+                heap,
+                vmar,
+                slot,
+                pair.first.controller().try_clone()?,
+                pair.second.controller().try_clone()?,
+            ],
         )
     };
     let mut frame = vec![0; MAX_FRAME];
@@ -129,12 +129,11 @@ pub(crate) fn serve(
     .map_err(|_| Status::BAD_STATE)?;
     let provider = Provider(RefCell::new(None), reactor.clone());
     let instance = Instance::<TestPlugin, _>::new(ctx, provider, reactor.clone());
-    let mut sibling = axon_plugin::Host::<TestPlugin>::new(&[], 42);
     let drained = Rc::new(Cell::new(false));
     let flag = drained.clone();
     let timer = reactor.clone();
     let handle = resource.as_handle();
-    sibling
+    pair.first
         .context()
         .effect_async(move || async move {
             use axon_abi::scope_info::{ScopeState, disposal_flags as flags};
@@ -152,12 +151,11 @@ pub(crate) fn serve(
         })
         .map_err(|_| Status::BAD_STATE)?;
     let supervise = async {
-        sibling
-            .take_apply_future()
-            .unwrap()
-            .await
-            .map_err(|_| Status::BAD_STATE)?;
-        scope.supervise(&reactor, &mut sibling).await?;
+        axon_rt::select! {
+            result = pair.first.supervise(&reactor) => result?,
+            _ = pair.second.supervise(&reactor) => return Err(Status::BAD_STATE),
+        }
+        pair.check(1).await?;
         if !drained.get()
             || unsafe { axon_sys::notify_signal(resource.as_handle(), 1) }
                 != Err(Status::BAD_HANDLE)
@@ -165,6 +163,11 @@ pub(crate) fn serve(
             return Err(Status::BAD_STATE);
         }
         axon_rt::println!("axon-plugin: async cleanup before Scope ACK, kernel capability revoked");
+        pair.second.supervise(&reactor).await?;
+        pair.check(2).await?;
+        axon_rt::println!(
+            "axon-plugin: host! independent Scopes, service and event isolation passed"
+        );
         reactor
             .wait_signals(&completion, signals::READABLE)
             .await
