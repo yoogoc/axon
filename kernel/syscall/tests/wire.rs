@@ -231,6 +231,19 @@ impl Handler for Backend {
         self.operation("vmo_clone", vmo)
             .map(|_| Handle::from_raw(99))
     }
+    fn pager_create(&mut self, port: Handle) -> Result<Handle, Status> {
+        self.operation("pager_create", port)
+            .map(|_| Handle::from_raw(98))
+    }
+    fn vmo_create_paged(&mut self, pager: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos.push((pager, size));
+        self.operation("vmo_create_paged", pager)
+            .map(|_| Handle::from_raw(99))
+    }
+    fn vmo_fail(&mut self, vmo: Handle, offset: u64, request: u64) -> Result<(), Status> {
+        self.vmo_ios.push(("fail", vmo, offset, request, 0));
+        self.operation("vmo_fail", vmo)
+    }
     fn vmo_supply(
         &mut self,
         vmo: Handle,
@@ -654,14 +667,20 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::VMO_CREATE_CONTIGUOUS,
             number::VMO_PIN,
             number::VMO_UNPIN,
+            number::PAGER_CREATE,
+            number::VMO_CREATE_PAGED,
+            number::VMO_FAIL,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 60);
+    assert_eq!(syscall::CALLS.len(), 63);
+    assert_eq!(syscall::CALLS[60].rights[0].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[61].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[62].rights[0].rights, Rights::WRITE);
     for number in 57..=59 {
         assert_eq!(syscall::CALLS[number].rights[0].argument, 0);
         assert_eq!(syscall::CALLS[number].rights[0].rights, Rights::MANAGE);
@@ -865,6 +884,49 @@ fn vmo_clone_preserves_handles_offset_len_and_validates_high_bits() {
     assert_eq!(
         response::vmo_clone(Reply::success([1 << 32, 0, 0, 0, 0, 0, 0])),
         Err(Status::BAD_STATE)
+    );
+}
+
+#[test]
+fn pager_wire_preserves_identity_size_and_failure_token() {
+    let mut backend = Backend::default();
+    let port = Handle::from_raw(u32::MAX);
+    let pager = Handle::from_raw(98);
+    let vmo = Handle::from_raw(99);
+    let create = request::pager_create(port);
+    let paged = request::vmo_create_paged(pager, u64::MAX);
+    let fail = request::vmo_fail(vmo, 1 << 54, u64::MAX);
+    assert_eq!(
+        response::pager_create(dispatch(&mut backend, create)),
+        Ok(pager)
+    );
+    assert_eq!(
+        response::vmo_create_paged(dispatch(&mut backend, paged)),
+        Ok(vmo)
+    );
+    assert_eq!(dispatch(&mut backend, fail), Reply::success([0; 7]));
+    assert_eq!(
+        backend.calls,
+        [
+            ("pager_create", port),
+            ("vmo_create_paged", pager),
+            ("vmo_fail", vmo)
+        ]
+    );
+    assert_eq!(backend.vmos, [(pager, u64::MAX)]);
+    assert_eq!(backend.vmo_ios, [("fail", vmo, 1 << 54, u64::MAX, 0)]);
+    for mut call in [create, paged, fail] {
+        call.args[0] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.calls.len(), 3);
+    backend.error = Some(Status::NOT_FOUND);
+    assert_eq!(
+        response::vmo_fail(dispatch(&mut backend, fail)),
+        Err(Status::NOT_FOUND)
     );
 }
 

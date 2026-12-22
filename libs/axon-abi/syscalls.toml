@@ -214,7 +214,7 @@ name = "vmo_supply"
 args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "request", type = "u64" }, { name = "buffer", type = "u64" }]
 returns = []
 rights = [{ arg = "vmo", flags = ["WRITE"] }]
-errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "PEER_CLOSED"]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "PEER_CLOSED", "NOT_FOUND", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED"]
 
 # Map a range of a VMO into a VMAR. When bit 4 (FIXED) of `flags` is set,
 # `offset` is the absolute placement address; otherwise it is the minimum
@@ -536,3 +536,31 @@ args = [{ name = "pin", type = "handle" }]
 returns = []
 rights = [{ arg = "pin", flags = ["MANAGE"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED"]
+
+# Local factory for PageRequest packets: key = pager KOID, data =
+# [original VMO KOID, byte offset, page size, one-shot request token].
+[[syscall]]
+number = 60
+name = "pager_create"
+args = [{ name = "port", type = "handle" }]
+returns = [{ name = "pager", type = "handle" }]
+rights = [{ arg = "port", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED"]
+
+[[syscall]]
+number = 61
+name = "vmo_create_paged"
+args = [{ name = "pager", type = "handle" }, { name = "size", type = "u64" }]
+returns = [{ name = "vmo", type = "handle" }]
+rights = [{ arg = "pager", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED"]
+
+# Complete one request with a permanent INVALID_ADDRESS fault. A stale
+# request cannot change the outcome of an earlier supply or failure.
+[[syscall]]
+number = 62
+name = "vmo_fail"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "request", type = "u64" }]
+returns = []
+rights = [{ arg = "vmo", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NOT_FOUND", "SHOULD_WAIT"]

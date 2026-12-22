@@ -388,6 +388,15 @@ impl<H: Handler> Handler for Running<'_, H> {
     ) -> Result<Handle, Status> {
         self.vmos.clone(self.owner, vmo, scope, offset, len)
     }
+    fn pager_create(&mut self, port: Handle) -> Result<Handle, Status> {
+        self.vmos.pager_create(self.owner, port)
+    }
+    fn vmo_create_paged(&mut self, pager: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos.create_paged(self.owner, pager, size, RamFrames)
+    }
+    fn vmo_fail(&mut self, vmo: Handle, offset: u64, request: u64) -> Result<(), Status> {
+        self.vmos.fail(vmo, offset, request)
+    }
     fn vmo_supply(
         &mut self,
         vmo: Handle,
