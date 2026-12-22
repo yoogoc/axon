@@ -984,6 +984,14 @@ mod tests {
         assert_ne!(v1, v2);
     }
     #[test]
+    fn validator_rejects_unknown_effect() {
+        let document = parse("package net; protocol P { @effect(other) run(); }").unwrap();
+        assert_eq!(
+            validate(&document).unwrap_err().kind,
+            ErrorKind::UnexpectedToken
+        );
+    }
+    #[test]
     fn package_parser_reports_position() {
         let e = parse("pack").unwrap_err();
         assert_eq!(e.position, Position { line: 1, column: 1 });
