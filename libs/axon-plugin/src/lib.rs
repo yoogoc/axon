@@ -15,6 +15,7 @@ pub trait Plugin: Sized + 'static {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     AlreadyRegistered,
+    AtCapacity,
     NotFound,
     InvalidKey,
     Unsupported,

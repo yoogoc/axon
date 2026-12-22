@@ -1,9 +1,12 @@
+use crate::Error;
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     future::Future,
     pin::Pin,
     task::{Context, RawWaker, RawWakerVTable, Waker},
 };
+
+const MAX_TASKS: usize = 64;
 
 const fn noop_raw() -> RawWaker {
     RawWaker::new(core::ptr::null(), &VTABLE)
@@ -28,8 +31,12 @@ impl Executor {
     pub const fn new() -> Self {
         Self { tasks: Vec::new() }
     }
-    pub fn spawn<F: Future<Output = ()> + 'static>(&mut self, future: F) {
+    pub fn spawn<F: Future<Output = ()> + 'static>(&mut self, future: F) -> Result<(), Error> {
+        if self.tasks.len() == MAX_TASKS {
+            return Err(Error::AtCapacity);
+        }
         self.tasks.push(Box::pin(future));
+        Ok(())
     }
     pub fn run_until_stalled(&mut self) -> usize {
         let waker = noop_waker();
@@ -66,7 +73,7 @@ mod tests {
     #[test]
     fn runs_ready_tasks_and_retains_pending_tasks() {
         let mut ex = Executor::new();
-        ex.spawn(async {});
+        ex.spawn(async {}).unwrap();
         let mut polls = 0;
         ex.spawn(core::future::poll_fn(move |_| {
             polls += 1;
@@ -75,7 +82,8 @@ mod tests {
             } else {
                 Poll::Pending
             }
-        }));
+        }))
+        .unwrap();
         assert_eq!(ex.run_until_stalled(), 1);
         assert_eq!(ex.len(), 1);
         assert_eq!(ex.run_until_stalled(), 1);
