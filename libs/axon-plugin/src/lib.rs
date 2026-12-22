@@ -10,6 +10,7 @@ use core::{future::Future, pin::Pin};
 use effects::Effects;
 pub mod executor;
 pub mod join;
+pub mod lifecycle;
 mod local;
 pub use local::{Interceptor, Position, Registry};
 pub mod port;
