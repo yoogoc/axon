@@ -4,6 +4,7 @@ use axon_abi::{
     bootstrap::{DriverMemory, VirtioLayout},
     ipc::MAX_FRAME,
 };
+use axon_devmgr::MatchedTransport;
 use axon_virtio::{
     Error, Transport,
     dma::{Buffer, Mmio, Queue},
@@ -13,7 +14,7 @@ use axon_virtio::{
 pub struct Devices {
     memory: DriverMemory,
     layout: VirtioLayout,
-    available: [Option<Transport<Mmio>>; 32],
+    available: [Option<MatchedTransport<Mmio>>; 32],
     inventory: axon_devmgr::DeviceTree,
     pending: Option<alloc::string::String>,
     pages: u8,
@@ -48,14 +49,14 @@ impl Devices {
             match Transport::new(regs) {
                 Ok(transport) => {
                     let path = alloc::format!("/virtio_mmio@{:x}", layout.base + offset);
-                    inventory
-                        .enumerate(axon_devmgr::Device {
-                            name: &path,
-                            compatible: "virtio,mmio",
-                            irq: Some(layout.irqs[i].into()),
-                        })
+                    let device = axon_devmgr::Device {
+                        name: &path,
+                        compatible: "virtio,mmio",
+                        irq: Some(layout.irqs[i].into()),
+                    };
+                    *slot = inventory
+                        .preprobe(device, transport)
                         .map_err(|_| Status::BAD_STATE)?;
-                    *slot = Some(transport);
                 }
                 Err(Error::NoDevice) => (),
                 Err(error) => return Err(driver_error(error)),
@@ -85,25 +86,23 @@ impl Devices {
         if self.pending.is_some() {
             return Err(Status::BAD_STATE);
         }
-        for (i, slot) in self.available.iter_mut().enumerate() {
-            if slot.as_ref().is_none_or(|dev| dev.info().device_id != id) {
-                continue;
-            }
-            let mut transport = slot.take().unwrap();
-            transport
-                .initialize(required, optional)
-                .map_err(driver_error)?;
-            let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
-            if id != RNG_DEVICE_ID {
-                self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
-            }
-            axon_rt::println!(
-                "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
-                self.layout.irqs[i]
-            );
-            return Ok(Device(transport));
+        let (i, mut transport) =
+            MatchedTransport::take(&mut self.available, id).map_err(|e| match e {
+                axon_devmgr::Error::NotFound => Status::NOT_FOUND,
+                _ => Status::BAD_STATE,
+            })?;
+        transport
+            .initialize(required, optional)
+            .map_err(driver_error)?;
+        let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
+        if id != RNG_DEVICE_ID {
+            self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
         }
-        Err(Status::NOT_FOUND)
+        axon_rt::println!(
+            "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
+            self.layout.irqs[i]
+        );
+        Ok(Device(transport))
     }
     pub fn queue(&mut self, device: &mut Device, index: u32) -> Result<Queue, Status> {
         let i = self.pages as usize;
