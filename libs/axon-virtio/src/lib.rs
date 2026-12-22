@@ -129,6 +129,14 @@ impl<R: RegisterIo> Transport<R> {
         Ok(Self { info: DeviceInfo { device_id, vendor_id: io.read32(mmio::VENDOR_ID) }, io })
     }
     pub fn info(&self) -> DeviceInfo { self.info }
+    pub fn negotiate_features(&mut self, supported: u64, wanted: u64) -> u64 {
+        let negotiated = supported & wanted;
+        self.io.write32(mmio::DEVICE_FEATURES_SEL, 0);
+        self.io.write32(mmio::DRIVER_FEATURES, negotiated as u32);
+        self.io.write32(mmio::DRIVER_FEATURES_SEL, 1);
+        self.io.write32(mmio::DRIVER_FEATURES, (negotiated >> 32) as u32);
+        negotiated
+    }
     pub fn select_queue(&mut self, index: u32, size: u32) -> Result<(), Error> {
         self.io.write32(mmio::QUEUE_SEL, index);
         let max = self.io.read32(mmio::QUEUE_NUM_MAX);
