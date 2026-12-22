@@ -1,0 +1,88 @@
+use alloc::collections::VecDeque;
+
+use crate::{Error, executor::Executor};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub key: u64,
+    pub kind: EventKind,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Readable,
+    Writable,
+    Closed,
+    Reply,
+}
+
+/// Bounded event queue owned by one executor. Kernel Port integration can feed
+/// it packets without exposing mutable executor internals.
+pub struct Reactor {
+    queue: VecDeque<Event>,
+    capacity: usize,
+}
+impl Reactor {
+    pub fn new(capacity: usize) -> Result<Self, Error> {
+        if capacity == 0 {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Self {
+            queue: VecDeque::with_capacity(capacity),
+            capacity,
+        })
+    }
+    pub fn push(&mut self, event: Event) -> Result<(), Error> {
+        if self.queue.len() == self.capacity {
+            return Err(Error::AtCapacity);
+        }
+        self.queue.push_back(event);
+        Ok(())
+    }
+    pub fn pop(&mut self) -> Option<Event> {
+        self.queue.pop_front()
+    }
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+    pub fn drive(&mut self, executor: &mut Executor) -> usize {
+        let mut events = 0;
+        while self.pop().is_some() {
+            events += 1;
+        }
+        events + executor.poll_once()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reactor_is_fifo_and_bounded() {
+        let mut reactor = Reactor::new(2).unwrap();
+        reactor
+            .push(Event {
+                key: 1,
+                kind: EventKind::Readable,
+            })
+            .unwrap();
+        reactor
+            .push(Event {
+                key: 2,
+                kind: EventKind::Reply,
+            })
+            .unwrap();
+        assert_eq!(
+            reactor.push(Event {
+                key: 3,
+                kind: EventKind::Closed
+            }),
+            Err(Error::AtCapacity)
+        );
+        assert_eq!(reactor.pop().unwrap().key, 1);
+        assert_eq!(reactor.pop().unwrap().key, 2);
+        assert!(reactor.is_empty());
+    }
+}
