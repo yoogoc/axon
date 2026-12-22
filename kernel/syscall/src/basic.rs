@@ -154,14 +154,22 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     }
     fn ipc_call(
         &mut self,
-        _: Handle,
+        endpoint: Handle,
         _: u64,
         _: u64,
         _: u64,
         _: u64,
         _: Instant,
     ) -> Result<(), Status> {
-        Err(Status::BAD_STATE)
+        let now = (self.clock)();
+        let _endpoint = self
+            .table
+            .lookup_object::<axon_object::endpoint::Endpoint<A>>(
+                endpoint,
+                now,
+                axon_abi::Rights::WRITE,
+            )?;
+        Err(Status::NOT_SUPPORTED)
     }
     fn ipc_reply_recv(
         &mut self,
