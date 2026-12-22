@@ -1,0 +1,174 @@
+//! Only ash can submit a patch. Its single service loop gates admission to
+//! fs and net until both the new configuration and journal are committed.
+use crate::services::Services;
+use axon_abi::Status;
+use axon_journald::volume::{Error as Io, Record};
+use axon_realmd::{
+    Error,
+    patch::{APPLY, PATCH_LEN, PatchFile, PatchLayers, REVERT},
+};
+use core::fmt::{self, Write};
+
+const ROOT: u64 = 1;
+impl Services {
+    pub fn replay_patches(&mut self) -> Result<(), Status> {
+        let mut layers = PatchLayers::default();
+        self.journal
+            .query(0, self.journal.count(), None, |_, entry| {
+                if entry.realm != ROOT {
+                    return Err(Io::Corrupt);
+                }
+                layers
+                    .replay(entry.kind, entry.payload)
+                    .map_err(|_| Io::Corrupt)
+            })
+            .map_err(|_| Status::BAD_STATE)?;
+        // Do not launch superseded providers or run historical side effects.
+        let view = layers.effective();
+        if view.net.is_some() {
+            self.replace_net()?;
+        }
+        if view.fs_counter {
+            self.counter.set(true).map_err(|_| Status::BAD_STATE)?;
+        }
+        self.patches = layers;
+        Ok(())
+    }
+
+    fn update(&mut self, args: &str) -> Result<u64, &'static str> {
+        let scope = self
+            .scope_info()
+            .map_err(|_| "scope unavailable")?
+            .koid
+            .as_raw();
+        // SAFETY: no pointer arguments.
+        let time = unsafe { axon_sys::clock_get() }
+            .map_err(|_| "clock unavailable")?
+            .0;
+        let old = self.patches.effective();
+        let change = if let Some(path) = args.strip_prefix("apply ") {
+            let mut bytes = [0; PATCH_LEN + 1];
+            let path = self.files.path(path.trim());
+            let len = self
+                .files
+                .root
+                .read_file(path.as_bytes(), 0, &mut bytes)
+                .map_err(|_| "cannot read patch")?;
+            self.patches.apply(&bytes[..len]).map_err(|e| match e {
+                axon_realmd::patch::Error::Duplicate => "already applied",
+                _ => "invalid patch",
+            })?
+        } else if let Some(id) = args.strip_prefix("revert ") {
+            let id = id.trim().parse().map_err(|_| "invalid id")?;
+            self.patches.revert(id).map_err(|_| "not active")?
+        } else {
+            return Err("usage: patch apply <file> | patch revert <id> | patch ls");
+        };
+        let next = change.next();
+        let (kind, bytes) = change.record();
+        let id = PatchFile::decode(&bytes).unwrap().id;
+        let replacement = if next.net != old.net {
+            Some(
+                self.network
+                    .as_ref()
+                    .ok_or("net unavailable")?
+                    .prepare_replacement(),
+            )
+        } else {
+            None
+        };
+        let attach = next.fs_counter && !self.counter.active();
+        if attach {
+            self.counter
+                .set(true)
+                .map_err(|_| "cannot attach interceptor")?;
+        }
+        // Start an added process before persisting, but defer destroying a
+        // removed one until success so an abort preserves the old count.
+        let mut persist = || {
+            self.journal
+                .append(Record {
+                    time,
+                    realm: ROOT,
+                    scope,
+                    kind,
+                    payload: &bytes,
+                })
+                .map(|_| ())
+                .map_err(|_| Error::Persistence)
+        };
+        let outcome = if replacement.is_some() {
+            self.realm.replace_transactional("net", persist)
+        } else {
+            persist()
+        };
+        if let Err(error) = outcome {
+            if attach {
+                self.counter.set(false).expect("abort staged interceptor");
+            }
+            return Err(if error == Error::Persistence {
+                "journal write failed"
+            } else {
+                "net replacement failed"
+            });
+        }
+        if let Some(socket) = replacement {
+            self.network.as_mut().unwrap().commit_replacement(socket);
+        }
+        if !next.fs_counter {
+            self.counter.set(false).expect("detach interceptor");
+        }
+        change.commit();
+        Ok(id)
+    }
+
+    pub fn patch(&mut self, args: &str) -> fmt::Result {
+        if args == "ls" {
+            self.console.write_str("active=[")?;
+            for (i, id) in self.patches.ids().enumerate() {
+                if i != 0 {
+                    self.console.write_char(',')?;
+                }
+                write!(self.console, "{id}")?;
+            }
+            let view = self.patches.effective();
+            return write!(
+                self.console,
+                "] fs_counter={} net={:?}\r\n",
+                view.fs_counter, view.net
+            );
+        }
+        match self.update(args) {
+            Ok(id) => write!(self.console, "patch committed id={id}\r\n"),
+            Err(reason) => write!(self.console, "patch: {reason}\r\n"),
+        }
+    }
+
+    pub fn show_journal(&mut self, args: &str) -> fmt::Result {
+        let out = &mut self.console;
+        let show = |seq, record: Record<'_>| {
+            let op = match record.kind {
+                APPLY => "apply",
+                REVERT => "revert",
+                _ => return Err(Io::Corrupt),
+            };
+            let patch = PatchFile::decode(record.payload).map_err(|_| Io::Corrupt)?;
+            write!(
+                out,
+                "seq={seq} {op} id={} time={} realm={} scope={}\r\n",
+                patch.id, record.time, record.realm, record.scope
+            )
+            .map_err(|_| Io::Io)
+        };
+        let result = match args {
+            "tail" => self.journal.tail(16, show),
+            "query apply" => self.journal.query(0, 32, Some(APPLY), show),
+            "query revert" => self.journal.query(0, 32, Some(REVERT), show),
+            _ => return out.write_str("usage: journal tail | journal query apply|revert\r\n"),
+        };
+        if let Err(e) = result {
+            write!(out, "journal: {e:?}\r\n")?;
+        }
+        Ok(())
+    }
+}

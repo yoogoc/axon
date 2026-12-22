@@ -10,6 +10,7 @@ mod disk;
 mod editor;
 mod files;
 mod network;
+mod patches;
 mod services;
 #[global_allocator]
 static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
@@ -94,7 +95,8 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         let seed = u64::from_le_bytes(seed[..8].try_into().unwrap());
         let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
         let mut host = services::Services::start(scope, profile, &mut devices, seed, counter)?;
-        axon_rt::println!("journald: opened {} records", host.journal.count());
+        host.replay_patches()?;
+        axon_rt::println!("journald: replayed {} records", host.journal.count());
         host.console
             .send(b"Axon ash v0. Type help for commands.\r\n")?;
         *stage = axon_abi::bootstrap::Bootstrap::SERVICE_READY;

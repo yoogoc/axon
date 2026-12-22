@@ -16,7 +16,7 @@ impl<D: BlockDevice> Files<D> {
         }
     }
 
-    fn path(&self, arg: &str) -> String {
+    pub fn path(&self, arg: &str) -> String {
         let mut path = if arg.starts_with('/') {
             String::new()
         } else {

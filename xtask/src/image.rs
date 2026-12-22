@@ -126,6 +126,16 @@ pub fn prepare(
 fn prepare_root() -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new("target/axon-root");
     fs::create_dir_all(root.join("etc"))?;
+    use axon_realmd::patch::{Action::*, encode_patch};
+    for (name, id, ops) in [
+        ("counter.ap1", 1, &[SetFsCounter(true)][..]),
+        ("net.ap1", 2, &[ReplaceNet, SetFsCounter(false)][..]),
+    ] {
+        fs::write(
+            root.join("etc").join(name),
+            encode_patch(id, ops).map_err(|_| "invalid sample patch")?,
+        )?;
+    }
     let greeting = b"Welcome to Axon\n";
     fs::write(root.join("etc/motd"), greeting)?;
     fs::write(

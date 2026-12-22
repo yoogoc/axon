@@ -28,8 +28,10 @@ pub fn run(mut host: Services) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
-                    host.console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\nrealm ls [/]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\nrealm counter on|off|status|crash\r\n")?
+                    host.console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\nrealm ls [/]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\nrealm counter on|off|status|crash\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert\r\n")?
                 }
+                "patch" => host.patch(arg.trim()).map_err(|_| Status::BAD_STATE)?,
+                "journal" => host.show_journal(arg.trim()).map_err(|_| Status::BAD_STATE)?,
                 "call" => host.call(arg.trim()).map_err(|_| Status::BAD_STATE)?,
                 "realm" if arg.starts_with("counter ") => host.counter.command(arg[8..].trim(), &mut host.console).map_err(|_| Status::BAD_STATE)?,
                 "realm" | "slot" => host.inspect(cmd, arg.trim()).map_err(|_| Status::BAD_STATE)?,
