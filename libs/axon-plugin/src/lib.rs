@@ -1,8 +1,8 @@
 #![no_std]
 
 extern crate alloc;
-use alloc::boxed::Box;
-use core::cell::Cell;
+use alloc::{boxed::Box, vec::Vec};
+use core::cell::{Cell, RefCell};
 use core::{future::Future, pin::Pin};
 pub mod executor;
 pub mod join;
@@ -42,12 +42,17 @@ impl<'a> ServiceKey<'a> {
 pub struct Ctx {
     services: &'static [ServiceKey<'static>],
     disposed: Cell<bool>,
+    effects: RefCell<Vec<Effect>>,
+}
+struct Effect {
+    dispose: Option<Box<dyn FnOnce()>>,
 }
 impl Ctx {
     pub const fn new(services: &'static [ServiceKey<'static>]) -> Self {
         Self {
             services,
             disposed: Cell::new(false),
+            effects: RefCell::new(Vec::new()),
         }
     }
     pub fn try_get(&self, key: &str) -> Option<ServiceKey<'static>> {
@@ -59,8 +64,28 @@ impl Ctx {
             .copied()
             .find(|service| service.0 == key)
     }
+    pub fn effect<F>(&self, disposer: F) -> Result<(), Error>
+    where
+        F: FnOnce() + 'static,
+    {
+        if self.is_disposed() {
+            return Err(Error::Disposed);
+        }
+        self.effects.borrow_mut().push(Effect {
+            dispose: Some(Box::new(disposer)),
+        });
+        Ok(())
+    }
     pub fn dispose(&self) {
-        self.disposed.set(true);
+        if self.disposed.replace(true) {
+            return;
+        }
+        let mut effects = self.effects.borrow_mut();
+        while let Some(mut effect) = effects.pop() {
+            if let Some(dispose) = effect.dispose.take() {
+                dispose();
+            }
+        }
     }
     pub fn is_disposed(&self) -> bool {
         self.disposed.get()
