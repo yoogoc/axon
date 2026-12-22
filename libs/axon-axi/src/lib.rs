@@ -169,6 +169,43 @@ pub enum ErrorKind {
     DuplicateDeclaration,
     InvalidVersion,
 }
+pub fn check_compatibility(baseline: &Document, current: &Document) -> Result<(), ParseError> {
+    if baseline.package != current.package || baseline.package_version != current.package_version {
+        return Err(ParseError {
+            position: Position { line: 1, column: 1 },
+            kind: ErrorKind::UnexpectedToken,
+        });
+    }
+    for old_protocol in &baseline.protocols {
+        let new_protocol = current
+            .protocols
+            .iter()
+            .find(|p| p.name == old_protocol.name)
+            .ok_or(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::DuplicateDeclaration,
+            })?;
+        for old_method in &old_protocol.methods {
+            let new_method = new_protocol
+                .methods
+                .iter()
+                .find(|m| m.name == old_method.name)
+                .ok_or(ParseError {
+                    position: Position { line: 1, column: 1 },
+                    kind: ErrorKind::DuplicateDeclaration,
+                })?;
+            if old_method.arguments != new_method.arguments
+                || old_method.result != new_method.result
+            {
+                return Err(ParseError {
+                    position: Position { line: 1, column: 1 },
+                    kind: ErrorKind::UnexpectedToken,
+                });
+            }
+        }
+    }
+    Ok(())
+}
 pub fn validate(document: &Document) -> Result<(), ParseError> {
     if document.package_version == 0 {
         return Err(ParseError {
