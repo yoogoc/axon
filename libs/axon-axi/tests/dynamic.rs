@@ -175,6 +175,92 @@ fn empty_and_unicode_values_interoperate_with_wire_helpers() {
 }
 
 #[test]
+fn malformed_nested_tails_cannot_alias_or_amplify() {
+    let doc = schema("package p; protocol S { v() -> vec<bytes>; m() -> map<string,u8>; }");
+    let vector = Codec::new(&doc, &[], "S", "v", Return).unwrap();
+    let wire = round_trip(&vector, "[[1],[2]]");
+    for (index, value) in [(4, 15), (8, 0), (8, 16), (8, 25), (16, 24), (20, 255)] {
+        let mut bad = wire.clone();
+        bad[index] = value;
+        assert_eq!(vector.decode(&bad), Err(Error::InvalidWire));
+    }
+    let map = Codec::new(&doc, &[], "S", "m", Return).unwrap();
+    let mut wire = round_trip(&map, r#"{"a":1,"b":2}"#);
+    wire[48] = b'a';
+    assert_eq!(map.decode(&wire), Err(Error::InvalidWire));
+}
+
+#[test]
+fn explicit_budgets_bound_both_directions_and_schema_expansion() {
+    use axon_axi::dynamic::{MAX_BYTES, MAX_DEPTH, MAX_VALUES};
+    let doc = schema(
+        "package p; struct Loop { x: Loop } protocol S {
+      v() -> vec<u8>; b() -> bytes; s() -> string; r() -> Loop; a() -> [u64;999999999]; }",
+    );
+    let codec = |name| Codec::new(&doc, &[], "S", name, Return);
+    let vector = codec("v").unwrap();
+    let limit = Err(Error::LimitExceeded);
+    assert_eq!(vector.encode(&"[".repeat(MAX_DEPTH + 1)), limit);
+    assert_eq!(
+        vector.encode(&format!("[{}1]", "1,".repeat(MAX_VALUES))),
+        limit
+    );
+    assert_eq!(vector.encode(&" ".repeat(MAX_BYTES + 1)), limit);
+    assert_eq!(
+        vector.decode(&vec![0; MAX_BYTES + 1]),
+        Err(Error::LimitExceeded)
+    );
+    let too_many = parse_type("bytes")
+        .unwrap()
+        .encode_value(&vec![0; MAX_VALUES])
+        .unwrap();
+    assert_eq!(
+        codec("b").unwrap().decode(&too_many),
+        Err(Error::LimitExceeded)
+    );
+    let escaped = parse_type("string")
+        .unwrap()
+        .encode_value(&vec![0; MAX_BYTES / 2])
+        .unwrap();
+    assert_eq!(
+        codec("s").unwrap().decode(&escaped),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(
+        codec("s")
+            .unwrap()
+            .encode(&format!("\"{}\"", "a".repeat(MAX_BYTES - 2))),
+        limit
+    );
+    for name in ["a", "r"] {
+        assert!(matches!(codec(name), Err(Error::LimitExceeded)));
+    }
+    assert!(matches!(codec("missing"), Err(Error::UnknownMethod)));
+}
+
+#[test]
+fn signed_values_finite_floats_and_multidimensional_arrays() {
+    let doc = schema("package p; protocol S { f(x:i8, y:i64, z:[[i16;2];2]) -> f64; }");
+    let args = Codec::new(&doc, &[], "S", "f", Arguments).unwrap();
+    let json = r#"{"x":-128,"y":-9223372036854775808,"z":[[1,-1],[32767,-32768]]}"#;
+    round_trip(&args, json);
+    assert_eq!(
+        args.encode(&json.replace("-128", "-129")),
+        Err(Error::NumberOutOfRange)
+    );
+    let float = Codec::new(&doc, &[], "S", "f", Return).unwrap();
+    round_trip(&float, "-0.0");
+    assert_eq!(float.encode("1.5e+1").unwrap(), 15f64.to_le_bytes());
+    for invalid in ["1.", ".0", "1e", "1e-", "+1", "NaN", "1e999"] {
+        assert!(float.encode(invalid).is_err());
+    }
+    assert_eq!(
+        float.decode(&f64::INFINITY.to_le_bytes()),
+        Err(Error::InvalidWire)
+    );
+}
+
+#[test]
 fn malformed_json_and_wire_are_errors() {
     let doc = schema("package test; protocol S { run(a:string, b:u8) -> option<bool>; }");
     let args = Codec::new(&doc, &[], "S", "run", Arguments).unwrap();
