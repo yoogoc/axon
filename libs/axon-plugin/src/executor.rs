@@ -143,6 +143,14 @@ mod tests {
         assert!(ex.is_empty());
     }
     #[test]
+    fn run_until_idle_stops_with_pending_work() {
+        let mut ex = Executor::new();
+        ex.spawn(core::future::pending::<()>()).unwrap();
+        assert_eq!(ex.run_until_idle(), 0);
+        assert_eq!(ex.len(), 1);
+    }
+
+    #[test]
     fn stop_cancels_and_rejects_future_spawns() {
         let mut ex = Executor::new();
         ex.spawn(async {}).unwrap();
