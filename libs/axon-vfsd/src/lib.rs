@@ -7,6 +7,8 @@ pub mod block;
 pub mod tmpfs;
 pub mod fat;
 pub mod ext4;
+pub mod ext4_inode;
+pub use ext4_inode::Inode;
 pub use ext4::{Error as Ext4Error, Reader as Ext4Reader, Superblock};
 pub use fat::{FatEntry, FatFs};
 pub use tmpfs::{Error as TmpfsError, File, Tmpfs};
