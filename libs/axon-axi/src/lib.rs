@@ -35,19 +35,24 @@ pub struct MethodSchema {
     pub annotations: Vec<Annotation>,
 }
 
-fn json_escape(value: &str) -> String {
-    let mut escaped = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'"' => escaped.push_str("\\\""),
-            b'\\' => escaped.push_str("\\\\"),
-            b'\n' => escaped.push_str("\\n"),
-            b'\r' => escaped.push_str("\\r"),
-            b'\t' => escaped.push_str("\\t"),
-            byte if byte < 0x20 => escaped.push_str(&format!("\\u{:04x}", byte)),
-            byte => escaped.push(byte as char),
+fn write_json_escaped(out: &mut impl core::fmt::Write, value: &str) -> core::fmt::Result {
+    for ch in value.chars() {
+        match ch {
+            '"' => out.write_str("\\\"")?,
+            '\\' => out.write_str("\\\\")?,
+            '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
+            '\t' => out.write_str("\\t")?,
+            ch if ch < ' ' => write!(out, "\\u{:04x}", ch as u32)?,
+            ch => out.write_char(ch)?,
         }
     }
+    Ok(())
+}
+
+fn json_escape(value: &str) -> String {
+    let mut escaped = String::new();
+    write_json_escaped(&mut escaped, value).unwrap();
     escaped
 }
 
@@ -1638,6 +1643,7 @@ mod tests {
     fn json_schema_escapes_string_fields() {
         assert_eq!(json_escape("a\"b"), "a\\\"b");
         assert_eq!(json_escape("line\n"), "line\\n");
+        assert_eq!(json_escape("雪\0"), "雪\\u0000");
     }
 
     #[test]
