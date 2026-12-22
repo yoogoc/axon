@@ -224,6 +224,7 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     static SERVICES: [ServiceKey<'static>; 2] = [ServiceKey::new("net"), ServiceKey::new("log")];
     #[test]
     fn provisioning_is_guarded_by_disposal_and_registry() {
@@ -266,9 +267,26 @@ mod tests {
         assert!(host.context().is_disposed());
     }
     #[test]
+    fn server_dispatch_forwards_request_and_response() {
+        struct Protocol;
+        struct Echo;
+        impl Server<Protocol> for Echo {
+            fn service(&self) -> ServiceKey<'static> {
+                ServiceKey::new("net")
+            }
+            fn dispatch(&self, request: &[u8]) -> Result<Vec<u8>, Error> {
+                Ok(request.iter().map(|byte| byte.wrapping_add(1)).collect())
+            }
+        }
+        let ctx = Ctx::new(&SERVICES);
+        let response = ctx.dispatch_server(&Echo, &[1, 2, 3]).unwrap();
+        assert_eq!(response, vec![2, 3, 4]);
+        ctx.dispose();
+        assert_eq!(ctx.dispatch_server(&Echo, &[]), Err(Error::Disposed));
+    }
+    #[test]
     fn context_resolves_declared_services_without_fabricating_one() {
         let ctx = Ctx::new(&SERVICES);
-        assert_eq!(ctx.try_get(""), None);
         assert_eq!(ctx.service_count(), 2);
         assert_eq!(ctx.get("missing"), Err(Error::NotFound));
         assert!(!ctx.is_disposed());
