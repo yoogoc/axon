@@ -22,6 +22,11 @@ pub const ECHO_PORT: u16 = 7;
 pub trait Ethernet {
     /// A stable unicast address for the interface.
     fn mac(&self) -> [u8; 6];
+    /// Read live carrier, or `None` if a stable sample is unavailable.
+    /// Devices without link sensing are assumed connected.
+    fn link_up(&self) -> Option<bool> {
+        Some(true)
+    }
     /// Copy one complete frame into the 1514-byte buffer, or return `None`
     /// when there is no frame available.
     fn receive(&mut self, frame: &mut [u8]) -> Option<usize>;
@@ -31,13 +36,15 @@ pub trait Ethernet {
 
 struct Adapter<D> {
     device: D,
+    io_enabled: bool,
     rx: Box<[u8]>,
     tx: Box<[u8]>,
 }
 
-impl<D> Adapter<D> {
+impl<D: Ethernet> Adapter<D> {
     fn new(device: D) -> Self {
         Self {
+            io_enabled: device.link_up() == Some(true),
             device,
             rx: vec![0; FRAME_LEN].into_boxed_slice(),
             tx: vec![0; FRAME_LEN].into_boxed_slice(),
@@ -75,13 +82,17 @@ impl<D: Ethernet> Device for Adapter<D> {
         Self: 'a;
 
     fn receive(&mut self, _: Instant) -> Option<(Rx<'_>, Tx<'_, D>)> {
+        if !self.io_enabled {
+            return None;
+        }
         let len = self.device.receive(&mut self.rx)?;
         let frame = self.rx.get(..len)?;
         Some((Rx(frame), Tx(&mut self.device, &mut self.tx)))
     }
 
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_, D>> {
-        Some(Tx(&mut self.device, &mut self.tx))
+        self.io_enabled
+            .then_some(Tx(&mut self.device, &mut self.tx))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -183,6 +194,8 @@ impl<D: Ethernet> Stack<D> {
     /// if the driver has not signaled any incoming packets.
     pub fn poll(&mut self, now_ms: i64) {
         let now = Instant::from_millis(now_ms);
+        // Avoid touching queues without carrier, but still drive lease expiry.
+        self.adapter.io_enabled = self.link_up() == Some(true);
         // Keep timers and the caller making progress even under continuous RX.
         for _ in 0..RX_BUDGET {
             if self
@@ -256,6 +269,12 @@ impl<D: Ethernet> Stack<D> {
     /// The NIC's Ethernet address, independent of DHCP state.
     pub fn mac(&self) -> [u8; 6] {
         self.adapter.device.mac()
+    }
+
+    /// Sample the NIC directly, independent of polling and DHCP. A `None`
+    /// sample is inconclusive and should not generate a link transition.
+    pub fn link_up(&self) -> Option<bool> {
+        self.adapter.device.link_up()
     }
 
     /// The active DHCP routes, or `None` while there is no lease.

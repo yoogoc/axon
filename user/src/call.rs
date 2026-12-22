@@ -256,7 +256,12 @@ impl Services {
                 self.sectors
             )),
             ("dev.net.0", "mac") => Ok(format!("{:?}", net.ok_or(Status::NOT_FOUND)?.mac())),
-            ("dev.net.0" | "net", "link_up") => Ok(format!("{}", net.is_some())),
+            ("dev.net.0" | "net", "link_up") => {
+                let up = net
+                    .and_then(|nic| nic.link_up())
+                    .ok_or(Status::SHOULD_WAIT)?;
+                Ok(format!("{up}"))
+            }
             ("net", "addresses") => Ok(match net.and_then(|n| n.ipv4()) {
                 Some(addr) => format!("[{}]", ip(addr)),
                 None => "[]".into(),

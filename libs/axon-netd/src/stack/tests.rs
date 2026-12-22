@@ -13,6 +13,7 @@ const SERVER: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
 
 struct Nic {
     mac: EthernetAddress,
+    carrier: Option<bool>,
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
 }
@@ -21,6 +22,7 @@ impl Nic {
     fn new(mac: EthernetAddress) -> Self {
         Self {
             mac,
+            carrier: Some(true),
             rx: VecDeque::new(),
             tx: VecDeque::new(),
         }
@@ -30,6 +32,10 @@ impl Nic {
 impl Ethernet for Nic {
     fn mac(&self) -> [u8; 6] {
         self.mac.0
+    }
+
+    fn link_up(&self) -> Option<bool> {
+        self.carrier
     }
 
     fn receive(&mut self, frame: &mut [u8]) -> Option<usize> {
@@ -140,6 +146,24 @@ fn acquire_lease() -> Stack<Nic> {
     stack.poll(3);
     assert_eq!(stack.ipv4(), Some(CLIENT.octets()));
     stack
+}
+
+#[test]
+fn live_carrier_gates_io_but_not_lease_expiry() {
+    let mut stack = acquire_lease();
+    for sample in [None, Some(false)] {
+        stack.adapter.device.carrier = sample;
+        assert_eq!(stack.link_up(), sample);
+        assert_eq!(stack.ipv4(), Some(CLIENT.octets()));
+    }
+    stack.poll(60_003);
+    assert_eq!(stack.ipv4(), None);
+    stack.poll(60_004);
+    assert!(stack.adapter.device.tx.is_empty());
+    stack.adapter.device.carrier = Some(true);
+    assert_eq!(stack.link_up(), Some(true));
+    stack.poll(60_005);
+    take_dhcp(&mut stack.adapter.device, DhcpMessageType::Discover);
 }
 
 #[test]

@@ -4,6 +4,7 @@ use axon_netd::stack::{Ethernet, Stack};
 use axon_virtio::{
     dma::{Buffer, Queue},
     drivers::NET_DEVICE_ID,
+    net::{self, VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS},
 };
 
 // VIRTIO_F_VERSION_1 includes num_buffers even without mergeable RX.
@@ -23,15 +24,13 @@ pub struct Nic {
 
 impl Nic {
     pub fn open(devices: &mut Devices) -> Result<Self, Status> {
-        let mut device = devices.take(NET_DEVICE_ID, 1 << 5, 0)?; // VIRTIO_NET_F_MAC
-        let mut rx = devices.queue(&mut device, 0)?;
-        let tx = devices.queue(&mut device, 1)?;
-        let mut mac = [0; 6];
-        mac[..4].copy_from_slice(&device.0.config32(0).to_le_bytes());
-        mac[4..].copy_from_slice(&device.0.config32(4).to_le_bytes()[..2]);
+        let mut device = devices.take(NET_DEVICE_ID, VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS)?;
+        let mac = net::mac(&device.0).ok_or(Status::BAD_STATE)?;
         if mac[0] & 1 != 0 || mac == [0; 6] {
             return Err(Status::INVALID_ARGS);
         }
+        let mut rx = devices.queue(&mut device, 0)?;
+        let tx = devices.queue(&mut device, 1)?;
         device.0.driver_ready().map_err(|_| Status::BAD_STATE)?;
         rx.submit(&mut device.0, &[RECEIVE])
             .map_err(|_| Status::BAD_STATE)?;
@@ -47,6 +46,11 @@ impl Nic {
         let start = now_ms()?;
         let mut stack = Stack::new_with_seed(self, start, seed);
         loop {
+            // Keep the NIC available for link queries and subsequent DHCP
+            // polling even when the cable is disconnected at boot.
+            if stack.link_up() == Some(false) {
+                return Ok(stack);
+            }
             let now = now_ms()?;
             stack.poll(now);
             if let Some([a, b, c, d]) = stack.ipv4() {
@@ -63,6 +67,9 @@ impl Nic {
 impl Ethernet for Nic {
     fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+    fn link_up(&self) -> Option<bool> {
+        net::link_up(&self.device.0)
     }
     fn receive(&mut self, frame: &mut [u8]) -> Option<usize> {
         let size = self.rx.poll().expect("invalid virtio-net completion")?;
