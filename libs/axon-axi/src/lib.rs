@@ -535,54 +535,83 @@ pub enum ErrorKind {
     InvalidVersion,
 }
 pub fn check_compatibility(baseline: &Document, current: &Document) -> Result<(), ParseError> {
-    if baseline.package != current.package || baseline.package_version != current.package_version {
-        return Err(ParseError {
-            position: Position { line: 1, column: 1 },
-            kind: ErrorKind::UnexpectedToken,
-        });
+    check_compatibility_detailed(baseline, current).map_err(|(kind, _)| ParseError {
+        position: Position { line: 1, column: 1 },
+        kind,
+    })
+}
+
+/// Compare validated documents, naming the first incompatible declaration for CI.
+/// A new major version starts a new contract, but cannot rename the package.
+pub fn check_compatibility_detailed(
+    baseline: &Document,
+    current: &Document,
+) -> Result<(), (ErrorKind, String)> {
+    use ErrorKind::{DuplicateDeclaration as Removed, InvalidVersion, UnexpectedToken as Changed};
+    if baseline.package != current.package {
+        return Err((
+            Changed,
+            format!(
+                "package {} renamed to {}",
+                baseline.package, current.package
+            ),
+        ));
+    }
+    if current.package_version < baseline.package_version {
+        return Err((
+            InvalidVersion,
+            format!(
+                "major version decreased from {} to {}",
+                baseline.package_version, current.package_version
+            ),
+        ));
+    }
+    if current.package_version > baseline.package_version {
+        return Ok(());
+    }
+    for import in &baseline.imports {
+        if !current.imports.contains(import) {
+            return Err((
+                Changed,
+                format!(
+                    "removed or changed import {}@{}",
+                    import.path, import.version
+                ),
+            ));
+        }
     }
     for old_type in &baseline.types {
-        let old_name = type_name(old_type);
+        let name = type_name(old_type);
         let new_type = current
             .types
             .iter()
-            .find(|item| type_name(item) == old_name)
-            .ok_or(ParseError {
-                position: Position { line: 1, column: 1 },
-                kind: ErrorKind::DuplicateDeclaration,
-            })?;
+            .find(|item| type_name(item) == name)
+            .ok_or_else(|| (Removed, format!("removed type {name}")))?;
         if !compatible_type(old_type, new_type) {
-            return Err(ParseError {
-                position: Position { line: 1, column: 1 },
-                kind: ErrorKind::UnexpectedToken,
-            });
+            return Err((Changed, format!("incompatible layout of type {name}")));
         }
     }
     for old_protocol in &baseline.protocols {
+        let name = &old_protocol.name;
         let new_protocol = current
             .protocols
             .iter()
-            .find(|p| p.name == old_protocol.name)
-            .ok_or(ParseError {
-                position: Position { line: 1, column: 1 },
-                kind: ErrorKind::DuplicateDeclaration,
-            })?;
-        for old_method in &old_protocol.methods {
-            let new_method = new_protocol
+            .find(|p| p.name == *name)
+            .ok_or_else(|| (Removed, format!("removed protocol {name}")))?;
+        // Method ordinals are positional: insertions before existing methods are breaking.
+        for (index, old) in old_protocol.methods.iter().enumerate() {
+            let new = new_protocol
                 .methods
-                .iter()
-                .find(|m| m.name == old_method.name)
-                .ok_or(ParseError {
-                    position: Position { line: 1, column: 1 },
-                    kind: ErrorKind::DuplicateDeclaration,
+                .get(index)
+                .filter(|m| m.name == old.name)
+                .ok_or_else(|| {
+                    (
+                        Removed,
+                        format!("removed or reordered method {name}.{}", old.name),
+                    )
                 })?;
-            if old_method.arguments != new_method.arguments
-                || old_method.result != new_method.result
-            {
-                return Err(ParseError {
-                    position: Position { line: 1, column: 1 },
-                    kind: ErrorKind::UnexpectedToken,
-                });
+            if old.arguments != new.arguments || old.result != new.result {
+                return Err((Changed, format!("changed signature of {name}.{}", old.name)));
             }
         }
     }
@@ -1392,6 +1421,33 @@ mod tests {
             check_compatibility(&baseline, &current).unwrap_err().kind,
             ErrorKind::DuplicateDeclaration
         );
+    }
+
+    #[test]
+    fn compatibility_requires_append_only_changes_within_a_major_version() {
+        let base = parse_and_validate(
+            "package p @2; struct A { x:u32, y:u32 } protocol S { run(a:A) -> u32; stop(); }",
+        )
+        .unwrap();
+        let added = parse_and_validate(
+            "package p @2; struct A { x:u32, y:u32, z:bytes } protocol S { run(a:A) -> u32; stop(); extra(); }",
+        ).unwrap();
+        assert_eq!(check_compatibility(&base, &added), Ok(()));
+        for source in [
+            "package p @2; struct A { x:u64, y:u32 } protocol S { run(a:A) -> u32; stop(); }",
+            "package p @2; struct A { y:u32, x:u32 } protocol S { run(a:A) -> u32; stop(); }",
+            "package p @2; struct A { x:u32, y:u32 } protocol S { stop(); run(a:A) -> u32; }",
+            "package p @2; struct A { x:u32, y:u32 } protocol S { run(a:u8) -> u32; stop(); }",
+            "package p @2; struct A { x:u32, y:u32 } protocol S { run(a:A) -> u64; stop(); }",
+            "package p @2; struct A { x:u32, y:u32 }",
+            "package p @1;",
+            "package other @3;",
+        ] {
+            let current = parse_and_validate(source).unwrap();
+            assert!(check_compatibility(&base, &current).is_err(), "{source}");
+        }
+        let next = parse_and_validate("package p @3; protocol S { replacement(); }").unwrap();
+        assert_eq!(check_compatibility(&base, &next), Ok(()));
     }
 
     #[test]
