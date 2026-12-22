@@ -143,6 +143,107 @@ impl DriverMemory {
     }
 }
 
+/// DTB-derived metadata for the trusted driver's QEMU virt aperture. This
+/// describes the mapping; it does not grant IRQ or physical memory access.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct VirtioLayout {
+    pub base: u64,
+    pub irqs: [u16; 32],
+}
+
+impl VirtioLayout {
+    pub const STRIDE: u64 = 512;
+    pub const LEN: usize = 72;
+    /// Single buffered message: the existing eight memory words plus layout.
+    pub const HEADER: MsgHeader = MsgHeader {
+        method: 2,
+        len: DriverMemory::HEADER.len + Self::LEN as u32,
+        ..Bootstrap::HEADER
+    };
+    pub fn pack(self, memory: DriverMemory, body: &mut [u8]) -> Result<(), Status> {
+        if body.len() != Self::HEADER.len as usize {
+            return Err(Status::INVALID_ARGS);
+        }
+        let (words, layout) = body.split_at_mut(64);
+        for (dst, value) in words.as_chunks_mut::<8>().0.iter_mut().zip(memory.words()) {
+            *dst = value.to_le_bytes();
+        }
+        layout.copy_from_slice(&self.encode());
+        Ok(())
+    }
+    pub fn unpack(header: MsgHeader, body: &[u8]) -> Result<(DriverMemory, Self), Status> {
+        if header != Self::HEADER || body.len() != header.len as usize {
+            return Err(Status::INVALID_ARGS);
+        }
+        let (words, layout) = body.split_at(64);
+        let record = RegisterMessage::new(DriverMemory::HEADER, words)?;
+        Ok((DriverMemory::decode(record)?, Self::decode(layout)?))
+    }
+    fn encode(self) -> [u8; Self::LEN] {
+        let mut body = [0; Self::LEN];
+        body[..8].copy_from_slice(&self.base.to_le_bytes());
+        for (dst, irq) in body[8..].as_chunks_mut::<2>().0.iter_mut().zip(self.irqs) {
+            dst.copy_from_slice(&irq.to_le_bytes());
+        }
+        body
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, Status> {
+        if bytes.len() != Self::LEN {
+            return Err(Status::INVALID_ARGS);
+        }
+        let base = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        if base == 0
+            || !base.is_multiple_of(DriverMemory::PAGE)
+            || base.checked_add(DriverMemory::MMIO_SIZE).is_none()
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut irqs = [0; 32];
+        for (i, bytes) in bytes[8..].as_chunks::<2>().0.iter().enumerate() {
+            let irq = u16::from_le_bytes(*bytes);
+            if !(32..1020).contains(&irq) || irqs[..i].contains(&irq) {
+                return Err(Status::INVALID_ARGS);
+            }
+            irqs[i] = irq;
+        }
+        Ok(Self { base, irqs })
+    }
+}
+
+#[test]
+fn layout_requires_one_distinct_spi_per_transport() {
+    let layout = VirtioLayout {
+        base: 0xa000000,
+        irqs: core::array::from_fn(|i| 48 + i as u16),
+    };
+    let bytes = layout.encode();
+    assert_eq!(VirtioLayout::decode(&bytes), Ok(layout));
+    let mem = DriverMemory {
+        mmio: 0x10000,
+        dma: 0x20000,
+        physical: [4096, 8192, 12288, 16384, 20480, 24576],
+    };
+    let mut frame = [0; VirtioLayout::HEADER.len as usize];
+    layout.pack(mem, &mut frame).unwrap();
+    assert_eq!(
+        VirtioLayout::unpack(VirtioLayout::HEADER, &frame),
+        Ok((mem, layout))
+    );
+    assert!(VirtioLayout::unpack(DriverMemory::HEADER, &frame).is_err());
+    assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &frame[..64]).is_err());
+    frame[0] = 1;
+    assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &frame).is_err());
+    assert!(VirtioLayout::decode(&bytes[..71]).is_err());
+    for base in [0, 1, u64::MAX - 4095] {
+        assert!(VirtioLayout::decode(&VirtioLayout { base, ..layout }.encode()).is_err());
+    }
+    for irq in [31, 49, 1020] {
+        let mut bad = layout;
+        bad.irqs[0] = irq;
+        assert!(VirtioLayout::decode(&bad.encode()).is_err());
+    }
+}
+
 #[test]
 fn driver_windows_cannot_alias_or_wrap() {
     let mut msg = RegisterMessage {
