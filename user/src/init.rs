@@ -90,7 +90,8 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
         let root = disk::Disk::mount(&mut devices)?;
         let network = if profile == axon_realmd::Profile::Server {
-            Some(network::Nic::configure(&mut devices)?)
+            let seed = u64::from_le_bytes(seed[..8].try_into().unwrap());
+            Some(network::Nic::configure(&mut devices, seed)?)
         } else {
             None
         };
