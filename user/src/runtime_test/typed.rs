@@ -4,6 +4,7 @@ use axon_abi::{Handle, Status};
 use axon_rt::executor::{Endpoint, Reactor};
 use axon_sys::OwnedHandle;
 
+#[allow(dead_code)] // This fixture uses only the byte transport.
 mod resolver {
     include!(concat!(env!("OUT_DIR"), "/axon_net_resolver.rs"));
 }

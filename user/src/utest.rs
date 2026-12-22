@@ -1,5 +1,9 @@
 #![no_std]
 #![no_main]
+extern crate alloc;
+mod handoff_client;
+#[global_allocator]
+static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::RegisterMessage, syscall::number};
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(_: u64, raw: u64) -> ! {
@@ -47,7 +51,7 @@ fn run(endpoint: Handle) -> Result<(), Status> {
         }
         check_simd_wait(page)?;
     }
-    Ok(())
+    handoff_client::run(endpoint)
 }
 
 /// Keep distinct SIMD values live across a blocking SVC, not just a function

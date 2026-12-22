@@ -1,0 +1,118 @@
+//! Exercise generated Instance calls with real, permuted VMO attachments.
+use alloc::{vec, vec::Vec};
+use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME};
+use axon_axi::{
+    message::{Bytes, HandleIndex},
+    rpc::Packet,
+};
+use axon_rt::{executor::Runtime, ipc};
+use axon_sys::OwnedHandle;
+
+#[allow(dead_code)]
+mod lifecycle {
+    include!(concat!(env!("OUT_DIR"), "/axon_lifecycle_instance.rs"));
+}
+use lifecycle::*;
+
+pub fn run(report: Handle) -> Result<(), Status> {
+    let mut frame = [0; MAX_FRAME];
+    let mut request = ipc::reply_recv(report, None, &mut frame, Instant(u64::MAX))?;
+    if request.header.handles != 3 || !request.payload.is_empty() {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    let mut take = || request.take_handle().ok_or(Status::BAD_STATE);
+    let scope = take()?.into_raw();
+    let region = take()?.into_raw();
+    let slot = take()?;
+    drop(request);
+    if ipc::reply_recv(
+        report,
+        Some((MsgHeader::default(), &[])),
+        &mut frame,
+        Instant(0),
+    )
+    .err()
+        != Some(Status::TIMED_OUT)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    // SAFETY: init transferred our VMAR and private controller. Keep both
+    // entries until process exit so the heap outlives every allocation.
+    unsafe { super::HEAP.init(scope, region)? };
+    let mut runtime = Runtime::new(scope)?;
+    let client = InstanceClient {
+        slot: axon_rt::axi::Slot::new(runtime.reactor(), slot),
+    };
+    if axon_axi::describe(&client) != Ok(SCHEMA.describe()) {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    // SAFETY: both fresh entries belong to this process; retain duplicates
+    // throughout the loop to distinguish actual transfers from byte copies.
+    let create = || unsafe { axon_sys::vmo_create(scope, 4096).map(|h| OwnedHandle::from_raw(h)) };
+    let originals = [create()?, create()?];
+    runtime.block_on(async {
+        for version in 0..16u32 {
+            for (i, vmo) in originals.iter().enumerate() {
+                let word = (version * 2 + i as u32).to_le_bytes();
+                unsafe { axon_sys::vmo_write(vmo.as_handle(), 0, word.as_ptr() as u64, 4)? };
+            }
+            let handles = vec![originals[1].try_clone()?, originals[0].try_clone()?];
+            let stale = [handles[0].as_handle(), handles[1].as_handle()];
+            let snapshot = Handoff {
+                version,
+                state: Bytes(vec![0, 42, 0]),
+                handles: vec![HandleIndex(1), HandleIndex(0)],
+            };
+            let imported = client
+                .import_state_resources(Packet {
+                    body: ImportStateRequest {
+                        snapshot: snapshot.clone(),
+                    },
+                    handles,
+                })
+                .await
+                .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+            if imported.body.is_err()
+                || stale
+                    .iter()
+                    .any(|&h| unsafe { axon_sys::handle_close(h) } != Err(Status::BAD_HANDLE))
+            {
+                return Err(Status::BAD_STATE);
+            }
+            let exported = client
+                .export_state_resources(Packet {
+                    body: ExportStateRequest {},
+                    handles: Vec::new(),
+                })
+                .await
+                .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+            if exported.body != Ok(snapshot) {
+                return Err(Status::PROTOCOL_MISMATCH);
+            }
+            for (i, original) in originals.iter().enumerate() {
+                let returned = &exported.handles[1 - i];
+                let expected = !(version * 2 + i as u32);
+                let mut word = [0u8; 4];
+                // SAFETY: each four-byte call borrows its buffer only through SVC.
+                unsafe {
+                    axon_sys::vmo_read(returned.as_handle(), 0, word.as_mut_ptr() as u64, 4)?;
+                    if word != expected.to_le_bytes() {
+                        return Err(Status::BAD_STATE);
+                    }
+                    let marker = expected.rotate_left(9) ^ 0x5a00_00a5;
+                    axon_sys::vmo_write(
+                        returned.as_handle(),
+                        0,
+                        marker.to_le_bytes().as_ptr() as u64,
+                        4,
+                    )?;
+                    axon_sys::vmo_read(original.as_handle(), 0, word.as_mut_ptr() as u64, 4)?;
+                    if word != marker.to_le_bytes() {
+                        return Err(Status::BAD_STATE);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?
+}

@@ -136,11 +136,13 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         axon_sys::proc_start(process, thread, entry, sp, 0, send)?;
         let deadline = Instant(axon_sys::clock_get()?.0.saturating_add(10_000_000_000));
         *stage = 7;
+        runtime_test::handoff::serve(scope, child, region, result, deadline)?;
         let report = axon_sys::ipc_registers(number::IPC_REPLY_RECV, result, empty, deadline)?;
         *stage = 8;
         if report.header.len != 8 || report.words[0] != 1 {
             return Err(Status::BAD_STATE);
         }
+        axon_rt::println!("axon-axi: two EL0 processes, 16 Instance handoffs with two VMOs passed");
         axon_rt::println!("utest-runner: handles, clock, IPC page, futex and SIMD passed");
         *stage = 9;
         axon_sys::scope_dispose(child, Instant(0))?;
