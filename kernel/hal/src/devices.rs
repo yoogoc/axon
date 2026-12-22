@@ -98,8 +98,17 @@ impl VirtioWindow {
 /// QEMU virt packs eight 512-byte transports into each MMIO page. Grant a
 /// page only if the entire platform window is described by enabled nodes.
 pub fn virtio_window(fdt: &Fdt<'_>) -> Result<VirtioWindow, &'static str> {
+    virtio_layout(fdt).map(|(window, _)| window)
+}
+
+/// Only pass the verified transport layout to EL0, not the entire firmware DTB.
+pub fn virtio_layout(
+    fdt: &Fdt<'_>,
+) -> Result<(VirtioWindow, axon_abi::bootstrap::VirtioLayout), &'static str> {
+    use axon_abi::bootstrap::VirtioLayout;
     const BASE: usize = 0x0a00_0000;
-    const STRIDE: usize = 0x200;
+    const STRIDE: usize = VirtioLayout::STRIDE as usize;
+    let mut irqs = [0u16; 32];
     let mut slots = 0u32;
     for node in fdt.all_nodes().filter(|node| {
         node.compatible()
@@ -123,15 +132,37 @@ pub fn virtio_window(fdt: &Fdt<'_>) -> Result<VirtioWindow, &'static str> {
         if slots & slot != 0 {
             return Err("duplicate virtio transport");
         }
+        let interrupts = node
+            .property("interrupts")
+            .ok_or("missing virtio IRQ")?
+            .value;
+        // QEMU virt uses one edge-triggered GIC SPI per virtio-mmio node.
+        if interrupts.len() != 12
+            || interrupts[..4] != [0; 4]
+            || interrupts[8..] != 1u32.to_be_bytes()
+        {
+            return Err("invalid virtio SPI binding");
+        }
+        let spi = u32::from_be_bytes(interrupts[4..8].try_into().unwrap());
+        if spi >= 988 || irqs.contains(&(spi as u16 + 32)) {
+            return Err("invalid or shared virtio IRQ");
+        }
+        irqs[offset / STRIDE] = spi as u16 + 32;
         slots |= slot;
     }
     if slots != u32::MAX {
         return Err("incomplete virtio window");
     }
-    Ok(VirtioWindow(Region {
-        base: BASE,
-        size: 32 * STRIDE,
-    }))
+    Ok((
+        VirtioWindow(Region {
+            base: BASE,
+            size: 32 * STRIDE,
+        }),
+        VirtioLayout {
+            base: BASE as u64,
+            irqs,
+        },
+    ))
 }
 
 pub fn parse<'a>(fdt: &Fdt<'a>) -> Result<Devices<'a>, &'static str> {
