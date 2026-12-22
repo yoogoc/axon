@@ -92,18 +92,21 @@ pub fn run(release: bool) -> Result<()> {
     let path = format!("target/test-server-{}.journal", std::process::id());
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
-    let result = session(options);
-    if result.is_ok() {
-        std::fs::remove_file(path)?;
+    for records in [0, 2, 3, 4] {
+        session(&mut options, records)?;
     }
-    result
+    std::fs::remove_file(path)?;
+    println!(
+        "\nSERVER PASS: ext4, DHCP, AXI, replacement, interception, crash recovery and patch replay across four boots"
+    );
+    Ok(())
 }
 
-fn session(mut options: qemu::Options) -> Result<()> {
+fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
     options.echo_port = std::num::NonZeroU16::new(addr.port());
     let mut child = ChildGuard(
-        qemu::command(&options)?
+        qemu::command(options)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?,
@@ -133,6 +136,67 @@ fn session(mut options: qemu::Options) -> Result<()> {
             return Err(format!("missing {marker}").into());
         }
     }
+    if !boot.contains(&format!("journald: replayed {records} records")) {
+        return Err("unexpected journal length".into());
+    }
+    if records == 0 {
+        check_server(&mut term, addr)?;
+    }
+    let base = "active=[] fs_counter=false net=None";
+    let counter = "active=[1] fs_counter=true net=None";
+    let both = "active=[1,2] fs_counter=false net=Some(2)";
+    match records {
+        0 => {
+            term.check("patch ls", base)?;
+            term.check("patch apply /etc/motd", "invalid patch")?;
+            term.check("patch apply /etc/counter.ap1", "patch committed id=1")?;
+            term.check("patch apply /etc/counter.ap1", "already applied")?;
+            term.check("patch ls", counter)?;
+            term.check("call fs sync {}", r#"{"Ok":null}"#)?;
+            term.check("realm counter status", "on calls=1 ")?;
+            term.check("patch apply /etc/net.ap1", "patch committed id=2")?;
+            term.check("patch ls", both)?;
+            term.check("realm counter status", "fs counter off")?;
+            term.check("journal tail", "seq=1 apply id=2 ")?;
+        }
+        2 => {
+            term.check("patch ls", both)?;
+            term.check("realm counter status", "fs counter off")?;
+            term.check("realm ls", "Active generation=2 restarts=0")?;
+            term.check("patch revert 2", "patch committed id=2")?;
+            term.check("patch ls", counter)?;
+            term.check("realm counter status", "on calls=0 ")?;
+            term.check("journal query revert", "seq=2 revert id=2 ")?;
+        }
+        3 => {
+            term.check("patch ls", counter)?;
+            term.check("call fs sync {}", r#"{"Ok":null}"#)?;
+            term.check("realm counter status", "on calls=1 ")?;
+            term.check("patch revert 1", "patch committed id=1")?;
+            term.check("patch revert 1", "not active")?;
+            term.check("patch ls", base)?;
+        }
+        4 => {
+            term.check("patch ls", base)?;
+            term.check("realm counter status", "fs counter off")?;
+            for (filter, expected) in [
+                ("apply", ["seq=0 apply id=1 ", "seq=1 apply id=2 "]),
+                ("revert", ["seq=2 revert id=2 ", "seq=3 revert id=1 "]),
+            ] {
+                let reply = term.command(&format!("journal query {filter}"))?;
+                if reply.lines().count() != 2 || !expected.iter().all(|line| reply.contains(line)) {
+                    return Err(format!("bad filtered query: {reply}").into());
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    term.check("call net link_up {}", "true")?;
+    echo(addr)?;
+    shutdown(term, child)
+}
+
+fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
     term.check("mount", "dev.blk.0 on / type ext4 (ro)")?;
     term.check("ls /etc", "motd")?;
     echo(addr)?;
@@ -234,6 +298,10 @@ fn session(mut options: qemu::Options) -> Result<()> {
             r#"[{"V4":{"octets":[10,0,2,15]}}]"#,
         )?;
     }
+    Ok(())
+}
+
+fn shutdown(mut term: Terminal, mut child: ChildGuard) -> Result<()> {
     term.input.write_all(b"exit\r")?;
     let stopped = term.expect("Service host stopped", TIMEOUT)?;
     if !stopped.contains("status=0 exit=0") {
@@ -249,8 +317,5 @@ fn session(mut options: qemu::Options) -> Result<()> {
     if !child.0.wait()?.success() {
         return Err("QEMU failed".into());
     }
-    println!(
-        "\nSERVER PASS: ext4, DHCP, ash, dynamic AXI, stable net Slot and TCP echo across three replacements"
-    );
     Ok(())
 }
