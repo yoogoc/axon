@@ -10,7 +10,7 @@ pub mod ext4_inode;
 pub mod fat;
 pub mod node;
 pub mod tmpfs;
-pub use block::{Block, BlockCache};
+pub use block::{Block, BlockCache, BlockDevice, BlockError, SECTOR_SIZE};
 pub use cache::{CacheError, Page, PageCache};
 pub use ext4::{Error as Ext4Error, Reader as Ext4Reader, Superblock};
 pub use ext4_dir::DirEntry;
