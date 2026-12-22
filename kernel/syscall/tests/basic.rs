@@ -9,6 +9,7 @@ use axon_abi::{
 use axon_object::{
     KernelObject, ObjectBase, ObjectHeader,
     capability::{CapTree, Grant},
+    endpoint::Endpoint,
     handle_table::HandleTable,
     quota::Quota,
     scope::Scope,
@@ -63,6 +64,84 @@ fn empty(backend: &TestAllocator) {
     assert_eq!(slab, axon_kmem::slab::SlabStats::default());
     assert_eq!(backend.owners(), 1);
 }
+#[test]
+fn ipc_send_enqueues_one_way_message_and_validates_protocol() {
+    let backend = TestAllocator::new();
+    let owner = root_scope(&backend, 8);
+    let table = Table::new(&owner, 2).unwrap();
+    let endpoint = Endpoint::with_protocol(&owner, 7, |ep| Ok(ep.clone())).unwrap();
+    let cap = CapTree::new(
+        &owner,
+        endpoint.clone(),
+        Grant {
+            rights: Rights::WRITE,
+            expiry: None,
+            badge: 41,
+        },
+        Instant(0),
+    )
+    .unwrap();
+    let handle = table.insert_cap(&owner, cap.root(), Instant(0)).unwrap();
+    let mut handler = Basic::new(&owner, &table, || Instant(1)).unwrap();
+    let header = axon_abi::MsgHeader {
+        protocol: 7,
+        flags: axon_abi::MsgHeader::ONEWAY,
+        ..Default::default()
+    };
+    let [lo, hi] = header.words().unwrap();
+    assert_eq!(
+        response::ipc_send(dispatch(&mut handler, request::ipc_send(handle, lo, hi, 0))),
+        Ok(())
+    );
+    let delivery = Endpoint::receive(&endpoint).unwrap();
+    assert_eq!(delivery.badge, 0);
+    assert_eq!(delivery.message.header(), header);
+    assert_eq!(
+        response::ipc_send(dispatch(
+            &mut handler,
+            request::ipc_send(handle, lo ^ 1, hi, 0)
+        )),
+        Err(Status::PROTOCOL_MISMATCH)
+    );
+    drop((table, cap, endpoint));
+    reclaim(owner);
+    empty(&backend);
+}
+
+#[test]
+fn ipc_send_rejects_calls_and_payloads() {
+    let backend = TestAllocator::new();
+    let owner = root_scope(&backend, 8);
+    let table = Table::new(&owner, 1).unwrap();
+    let endpoint = Endpoint::with_protocol(&owner, 3, |ep| Ok(ep.clone())).unwrap();
+    let cap = CapTree::new(
+        &owner,
+        endpoint,
+        Grant {
+            rights: Rights::WRITE,
+            expiry: None,
+            badge: 0,
+        },
+        Instant(0),
+    )
+    .unwrap();
+    let handle = table.insert_cap(&owner, cap.root(), Instant(0)).unwrap();
+    let mut handler = Basic::new(&owner, &table, || Instant(1)).unwrap();
+    let header = axon_abi::MsgHeader {
+        protocol: 3,
+        len: 1,
+        ..Default::default()
+    };
+    let [lo, hi] = header.words().unwrap();
+    assert_eq!(
+        response::ipc_send(dispatch(&mut handler, request::ipc_send(handle, lo, hi, 0))),
+        Err(Status::INVALID_ARGS)
+    );
+    drop((table, cap));
+    reclaim(owner);
+    empty(&backend);
+}
+
 #[test]
 fn rights_expiry_and_stale_handles_are_checked_by_real_operations() {
     let backend = TestAllocator::new();
