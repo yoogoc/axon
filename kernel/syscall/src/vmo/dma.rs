@@ -1,7 +1,7 @@
 //! DMA handles stay local to the driver. No authority to mint a Resource here.
 use super::*;
 use axon_hal::frame::ContiguousFrameSource;
-use axon_object::{ObjectRef, dma_pin::DmaPin, resource::DmaResource};
+use axon_object::{dma_pin::DmaPin, resource::DmaResource};
 use axon_vm::vmo::PinnedPages;
 
 impl<A, S> VmoCalls<'_, A, S>
@@ -9,25 +9,6 @@ where
     A: BlockAllocator + Send + Sync + 'static,
     S: FrameSource,
 {
-    fn publish_dma(
-        &self,
-        owner: &Scope<A>,
-        object: ObjectRef<A>,
-        rights: Rights,
-    ) -> Result<Handle, Status> {
-        let cap = CapTree::new(
-            owner,
-            object,
-            Grant {
-                rights,
-                badge: 0,
-                expiry: None,
-            },
-            self.now,
-        )?;
-        self.table.insert_cap(owner, cap.root(), self.now)
-    }
-
     pub fn create_contiguous(
         &self,
         caller: &Scope<A>,
@@ -45,7 +26,7 @@ where
         let authority = self.table.lookup(resource, self.now, Rights::MANAGE)?;
         Vmo::contiguous_with(caller, &authority, self.now, size, align, source, |vmo| {
             DmaResource::authorize(&authority, self.now)?;
-            self.publish_dma(
+            self.publish_local(
                 caller,
                 vmo.clone(),
                 Rights::READ | Rights::WRITE | Rights::MAP | Rights::INSPECT,
@@ -104,7 +85,7 @@ where
         }
         DmaResource::authorize(&authority, self.now)?;
         let pin = DmaPin::create_with(caller, pages, |pin| {
-            self.publish_dma(caller, pin.clone(), Rights::MANAGE)
+            self.publish_local(caller, pin.clone(), Rights::MANAGE)
         })?;
         Ok((pin, count))
     }

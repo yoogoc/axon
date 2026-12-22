@@ -1,4 +1,5 @@
 mod dma;
+mod pager;
 use axon_abi::{Handle, Instant, Rights, Status};
 use axon_hal::frame::{FrameSource, PAGE_SIZE};
 use axon_kmem::accounted::BlockAllocator;
@@ -27,6 +28,24 @@ where
             now,
             source: PhantomData,
         }
+    }
+    fn publish_local(
+        &self,
+        owner: &Scope<A>,
+        object: axon_object::ObjectRef<A>,
+        rights: Rights,
+    ) -> Result<Handle, Status> {
+        let cap = CapTree::new(
+            owner,
+            object,
+            Grant {
+                rights,
+                badge: 0,
+                expiry: None,
+            },
+            self.now,
+        )?;
+        self.table.insert_cap(owner, cap.root(), self.now)
     }
     pub fn create(
         &self,
@@ -97,8 +116,8 @@ where
     }
     /// Supply exactly one page to a pager VMO. The caller provides PAGE_SIZE
     /// bytes from the user buffer at `buffer`. The `request` token matches the
-    /// outstanding page-in request; stale or duplicate tokens are silently
-    /// ignored. Only the original pager VMO (not a clone) accepts supply.
+    /// outstanding page-in request; stale or duplicate tokens return NOT_FOUND.
+    /// Only the original pager VMO (not a clone) accepts supply.
     pub fn supply(
         &self,
         handle: Handle,
