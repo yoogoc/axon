@@ -99,6 +99,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-logd"
+version = "0.1.0"
+
+[[package]]
 name = "axon-netd"
 version = "0.1.0"
 
