@@ -49,19 +49,41 @@ fn map(
         offset += n;
         rest = &rest[n..];
     }
+    attach_segment(child, &vmo, base, len, 0, flags)?;
+    Ok(vmo)
+}
+
+fn attach_segment(
+    child: &Created,
+    vmo: &ScopedArc<Vmo<A, RamFrames>, A>,
+    base: u64,
+    len: u64,
+    vmo_offset: u64,
+    flags: MapFlags,
+) -> Result<(), Status> {
     let start = child.root_vmar.vmar_info().range.start;
-    child.root_vmar.map(
+    // Init receives its own root VMAR, not permission to turn the archive
+    // writable or change the access class of an ELF segment with protect.
+    let mut rights = Rights::READ | Rights::MAP;
+    if flags.writable {
+        rights |= Rights::WRITE;
+    }
+    if flags.executable {
+        rights |= Rights::EXEC;
+    }
+    child.root_vmar.map_with_rights(
         &child.scope,
-        &vmo,
+        vmo,
+        rights,
         MapRequest {
             placement: Placement::At(base.checked_sub(start).ok_or(Status::INVALID_ADDRESS)?),
             len,
-            vmo_offset: 0,
+            vmo_offset,
             flags,
         },
         || Err(Status::BAD_STATE),
     )?;
-    Ok(vmo)
+    Ok(())
 }
 fn export(
     child: &Created,
@@ -212,19 +234,8 @@ pub fn run(
             ))
         },
     )?;
-    for s in image.segments() {
-        let flags = if s.executable {
-            MapFlags::USER_RX
-        } else if s.writable {
-            MapFlags::USER_RW
-        } else {
-            MapFlags::USER_RO
-        };
-        map(&child, s.base, s.len, s.prefix, s.data, flags)?;
-    }
     const SP: u64 = 0x7000_0000;
     const FS: u64 = 0x8000_0000;
-    map(&child, SP - 65536, 65536, 0, &[], MapFlags::USER_RW)?;
     let fs = map(
         &child,
         FS,
@@ -233,6 +244,45 @@ pub fn run(
         archive,
         MapFlags::USER_RO,
     )?;
+    let mut shared = 0;
+    for s in image.segments() {
+        let flags = if s.executable {
+            MapFlags::USER_RX
+        } else if s.writable {
+            MapFlags::USER_RW
+        } else {
+            MapFlags::USER_RO
+        };
+        // Reuse complete, immutable ELF pages from the validated BootFS VMO.
+        // Copy partial pages so alignment padding and BSS remain zero, never
+        // adjacent ELF bytes. Writable segments always have private backing.
+        let mut skip = 0;
+        if !s.writable && s.prefix == 0 && s.data.len() >= PAGE {
+            let offset = s
+                .data
+                .as_ptr()
+                .addr()
+                .checked_sub(archive.as_ptr().addr())
+                .ok_or(Status::INVALID_ADDRESS)?;
+            if offset.is_multiple_of(PAGE) && s.data.len() <= archive.len().saturating_sub(offset) {
+                skip = s.data.len() / PAGE * PAGE;
+                attach_segment(&child, &fs, s.base, skip as u64, offset as u64, flags)?;
+                shared += skip / PAGE;
+            }
+        }
+        if s.len > skip as u64 {
+            map(
+                &child,
+                s.base + skip as u64,
+                s.len - skip as u64,
+                s.prefix,
+                &s.data[skip..],
+                flags,
+            )?;
+        }
+    }
+    log::info!("init: {shared} immutable ELF pages shared with bootfs");
+    map(&child, SP - 65536, 65536, 0, &[], MapFlags::USER_RW)?;
     let thread = crate::user::create(&child.scope, &child.process, "init", 20)?;
     let endpoint = Endpoint::new(&child.scope)?;
     let boot = export(&child, &child.scope, endpoint.clone(), Rights::READ)?;
