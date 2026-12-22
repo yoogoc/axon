@@ -132,8 +132,18 @@ impl Document {
         ));
         Some(output)
     }
+    /// Protocol catalog. Each method's inputSchema and outputSchema can be
+    /// extracted independently, without resolving external JSON references.
     pub fn to_json_schema(&self, protocol: &str) -> Option<String> {
-        let schema = self.describe(protocol)?;
+        self.json_schema_with_imports(protocol, &[]).ok()
+    }
+    pub fn json_schema_with_imports(
+        &self,
+        protocol: &str,
+        imports: &[&Document],
+    ) -> Result<String, dynamic::Error> {
+        use dynamic::{Codec, Error, Part};
+        let schema = self.describe(protocol).ok_or(Error::UnknownProtocol)?;
         let mut output = format!(
             "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"{}\",\"protocol_id\":{},\"methods\":[",
             json_escape(&schema.protocol),
@@ -161,10 +171,21 @@ impl Document {
             if let Some(result) = &method.result {
                 output.push_str(&format!(",\"result\":\"{}\"", json_escape(result)));
             }
+            if let Some(docs) = &method.docs {
+                output.push_str(&format!(r#","description":"{}""#, json_escape(docs)));
+            }
+            for (key, part) in [
+                ("inputSchema", Part::Arguments),
+                ("outputSchema", Part::Return),
+            ] {
+                let codec = Codec::new(self, imports, protocol, &method.name, part)?;
+                output.push_str(&format!(",\"{key}\":"));
+                output.push_str(&codec.json_schema());
+            }
             output.push('}');
         }
         output.push_str("]}");
-        Some(output)
+        Ok(output)
     }
     pub fn describe(&self, protocol: &str) -> Option<ProtocolSchema> {
         self.protocols

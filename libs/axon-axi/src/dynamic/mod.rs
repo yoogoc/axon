@@ -35,6 +35,7 @@
 
 mod json;
 mod layout;
+mod schema;
 mod wire;
 pub(crate) use json::quoted;
 
