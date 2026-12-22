@@ -55,8 +55,18 @@ impl Services {
             .iter()
             .position(|m| m.name == method)
             .ok_or(Status::NOT_FOUND)?;
+        let imports = doc
+            .imports
+            .iter()
+            .map(|import| {
+                let source = crate::services::package_source(&import.path, import.version)
+                    .ok_or(Status::PROTOCOL_MISMATCH)?;
+                axon_axi::parse_and_validate(source).map_err(|_| Status::BAD_STATE)
+            })
+            .collect::<Result<alloc::vec::Vec<_>, _>>()?;
+        let imports: alloc::vec::Vec<_> = imports.iter().collect();
         let codec = |part| {
-            Codec::new(&doc, &[], schema.protocol, method, part)
+            Codec::new(&doc, &imports, schema.protocol, method, part)
                 .map_err(|_| Status::PROTOCOL_MISMATCH)
         };
         let args = codec(Part::Arguments)?;

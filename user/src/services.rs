@@ -61,6 +61,14 @@ pub fn schema(name: &str) -> Option<&'static Schema> {
         .find(|s| s.service.name == name)
 }
 
+pub fn package_source(package: &str, version: u16) -> Option<&'static str> {
+    STORAGE
+        .iter()
+        .chain(NETWORK)
+        .find(|s| s.package == package && version == 1)
+        .map(|s| s.source)
+}
+
 pub struct Services {
     pub runtime: axon_rt::executor::Runtime,
     pub files: Files<Disk>,
