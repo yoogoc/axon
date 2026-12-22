@@ -129,6 +129,53 @@ fn attached<E>(
     Ok(slot)
 }
 
+async fn check_directory(directory: &dir::DirectoryClient<Slot>) -> Result<(), Status> {
+    let list = async |cookie, limit| {
+        directory
+            .readdir(dir::ReaddirRequest { cookie, limit })
+            .await
+            .map_err(|_| Status::PROTOCOL_MISMATCH)
+    };
+    for (cookie, limit) in [(0, 0), (4, 1), (u64::MAX, 1)] {
+        if list(cookie, limit).await?
+            != Err(dir::FsError::Io {
+                code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
+            })
+        {
+            return Err(Status::BAD_STATE);
+        }
+    }
+    let mut cookie = 0;
+    loop {
+        let batch = list(cookie, u32::MAX)
+            .await?
+            .map_err(|_| Status::BAD_STATE)?;
+        if batch.is_empty() {
+            if cookie == 0
+                || !list(cookie, 1)
+                    .await?
+                    .map_err(|_| Status::BAD_STATE)?
+                    .is_empty()
+            {
+                return Err(Status::BAD_STATE);
+            }
+            return Ok(());
+        }
+        for entry in &batch {
+            let one = list(cookie, 1).await?.map_err(|_| Status::BAD_STATE)?;
+            if one != core::slice::from_ref(entry)
+                || entry.inode == 0
+                || entry.next_cookie <= cookie
+                || matches!(entry.name.as_str(), "" | "." | "..")
+                || entry.name.contains('/')
+            {
+                return Err(Status::BAD_STATE);
+            }
+            cookie = entry.next_cookie;
+        }
+    }
+}
+
 async fn discover(
     reactor: axon_rt::executor::Reactor,
     slot: OwnedHandle,
@@ -160,6 +207,7 @@ async fn discover(
     let directory = dir::DirectoryClient {
         slot: Slot::new(reactor, attached(root, dir::PROTOCOL_ID)?),
     };
+    check_directory(&directory).await?;
     let node = directory
         .lookup_resources(Packet {
             body: dir::LookupRequest { name: path },
