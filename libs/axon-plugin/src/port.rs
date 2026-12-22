@@ -90,6 +90,13 @@ impl PortAdapter {
         ReplyFuture::new(self, key)
     }
 
+    pub fn reply_or_pending(&mut self, key: u64) -> Result<Event, ReplyFuture<'_>> {
+        match self.wait_for(key) {
+            Some(event) => Ok(event),
+            None => Err(self.reply(key)),
+        }
+    }
+
     pub fn wait_for(&mut self, key: u64) -> Option<Event> {
         self.reactor.take_reply(key)
     }
@@ -163,6 +170,17 @@ mod tests {
             executor.block_on(async { Pin::new(&mut future).await.unwrap().key }),
             7
         );
+    }
+
+    #[test]
+    fn reply_or_pending_returns_ready_event_or_future() {
+        let mut adapter = PortAdapter::new(1).unwrap();
+        adapter.push_reply(4, [0; 4]).unwrap();
+        assert_eq!(
+            adapter.reply_or_pending(4).ok().map(|event| event.key),
+            Some(4)
+        );
+        assert!(adapter.reply_or_pending(5).is_err());
     }
 
     #[test]
