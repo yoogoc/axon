@@ -83,7 +83,23 @@ impl Services {
         // Always consume the implicit reply, including provider-side errors.
         let encoded = if request.header == header && args.decode(request.payload).is_ok() {
             let operation = &protocol.methods[request.header.method as usize];
-            let response = if key == "journal" {
+            let response = if key == "realm" {
+                let revoke = |id| self.broker.close_realm(id);
+                let manager = axon_realmd::manager::Manager::new(
+                    &mut self.realm,
+                    axon_realmd::RealmId::ROOT,
+                    &revoke,
+                );
+                let dispatch = axon_realmd::manager::wire::dispatch(
+                    &manager,
+                    header.protocol,
+                    header.method,
+                    request.payload,
+                );
+                self.runtime
+                    .block_on(dispatch)
+                    .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH))
+            } else if key == "journal" {
                 let reader = axon_realmd::journal::Reader::new(
                     self.journal.clone(),
                     axon_realmd::RealmId::ROOT,

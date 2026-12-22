@@ -47,6 +47,7 @@ const STORAGE: &[Schema] = &[
     schema!("dev.console.0", &[], "axon.dev", "Console"),
     schema!("journal", &["dev.blk.0"], "axon.journal", "Journal"),
     schema!("events", &["journal"], "axon.events", "Bus"),
+    schema!("realm", &["events"], "axon.realm", "Manager"),
 ];
 const NETWORK: &[Schema] = &[
     schema!("net", &["dev.net.0"], "axon.net", "Interface"),
@@ -65,6 +66,7 @@ pub struct Services {
     pub files: Files<Disk>,
     pub journal: Rc<RefCell<axon_journald::volume::Volume<crate::disk::JournalDisk>>>,
     pub events: Session<axon_rt::executor::Reactor, VolumeJournal<crate::disk::JournalDisk>>,
+    pub broker: Rc<Broker<axon_rt::executor::Reactor, VolumeJournal<crate::disk::JournalDisk>>>,
     pub patches: axon_realmd::patch::PatchLayers,
     pub console: Console,
     pub network: Option<Stack<Nic>>,
@@ -77,8 +79,41 @@ pub struct Services {
     pub(super) scope: Handle,
 }
 
-pub struct Host {
-    scope: Handle,
+pub enum Host {
+    Root(Handle),
+    Child(OwnedHandle),
+}
+
+impl Host {
+    fn scope(&self) -> Handle {
+        match self {
+            Self::Root(scope) => *scope,
+            Self::Child(scope) => scope.as_handle(),
+        }
+    }
+}
+
+impl axon_realmd::manager::ChildBackend for Host {
+    fn child(&self) -> Result<Self, axon_realmd::manager::wire::RealmError> {
+        use axon_realmd::manager::wire::RealmError;
+        let parent = self.scope();
+        let limit = scope_info(parent).map_err(|_| RealmError::Busy)?.limit;
+        // Leave at least half the parent's budget for its own controls. An
+        // empty management Realm receives no physical pages or DMA grant.
+        let bytes = (limit.kernel_bytes / 2).min(512 << 10);
+        let objects = (limit.objects / 2).min(16);
+        let handles = (limit.handles / 2).min(16);
+        if bytes < 64 << 10 || objects == 0 || handles == 0 {
+            return Err(RealmError::Busy);
+        }
+        // SAFETY: delegate only from the selected live parent. Last controller
+        // close releases the node's kernel Scope on recursive disposal.
+        unsafe {
+            axon_sys::scope_create(parent, bytes, objects, handles, 0)
+                .map(|scope| Self::Child(OwnedHandle::from_raw(scope)))
+                .map_err(|_| RealmError::Busy)
+        }
+    }
 }
 
 pub struct Provider {
@@ -93,9 +128,9 @@ impl LifecycleBackend for Host {
     fn create_slot(&mut self, service: &'static str) -> Result<OwnedHandle, i64> {
         let schema = schema(service).ok_or(Status::NOT_FOUND.as_raw())?;
         let key = axon_axi::protocol_id("service", service, 1);
-        // SAFETY: the host owns the root capability and adopts each new handle once.
+        // SAFETY: the host controls this Realm and adopts each new handle once.
         unsafe {
-            axon_sys::slot_create(self.scope, key, schema.protocol_id())
+            axon_sys::slot_create(self.scope(), key, schema.protocol_id())
                 .map(|h| OwnedHandle::from_raw(h))
                 .map_err(Status::as_raw)
         }
@@ -108,7 +143,7 @@ impl LifecycleBackend for Host {
         // SAFETY: isolate this endpoint in a new child; never publish on failure.
         unsafe {
             let scope = OwnedHandle::from_raw(
-                axon_sys::scope_create(self.scope, 256 << 10, 8, 8, 0).map_err(Status::as_raw)?,
+                axon_sys::scope_create(self.scope(), 256 << 10, 8, 8, 0).map_err(Status::as_raw)?,
             );
             match axon_sys::endpoint_create(scope.as_handle(), u64::from(protocol)) {
                 Ok(ep) => Ok(Provider {
@@ -167,7 +202,7 @@ impl Services {
             axon_rt::println!("realmd: {e:?}");
             Status::BAD_STATE
         };
-        let mut realm = Realm::with_backend(&plan, Host { scope }).map_err(failure)?;
+        let mut realm = Realm::with_backend(&plan, Host::Root(scope)).map_err(failure)?;
         let (mut disk, mut nic, mut console, mut files, mut network) =
             (None, None, None, None, None);
         let runtime = axon_rt::executor::Runtime::new(scope)?;
@@ -198,11 +233,13 @@ impl Services {
                             .map(|t| t.0)
                             .map_err(|_| BusError::Disconnected)
                     });
-                    let session = Broker::new(runtime.reactor(), sink)
+                    let broker = Broker::new(runtime.reactor(), sink);
+                    let session = broker
                         .session(axon_realmd::RealmId::ROOT)
                         .map_err(|_| Status::BAD_STATE)?;
-                    bus = Some(session);
+                    bus = Some((broker, session));
                 }
+                "realm" => {}
                 "dev.net.0" => nic = Some(Nic::open(devices)?),
                 "net" => network = Some(nic.take().ok_or(Status::BAD_STATE)?.configure(seed)?),
                 _ => return Err(Status::NOT_SUPPORTED),
@@ -216,8 +253,9 @@ impl Services {
             counter_image,
         )?;
         let journal = journal.ok_or(Status::BAD_STATE)?;
-        let events = bus.ok_or(Status::BAD_STATE)?;
+        let (broker, events) = bus.ok_or(Status::BAD_STATE)?;
         Ok(Self {
+            broker,
             runtime,
             scope,
             counter,
