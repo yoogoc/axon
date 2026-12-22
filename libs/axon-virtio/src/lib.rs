@@ -89,6 +89,15 @@ impl<const N: usize> SplitQueue<N> {
         self.available_len -= 1;
         Some(index)
     }
+    pub fn take_completed(&mut self) -> Option<UsedElement> {
+        if self.used_len == 0 { return None; }
+        let element = self.used[0].take();
+        self.used.copy_within(1..self.used_len, 0);
+        self.used_len -= 1;
+        element
+    }
+
+
     pub fn complete(&mut self, element: UsedElement) -> Result<Descriptor, Error> {
         if element.id as usize >= N { return Err(Error::QueueUnavailable); }
         let descriptor = self.descriptors[element.id as usize].take().ok_or(Error::QueueUnavailable)?;
