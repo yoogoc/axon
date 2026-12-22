@@ -80,7 +80,9 @@ impl Transport for Reactor {
     type Target = axon_rt::axi::Slot;
 
     fn bind(&self, handle: OwnedHandle) -> Self::Target {
-        axon_rt::axi::Slot::new(self.clone(), handle)
+        // Several subscriptions can target the same single-entry Endpoint.
+        // The call timeout below includes time waiting for initial admission.
+        axon_rt::axi::Slot::new(self.clone(), handle).wait_for_admission()
     }
 
     async fn call(
