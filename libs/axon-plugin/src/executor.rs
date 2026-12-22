@@ -143,6 +143,16 @@ mod tests {
         assert!(ex.is_empty());
     }
     #[test]
+    fn stop_cancels_and_rejects_future_spawns() {
+        let mut ex = Executor::new();
+        ex.spawn(async {}).unwrap();
+        ex.stop();
+        assert!(ex.is_stopped());
+        assert_eq!(ex.cancel_all(), 1);
+        assert_eq!(ex.spawn(async {}), Err(Error::Unsupported));
+        assert!(ex.is_empty());
+    }
+    #[test]
     fn run_until_idle_drains_multiple_ready_waves() {
         let mut ex = Executor::new();
         ex.spawn(async {}).unwrap();
