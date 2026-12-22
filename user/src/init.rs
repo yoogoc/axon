@@ -8,6 +8,7 @@ mod disk;
 mod editor;
 mod files;
 mod network;
+mod services;
 #[global_allocator]
 static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, Status, ipc::RegisterMessage, syscall::number};
@@ -88,18 +89,13 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     let seed = devices.entropy()?;
     axon_rt::println!("devmgr: dev.rng.0 returned {} bytes", seed.len());
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
-        let root = disk::Disk::open(&mut devices)?.mount()?;
-        let network = if profile == axon_realmd::Profile::Server {
-            let seed = u64::from_le_bytes(seed[..8].try_into().unwrap());
-            Some(network::Nic::open(&mut devices)?.configure(seed)?)
-        } else {
-            None
-        };
-        let mut console = console::Console::open(&mut devices)?;
-        console.send(b"Axon ash v0. Type help for commands.\r\n")?;
+        let seed = u64::from_le_bytes(seed[..8].try_into().unwrap());
+        let mut host = services::Services::start(scope, profile, &mut devices, seed)?;
+        host.console
+            .send(b"Axon ash v0. Type help for commands.\r\n")?;
         *stage = axon_abi::bootstrap::Bootstrap::SERVICE_READY;
         report(record.completion, *stage, Status::OK);
-        return ash::run(console, root, network);
+        return ash::run(host);
     }
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
         .map_err(|_| Status::INVALID_ARGS)?;

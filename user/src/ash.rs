@@ -1,36 +1,23 @@
 //! The console and network queues share one cooperative service loop.
-use crate::{
-    console::{Console, INPUT},
-    devices::now_ms,
-    disk::Disk,
-    editor::Editor,
-    network::Nic,
-};
+use crate::{console::INPUT, devices::now_ms, editor::Editor, services::Services};
 use axon_abi::{Instant, Status};
-use axon_netd::stack::Stack;
-use axon_vfsd::Ext4Fs;
 
-pub fn run(
-    mut console: Console,
-    root: Ext4Fs<Disk>,
-    mut network: Option<Stack<Nic>>,
-) -> Result<(), Status> {
-    let mut files = crate::files::Files::new(root);
+pub fn run(mut host: Services) -> Result<(), Status> {
     let mut editor = Editor::new();
     let mut input = [0; INPUT];
-    console.send(b"ash> ")?;
+    host.console.send(b"ash> ")?;
     loop {
-        if let Some(net) = &mut network {
+        if let Some(net) = &mut host.network {
             net.poll(now_ms()?);
         }
-        let count = console.read(&mut input)?;
+        let count = host.console.read(&mut input)?;
         if count == 0 {
             idle()?;
             continue;
         }
         for &byte in &input[..count] {
             let Some(line) = editor
-                .input(byte, &mut console)
+                .input(byte, &mut host.console)
                 .map_err(|_| Status::BAD_STATE)?
             else {
                 continue;
@@ -40,15 +27,16 @@ pub fn run(
             match cmd {
                 "" => {}
                 "help" => {
-                    console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\n")?
+                    host.console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\nrealm ls [/]  slot ls  slot describe <key>\r\n")?
                 }
-                "ls" | "cat" | "cd" | "pwd" | "mount" => files
-                    .command(cmd, arg.trim(), &mut console)
+                "realm" | "slot" => host.inspect(cmd, arg.trim()).map_err(|_| Status::BAD_STATE)?,
+                "ls" | "cat" | "cd" | "pwd" | "mount" => host.files
+                    .command(cmd, arg.trim(), &mut host.console)
                     .map_err(|_| Status::BAD_STATE)?,
                 "exit" if arg.is_empty() => return Ok(()),
-                _ => console.send(b"ash: unknown command\r\n")?,
+                _ => host.console.send(b"ash: unknown command\r\n")?,
             }
-            console.send(b"ash> ")?;
+            host.console.send(b"ash> ")?;
         }
     }
 }
