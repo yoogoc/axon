@@ -186,6 +186,17 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         // the Call across syscall return. Basic does not own that continuation.
         Err(Status::NOT_SUPPORTED)
     }
+    fn ipc_call_async(
+        &mut self,
+        _: Handle,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: Handle,
+        _: u64,
+    ) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
     fn ipc_reply_recv(
         &mut self,
         _: Handle,

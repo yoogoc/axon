@@ -441,3 +441,11 @@ args = [{ name = "log", type = "handle" }, { name = "buffer", type = "u64" }, { 
 returns = []
 rights = [{ arg = "log", flags = ["WRITE"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY"]
+
+[[syscall]]
+number = 50
+name = "ipc_call_async"
+args = [{ name = "slot", type = "handle" }, { name = "header_lo", type = "u64" }, { name = "header_hi", type = "u64" }, { name = "payload", type = "u64" }, { name = "port", type = "handle" }, { name = "key", type = "u64" }]
+returns = []
+rights = [{ arg = "slot", flags = ["WRITE"] }, { arg = "port", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED", "SHOULD_WAIT", "PROTOCOL_MISMATCH"]

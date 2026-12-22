@@ -68,6 +68,17 @@ impl Handler for Backend {
     ) -> Result<(), Status> {
         self.operation("ipc_call", endpoint)
     }
+    fn ipc_call_async(
+        &mut self,
+        slot: Handle,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: Handle,
+        _: u64,
+    ) -> Result<(), Status> {
+        self.operation("ipc_call_async", slot)
+    }
     fn ipc_reply_recv(
         &mut self,
         endpoint: Handle,
@@ -371,7 +382,7 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [50, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    for number in [51, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -508,7 +519,7 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             46, 47, 48, 49
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 50);
+    assert_eq!(syscall::CALLS.len(), 51);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
