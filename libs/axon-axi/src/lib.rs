@@ -87,9 +87,15 @@ pub enum ErrorKind {
     UnexpectedEnd,
     UnexpectedToken,
     DuplicateDeclaration,
+    InvalidVersion,
 }
-
 pub fn validate(document: &Document) -> Result<(), ParseError> {
+    if document.package_version == 0 {
+        return Err(ParseError {
+            position: Position { line: 1, column: 1 },
+            kind: ErrorKind::InvalidVersion,
+        });
+    }
     for (index, left) in document.imports.iter().enumerate() {
         if document.imports[index + 1..]
             .iter()
