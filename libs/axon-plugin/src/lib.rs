@@ -1,0 +1,65 @@
+#![no_std]
+
+extern crate alloc;
+use alloc::boxed::Box;
+use core::{future::Future, pin::Pin};
+
+/// A plugin's lifecycle contract. The host owns the returned future and may
+/// cancel it by dropping the future during scope disposal.
+pub trait Plugin: Sized + 'static {
+    type Config: Default + 'static;
+    fn apply(ctx: &Ctx, config: Self::Config) -> Pin<Box<dyn Future<Output = Result<(), Error>>>>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    AlreadyRegistered,
+    NotFound,
+    InvalidKey,
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceKey<'a>(&'a str);
+impl<'a> ServiceKey<'a> {
+    pub const fn new(key: &'a str) -> Self {
+        Self(key)
+    }
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+/// Minimal host context for the first framework slice. The storage is supplied
+/// by realmd in the next slice; this type deliberately exposes no fake service
+/// implementation or unbounded allocation.
+pub struct Ctx {
+    services: &'static [ServiceKey<'static>],
+}
+impl Ctx {
+    pub const fn new(services: &'static [ServiceKey<'static>]) -> Self {
+        Self { services }
+    }
+    pub fn try_get(&self, key: &str) -> Option<ServiceKey<'static>> {
+        self.services
+            .iter()
+            .copied()
+            .find(|service| service.0 == key)
+    }
+    pub fn get(&self, key: &str) -> Result<ServiceKey<'static>, Error> {
+        self.try_get(key).ok_or(Error::NotFound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static SERVICES: [ServiceKey<'static>; 2] = [ServiceKey::new("net"), ServiceKey::new("log")];
+    #[test]
+    fn context_resolves_declared_services_without_fabricating_one() {
+        let ctx = Ctx::new(&SERVICES);
+        assert_eq!(ctx.get("net").unwrap().as_str(), "net");
+        assert_eq!(ctx.try_get("missing"), None);
+        assert_eq!(ctx.get("missing"), Err(Error::NotFound));
+    }
+}

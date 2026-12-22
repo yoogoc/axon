@@ -1,0 +1,10 @@
+[package]
+name = "axon-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axon-abi = { path = "../axon-abi" }
+
+[dev-dependencies]
