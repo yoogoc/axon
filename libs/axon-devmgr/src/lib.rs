@@ -75,6 +75,7 @@ impl DeviceTree {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
