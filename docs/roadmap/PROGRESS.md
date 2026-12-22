@@ -1481,6 +1481,10 @@
 - **T2.4 Realm 管理**：`6bc0037`、`bf5fc2e`、`76dfeed` 将 Manager 的 list、describe、create_child_realm、dispose_realm 接到实际树和内核 Scope。声明 ID 不随换代和兄弟节点移除变化；管理根隐藏祖先，递归销毁先撤销后代 Bus 会话。原生验证 team/job 两级委派、同名拒绝、禁止删除管理根和完整 Scope 回收。此检查点未授予 Manager 补丁权限。
 - **T2.4 / T2.12 Sysgraph**：`b1eb293` 验证 8 次快照、继承 Slot、同一 fs 提供者的截获链 `[] → [2] → []`。ash 按版本解析内置 AXI import。首次大快照额外触及 3 个物理页，保留首次 Manager 回收检查，另在快照预热后重复三轮，Scope 所有计费字段一致。`memory_limit` 是内核字节额度，`dma` 标记引导映射，不是通用 DMA 授权。
 - **T2.4 / T2.13 编译与启动**：`68ff049`、`30105a0` 编译进程 TOML，EL0 校验 bootfs 中的 demo-instance Manifest 后启动四代。`4dc2e5c` 至 `7289842` 把三个 profile 及 YAML bundle 编译为 AXI Add 层，guest 按内置清单逐字段复核，再按依赖顺序启动。release QEMU 单核、四核 boot 均 UTEST PASS；base 目前仅一次性 RNG 探测，长期服务为 0。minimal 实测 7 个服务、ext4 可读、无 net / dev.net.0；server 9 个服务，四次冷启动重放 0、3、4、5 条。此检查点 workspace 794 项通过，格式、严格 Clippy、架构（63 个核心源文件）及本地 AXI 基线检查通过。
+- **T2.4 / T2.13 临时层**：`345c569`、`bf52c07`、`e90ed12`、`3132025` 支持 `--patch examples/patches/audit.yml`。构建端和 guest 复核内置 netd 替换、fs 计数器插入 / 摘除；临时层覆盖运行时层，不分配 journal ID。带 3 条记录启动只换绑一次，关机后整卷字节不变，去掉临时层恢复原状态。
+- **T2.7 设备清单**：`85907e4`、`61de14f`、`d935be2` 从 DTB 校验 32 个 MMIO 窗口及 SPI，以单条 136 字节消息交付驱动映射与元数据。`d5ad1c7`、`b4d956d`、`49fdac2`、`c176805` 对真实 DeviceID 做一次预探测；QEMU minimal / server 分别列出 4 / 5 个设备。逐条比对 Manager list、describe、探测日志和 Sysgraph 实例 ID。SPI 是元数据，不授予 IRQ 权限。
+- **T2.11 / T2.12 结构化日志**：`91c139f`、`7b634d8`、`ed4f3f4` 至 `78754cf` 接入 AXI Sink、16 条本地历史、控制台及共享卷。minimal / server 分别启动 9 / 11 个服务；五次 server 启动读到 0、3、3、4、6 条记录。非法 target 未入卷；冷启动后 `seq=5` 日志 AXI 内容逐字节相同，未重新输出。仍是同步写入固定卷，非分段文件或内核日志汇聚。
+- **回归**：`78754cf` 工作区 809 项通过，格式、严格 Clippy、架构边界（63 个核心源文件）与本地 AXI 基线通过；内核 debug、release、SMP4 各 72/72，故障注入仅 `framework::injected_failure` 失败，后继测试通过，退出码 1。boot 单核和四核均曾在 `0x6ffefed8` 越过栈下界；`47420c8` 将嵌套 IPC 自测缓冲区移到堆，同一 init 镜像在两种配置均 `stage=9 status=0 exit=0`、UTEST PASS。
 - **仍待交付**：驱动与 ash 同进程，DMA 使用引导预留页，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、DMA 授权、文件 pager、文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
