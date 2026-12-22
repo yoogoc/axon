@@ -42,6 +42,9 @@ pub fn prepare(
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
     }
+    if profile != super::qemu::Profile::Boot {
+        prepare_root()?;
+    }
     let profile_manifest = profile.manifest();
     let archive_bytes = crate::bootfs::pack(&mut [
         ("init", &init),
@@ -110,6 +113,52 @@ pub fn prepare(
             "timeout: 0\n/Axon\n    protocol: limine\n    kaslr: no\n    path: boot():/boot/axon-kernel\n    module_path: boot():/boot/bootfs\n    cmdline: {cmdline}\n"
         ),
     )?;
+    Ok(())
+}
+
+fn prepare_root() -> Result<(), Box<dyn std::error::Error>> {
+    let root = Path::new("target/axon-root");
+    fs::create_dir_all(root.join("etc"))?;
+    let greeting = b"Welcome to Axon\n";
+    fs::write(root.join("etc/motd"), greeting)?;
+    fs::write(
+        root.join("SHA256SUMS"),
+        format!("{:x}  etc/motd\n", Sha256::digest(greeting)),
+    )?;
+    let mut mkfs = if let Some(tool) = std::env::var_os("AXON_MKE2FS") {
+        Command::new(tool)
+    } else if cfg!(windows) {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args(["--exec", "/usr/sbin/mke2fs"]);
+        cmd
+    } else if Path::new("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs").is_file() {
+        Command::new("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs")
+    } else {
+        Command::new("mke2fs")
+    };
+    // Only format a newly created staging file, never a supplied disk path.
+    let staging = format!("target/axon-root-{}.tmp", std::process::id());
+    fs::File::create_new(&staging)?.set_len(32 << 20)?;
+    let status = mkfs
+        .args([
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            "4096",
+            "-d",
+            "target/axon-root",
+            &staging,
+        ])
+        .status();
+    if !status.as_ref().is_ok_and(|s| s.success()) {
+        fs::remove_file(&staging)?;
+        return Err(
+            format!("mke2fs failed ({status:?}); install e2fsprogs or set AXON_MKE2FS").into(),
+        );
+    }
+    fs::rename(staging, "target/axon-root.ext4")?;
     Ok(())
 }
 

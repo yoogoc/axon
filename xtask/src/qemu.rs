@@ -71,6 +71,14 @@ fn add_devices(command: &mut Command, profile: Profile) {
         "-device",
         "virtio-rng-device",
     ]);
+    if profile != Profile::Boot {
+        command.args([
+            "-drive",
+            "if=none,id=root,format=raw,readonly=on,file=target/axon-root.ext4",
+            "-device",
+            "virtio-blk-device,drive=root",
+        ]);
+    }
     if profile == Profile::Server {
         command.args([
             "-netdev",
@@ -169,6 +177,10 @@ mod tests {
             let has = |value: &str| command.get_args().any(|arg| arg == value);
             assert!(has("virtio-mmio.force-legacy=false"));
             assert!(has("virtio-rng-device"));
+            assert_eq!(
+                has("virtio-blk-device,drive=root"),
+                profile != Profile::Boot
+            );
             assert_eq!(
                 has("virtio-net-device,netdev=lan"),
                 profile == Profile::Server
