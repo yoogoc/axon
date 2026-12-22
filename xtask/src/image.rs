@@ -5,7 +5,12 @@ const VERSION: &str = "12.9.4";
 const SHA256: &str = "847334bc4bc142de996fbd132806b89ed73ac9ab34dbc1e90cfebf1fcc68c2b1";
 
 fn profile_manifest(profile: super::qemu::Profile) -> Vec<u8> {
-    format!("{}\n", profile.name()).into_bytes()
+    let bundles = match profile {
+        super::qemu::Profile::Boot => "base",
+        super::qemu::Profile::Minimal => "base,storage",
+        super::qemu::Profile::Server => "base,storage,net",
+    };
+    format!("profile={}\nbundles={bundles}\n", profile.name()).into_bytes()
 }
 
 pub fn prepare(
@@ -131,11 +136,11 @@ mod tests {
     fn manifests_selected_profile() {
         assert_eq!(
             super::profile_manifest(super::super::qemu::Profile::Boot),
-            b"boot\n"
+            b"profile=boot\nbundles=base\n"
         );
         assert_eq!(
             super::profile_manifest(super::super::qemu::Profile::Server),
-            b"server\n"
+            b"profile=server\nbundles=base,storage,net\n"
         );
     }
 
