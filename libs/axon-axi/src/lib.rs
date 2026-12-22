@@ -39,6 +39,7 @@ pub struct Variant {
 pub struct Protocol {
     pub name: String,
     pub methods: Vec<Method>,
+    pub id: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Method {
@@ -244,6 +245,19 @@ fn type_word<'a>(l: &mut Lexer<'a>, p: Position) -> Result<&'a str, ParseError> 
     }
 }
 
+fn protocol_id(package: &str, protocol: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in package
+        .bytes()
+        .chain(b".".iter().copied())
+        .chain(protocol.bytes())
+        .chain(b"@1".iter().copied())
+    {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
 pub fn parse(source: &str) -> Result<Document, ParseError> {
     let mut lexer = Lexer {
         source,
@@ -341,7 +355,8 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
         expect_word(&mut lexer, "protocol", start)?;
         skip_ws(&mut lexer);
         let name_position = lexer.position();
-        let name = word(&mut lexer, name_position)?.into();
+        let name: String = word(&mut lexer, name_position)?.into();
+        let id = protocol_id(&package, &name);
         skip_ws(&mut lexer);
         consume(&mut lexer, b'{')?;
         let mut methods = Vec::new();
@@ -403,7 +418,7 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
                 docs,
             });
         }
-        protocols.push(Protocol { name, methods });
+        protocols.push(Protocol { name, methods, id });
         skip_ws(&mut lexer);
     }
     Ok(Document {
@@ -772,6 +787,7 @@ mod tests {
                 types: Vec::new(),
                 protocols: vec![Protocol {
                     name: "Socket".into(),
+                    id: protocol_id("axon.net", "Socket"),
                     methods: vec![
                         Method {
                             name: "connect".into(),
@@ -937,6 +953,11 @@ mod tests {
                 .kind,
             ErrorKind::DuplicateDeclaration
         );
+    }
+    #[test]
+    fn parser_assigns_stable_protocol_id() {
+        let document = parse("package net; protocol P {}").unwrap();
+        assert_eq!(document.protocols[0].id, protocol_id("net", "P"));
     }
     #[test]
     fn package_parser_reports_position() {
