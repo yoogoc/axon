@@ -1,5 +1,5 @@
-use alloc::{boxed::Box, sync::Arc};
-use core::{future::Future, pin::Pin};
+use alloc::sync::Arc;
+use core::future::Future;
 
 use crate::{Error, executor::Executor};
 
