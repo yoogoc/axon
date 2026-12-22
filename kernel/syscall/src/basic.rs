@@ -162,13 +162,14 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         _: Instant,
     ) -> Result<(), Status> {
         let now = (self.clock)();
-        let _endpoint = self
+        let endpoint = self
             .table
             .lookup_object::<axon_object::endpoint::Endpoint<A>>(
                 endpoint,
                 now,
                 axon_abi::Rights::WRITE,
             )?;
+        let _protocol = endpoint.protocol();
         Err(Status::NOT_SUPPORTED)
     }
     fn ipc_reply_recv(
