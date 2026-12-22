@@ -33,7 +33,7 @@ pub fn run(parent: Handle) -> Result<(), Status> {
         len: 1,
         ..Default::default()
     };
-    let mut output = [0; MAX_FRAME];
+    let mut output = alloc::vec![0; MAX_FRAME];
     let slow = reactor.submit(unanswered.as_handle(), header, b"a")?;
     let fast = reactor.submit(sibling.as_handle(), header, b"b")?;
     serve(sibling.as_handle(), header, b'b')?;
@@ -202,7 +202,7 @@ async fn objects(
         return Err(Status::BAD_STATE);
     }
     serve(endpoint.as_handle(), header, b'd')?;
-    let mut output = [0; MAX_FRAME];
+    let mut output = alloc::vec![0; MAX_FRAME];
     let reply = pending.receive(&mut output).await?;
     if reply.payload != b"d" {
         return Err(Status::BAD_STATE);
@@ -283,7 +283,7 @@ async fn concurrent(
 }
 
 fn serve(endpoint: Handle, header: MsgHeader, expected: u8) -> Result<(), Status> {
-    let mut input = [0; MAX_FRAME];
+    let mut input = alloc::vec![0; MAX_FRAME];
     let request = ipc::reply_recv(endpoint, None, &mut input, Instant(0))?;
     if request.header != header || request.payload != [expected] {
         return Err(Status::BAD_STATE);
