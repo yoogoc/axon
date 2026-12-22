@@ -42,6 +42,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut options = qemu::Options::parse(&run_args)?;
             options.profile = profile;
+            if profile != qemu::Profile::Boot && !run_args.iter().any(|arg| arg == "--cmdline") {
+                // Do not print the debug timer tick over the interactive prompt.
+                options.cmdline = "log=info".into();
+            }
             build(options.release)?;
             image::prepare(options.release, &options.cmdline, profile)?;
             if !qemu::command(&options)?.status()?.success() {
@@ -61,7 +65,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("symbolize") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => symbolize::run(args.len() == 2)?,
-        _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | clean".into()),
+        _ => return Err("usage: cargo xtask build [--release] | run [--profile boot|minimal|server] [--echo-port PORT] [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | clean".into()),
     }
     Ok(())
 }
