@@ -251,11 +251,21 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         port: ScopedArc<Port<A>, A>,
         key: u64,
     ) -> Result<ScopedArc<Self, A>, Status> {
+        Self::paged_with(owner, size, source, port, key, |vmo| Ok(vmo.clone()))
+    }
+    pub fn paged_with<U>(
+        owner: &Scope<A>,
+        size: u64,
+        source: S,
+        port: ScopedArc<Port<A>, A>,
+        key: u64,
+        publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<U, Status>,
+    ) -> Result<U, Status> {
         let size = size
             .checked_add(PAGE_SIZE as u64 - 1)
             .ok_or(Status::INVALID_ARGS)?
             & !(PAGE_SIZE as u64 - 1);
-        owner.create_object(ObjKind::Vmo, |header| {
+        owner.lease_object(ObjKind::Vmo, |header| {
             let head = Layer::new(size / PAGE_SIZE as u64, None, &owner.allocator())
                 .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
             let pager = Pager::new(owner, port, header.base().info().koid, key)?;
@@ -283,7 +293,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 kind: VmoKind::Paged,
                 header,
             })
-        })
+        })?
+        .publish(publish)
     }
     /// Wrap authorized MMIO without allocating or touching its physical pages.
     /// MANAGE on this exact Resource is required at creation. Device ownership
