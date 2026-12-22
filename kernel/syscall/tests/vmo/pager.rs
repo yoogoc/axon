@@ -11,6 +11,93 @@ fn port(f: &RwFixture, rights: Rights) -> Handle {
 }
 
 #[test]
+fn only_local_pager_owners_can_publish_transferable_read_only_views() {
+    let f = RwFixture::new();
+    let calls = f.calls();
+    let handle = port(&f, Rights::ALL);
+    let queue = f
+        .table
+        .lookup_object::<Port<TestAllocator>>(handle, Instant(1), Rights::WAIT)
+        .unwrap();
+    let factory = calls.pager_create(&f.caller, handle).unwrap();
+    let root = calls
+        .create_paged(&f.caller, factory, 12288, f.source.clone())
+        .unwrap();
+    let export = |vmo| calls.pager_view(&f.caller, vmo, 4096, 8192);
+    let local = f
+        .table
+        .attenuate(
+            &f.caller,
+            root,
+            grant(Rights::READ | Rights::MAP | Rights::DUP),
+            Instant(1),
+        )
+        .unwrap();
+    assert_eq!(export(local), Err(Status::ACCESS_DENIED));
+    assert!(f.table.lookup(root, Instant(1), Rights::TRANSFER).is_err());
+    f.table.close(local).unwrap();
+    let view = export(root).unwrap();
+    let rights = Rights::READ | Rights::MAP | Rights::TRANSFER;
+    assert_eq!(
+        f.table
+            .lookup(view, Instant(1), rights)
+            .unwrap()
+            .grant()
+            .rights,
+        rights
+    );
+    assert_eq!(export(view), Err(Status::ACCESS_DENIED));
+    let mut mem = MockMemory::new(8192, 4096);
+    assert_eq!(
+        calls.read(view, 0, 8192, 1, &mut mem),
+        Err(Status::SHOULD_WAIT)
+    );
+    let packet = queue.try_recv().unwrap();
+    assert_eq!(packet.data[1], 4096);
+    let token = packet.data[3];
+    assert_eq!(
+        calls.supply(view, 0, token, 8192, &mut mem),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(calls.fail(view, 0, token), Err(Status::ACCESS_DENIED));
+    assert_eq!(
+        calls.prefetch(view, 4096, 8192, &mut mem),
+        Err(Status::ACCESS_DENIED)
+    );
+    mem.data.fill(51);
+    calls.supply(root, 4096, token, 8192, &mut mem).unwrap();
+    f.table.close(view).unwrap();
+    let before = f.caller.info();
+    for _ in 0..64 {
+        f.table.close(export(root).unwrap()).unwrap();
+        assert_eq!(f.caller.info(), before);
+    }
+    let held = f
+        .caller
+        .reserve(Quota {
+            handles: before.quota.available.handles,
+            ..Quota::ZERO
+        })
+        .unwrap();
+    let full = f.caller.info();
+    assert_eq!(export(root), Err(Status::NO_MEMORY));
+    assert_eq!(f.caller.info(), full);
+    drop(held);
+    let view = export(root).unwrap();
+    f.table.close(root).unwrap();
+    mem.data.fill(0);
+    calls.read(view, 0, 8192, 1, &mut mem).unwrap();
+    assert_eq!(mem.data[0], 51);
+    assert_eq!(
+        calls.read(view, 4096, 8192, 1, &mut mem),
+        Err(Status::PEER_CLOSED)
+    );
+    assert_eq!(queue.try_recv(), Err(Status::SHOULD_WAIT));
+    drop(queue);
+    f.recovered();
+}
+
+#[test]
 fn speculative_input_needs_write_and_a_complete_page_before_publication() {
     let f = RwFixture::new();
     let calls = f.calls();

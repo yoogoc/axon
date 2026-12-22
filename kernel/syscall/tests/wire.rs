@@ -243,6 +243,11 @@ impl Handler for Backend {
         self.operation("vmo_create_paged", pager)
             .map(|_| Handle::from_raw(99))
     }
+    fn vmo_pager_view(&mut self, vmo: Handle, offset: u64, len: u64) -> Result<Handle, Status> {
+        self.vmo_ios.push(("view", vmo, offset, len, 0));
+        self.operation("vmo_pager_view", vmo)
+            .map(|_| Handle::from_raw(100))
+    }
     fn vmo_prefetch(&mut self, vmo: Handle, offset: u64, buffer: u64) -> Result<(), Status> {
         self.vmo_ios.push(("prefetch", vmo, offset, buffer, 0));
         self.operation("vmo_prefetch", vmo)
@@ -696,14 +701,19 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::VMO_FAIL,
             number::OBJ_KOID,
             number::VMO_PREFETCH,
+            number::VMO_PAGER_VIEW,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 65);
+    assert_eq!(syscall::CALLS.len(), 66);
+    assert_eq!(
+        syscall::CALLS[65].rights[0].rights,
+        Rights::MANAGE | Rights::READ | Rights::MAP
+    );
     assert_eq!(syscall::CALLS[64].rights[0].rights, Rights::WRITE);
     assert_eq!(syscall::CALLS[63].rights[0].rights, Rights::INSPECT);
     assert_eq!(syscall::CALLS[60].rights[0].rights, Rights::WRITE);

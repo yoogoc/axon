@@ -74,10 +74,49 @@ where
                 self.publish_local(
                     caller,
                     vmo.clone(),
-                    Rights::READ | Rights::WRITE | Rights::MAP | Rights::DUP | Rights::INSPECT,
+                    Rights::READ
+                        | Rights::WRITE
+                        | Rights::MAP
+                        | Rights::DUP
+                        | Rights::INSPECT
+                        | Rights::MANAGE,
                 )
             },
         )
+    }
+
+    /// Only a local pager owner may delegate its immutable backing. The
+    /// transferable client view is a distinct object, never the source handle.
+    pub fn pager_view(
+        &self,
+        caller: &Scope<A>,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+    ) -> Result<Handle, Status>
+    where
+        S: Clone,
+    {
+        if caller.id() != self.table.info().scope {
+            return Err(Status::INVALID_ARGS);
+        }
+        let (source, grant) = self.table.lookup_granted::<Vmo<A, S>>(
+            vmo,
+            self.now,
+            Rights::MANAGE | Rights::READ | Rights::MAP,
+        )?;
+        source.pager_view_with(caller, offset, len, |view| {
+            let cap = CapTree::new(
+                caller,
+                view.clone(),
+                Grant {
+                    rights: Rights::READ | Rights::MAP | Rights::TRANSFER,
+                    ..grant
+                },
+                self.now,
+            )?;
+            self.table.insert_cap(caller, cap.root(), self.now)
+        })
     }
 
     pub fn fail(&self, handle: Handle, offset: u64, request: u64) -> Result<(), Status> {

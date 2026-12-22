@@ -397,6 +397,9 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn vmo_create_paged(&mut self, pager: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.create_paged(self.owner, pager, size, RamFrames)
     }
+    fn vmo_pager_view(&mut self, vmo: Handle, offset: u64, len: u64) -> Result<Handle, Status> {
+        self.vmos.pager_view(self.owner, vmo, offset, len)
+    }
     fn vmo_prefetch(&mut self, vmo: Handle, offset: u64, buffer: u64) -> Result<(), Status> {
         self.vmos
             .prefetch(vmo, offset, buffer, &mut self.scope_memory)
