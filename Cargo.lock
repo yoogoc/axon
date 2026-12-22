@@ -49,6 +49,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-devmgr"
+version = "0.1.0"
+
+[[package]]
+name = "axon-events"
+version = "0.1.0"
+
+[[package]]
 name = "axon-hal"
 version = "0.1.0"
 dependencies = [
@@ -119,6 +127,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-realmd"
+version = "0.1.0"
+
+[[package]]
 name = "axon-rt"
 version = "0.1.0"
 dependencies = [
@@ -166,6 +178,10 @@ dependencies = [
  "axon-rt",
  "axon-sys",
 ]
+
+[[package]]
+name = "axon-virtio"
+version = "0.1.0"
 
 [[package]]
 name = "axon-vm"
@@ -882,6 +898,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "addr2line",
+ "axon-axi",
  "axon-boot",
  "proc-macro2",
  "sha2",
