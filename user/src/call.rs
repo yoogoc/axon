@@ -170,6 +170,9 @@ impl Services {
     ) -> Result<alloc::vec::Vec<u8>, Status> {
         if key == "log" {
             self.log_request(header, body)
+        } else if key == "dev.blk.0" && method == "get_id" {
+            axon_axi::Message::encode(self.block_id.as_ref().map_err(|e| *e)?)
+                .map_err(|_| Status::PROTOCOL_MISMATCH)
         } else if key == "devmgr" {
             match axon_devmgr::manager::Manager::new(&self.inventory) {
                 Ok(manager) => self

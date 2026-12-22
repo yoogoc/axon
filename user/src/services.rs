@@ -32,6 +32,7 @@ pub struct Services {
     pub console: Console,
     pub network: Option<Stack<Nic>>,
     pub sectors: u64,
+    pub block_id: Result<alloc::string::String, Status>,
     // Detach before tearing down the providers and their slots.
     pub counter: crate::counter::Counter,
     pub realm: Realm<Host>,
@@ -184,11 +185,18 @@ impl Services {
         let mut journal = None;
         let mut bus = None;
         let mut sectors = 0;
+        let mut block_id = Err(Status::NOT_FOUND);
         for &key in plan.iter() {
             match key {
                 "dev.blk.0" => {
-                    let dev = Disk::open(devices)?;
+                    let mut dev = Disk::open(devices)?;
                     sectors = dev.sector_count();
+                    // Only reuse the queue after a completed request. In particular,
+                    // never recycle a bounce buffer still owned by a timed-out device.
+                    block_id = match dev.get_id() {
+                        Err(Status::NOT_SUPPORTED) => Err(Status::NOT_SUPPORTED),
+                        result => Ok(result?),
+                    };
                     disk = Some(dev);
                 }
                 "fs" => files = Some(Files::new(disk.take().ok_or(Status::BAD_STATE)?.mount()?)),
@@ -249,6 +257,7 @@ impl Services {
             console: console.ok_or(Status::BAD_STATE)?,
             network,
             sectors,
+            block_id,
             realm,
         })
     }

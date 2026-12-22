@@ -1,7 +1,9 @@
 use crate::devices::{Device, Devices, wait};
+use alloc::string::String;
 use axon_abi::Status;
 use axon_vfsd::{BlockDevice, BlockError, Ext4Fs, SECTOR_SIZE};
 use axon_virtio::{
+    block::{self, IdError},
     dma::{Buffer, Queue},
     drivers::BLOCK_DEVICE_ID,
 };
@@ -28,6 +30,19 @@ impl Disk {
             queue,
             sectors,
         })
+    }
+
+    /// Query the immutable serial before handing the root queue to ext4.
+    pub fn get_id(&mut self) -> Result<String, Status> {
+        block::submit_get_id(&mut self.device.0, &mut self.queue).map_err(|_| Status::BAD_STATE)?;
+        let written = wait(&mut self.queue)?;
+        block::finish_get_id(&self.queue, written, &mut [0; block::ID_LEN])
+            .map(String::from)
+            .map_err(|error| match error {
+                IdError::Unsupported => Status::NOT_SUPPORTED,
+                IdError::Io => Status::BAD_STATE,
+                IdError::InvalidResponse => Status::PROTOCOL_MISMATCH,
+            })
     }
 
     pub fn mount(self) -> Result<Ext4Fs<Self>, Status> {

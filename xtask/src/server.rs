@@ -693,6 +693,7 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
         "call dev.blk.0 geometry {}",
         r#"{"block_size":512,"block_count":65536,"read_only":true}"#,
     )?;
+    term.check("call dev.blk.0 get_id {}", r#""AXON-ROOT-01""#)?;
     term.check("call dev.net.0 link_up {}", "true")?;
     term.check(
         r#"call dev.console.0 write {"data":[65,88,73]}"#,

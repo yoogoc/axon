@@ -87,7 +87,7 @@ fn add_devices(command: &mut Command, profile: Profile, echo_port: Option<std::n
             "-drive",
             "if=none,id=root,format=raw,readonly=on,file=target/axon-root.ext4",
             "-device",
-            "virtio-blk-device,drive=root",
+            "virtio-blk-device,drive=root,serial=AXON-ROOT-01",
             // Keep firmware/PL011 output, but give the last mux frontend (ash) input.
             "-chardev",
             "stdio,id=terminal,mux=on,signal=off",
@@ -216,7 +216,7 @@ mod tests {
             assert!(has("virtio-mmio.force-legacy=false"));
             assert!(has("virtio-rng-device"));
             assert_eq!(
-                has("virtio-blk-device,drive=root"),
+                has("virtio-blk-device,drive=root,serial=AXON-ROOT-01"),
                 profile != Profile::Boot
             );
             assert_eq!(
