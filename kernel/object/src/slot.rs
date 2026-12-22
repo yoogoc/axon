@@ -138,6 +138,13 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
         }
         self.changes.bind(port, mask, key, once)
     }
+    pub fn unbind_port(
+        &self,
+        port: &ScopedArc<crate::port::Port<A>, A>,
+        key: u64,
+    ) -> Result<(), Status> {
+        self.changes.unbind(port, key)
+    }
     pub fn key(&self) -> u64 {
         self.key
     }
