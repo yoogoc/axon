@@ -163,9 +163,78 @@ async fn objects(
     if reply.payload != b"d" {
         return Err(Status::BAD_STATE);
     }
+    drop(reply);
     axon_rt::println!(
         "axon-rt: select, 128 unbinds, Notification, Channel close, Slot and Endpoint passed"
     );
+    concurrent(reactor, endpoint, slot.as_handle(), &note, header).await
+}
+
+async fn concurrent(
+    reactor: &axon_rt::executor::Reactor,
+    endpoint: &OwnedHandle,
+    slot: Handle,
+    note: &OwnedHandle,
+    header: MsgHeader,
+) -> Result<(), Status> {
+    use axon_rt::executor::Endpoint;
+    use core::cell::Cell;
+    let server = Endpoint::new(reactor, endpoint, 2)?;
+    let admitted = Cell::new(0);
+    let signal = |bits| unsafe { axon_sys::notify_signal(note.as_handle(), bits) };
+    let serving = server.serve(|request| async {
+        let id = request.payload[0];
+        admitted.set(admitted.get() + 1);
+        signal(1 << id)?;
+        match id {
+            1 | 2 => {
+                reactor.notification(note, 1 << (id + 8)).await?;
+            }
+            3 => (),
+            4 => core::future::pending::<()>().await,
+            _ => return Err(Status::BAD_STATE),
+        }
+        Ok(request.payload)
+    });
+    let submit = |id| reactor.submit(slot, header, &[id]);
+    let mut output = alloc::vec![0; MAX_FRAME];
+    let client = async {
+        let first = submit(1)?;
+        reactor.notification(note, 1 << 1).await?;
+        let second = submit(2)?;
+        reactor.notification(note, 1 << 2).await?;
+        let third = submit(3)?;
+        // Let the server run with both workers occupied. The third remains
+        // queued in the kernel; it must not be accepted into a hidden backlog.
+        reactor.sleep(1_000_000).await?;
+        if admitted.get() != 2 || submit(4).err() != Some(Status::SHOULD_WAIT) {
+            return Err(Status::BAD_STATE);
+        }
+        signal(1 << 10)?;
+        for (call, id) in [(second, 2), (third, 3)] {
+            if call.receive(&mut output).await?.payload != [id] {
+                return Err(Status::BAD_STATE);
+            }
+        }
+        signal(1 << 9)?;
+        if first.receive(&mut output).await?.payload != [1] {
+            return Err(Status::BAD_STATE);
+        }
+        let fourth = submit(4)?;
+        reactor.notification(note, 1 << 4).await?;
+        Ok(fourth)
+    };
+    let fourth = axon_rt::select! {
+        result = serving => return result.and(Err(Status::BAD_STATE)),
+        result = client => result?,
+    };
+    if fourth.receive(&mut output).await.err() != Some(Status::CANCELED)
+        || admitted.get() != 4
+        || unsafe { axon_sys::ipc_defer_reply() } != Err(Status::BAD_STATE)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    axon_rt::println!("axon-rt: Endpoint limit=2 replies=2,3,1 canceled=4 passed");
     Ok(())
 }
 
