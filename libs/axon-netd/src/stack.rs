@@ -104,11 +104,17 @@ pub struct Stack<D> {
 impl<D: Ethernet> Stack<D> {
     /// `now_ms` is a monotonic timestamp in milliseconds, as in [`Self::poll`].
     pub fn new(device: D, now_ms: i64) -> Self {
-        let mac = device.mac();
-        let mut config = Config::new(EthernetAddress(mac).into());
-        config.random_seed = mac.iter().fold(now_ms as u64, |seed, &byte| {
+        let seed = device.mac().iter().fold(now_ms as u64, |seed, &byte| {
             seed.rotate_left(8) ^ u64::from(byte)
         });
+        Self::new_with_seed(device, now_ms, seed)
+    }
+
+    /// Initialize smoltcp using a caller-provided random seed. Prefer a fresh
+    /// seed per boot to avoid repeating DHCP transaction IDs and TCP sequences.
+    pub fn new_with_seed(device: D, now_ms: i64, seed: u64) -> Self {
+        let mut config = Config::new(EthernetAddress(device.mac()).into());
+        config.random_seed = seed;
         let mut adapter = Adapter::new(device);
         let iface = Interface::new(config, &mut adapter, Instant::from_millis(now_ms));
         let mut sockets = SocketSet::new(Vec::with_capacity(2));

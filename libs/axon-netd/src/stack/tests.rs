@@ -141,6 +141,18 @@ fn acquire_lease() -> Stack<Nic> {
 }
 
 #[test]
+fn caller_seed_drives_dhcp_transaction_ids() {
+    let discover = |seed| {
+        let mut stack = Stack::new_with_seed(Nic::new(CLIENT_MAC), 0, seed);
+        stack.poll(0);
+        take_dhcp(&mut stack.adapter.device, DhcpMessageType::Discover)
+    };
+    let xid = discover(123);
+    assert_eq!(xid, discover(123));
+    assert_ne!(xid, discover(456));
+}
+
+#[test]
 fn dhcp_installs_address_and_route_then_restarts_after_expiry() {
     let mut stack = acquire_lease();
     assert_eq!(
