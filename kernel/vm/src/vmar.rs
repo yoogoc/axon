@@ -740,6 +740,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         {
             return Err(Status::INVALID_ARGS);
         }
+        if request.flags.executable && vmo.is_dma() {
+            return Err(Status::ACCESS_DENIED);
+        }
         if request.vmo_offset > vmo.size() || request.len > vmo.size() - request.vmo_offset {
             return Err(Status::INVALID_ADDRESS);
         }
@@ -1068,13 +1071,16 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         // Validate coverage and immutable memory attributes before allocating
         // anything, including when the range crosses several nested VMARs.
         let mut cursor = address;
-        while let Some((_, info)) = state.next_segment(self.id, cursor, end)? {
+        while let Some((group, info)) = state.next_segment(self.id, cursor, end)? {
             if let Some(flags) = flags {
                 if info.range.start > cursor {
                     return Err(Status::NOT_FOUND);
                 }
                 if flags.memory != info.flags.memory {
                     return Err(Status::INVALID_ARGS);
+                }
+                if flags.executable && state.mapping(group)?.vmo.is_dma() {
+                    return Err(Status::ACCESS_DENIED);
                 }
             }
             cursor = info.range.end.min(end);

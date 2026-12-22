@@ -1,4 +1,5 @@
-//! Anonymous/physical/paged VMOs, immutable CoW snapshots, and read-only RAM leases.
+//! RAM, DMA, physical and paged VMOs, immutable CoW snapshots and RAM leases.
+mod dma;
 use crate::shadow::{Layer, LayerRef, MAX_DEPTH, Parent};
 use crate::{
     pager::{self, Pager},
@@ -87,6 +88,8 @@ impl<A: BlockAllocator, F: Frame> FaultPage<A, F> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmoKind {
     Anonymous,
+    /// Eager RAM, tied to the DMA authority that requested it.
+    Contiguous(axon_abi::Koid),
     Physical,
     Paged,
 }
@@ -202,9 +205,19 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             .checked_add(PAGE_SIZE as u64 - 1)
             .ok_or(Status::INVALID_ARGS)?
             & !(PAGE_SIZE as u64 - 1);
+        Self::ram_lease(owner, size, source, VmoKind::Anonymous, |_, _| Ok(()))
+    }
+    fn ram_lease(
+        owner: &Scope<A>,
+        size: u64,
+        source: S,
+        kind: VmoKind,
+        populate: impl FnOnce(&S, &mut Layer<A, S::Frame>) -> Result<(), Status>,
+    ) -> Result<axon_object::ObjectLease<Self, A>, Status> {
         owner.lease_object(ObjKind::Vmo, |header| {
-            let head = Layer::new(size / PAGE_SIZE as u64, None, &owner.allocator())
+            let mut head = Layer::new(size / PAGE_SIZE as u64, None, &owner.allocator())
                 .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
+            populate(&source, Arc::get_mut(&mut head).expect("private RAM layer"))?;
             Ok(Self {
                 state: SpinLock::new(State {
                     head: Some(head),
@@ -222,7 +235,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 budget: owner.budget(),
                 allocator: owner.allocator(),
                 size,
-                kind: VmoKind::Anonymous,
+                kind,
                 header,
             })
         })
@@ -482,6 +495,10 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             }
             return Ok(page.clone());
         }
+        if self.is_dma() {
+            // A missing page must never be replaced with an unrelated frame.
+            return Err(Status::BAD_STATE);
+        }
         let mut inherited = if write {
             head.lookup(index).cloned()
         } else {
@@ -720,6 +737,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             || len > self.size - offset
         {
             return Err(Status::INVALID_ARGS);
+        }
+        if self.is_dma() {
+            return Err(Status::NOT_SUPPORTED);
         }
         let mut state = self.state.lock();
         let head = self.ready_head(&state)?;
