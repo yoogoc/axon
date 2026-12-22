@@ -14,27 +14,22 @@ pub trait Message: Sized {
     fn read(decoder: &mut Decoder<'_>, at: usize) -> WireResult<Self>;
 
     fn encode(&self) -> WireResult<Vec<u8>> {
-        let mut encoder = Encoder(Vec::new(), MAX_VALUES);
-        encoder.region(Self::WIDTH)?;
-        self.write(&mut encoder, 0)?;
-        Ok(encoder.0)
+        Encoder::encode(self, Handles::Unchecked)
+    }
+
+    /// Encode a body whose active handle indices must use every attachment
+    /// in `0..count` exactly once, in any order. At most 64 are allowed.
+    fn encode_with_handles(&self, count: usize) -> WireResult<Vec<u8>> {
+        Encoder::encode(self, Handles::checked(count)?)
     }
 
     fn decode(bytes: &[u8]) -> WireResult<Self> {
-        if bytes.len() > MAX_BYTES {
-            return Err(Error::LimitExceeded);
-        }
-        let mut decoder = Decoder {
-            bytes,
-            next: 0,
-            left: MAX_VALUES,
-        };
-        decoder.region(Self::WIDTH)?;
-        let value = Self::read(&mut decoder, 0)?;
-        if decoder.next != bytes.len() {
-            return Err(Error::InvalidWire);
-        }
-        Ok(value)
+        Decoder::decode(bytes, Handles::Unchecked)
+    }
+
+    /// Decode a body with the same index checks as [`Message::encode_with_handles`].
+    fn decode_with_handles(bytes: &[u8], count: usize) -> WireResult<Self> {
+        Decoder::decode(bytes, Handles::checked(count)?)
     }
 }
 
@@ -45,22 +40,71 @@ pub struct Bytes(pub Vec<u8>);
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct HandleIndex(pub u32);
 
-pub struct Encoder(Vec<u8>, usize);
+enum Handles {
+    Unchecked,
+    // Each set bit is an attachment not yet referenced by the body.
+    Remaining(u64),
+}
+
+impl Handles {
+    fn checked(count: usize) -> WireResult<Self> {
+        match count {
+            0..64 => Ok(Self::Remaining((1u64 << count) - 1)),
+            64 => Ok(Self::Remaining(u64::MAX)),
+            _ => Err(Error::LimitExceeded),
+        }
+    }
+
+    fn take(&mut self, index: u32) -> WireResult<()> {
+        if let Self::Remaining(mask) = self {
+            let bit = 1u64.checked_shl(index).ok_or(Error::InvalidWire)?;
+            if *mask & bit == 0 {
+                return Err(Error::InvalidWire);
+            }
+            *mask &= !bit;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> WireResult<()> {
+        match self {
+            Self::Unchecked | Self::Remaining(0) => Ok(()),
+            Self::Remaining(_) => Err(Error::InvalidWire),
+        }
+    }
+}
+
+pub struct Encoder {
+    bytes: Vec<u8>,
+    left: usize,
+    handles: Handles,
+}
 impl Encoder {
+    fn encode<T: Message>(value: &T, handles: Handles) -> WireResult<Vec<u8>> {
+        let mut encoder = Self {
+            bytes: Vec::new(),
+            left: MAX_VALUES,
+            handles,
+        };
+        encoder.region(T::WIDTH)?;
+        value.write(&mut encoder, 0)?;
+        encoder.handles.finish()?;
+        Ok(encoder.bytes)
+    }
     fn count(&mut self, count: usize) -> WireResult<()> {
-        self.1 = self.1.checked_sub(count).ok_or(Error::LimitExceeded)?;
+        self.left = self.left.checked_sub(count).ok_or(Error::LimitExceeded)?;
         Ok(())
     }
     fn region(&mut self, len: usize) -> WireResult<usize> {
-        let start = self.0.len();
+        let start = self.bytes.len();
         if len > MAX_BYTES - start {
             return Err(Error::LimitExceeded);
         }
-        self.0.resize(start + len.next_multiple_of(8), 0);
+        self.bytes.resize(start + len.next_multiple_of(8), 0);
         Ok(start)
     }
     fn put(&mut self, at: usize, bytes: &[u8]) -> WireResult<()> {
-        self.0
+        self.bytes
             .get_mut(at..)
             .and_then(|s| s.get_mut(..bytes.len()))
             .ok_or(Error::InvalidWire)?
@@ -82,8 +126,27 @@ pub struct Decoder<'a> {
     next: usize,
     // Bound collection allocations even for zero-width or nested elements.
     left: usize,
+    handles: Handles,
 }
 impl<'a> Decoder<'a> {
+    fn decode<T: Message>(bytes: &'a [u8], handles: Handles) -> WireResult<T> {
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::LimitExceeded);
+        }
+        let mut decoder = Self {
+            bytes,
+            next: 0,
+            left: MAX_VALUES,
+            handles,
+        };
+        decoder.region(T::WIDTH)?;
+        let value = T::read(&mut decoder, 0)?;
+        if decoder.next != bytes.len() {
+            return Err(Error::InvalidWire);
+        }
+        decoder.handles.finish()?;
+        Ok(value)
+    }
     fn region(&mut self, len: usize) -> WireResult<Range<usize>> {
         let start = self.next;
         if len > self.bytes.len() - start {
@@ -186,10 +249,13 @@ impl Message for HandleIndex {
     const WIDTH: usize = 8;
     const HAS_HANDLES: bool = true;
     fn write(&self, encoder: &mut Encoder, at: usize) -> WireResult<()> {
+        encoder.handles.take(self.0)?;
         self.0.write(encoder, at)
     }
     fn read(decoder: &mut Decoder<'_>, at: usize) -> WireResult<Self> {
-        Ok(Self(u32::read(decoder, at)?))
+        let index = u32::read(decoder, at)?;
+        decoder.handles.take(index)?;
+        Ok(Self(index))
     }
 }
 impl Message for Bytes {

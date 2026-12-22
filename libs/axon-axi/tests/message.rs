@@ -43,6 +43,63 @@ fn typed_and_dynamic_bodies_are_interoperable() {
     compare("u64", "18446744073709551615", u64::MAX);
 }
 
+fn check_handles<T: Message + std::fmt::Debug + PartialEq>(
+    value: T,
+    count: usize,
+    expected: Result<(), Error>,
+) {
+    // Ordinary byte codecs do not require a matching attachment table.
+    let bytes = value.encode().unwrap();
+    assert_eq!(T::decode(&bytes).unwrap(), value);
+    assert_eq!(
+        value.encode_with_handles(count),
+        expected.map(|_| bytes.clone())
+    );
+    assert_eq!(
+        T::decode_with_handles(&bytes, count),
+        expected.map(|_| value)
+    );
+}
+
+#[test]
+fn handle_indices_are_checked_across_nested_values_in_any_order() {
+    let nested = |last| {
+        BTreeMap::from([
+            ("a".into(), vec![Some(HandleIndex(2)), None]),
+            (
+                "b".into(),
+                vec![Some(HandleIndex(0)), Some(HandleIndex(last))],
+            ),
+        ])
+    };
+    check_handles(nested(1), 3, Ok(()));
+    check_handles(nested(2), 3, Err(Error::InvalidWire));
+    check_handles(nested(3), 3, Err(Error::InvalidWire));
+    check_handles(nested(1), 4, Err(Error::InvalidWire));
+    check_handles([HandleIndex(0); 2], 1, Err(Error::InvalidWire));
+}
+
+#[test]
+fn only_active_handle_fields_consume_attachments() {
+    check_handles(None::<HandleIndex>, 0, Ok(()));
+    check_handles(Err::<HandleIndex, _>(()), 0, Ok(()));
+    check_handles(Ok::<_, HandleIndex>(0u32), 0, Ok(()));
+    check_handles(Err::<(), _>(HandleIndex(0)), 1, Ok(()));
+    check_handles(None::<HandleIndex>, 1, Err(Error::InvalidWire));
+    check_handles(0u32, 1, Err(Error::InvalidWire));
+    check_handles(HandleIndex(0), 0, Err(Error::InvalidWire));
+}
+
+#[test]
+fn handle_table_and_indices_respect_the_64_slot_limit() {
+    let full: Vec<_> = (0..64).rev().map(HandleIndex).collect();
+    check_handles(full, 64, Ok(()));
+    check_handles(HandleIndex(64), 1, Err(Error::InvalidWire));
+    check_handles(HandleIndex(u32::MAX), 1, Err(Error::InvalidWire));
+    check_handles((), 65, Err(Error::LimitExceeded));
+    check_handles((), usize::MAX, Err(Error::LimitExceeded));
+}
+
 #[test]
 fn rejects_invalid_tags_padding_nonfinite_and_noncanonical_tails() {
     assert_eq!(bool::decode(&2u64.to_le_bytes()), Err(Error::InvalidWire));
