@@ -14,6 +14,8 @@ mod local;
 pub use local::{Interceptor, Position, Registry};
 pub mod port;
 pub mod reactor;
+mod scope;
+pub use scope::PluginScope;
 
 type ApplyFuture = Pin<Box<dyn Future<Output = Result<(), Error>>>>;
 
