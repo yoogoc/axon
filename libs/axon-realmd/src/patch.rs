@@ -59,6 +59,16 @@ pub fn encode_patch(id: u64, ops: &[Action]) -> Result<[u8; PATCH_LEN], Error> {
 }
 
 impl PatchFile {
+    pub fn encode(self) -> Result<[u8; PATCH_LEN], Error> {
+        let mut ops = [Action::ReplaceNet; 2];
+        let mut n = usize::from(self.replace_net);
+        if let Some(on) = self.fs_counter {
+            ops[n] = Action::SetFsCounter(on);
+            n += 1;
+        }
+        encode_patch(self.id, &ops[..n])
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let (id, flags) = decode_header(bytes, b"AP1", PATCH_LEN)?;
         Self::from_flags(id, flags)
@@ -202,13 +212,7 @@ impl Change<'_> {
         self.next
     }
     pub fn record(&self) -> (u16, [u8; PATCH_LEN]) {
-        let mut ops = [Action::ReplaceNet; 2];
-        let mut n = usize::from(self.patch.replace_net);
-        if let Some(on) = self.patch.fs_counter {
-            ops[n] = Action::SetFsCounter(on);
-            n += 1;
-        }
-        let bytes = encode_patch(self.patch.id, &ops[..n]).expect("validated patch");
+        let bytes = self.patch.encode().expect("validated patch");
         (if self.remove.is_some() { REVERT } else { APPLY }, bytes)
     }
     pub fn commit(self) {
