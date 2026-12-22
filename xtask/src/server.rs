@@ -989,7 +989,15 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
     term.check("call fs sync {}", r#"{"Ok":null}"#)?;
     term.check("call net link_up {}", "true")?;
     term.check("realm counter status", "fs counter on calls=9 ")?;
+    // Two denied mounts and one read-only root per open. Directory and Node
+    // requests must use the returned Slots, not the intercepted fs route.
+    let mapped = "mmap offset=0 bytes=16 faults=1 fnv1a=4a1edf01b49eaada readonly=ok eof=ok";
+    for _ in 0..2 {
+        term.check("mmap /etc/motd", mapped)?;
+    }
+    term.check("realm counter status", "fs counter on calls=15 ")?;
     term.check("realm counter off", "fs counter off")?;
+    term.check("mmap /etc/motd", mapped)?;
     if term.command(fs_binding)? != bare {
         return Err("stale fs interceptor".into());
     }
@@ -1032,6 +1040,8 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
             return Err("restart changed fs response".into());
         }
         term.check("realm counter status", "fs counter on calls=1 ")?;
+        term.check("mmap /etc/motd", mapped)?;
+        term.check("realm counter status", "fs counter on calls=4 ")?;
     }
     term.check(
         "realm counter crash",
@@ -1046,6 +1056,9 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
         return Err(format!("scope drift: {baseline} -> {after}").into());
     }
     term.check("realm counter off", "fs counter off")?;
+    println!(
+        "DISCOVERY PASS: fs mount attachments through NEXT, detach and three interceptor restarts"
+    );
     let mut client = None;
     for generation in 2..=4 {
         let response = term.command("realm replace net")?;
