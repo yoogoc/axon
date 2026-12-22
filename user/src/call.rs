@@ -33,8 +33,11 @@ impl Services {
         } else {
             self.realm.slot(key)
         }
-        .ok_or(Status::NOT_FOUND)?
-        .as_handle();
+        .ok_or(Status::NOT_FOUND)?;
+        if axon_rt::axi::protocol_id(slot)? != schema.protocol_id() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let slot = slot.as_handle();
         let endpoint = self
             .realm
             .provider_mut(key)

@@ -17,8 +17,11 @@ pub struct Schema {
 }
 
 impl Schema {
+    pub fn protocol_id(&self) -> u64 {
+        axon_axi::protocol_id(self.package, self.protocol, 1)
+    }
     pub fn id(&self) -> u32 {
-        axon_axi::protocol_id(self.package, self.protocol, 1) as u32
+        self.protocol_id() as u32
     }
 }
 
@@ -87,7 +90,7 @@ impl LifecycleBackend for Host {
         let key = axon_axi::protocol_id("service", service, 1);
         // SAFETY: the host owns the root capability and adopts each new handle once.
         unsafe {
-            axon_sys::slot_create(self.scope, key, u64::from(schema.id()))
+            axon_sys::slot_create(self.scope, key, schema.protocol_id())
                 .map(|h| OwnedHandle::from_raw(h))
                 .map_err(Status::as_raw)
         }
@@ -241,8 +244,19 @@ impl Services {
             ("slot", "ls") => true,
             ("slot", args) if args.starts_with("describe ") => {
                 let key = args[9..].trim();
-                let Some(s) = schema(key).filter(|_| self.realm.slot(key).is_some()) else {
+                let Some(slot) = self.realm.slot(key) else {
                     return out.write_str("slot: not found\r\n");
+                };
+                let id = match axon_rt::axi::protocol_id(slot) {
+                    Ok(id) => id,
+                    Err(e) => return write!(out, "slot: {e:?}\r\n"),
+                };
+                let Some(s) = STORAGE
+                    .iter()
+                    .chain(NETWORK)
+                    .find(|s| s.protocol_id() == id)
+                else {
+                    return write!(out, "slot: unknown protocol {id:#018x}\r\n");
                 };
                 write!(
                     out,
