@@ -8,7 +8,7 @@ use crate::{
     vmo_mapping::{MappingRegistration, MappingRevoke},
 };
 use alloc::{sync::Arc, vec::Vec};
-use axon_abi::{Koid, ObjKind, Status, signals};
+use axon_abi::{Koid, ObjKind, Rights, Status, signals};
 use axon_hal::{
     frame::{FrameSource, PAGE_SIZE},
     paging::{
@@ -62,6 +62,20 @@ pub struct MapRequest {
     pub len: u64,
     pub vmo_offset: u64,
     pub flags: MapFlags,
+}
+fn check_ceiling(ceiling: Rights, flags: MapFlags) -> Result<(), Status> {
+    // All user mappings are readable, including executable mappings.
+    let mut required = Rights::MAP | Rights::READ;
+    if flags.writable {
+        required |= Rights::WRITE;
+    }
+    if flags.executable {
+        required |= Rights::EXEC;
+    }
+    if !ceiling.contains(required) {
+        return Err(Status::ACCESS_DENIED);
+    }
+    Ok(())
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmarInfo {
@@ -145,6 +159,8 @@ struct Mapping<
     info: MappingInfo,
     segments: RegionMap<MappingInfo, A>,
     vmo: ScopedArc<Vmo<A, S>, A>,
+    // Shared by every fragment, independent of the original handle's lifetime.
+    ceiling: Rights,
     undo: ScopedArc<Undo<A, S, P>, A>,
     pins: Radix<FaultPage<A, S::Frame>, A>,
     budget: ScopeBudget<A>,
@@ -733,6 +749,17 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         request: MapRequest,
         entropy: impl FnMut() -> Result<u64, Status>,
     ) -> Result<MappingInfo, Status> {
+        self.map_with_rights(owner, vmo, Rights::ALL, request, entropy)
+    }
+    /// Use the grant that authorized this VMO lookup for both map and protect.
+    pub fn map_with_rights(
+        &self,
+        owner: &Scope<A>,
+        vmo: &ScopedArc<Vmo<A, S>, A>,
+        rights: Rights,
+        request: MapRequest,
+        entropy: impl FnMut() -> Result<u64, Status>,
+    ) -> Result<MappingInfo, Status> {
         request.flags.validate().map_err(map_error)?;
         if !request.flags.user
             || request.flags.memory != vmo.memory_type()
@@ -740,9 +767,12 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         {
             return Err(Status::INVALID_ARGS);
         }
-        if request.flags.executable && vmo.is_dma() {
-            return Err(Status::ACCESS_DENIED);
-        }
+        let ceiling = if vmo.is_dma() {
+            rights.without(Rights::EXEC)
+        } else {
+            rights
+        };
+        check_ceiling(ceiling, request.flags)?;
         if request.vmo_offset > vmo.size() || request.len > vmo.size() - request.vmo_offset {
             return Err(Status::INVALID_ADDRESS);
         }
@@ -781,6 +811,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             info: info.clone(),
             segments,
             vmo: vmo.clone(),
+            ceiling,
             undo: undo.clone(),
             pins: Radix::new(owner.allocator()),
             budget: owner.budget(),
@@ -1079,9 +1110,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                 if flags.memory != info.flags.memory {
                     return Err(Status::INVALID_ARGS);
                 }
-                if flags.executable && state.mapping(group)?.vmo.is_dma() {
-                    return Err(Status::ACCESS_DENIED);
-                }
+                check_ceiling(state.mapping(group)?.ceiling, flags)?;
             }
             cursor = info.range.end.min(end);
         }

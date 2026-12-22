@@ -13,6 +13,73 @@ fn infos(space: &Region, start: u64, count: u64) -> Vec<Option<axon_vm::vmar::Ma
 }
 
 #[test]
+fn access_ceilings_follow_fragments_and_reject_cross_grant_changes_before_rewrite() {
+    let (backend, owner, source) = fixture();
+    let space = root(&owner, &source);
+    let vmo = Vmo::anonymous(&owner, 3 * PAGE, source.clone()).unwrap();
+    let ro = Rights::READ | Rights::MAP;
+    let map = |offset, len, rights, flags| {
+        space.map_with_rights(
+            &owner,
+            &vmo,
+            rights,
+            MapRequest {
+                flags,
+                ..request(offset, len)
+            },
+            no_entropy,
+        )
+    };
+    let empty = owner.info();
+    for (rights, flags) in [
+        (Rights::MAP, MapFlags::USER_RO),
+        (Rights::READ, MapFlags::USER_RO),
+        (ro, MapFlags::USER_RW),
+        (ro, MapFlags::USER_RX),
+    ] {
+        assert_eq!(map(0, PAGE, rights, flags), Err(Status::ACCESS_DENIED));
+        assert_eq!(owner.info(), empty);
+    }
+    // Different handles to the same VMO need not authorize the same access.
+    let start = map(0, 3 * PAGE, ro | Rights::WRITE, MapFlags::USER_RO)
+        .unwrap()
+        .range
+        .start;
+    let last = map(3 * PAGE, PAGE, ro | Rights::EXEC, MapFlags::USER_RO)
+        .unwrap()
+        .range
+        .start;
+    space
+        .protect(start + PAGE, PAGE, MapFlags::USER_RW)
+        .unwrap();
+    for i in 0..4 {
+        space.fault(start + i * PAGE, FaultAccess::Read).unwrap();
+    }
+    let ptes = installed(&space, start, 4);
+    let segments = infos(&space, start, 4);
+    let before = owner.info();
+    for (at, len, flags) in [
+        (start, 4 * PAGE, MapFlags::USER_RW),
+        (start + PAGE, PAGE, MapFlags::USER_RX),
+        (start + 2 * PAGE, PAGE, MapFlags::USER_RX),
+    ] {
+        assert_eq!(space.protect(at, len, flags), Err(Status::ACCESS_DENIED));
+        assert_eq!(installed(&space, start, 4), ptes);
+        assert_eq!(infos(&space, start, 4), segments);
+        assert_eq!(owner.info(), before);
+    }
+    space.protect(last, PAGE, MapFlags::USER_RX).unwrap();
+    space.fault(last, FaultAccess::Execute).unwrap();
+    space.unmap(start + PAGE, PAGE).unwrap();
+    assert_eq!(
+        space.protect(start + 2 * PAGE, PAGE, MapFlags::USER_RX),
+        Err(Status::ACCESS_DENIED)
+    );
+    drop((space, vmo));
+    recovered(backend, owner, source);
+}
+
+#[test]
 fn partial_unmap_preserves_offsets_and_scope_ownership_without_removing_a_reused_hole() {
     let (backend, owner, source) = fixture();
     let maps = Scope::root(quota(), backend.clone()).unwrap();
