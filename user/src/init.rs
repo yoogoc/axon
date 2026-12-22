@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+mod console;
 mod devices;
 mod disk;
 mod network;
@@ -81,6 +82,13 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     } else {
         None
     };
+    if _root.is_some() {
+        let mut console = console::Console::open(&mut devices)?;
+        console.send(b"dev.console.0 ready\r\n")?;
+        let mut input = [0; console::INPUT];
+        let len = console.read(&mut input)?;
+        console.send(&input[..len])?;
+    }
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
         .map_err(|_| Status::INVALID_ARGS)?;
 

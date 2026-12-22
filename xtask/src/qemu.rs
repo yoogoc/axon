@@ -77,6 +77,15 @@ fn add_devices(command: &mut Command, profile: Profile) {
             "if=none,id=root,format=raw,readonly=on,file=target/axon-root.ext4",
             "-device",
             "virtio-blk-device,drive=root",
+            // Keep firmware/PL011 output, but give the last mux frontend (ash) input.
+            "-chardev",
+            "stdio,id=terminal,mux=on,signal=off",
+            "-serial",
+            "chardev:terminal",
+            "-device",
+            "virtio-serial-device,id=console",
+            "-device",
+            "virtconsole,bus=console.0,chardev=terminal",
         ]);
     }
     if profile == Profile::Server {
@@ -181,6 +190,11 @@ mod tests {
                 has("virtio-blk-device,drive=root"),
                 profile != Profile::Boot
             );
+            assert_eq!(
+                has("virtconsole,bus=console.0,chardev=terminal"),
+                profile != Profile::Boot
+            );
+            assert_eq!(has("chardev:terminal"), profile != Profile::Boot);
             assert_eq!(
                 has("virtio-net-device,netdev=lan"),
                 profile == Profile::Server
