@@ -154,6 +154,20 @@ pub fn run(release: bool) -> Result<()> {
     )?;
     term.check(r#"call fs statfs {"extra":1}"#, "call: Status(-1)")?;
     term.check("call fs absent {}", "call: Status(-10)")?;
+    let stats = term.command("call fs statfs {}")?;
+    term.check("realm counter on", "fs counter on calls=0")?;
+    for _ in 0..8 {
+        if term.command("call fs statfs {}")? != stats {
+            return Err("interception changed fs response".into());
+        }
+    }
+    term.check("call fs sync {}", r#"{"Ok":null}"#)?;
+    term.check("call net link_up {}", "true")?;
+    term.check("realm counter status", "fs counter on calls=9 ")?;
+    term.check("realm counter off", "fs counter off")?;
+    if term.command("call fs statfs {}")? != stats {
+        return Err("detach changed fs response".into());
+    }
     let mut client = None;
     for generation in 2..=4 {
         let response = term.command("realm replace net")?;

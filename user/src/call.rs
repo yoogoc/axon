@@ -71,8 +71,15 @@ impl Services {
         let port = unsafe { OwnedHandle::from_raw(axon_sys::port_create(self.scope, 2)?) };
         let port = port.as_handle();
         let mut frame = vec![0; MAX_FRAME];
+        // An out-of-process interceptor must run and forward through NEXT
+        // before the colocated provider can receive, then relay its reply.
+        let deadline = if key == "fs" && self.counter.active() {
+            crate::counter::deadline()?
+        } else {
+            Instant(0)
+        };
         ipc::call_async(slot, header, &payload, port, 1)?;
-        let request = ipc::reply_recv(endpoint, None, &mut frame, Instant(0))?;
+        let request = ipc::reply_recv(endpoint, None, &mut frame, deadline)?;
         // Always consume the implicit reply, including provider-side errors.
         let encoded = if request.header == header && args.decode(request.payload).is_ok() {
             let operation = &protocol.methods[request.header.method as usize];
@@ -96,7 +103,7 @@ impl Services {
             &mut frame,
         )?;
         // SAFETY: only this call can post to this private port.
-        let (key, kind, _, token, _, _, _) = unsafe { axon_sys::port_wait(port, Instant(0))? };
+        let (key, kind, _, token, _, _, _) = unsafe { axon_sys::port_wait(port, deadline)? };
         if key != 1 || PacketKind::from_raw(kind) != Some(PacketKind::Reply) {
             return Err(Status::BAD_STATE);
         }

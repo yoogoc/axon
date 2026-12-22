@@ -58,6 +58,8 @@ pub struct Services {
     pub console: Console,
     pub network: Option<Stack<Nic>>,
     pub sectors: u64,
+    // Detach before tearing down the providers and their slots.
+    pub counter: crate::counter::Counter,
     pub realm: Realm<Host>,
     // ash acquires this client handle only once, not on every replacement.
     pub net_client: Option<OwnedHandle>,
@@ -133,6 +135,7 @@ impl Services {
         profile: Profile,
         devices: &mut Devices,
         seed: u64,
+        counter_image: &'static [u8],
     ) -> Result<Self, Status> {
         let net = if profile == Profile::Server {
             NETWORK
@@ -165,8 +168,14 @@ impl Services {
             realm.start(key).map_err(failure)?;
         }
         let net_client = realm.slot("net").map(OwnedHandle::try_clone).transpose()?;
+        let counter = crate::counter::Counter::new(
+            scope,
+            realm.slot("fs").ok_or(Status::NOT_FOUND)?,
+            counter_image,
+        )?;
         Ok(Self {
             scope,
+            counter,
             net_client,
             files: files.ok_or(Status::BAD_STATE)?,
             console: console.ok_or(Status::BAD_STATE)?,

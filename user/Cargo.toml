@@ -15,6 +15,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "demo-counter"
+path = "src/demo_counter.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "utest-runner"
 path = "src/utest.rs"
 test = false

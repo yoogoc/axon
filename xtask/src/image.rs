@@ -38,7 +38,13 @@ pub fn prepare(
     let init = fs::read(bin.join("init"))?;
     let fuzz = fs::read(bin.join("fuzz"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
-    for (name, bytes) in [("init", &init), ("utest-runner", &runner), ("fuzz", &fuzz)] {
+    let counter = fs::read(bin.join("demo-counter"))?;
+    for (name, bytes) in [
+        ("init", &init),
+        ("utest-runner", &runner),
+        ("fuzz", &fuzz),
+        ("demo-counter", &counter),
+    ] {
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
     }
@@ -50,6 +56,7 @@ pub fn prepare(
         ("init", &init),
         ("utest-runner", &runner),
         ("fuzz", &fuzz),
+        ("demo-counter", &counter),
         ("profile", &profile_manifest),
     ])?;
     let cache = Path::new("target/limine");

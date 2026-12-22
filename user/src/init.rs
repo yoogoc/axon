@@ -4,6 +4,7 @@ extern crate alloc;
 mod ash;
 mod call;
 mod console;
+mod counter;
 mod devices;
 mod disk;
 mod editor;
@@ -91,7 +92,8 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     axon_rt::println!("devmgr: dev.rng.0 returned {} bytes", seed.len());
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
         let seed = u64::from_le_bytes(seed[..8].try_into().unwrap());
-        let mut host = services::Services::start(scope, profile, &mut devices, seed)?;
+        let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
+        let mut host = services::Services::start(scope, profile, &mut devices, seed, counter)?;
         host.console
             .send(b"Axon ash v0. Type help for commands.\r\n")?;
         *stage = axon_abi::bootstrap::Bootstrap::SERVICE_READY;
