@@ -2,6 +2,8 @@
 extern crate alloc;
 use alloc::vec::Vec;
 pub mod node;
+pub mod cache;
+pub use cache::{CacheError, Page, PageCache};
 pub use node::{Error as NodeError, Node, NodeKind, Tree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
