@@ -61,7 +61,37 @@ impl Document {
         }
         Some(output)
     }
-    /// Render a JSON Schema-like object for this protocol.
+    /// Generate a minimal no_std Rust trait surface for one protocol.
+    pub fn generate_rust(&self, protocol: &str) -> Option<String> {
+        let protocol = self.protocols.iter().find(|item| item.name == protocol)?;
+        let mut output = format!("pub trait {}Server {{\n", protocol.name);
+        for method in &protocol.methods {
+            output.push_str("    fn ");
+            output.push_str(&method.name);
+            output.push('(');
+            for (index, argument) in method.arguments.iter().enumerate() {
+                if index != 0 {
+                    output.push_str(", ");
+                }
+                output.push_str(&argument.name);
+                output.push_str(": &[");
+                output.push_str(&argument.ty);
+                output.push(']');
+            }
+            output.push_str(")");
+            if let Some(result) = &method.result {
+                output.push_str(" -> ");
+                output.push_str(result);
+            }
+            output.push_str(";\n");
+        }
+        output.push_str("}\n\n");
+        output.push_str(&format!(
+            "pub struct {}Client<S> {{\n    pub slot: S,\n}}\n",
+            protocol.name
+        ));
+        Some(output)
+    }
     pub fn to_json_schema(&self, protocol: &str) -> Option<String> {
         let schema = self.describe(protocol)?;
         let mut output = format!(
@@ -1319,6 +1349,14 @@ mod tests {
         let schema = document.to_json_schema("P").unwrap();
         assert!(schema.contains("\"title\":\"P\""));
         assert!(schema.contains("\"type\":\"u32\""));
+    }
+
+    #[test]
+    fn document_generates_rust_protocol_surface() {
+        let document = parse("package net; protocol P { ping(value: u32) -> u32; }").unwrap();
+        let rust = document.generate_rust("P").unwrap();
+        assert!(rust.contains("trait PServer"));
+        assert!(rust.contains("struct PClient<S>"));
     }
 
     #[test]
