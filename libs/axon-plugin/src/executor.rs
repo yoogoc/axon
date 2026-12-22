@@ -116,6 +116,14 @@ mod tests {
     use super::*;
     use core::task::Poll;
     #[test]
+    fn reports_task_capacity_and_remaining_slots() {
+        let mut ex = Executor::new();
+        assert_eq!(ex.task_capacity(), 64);
+        assert_eq!(ex.remaining_capacity(), 64);
+        ex.spawn(core::future::pending::<()>()).unwrap();
+        assert_eq!(ex.remaining_capacity(), 63);
+    }
+    #[test]
     fn rejects_more_than_sixty_four_tasks() {
         let mut ex = Executor::new();
         for _ in 0..64 {
