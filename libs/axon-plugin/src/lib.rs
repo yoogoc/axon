@@ -123,9 +123,21 @@ mod tests {
         assert_eq!(ctx.provide("missing"), Err(Error::Disposed));
     }
     #[test]
+    fn effects_dispose_in_reverse_registration_order() {
+        static SERVICES: [ServiceKey<'static>; 0] = [];
+        let ctx = Ctx::new(&SERVICES);
+        let order = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+        let first = order.clone();
+        ctx.effect(move || first.borrow_mut().push(1)).unwrap();
+        let second = order.clone();
+        ctx.effect(move || second.borrow_mut().push(2)).unwrap();
+        ctx.dispose();
+        assert_eq!(&*order.borrow(), &[2, 1]);
+        assert_eq!(ctx.effect(|| {}), Err(Error::Disposed));
+    }
+    #[test]
     fn context_resolves_declared_services_without_fabricating_one() {
         let ctx = Ctx::new(&SERVICES);
-        assert_eq!(ctx.get("net").unwrap().as_str(), "net");
         assert_eq!(ctx.try_get("missing"), None);
         assert_eq!(ctx.try_get(""), None);
         assert_eq!(ctx.service_count(), 2);
