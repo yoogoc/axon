@@ -99,6 +99,33 @@ async fn objects(
             slot,
         )
     };
+    // No receiver runs here: dropping each PendingCall must cancel its own
+    // queued request and release both still-local attachment generations.
+    let cancel_request = || -> Result<(), Status> {
+        let handles = alloc::vec![note.try_clone()?, note.try_clone()?];
+        let stale = [handles[0].as_handle(), handles[1].as_handle()];
+        let header = MsgHeader {
+            protocol: 1,
+            ..Default::default()
+        };
+        let pending = reactor.submit_with_handles(endpoint.as_handle(), header, &[], handles)?;
+        drop(pending);
+        for entry in stale {
+            if unsafe { axon_sys::handle_close(entry) } != Err(Status::BAD_HANDLE) {
+                return Err(Status::BAD_STATE);
+            }
+        }
+        Ok(())
+    };
+    cancel_request()?;
+    let before = scope_info(parent)?;
+    for _ in 0..128 {
+        cancel_request()?;
+    }
+    if scope_info(parent)? != before {
+        return Err(Status::BAD_STATE);
+    }
+    axon_rt::println!("axon-rt: 128 canceled two-handle requests, Scope unchanged");
     // Warm up the source binding vector. Each losing wait must actually unbind,
     // not just forget its key in the userspace registry.
     let cancel = || async {
