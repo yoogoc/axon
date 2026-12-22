@@ -23,7 +23,6 @@ impl PacketKind {
             6 => Self::Timer,
             7 => Self::User,
             8 => Self::Reply,
-            8 => Self::Reply,
             _ => return None,
         })
     }
