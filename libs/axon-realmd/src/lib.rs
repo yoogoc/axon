@@ -1,6 +1,8 @@
 #![no_std]
 extern crate alloc;
 use alloc::vec::Vec;
+mod lifecycle;
+pub use lifecycle::{Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, Stage};
 pub mod profile;
 pub mod profile_loader;
 pub use profile::{Bundle, Profile, ProfileSet};
@@ -11,6 +13,9 @@ pub enum Error {
     Duplicate,
     MissingDependency,
     Cycle,
+    InvalidState,
+    CounterOverflow,
+    Backend { stage: Stage, status: i64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,76 +62,7 @@ impl RealmPlan {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lifecycle {
-    Planned,
-    Running,
-    Stopped,
-    Failed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Instance {
-    pub service: &'static str,
-    pub lifecycle: Lifecycle,
-    pub restarts: u32,
-}
-
-pub struct Realm {
-    instances: Vec<Instance>,
-}
-impl Realm {
-    pub fn from_plan(plan: &RealmPlan) -> Self {
-        Self {
-            instances: plan
-                .iter()
-                .copied()
-                .map(|service| Instance {
-                    service,
-                    lifecycle: Lifecycle::Planned,
-                    restarts: 0,
-                })
-                .collect(),
-        }
-    }
-    pub fn start(&mut self, service: &str) -> Result<(), Error> {
-        let instance = self
-            .instances
-            .iter_mut()
-            .find(|instance| instance.service == service)
-            .ok_or(Error::MissingDependency)?;
-        if instance.lifecycle == Lifecycle::Failed {
-            return Err(Error::Cycle);
-        }
-        instance.lifecycle = Lifecycle::Running;
-        Ok(())
-    }
-    pub fn stop(&mut self, service: &str) -> Result<(), Error> {
-        let instance = self
-            .instances
-            .iter_mut()
-            .find(|instance| instance.service == service)
-            .ok_or(Error::MissingDependency)?;
-        instance.lifecycle = Lifecycle::Stopped;
-        Ok(())
-    }
-    pub fn restart(&mut self, service: &str) -> Result<(), Error> {
-        let instance = self
-            .instances
-            .iter_mut()
-            .find(|instance| instance.service == service)
-            .ok_or(Error::MissingDependency)?;
-        instance.restarts = instance.restarts.checked_add(1).ok_or(Error::Cycle)?;
-        instance.lifecycle = Lifecycle::Running;
-        Ok(())
-    }
-    pub fn get(&self, service: &str) -> Option<Instance> {
-        self.instances
-            .iter()
-            .copied()
-            .find(|instance| instance.service == service)
-    }
-}
+/// Legacy plan-only checkpoint. Live providers use the backend state transfer API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Handoff {
     pub service: &'static str,
@@ -142,23 +78,28 @@ pub struct Patch {
 impl Realm {
     pub fn export_handoff(&self, service: &str) -> Result<Handoff, Error> {
         let instance = self.get(service).ok_or(Error::MissingDependency)?;
+        if instance.lifecycle != Lifecycle::Active {
+            return Err(Error::InvalidState);
+        }
         Ok(Handoff {
             service: instance.service,
-            generation: instance.restarts as u64 + 1,
+            generation: instance.generation,
         })
     }
 
     pub fn import_handoff(&mut self, handoff: Handoff) -> Result<(), Error> {
-        let instance = self
-            .instances
-            .iter_mut()
-            .find(|instance| instance.service == handoff.service)
-            .ok_or(Error::MissingDependency)?;
-        instance.restarts = handoff.generation.saturating_sub(1) as u32;
-        instance.lifecycle = Lifecycle::Running;
-        Ok(())
+        let instance = self.get(handoff.service).ok_or(Error::MissingDependency)?;
+        if instance.lifecycle != Lifecycle::Disposed
+            || handoff.generation == 0
+            || instance.generation != handoff.generation
+        {
+            return Err(Error::InvalidState);
+        }
+        self.start(handoff.service)
     }
+}
 
+impl<B: LifecycleBackend> Realm<B> {
     pub fn apply_patch(&mut self, patch: Patch) -> Result<(), Error> {
         if patch.enabled {
             self.start(patch.service)
@@ -174,19 +115,14 @@ pub enum RestartPolicy {
     OnFailure,
 }
 
-impl Realm {
+impl<B: LifecycleBackend> Realm<B> {
     pub fn supervise(
         &mut self,
         service: &str,
         failure: bool,
         policy: RestartPolicy,
     ) -> Result<bool, Error> {
-        let instance = self
-            .instances
-            .iter()
-            .find(|instance| instance.service == service)
-            .copied()
-            .ok_or(Error::MissingDependency)?;
+        let instance = self.get(service).ok_or(Error::MissingDependency)?;
         if !failure {
             return Ok(false);
         }
@@ -317,6 +253,35 @@ mod tests {
         assert_eq!(realm.get("log").unwrap().restarts, 1);
         realm.stop("log").unwrap();
         assert_eq!(realm.get("log").unwrap().lifecycle, Lifecycle::Stopped);
+    }
+
+    #[test]
+    fn replacement_preserves_client_slot_and_dependent_generation() {
+        let plan = RealmPlan::build(&[
+            Service {
+                name: "client",
+                dependencies: &["log"],
+            },
+            Service {
+                name: "log",
+                dependencies: &[],
+            },
+        ])
+        .unwrap();
+        let mut realm = Realm::from_plan(&plan);
+        assert_eq!(realm.start("client"), Err(Error::MissingDependency));
+        assert_eq!(realm.replace("log"), Err(Error::InvalidState));
+        realm.start_all().unwrap();
+        let client = realm.get("client").unwrap();
+        let slot = *realm.slot("log").unwrap();
+        let stale = realm.export_handoff("log").unwrap();
+        realm.replace("log").unwrap();
+        assert_eq!(realm.slot("log"), Some(&slot));
+        assert_eq!(realm.get("log").unwrap().generation, 2);
+        assert_eq!(realm.get("log").unwrap().restarts, 0);
+        assert_eq!(realm.get("client"), Some(client));
+        realm.stop("log").unwrap();
+        assert_eq!(realm.import_handoff(stale), Err(Error::InvalidState));
     }
 
     #[test]
