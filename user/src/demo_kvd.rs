@@ -4,7 +4,7 @@
 //! fresh VMO on export and moves the snapshot into the shadow on import.
 mod kv_wire;
 use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME};
-use axon_rt::ipc;
+use axon_sys::ipc;
 use kv_wire::*;
 
 const MAGIC: &[u8; 8] = b"AXONKV01";

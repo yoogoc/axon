@@ -1,10 +1,10 @@
 //! Pointer IPC with bounded buffers. The kernel snapshots outbound bytes before
 //! returning. Only the original Port entry can collect an asynchronous reply.
+use crate::OwnedHandle;
 use axon_abi::{
     Handle, Instant, MsgHeader, Status,
     ipc::{FRAME_PREFIX, MAX_FRAME},
 };
-use axon_sys::OwnedHandle;
 
 fn outbound(header: MsgHeader, payload: &[u8]) -> Result<[u64; 2], Status> {
     if header.flags != 0 || header.len as usize != payload.len() {
@@ -24,7 +24,7 @@ pub fn call_async(
 ) -> Result<(), Status> {
     let [lo, hi] = outbound(header, payload)?;
     // SAFETY: exact payload length and no handle suffix, borrowed through SVC.
-    unsafe { axon_sys::ipc_call_async(slot, lo, hi, payload.as_ptr() as u64, port, key) }
+    unsafe { crate::ipc_call_async(slot, lo, hi, payload.as_ptr() as u64, port, key) }
 }
 
 pub struct Frame<'a> {
@@ -73,14 +73,14 @@ pub fn take_reply(port: Handle, token: u64, output: &mut [u8]) -> Result<Frame<'
     }
     // SAFETY: output is exclusively borrowed up to the supplied capacity.
     unsafe {
-        axon_sys::ipc_take_reply(port, token, output.as_mut_ptr() as u64, output.len() as u64)?;
+        crate::ipc_take_reply(port, token, output.as_mut_ptr() as u64, output.len() as u64)?;
     }
     frame(output)
 }
 
 pub fn discard_reply(port: Handle, token: u64) -> Result<(), Status> {
     // SAFETY: the explicit discard form never copies bytes or handles.
-    unsafe { axon_sys::ipc_take_reply(port, token, 0, 0) }
+    unsafe { crate::ipc_take_reply(port, token, 0, 0) }
 }
 
 /// Synchronous two-way IPC, including an interceptor's one-shot NEXT route.
@@ -98,7 +98,7 @@ pub fn call<'a>(
     // SAFETY: the request does not transfer handles and the distinct output
     // borrow covers the maximum reply including its capability suffix.
     unsafe {
-        axon_sys::ipc_call(
+        crate::ipc_call(
             target,
             lo,
             hi,
@@ -143,7 +143,7 @@ pub fn call_with_handles<'a, const N: usize>(
     // A reply proves delivery. On error Drop closes any unmoved entries; moved
     // handle values cannot alias later entries (non-wrapping generations).
     unsafe {
-        axon_sys::ipc_call(
+        crate::ipc_call(
             target,
             lo,
             hi,
@@ -176,7 +176,7 @@ pub fn reply_recv<'a>(
     // SAFETY: input has no handle suffix; output covers even a maximum-sized
     // message with all attachments. Neither pointer survives this syscall.
     unsafe {
-        axon_sys::ipc_reply_recv(
+        crate::ipc_reply_recv(
             endpoint,
             lo,
             hi,

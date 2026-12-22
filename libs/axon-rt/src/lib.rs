@@ -3,7 +3,7 @@
 pub mod channel;
 pub mod console;
 pub mod heap;
-pub mod ipc;
+pub use axon_sys::ipc;
 pub mod loader;
 
 use axon_abi::{

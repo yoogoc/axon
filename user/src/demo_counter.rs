@@ -6,7 +6,7 @@ use axon_abi::{
     Handle, Instant, MsgHeader, Status,
     ipc::{MAX_FRAME, NEXT},
 };
-use axon_rt::ipc;
+use axon_sys::ipc;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(protocol: u64, raw: u64) -> ! {
