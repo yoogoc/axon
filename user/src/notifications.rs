@@ -249,19 +249,30 @@ impl Services {
     pub fn shutdown(&mut self) -> Result<(), Status> {
         self.counter.set(false).map_err(|_| Status::BAD_STATE)?;
         let services: alloc::vec::Vec<_> = self.realm.instances().collect();
+        let mut removed = 0;
         for item in services.into_iter().rev() {
             self.realm
                 .stop(item.service)
                 .map_err(|_| Status::BAD_STATE)?;
             self.binding_event(item.service, ServiceChange::Removed);
+            // Check each pair before the next service can evict it from history.
+            let recent = self.observer.recent.borrow();
+            let mut tail = recent.iter().rev();
+            if let (
+                Some(Notification::StateChanged(state)),
+                Some(Notification::ServiceRemoved(binding)),
+            ) = (tail.next(), tail.next())
+                && state.instance.state == InstanceState::Disposed
+                && state.instance.name == item.service
+                && binding.key == item.service
+                && Some(binding.instance) == self.realm.declaration_id(RealmId::ROOT, item.service)
+                && state.instance.id == binding.instance
+                && state.generation == item.generation
+                && binding.generation == item.generation
+            {
+                removed += 1;
+            }
         }
-        let removed = self
-            .observer
-            .recent
-            .borrow()
-            .iter()
-            .filter(|e| matches!(e, Notification::ServiceRemoved(_)))
-            .count();
         axon_rt::println!("events: observed {removed} service removals");
         Ok(())
     }
