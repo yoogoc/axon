@@ -394,11 +394,22 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
         now: Instant,
         required: Rights,
     ) -> Result<(ScopedArc<T, A>, u64), Status> {
+        self.lookup_granted(handle, now, required)
+            .map(|(object, grant)| (object, grant.badge))
+    }
+
+    /// Resolve the object and its grant from the same checked entry.
+    pub fn lookup_granted<T: KernelObject>(
+        &self,
+        handle: Handle,
+        now: Instant,
+        required: Rights,
+    ) -> Result<(ScopedArc<T, A>, Grant), Status> {
         let cap = self.lookup(handle, now, required)?;
         let object: ScopedArc<dyn core::any::Any + Send + Sync, A> = cap.object().clone();
         Ok((
             Arc::downcast(object).map_err(|_| Status::BAD_HANDLE)?,
-            cap.grant().badge,
+            cap.grant(),
         ))
     }
 

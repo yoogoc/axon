@@ -757,7 +757,10 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[22].rights[1].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[23].rights[0].rights, Rights::WRITE);
     assert_eq!(syscall::CALLS[24].rights[0].rights, Rights::MAP);
-    assert_eq!(syscall::CALLS[24].rights[1].rights, Rights::MAP);
+    assert_eq!(
+        syscall::CALLS[24].rights[1].rights,
+        Rights::MAP | Rights::READ
+    );
     assert_eq!(syscall::CALLS[25].rights[0].rights, Rights::MAP);
     assert_eq!(syscall::CALLS[26].rights[0].rights, Rights::MAP);
     for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([

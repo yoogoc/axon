@@ -87,7 +87,7 @@ where
 
     /// Create a lazy mapping of `len` bytes from a VMO into the VMAR.
     ///
-    /// When `FLAG_FIXED` is set, `offset` is the absolute byte address within
+    /// When `FLAG_FIXED` is set, `offset` is the byte offset from the start of
     /// the VMAR; otherwise it is the minimum alignment (0 selects PAGE_SIZE)
     /// and the kernel chooses the address using `entropy`.
     #[allow(clippy::too_many_arguments)]
@@ -120,16 +120,16 @@ where
         let vmar_obj = self
             .table
             .lookup_object::<Vmar<A, S, P>>(vmar, self.now, Rights::MAP)?;
-        let vmo_obj = self
-            .table
-            .lookup_object::<Vmo<A, S>>(vmo, self.now, Rights::MAP)?;
+        let (vmo_obj, grant) =
+            self.table
+                .lookup_granted::<Vmo<A, S>>(vmo, self.now, Rights::MAP | Rights::READ)?;
         let request = MapRequest {
             placement,
             len,
             vmo_offset,
             flags,
         };
-        let info = vmar_obj.map(caller, &vmo_obj, request, entropy)?;
+        let info = vmar_obj.map_with_rights(caller, &vmo_obj, grant.rights, request, entropy)?;
         Ok(info.range.start)
     }
 
