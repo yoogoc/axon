@@ -36,6 +36,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "mmap-client"
+path = "src/mmap_client.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "utest-runner"
 path = "src/utest.rs"
 test = false

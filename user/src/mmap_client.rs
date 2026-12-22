@@ -1,0 +1,220 @@
+#![no_std]
+#![no_main]
+//! Exercise a Node pager view from a separate, short-lived EL0 process.
+extern crate alloc;
+
+use alloc::vec::Vec;
+use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME};
+use axon_axi::{message::HandleIndex, rpc::Packet};
+use axon_rt::{axi::Slot, executor::Runtime, ipc};
+use axon_sys::OwnedHandle;
+
+#[allow(dead_code)]
+mod node {
+    include!(concat!(env!("OUT_DIR"), "/axon_fs_node.rs"));
+}
+use node::{FsError, GetattrRequest, MmapRequest, NodeClient, NodeKind};
+
+#[global_allocator]
+static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
+const PROTOCOL: u32 = 0x4d4d_4150;
+const PAGE: u64 = 4096;
+const WRITABLE: u64 = 1;
+const EXECUTABLE: u64 = 2;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start(_: u64, raw: u64) -> ! {
+    let _ = run(Handle::from_raw(raw as u32));
+    // SAFETY: the sole thread has finished; process teardown owns the heap.
+    unsafe {
+        let _ = axon_sys::thread_exit();
+        core::arch::asm!("brk #2", options(noreturn))
+    }
+}
+
+fn run(bootstrap: Handle) -> Result<(), Status> {
+    let mut frame = [0; MAX_FRAME];
+    let mut request = ipc::reply_recv(bootstrap, None, &mut frame, Instant(u64::MAX))?;
+    if request.header.protocol != PROTOCOL
+        || request.header.method != 1
+        || request.header.flags != MsgHeader::HAS_HANDLES
+        || request.header.handles != 4
+    {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    let offset = request.payload.try_into().map(u64::from_le_bytes);
+    let mut take = || request.take_handle().ok_or(Status::BAD_STATE);
+    let scope = take()?;
+    let region = take()?;
+    let slot = take()?;
+    let report = take()?;
+    drop(request);
+
+    // Release the launcher to serve Node and pager traffic before any RPC.
+    // The reply is published before the private endpoint's next receive times out.
+    let ack = MsgHeader {
+        protocol: PROTOCOL,
+        method: 1,
+        ..Default::default()
+    };
+    let status = ipc::reply_recv(bootstrap, Some((ack, &[])), &mut frame, Instant(0)).err();
+    let (count, checksum) = match (status, offset) {
+        (Some(Status::TIMED_OUT), Ok(offset)) => {
+            exercise(scope, region, slot, offset).unwrap_or_default()
+        }
+        _ => (0, 0),
+    };
+    let mut body = [0; 16];
+    body[..8].copy_from_slice(&count.to_le_bytes());
+    body[8..].copy_from_slice(&checksum.to_le_bytes());
+    let [lo, hi] = MsgHeader {
+        protocol: PROTOCOL,
+        method: 2,
+        flags: MsgHeader::ONEWAY,
+        len: body.len() as u32,
+        ..Default::default()
+    }
+    .words()?;
+    // SAFETY: IPC_SEND snapshots this entire body without a handle suffix.
+    unsafe { axon_sys::ipc_send(report.as_handle(), lo, hi, body.as_ptr() as u64) }
+}
+
+fn exercise(
+    scope: OwnedHandle,
+    region: OwnedHandle,
+    slot: OwnedHandle,
+    offset: u64,
+) -> Result<(u64, u64), Status> {
+    if !offset.is_multiple_of(PAGE) {
+        return Err(Status::INVALID_ARGS);
+    }
+    // SAFETY: init transferred the private heap scope and this process's root
+    // VMAR. Retain both entries until exit, beyond all runtime allocations.
+    let scope = scope.into_raw();
+    let region = region.into_raw();
+    unsafe { HEAP.init(scope, region)? };
+    let mut runtime = Runtime::new(scope)?;
+    let client = NodeClient {
+        slot: Slot::new(runtime.reactor(), slot),
+    };
+    let (length, view) = runtime.block_on(request_view(&client, offset))??;
+    Ok((length, checksum(region, view, length)?))
+}
+
+async fn request_view(
+    client: &NodeClient<Slot>,
+    offset: u64,
+) -> Result<(u64, OwnedHandle), Status> {
+    let attrs = client
+        .getattr(GetattrRequest {})
+        .await
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?
+        .map_err(|_| Status::BAD_STATE)?;
+    if attrs.kind != NodeKind::File || !(1..=65536).contains(&attrs.size) || offset >= attrs.size {
+        return Err(Status::INVALID_ARGS);
+    }
+    let length = attrs.size - offset;
+    let mmap = |offset, length, writable| {
+        client.mmap_resources(Packet {
+            body: MmapRequest {
+                offset,
+                length,
+                writable,
+            },
+            handles: Vec::new(),
+        })
+    };
+    // A one-byte file has no nonempty prefix ending strictly before EOF.
+    for (start, len, writable) in [
+        (offset, length, true),
+        (offset, 0, false),
+        (1, (attrs.size - 1).max(1), false),
+        (offset, (length + 1).next_multiple_of(PAGE), false),
+        (u64::MAX - (PAGE - 1), PAGE, false),
+    ]
+    .into_iter()
+    .chain((attrs.size > 1).then_some((0, 1, false)))
+    {
+        let reply = mmap(start, len, writable)
+            .await
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        if !reply.handles.is_empty()
+            || reply.body.is_ok()
+            || (writable && reply.body != Err(FsError::PermissionDenied))
+        {
+            return Err(Status::BAD_STATE);
+        }
+    }
+    let reply = mmap(offset, length, false)
+        .await
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    if reply.body != Ok(HandleIndex(0)) {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    let [view] = reply
+        .handles
+        .try_into()
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    Ok((length, view))
+}
+
+fn checksum(region: Handle, view: OwnedHandle, length: u64) -> Result<u64, Status> {
+    let vmo = view.as_handle();
+    let span = length.next_multiple_of(PAGE);
+    let scratch = [0u8; PAGE as usize];
+    let buffer = scratch.as_ptr() as u64;
+    // SAFETY: scratch covers a full page for each synchronous copy. All map
+    // probes use kernel-selected placement, never replacing a live mapping.
+    let address = unsafe {
+        let denied = Err(Status::ACCESS_DENIED);
+        if axon_sys::vmo_write(vmo, 0, buffer, 1) != denied
+            || axon_sys::vmo_supply(vmo, 0, 1, buffer) != denied
+            || axon_sys::vmo_fail(vmo, 0, 1) != denied
+            || axon_sys::vmo_prefetch(vmo, 0, buffer) != denied
+        {
+            return Err(Status::BAD_STATE);
+        }
+        for flags in [WRITABLE, EXECUTABLE] {
+            match axon_sys::vmar_map(region, vmo, 0, 0, span, flags) {
+                Err(Status::ACCESS_DENIED) => (),
+                Err(error) => return Err(error),
+                Ok(address) => {
+                    axon_sys::vmar_unmap(region, address, span)?;
+                    return Err(Status::BAD_STATE);
+                }
+            }
+        }
+        axon_sys::vmar_map(region, vmo, 0, 0, span, 0)?
+    };
+    let result = (|| {
+        view.close()?;
+        for flags in [WRITABLE, EXECUTABLE] {
+            // SAFETY: only our new mapping is targeted, before any accesses.
+            if unsafe { axon_sys::vmar_protect(region, address, span, flags) }
+                != Err(Status::ACCESS_DENIED)
+            {
+                return Err(Status::BAD_STATE);
+            }
+        }
+        // SAFETY: the mapping retains the VMO. All reads stay within the
+        // rounded view, including the zero-filled tail of its final page.
+        let read = |i| unsafe { ((address + i) as *const u8).read_volatile() };
+        let _ = read(length - 1);
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for i in 0..length {
+            hash = (hash ^ u64::from(read(i))).wrapping_mul(0x100_0000_01b3);
+        }
+        if (length..span).any(|i| read(i) != 0) {
+            return Err(Status::BAD_STATE);
+        }
+        Ok(hash)
+    })();
+    // SAFETY: no pointers escape the reads above, including on failure.
+    unsafe { axon_sys::vmar_unmap(region, address, span)? };
+    result
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { core::arch::asm!("brk #2", options(noreturn)) }
+}

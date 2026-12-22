@@ -56,12 +56,14 @@ pub fn prepare_with_patch(
     let init = fs::read(bin.join("init"))?;
     let fuzz = fs::read(bin.join("fuzz"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
+    let mmap_client = fs::read(bin.join("mmap-client"))?;
     let instance = fs::read(bin.join("demo-instance"))?;
     let counter = fs::read(bin.join("demo-counter"))?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
     for (name, bytes) in [
         ("init", &init),
         ("utest-runner", &runner),
+        ("mmap-client", &mmap_client),
         ("fuzz", &fuzz),
         ("demo-instance", &instance),
         ("demo-counter", &counter),
@@ -79,6 +81,7 @@ pub fn prepare_with_patch(
     let mut entries: Vec<(&str, &[u8])> = vec![
         ("init", &init),
         ("utest-runner", &runner),
+        ("mmap-client", &mmap_client),
         ("fuzz", &fuzz),
         ("demo-instance", &instance),
         ("demo-counter", &counter),
