@@ -8,6 +8,7 @@ mod rust;
 pub mod schema;
 use alloc::{format, string::String, vec::Vec};
 pub use message::Message;
+pub use rpc::describe;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {

@@ -9,6 +9,21 @@ pub enum CallError<E> {
     AttachmentsRequired,
 }
 
+/// Independent of call rights: querying a live Slot requires INSPECT.
+pub trait Inspect {
+    type Error;
+    fn protocol_id(&self) -> Result<u64, Self::Error>;
+}
+
+pub trait Reflect {
+    type Error;
+    fn schema(&self) -> Result<&'static crate::schema::ProtocolSchema, CallError<Self::Error>>;
+}
+
+pub fn describe<S: Reflect>(slot: &S) -> Result<crate::ProtocolSchema, CallError<S::Error>> {
+    slot.schema().map(|table| table.describe())
+}
+
 /// A byte-only request/reply transport. Implementations must verify the reply
 /// protocol and ordinal, and reject unexpected attachments before returning.
 #[allow(async_fn_in_trait)]

@@ -33,7 +33,7 @@ pub(super) async fn run(parent: Handle, reactor: &Reactor) -> Result<(), Status>
     // providers and the two references to the same kernel Slot.
     let (scope, slot) = unsafe {
         let scope = OwnedHandle::from_raw(axon_sys::scope_create(parent, 256 << 10, 12, 12, 0)?);
-        let slot = OwnedHandle::from_raw(axon_sys::slot_create(scope.as_handle(), 78, id)?);
+        let slot = OwnedHandle::from_raw(axon_sys::slot_create(scope.as_handle(), 78, SCHEMA.id)?);
         (scope, slot)
     };
     let client = ResolverClient {
@@ -46,6 +46,9 @@ pub(super) async fn run(parent: Handle, reactor: &Reactor) -> Result<(), Status>
             axon_sys::slot_rebind(slot.as_handle(), ep.as_handle())?;
             ep
         };
+        if axon_axi::describe(&client) != Ok(SCHEMA.describe()) {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
         let provider = &Provider(generation);
         let endpoint = Endpoint::new(reactor, &handle, 2)?;
         let server = endpoint.serve(|request| async move {

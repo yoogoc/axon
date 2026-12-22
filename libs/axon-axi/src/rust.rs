@@ -258,7 +258,16 @@ pub(super) fn generate(doc: &Document, protocol: &str, imports: &[&Document]) ->
     )
     .ok()?;
     let mut client = format!(
-        "pub struct {prefix}Client<S> {{ pub slot: S }}\nimpl<S: __axi::rpc::Slot> {prefix}Client<S> {{\n"
+        "pub struct {prefix}Client<S> {{ pub slot: S }}
+impl<S: __axi::rpc::Inspect> __axi::rpc::Reflect for {prefix}Client<S> {{
+    type Error = S::Error;
+    fn schema(&self) -> core::result::Result<&'static __schema::ProtocolSchema, __axi::rpc::CallError<S::Error>> {{
+        let id = self.slot.protocol_id().map_err(__axi::rpc::CallError::Transport)?;
+        if id != PROTOCOL_ID {{ return Err(__axi::rpc::CallError::Body(__axi::dynamic::Error::UnknownProtocol)); }}
+        Ok(&SCHEMA)
+    }}
+}}
+impl<S: __axi::rpc::Slot> {prefix}Client<S> {{\n"
     );
     let mut dispatch = format!(
         "pub async fn dispatch(server: &impl {prefix}Server, protocol: u32, ordinal: u16, body: &[u8]) -> __wire::WireResult<alloc::vec::Vec<u8>> {{\n    if protocol != PROTOCOL_ID as u32 {{ return Err(__axi::dynamic::Error::UnknownProtocol); }}\n    match ordinal {{\n"

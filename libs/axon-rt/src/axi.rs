@@ -19,6 +19,19 @@ impl Slot {
     }
 }
 
+/// Inspect the live Slot entry without following its current provider route.
+pub fn protocol_id(handle: &OwnedHandle) -> Result<u64, Status> {
+    // SAFETY: the borrowed handle remains live until the syscall returns.
+    unsafe { axon_sys::slot_protocol(handle.as_handle()) }
+}
+
+impl axon_axi::rpc::Inspect for Slot {
+    type Error = Status;
+    fn protocol_id(&self) -> Result<u64, Status> {
+        protocol_id(&self.handle)
+    }
+}
+
 impl axon_axi::rpc::Slot for Slot {
     type Error = Status;
     async fn call(&self, protocol: u32, ordinal: u16, body: &[u8]) -> Result<Vec<u8>, Status> {

@@ -31,6 +31,24 @@ fn static_and_parsed_reflection_are_identical() {
     }
 }
 
+#[test]
+fn live_reflection_requires_inspection_and_all_64_bits() {
+    struct Identity(Result<u64, &'static str>);
+    impl axon_axi::rpc::Inspect for Identity {
+        type Error = &'static str;
+        fn protocol_id(&self) -> Result<u64, Self::Error> {
+            self.0
+        }
+    }
+    let inspect = |id| axon_axi::describe(&InterfaceClient { slot: Identity(id) });
+    assert_eq!(inspect(Ok(PROTOCOL_ID)), Ok(SCHEMA.describe()));
+    assert_eq!(
+        inspect(Ok(PROTOCOL_ID ^ (1 << 48))),
+        Err(CallError::Body(dynamic::Error::UnknownProtocol))
+    );
+    assert_eq!(inspect(Err("denied")), Err(CallError::Transport("denied")));
+}
+
 struct Loopback;
 impl InterfaceServer for Loopback {
     async fn addresses(&self, _: AddressesRequest) -> AddressesResponse {
