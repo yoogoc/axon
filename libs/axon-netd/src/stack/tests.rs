@@ -1,0 +1,163 @@
+use super::*;
+use alloc::collections::VecDeque;
+use smoltcp::phy::ChecksumCapabilities;
+use smoltcp::wire::{
+    DhcpMessageType, DhcpPacket, DhcpRepr, EthernetFrame, EthernetProtocol, EthernetRepr,
+    IpProtocol, Ipv4Address, Ipv4Cidr, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
+};
+
+const CLIENT_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0, 0x12, 0x34, 0x56]);
+const SERVER_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0, 0x12, 0x34, 0x57]);
+const CLIENT: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
+const SERVER: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
+
+struct Nic {
+    mac: EthernetAddress,
+    rx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Vec<u8>>,
+}
+
+impl Nic {
+    fn new(mac: EthernetAddress) -> Self {
+        Self {
+            mac,
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        }
+    }
+}
+
+impl Ethernet for Nic {
+    fn mac(&self) -> [u8; 6] {
+        self.mac.0
+    }
+
+    fn receive(&mut self, frame: &mut [u8]) -> Option<usize> {
+        let packet = self.rx.pop_front()?;
+        frame[..packet.len()].copy_from_slice(&packet);
+        Some(packet.len())
+    }
+
+    fn send(&mut self, frame: &[u8]) {
+        self.tx.push_back(frame.to_vec());
+    }
+}
+
+// Validate the entire outgoing frame and use its actual transaction ID for
+// the reply. smoltcp may choose a new ID for each DHCP message.
+fn take_dhcp(nic: &mut Nic, expected: DhcpMessageType) -> u32 {
+    let bytes = nic.tx.pop_front().unwrap();
+    let frame = EthernetFrame::new_checked(bytes.as_slice()).unwrap();
+    assert_eq!(frame.src_addr(), CLIENT_MAC);
+    assert_eq!(frame.dst_addr(), EthernetAddress::BROADCAST);
+    assert_eq!(frame.ethertype(), EthernetProtocol::Ipv4);
+    let ip = Ipv4Packet::new_checked(frame.payload()).unwrap();
+    assert!(ip.verify_checksum());
+    assert_eq!(ip.next_header(), IpProtocol::Udp);
+    assert_eq!(ip.src_addr(), Ipv4Address::UNSPECIFIED);
+    assert_eq!(ip.dst_addr(), Ipv4Address::BROADCAST);
+    let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+    assert!(udp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
+    assert_eq!((udp.src_port(), udp.dst_port()), (68, 67));
+    let packet = DhcpPacket::new_checked(udp.payload()).unwrap();
+    let msg = DhcpRepr::parse(&packet).unwrap();
+    assert_eq!(msg.message_type, expected);
+    assert_eq!(msg.client_hardware_address, CLIENT_MAC);
+    if expected == DhcpMessageType::Request {
+        assert_eq!(msg.requested_ip, Some(CLIENT));
+        assert_eq!(msg.server_identifier, Some(SERVER));
+    }
+    msg.transaction_id
+}
+
+fn reply(message: DhcpMessageType, xid: u32) -> Vec<u8> {
+    // Independent BOOTP/DHCP fixture: unicast OFFER/ACK for a 60-second lease.
+    let mut dhcp = vec![0; 236];
+    dhcp[..3].copy_from_slice(&[2, 1, 6]);
+    dhcp[4..8].copy_from_slice(&xid.to_be_bytes());
+    dhcp[16..20].copy_from_slice(&CLIENT.octets());
+    dhcp[28..34].copy_from_slice(&CLIENT_MAC.0);
+    dhcp.extend_from_slice(&[99, 130, 83, 99, 53, 1, message.into(), 54, 4]);
+    dhcp.extend_from_slice(&SERVER.octets());
+    dhcp.extend_from_slice(&[1, 4, 255, 255, 255, 0, 3, 4]);
+    dhcp.extend_from_slice(&SERVER.octets());
+    dhcp.extend_from_slice(&[51, 4, 0, 0, 0, 60, 255]);
+
+    let eth = EthernetRepr {
+        src_addr: SERVER_MAC,
+        dst_addr: CLIENT_MAC,
+        ethertype: EthernetProtocol::Ipv4,
+    };
+    let udp = UdpRepr {
+        src_port: 67,
+        dst_port: 68,
+    };
+    let ip = Ipv4Repr {
+        src_addr: SERVER,
+        dst_addr: CLIENT,
+        next_header: IpProtocol::Udp,
+        payload_len: udp.header_len() + dhcp.len(),
+        hop_limit: 64,
+    };
+    let checksums = ChecksumCapabilities::default();
+    let mut bytes = vec![0; eth.buffer_len() + ip.buffer_len() + ip.payload_len];
+    let mut frame = EthernetFrame::new_unchecked(bytes.as_mut_slice());
+    eth.emit(&mut frame);
+    let mut packet = Ipv4Packet::new_unchecked(frame.payload_mut());
+    ip.emit(&mut packet, &checksums);
+    udp.emit(
+        &mut UdpPacket::new_unchecked(packet.payload_mut()),
+        &SERVER.into(),
+        &CLIENT.into(),
+        dhcp.len(),
+        |payload| payload.copy_from_slice(&dhcp),
+        &checksums,
+    );
+    bytes
+}
+
+fn acquire_lease() -> Stack<Nic> {
+    let mut stack = Stack::new(Nic::new(CLIENT_MAC), 0);
+    stack.poll(0);
+    assert_eq!(stack.ipv4(), None);
+    let nic = &mut stack.adapter.device;
+    let xid = take_dhcp(nic, DhcpMessageType::Discover);
+    nic.rx.push_back(reply(DhcpMessageType::Offer, xid));
+    stack.poll(1);
+    assert_eq!(stack.ipv4(), None);
+    let nic = &mut stack.adapter.device;
+    let xid = take_dhcp(nic, DhcpMessageType::Request);
+    nic.rx.push_back(reply(DhcpMessageType::Ack, xid ^ 1));
+    stack.poll(2);
+    assert_eq!(stack.ipv4(), None);
+    stack
+        .adapter
+        .device
+        .rx
+        .push_back(reply(DhcpMessageType::Ack, xid));
+    stack.poll(3);
+    assert_eq!(stack.ipv4(), Some(CLIENT.octets()));
+    stack
+}
+
+#[test]
+fn dhcp_installs_address_and_route_then_restarts_after_expiry() {
+    let mut stack = acquire_lease();
+    assert_eq!(
+        stack.iface.ip_addrs(),
+        &[IpCidr::Ipv4(Ipv4Cidr::new(CLIENT, 24))]
+    );
+    stack.iface.routes_mut().update(|routes| {
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].via_router, SERVER.into());
+        assert_eq!(routes[0].cidr.prefix_len(), 0);
+    });
+    stack.poll(60_003);
+    assert_eq!(stack.ipv4(), None);
+    stack
+        .iface
+        .routes_mut()
+        .update(|routes| assert!(routes.is_empty()));
+    stack.poll(60_004);
+    take_dhcp(&mut stack.adapter.device, DhcpMessageType::Discover);
+}

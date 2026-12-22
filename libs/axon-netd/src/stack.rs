@@ -1,5 +1,8 @@
 //! Polled Ethernet networking for a single userspace NIC.
 
+#[cfg(test)]
+mod tests;
+
 use alloc::{boxed::Box, vec, vec::Vec};
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
