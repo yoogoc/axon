@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 pub mod buffer;
 pub mod flush;
 pub mod memory_sink;
+pub mod scheduler;
+pub use scheduler::FlushScheduler;
 pub mod boot_ring;
 pub mod file_store;
 pub use file_store::{SegmentFile, SegmentFileStore};
