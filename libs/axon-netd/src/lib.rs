@@ -1,6 +1,8 @@
 #![no_std]
 extern crate alloc;
 use alloc::vec::Vec;
+pub mod socket;
+pub use socket::{Endpoint, Protocol, Socket, SocketError, SocketState, SocketTable};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { InvalidAddress, Duplicate, NotFound }
