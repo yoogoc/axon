@@ -13,6 +13,7 @@ impl Journal {
     pub fn append(&mut self, time: u64, realm: u64, kind: u16, payload: &'static [u8]) -> Result<u64, Error> { if self.entries.len() == self.capacity { return Err(Error::Full); } let seq = self.next; self.next = self.next.wrapping_add(1); self.entries.push(Entry { seq, time, realm, kind, payload }); Ok(seq) }
     pub fn entries(&self) -> &[Entry] { &self.entries }
     pub fn len(&self) -> usize { self.entries.len() }
+    pub fn query_kind(&self, kind: u16) -> Vec<Entry> { self.entries.iter().copied().filter(|entry| entry.kind == kind).collect() }
 }
 #[cfg(test)]
 mod tests { use super::*; #[test] fn appends_sequenced_entries() { let mut j = Journal::new(2); assert_eq!(j.append(10, 1, 3, b"boot").unwrap(), 0); assert_eq!(j.append(11, 1, 4, b"ready").unwrap(), 1); assert_eq!(j.append(12, 1, 5, b"full"), Err(Error::Full)); assert_eq!(j.len(), 2); } }
