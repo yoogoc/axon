@@ -15,6 +15,7 @@ impl Journal {
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn query_kind(&self, kind: u16) -> Vec<Entry> { self.entries.iter().copied().filter(|entry| entry.kind == kind).collect() }
     pub fn tail_from(&self, sequence: u64) -> Vec<Entry> { self.entries.iter().copied().filter(|entry| entry.seq >= sequence).collect() }
+    pub fn entries_in_range(&self, start: u64, end: u64) -> Vec<Entry> { self.entries.iter().copied().filter(|entry| entry.seq >= start && entry.seq < end).collect() }
     pub fn follow_from(&self, sequence: &mut u64) -> Vec<Entry> { let entries: Vec<Entry> = self.entries.iter().copied().filter(|entry| entry.seq >= *sequence).collect(); if let Some(last) = entries.last() { *sequence = last.seq.saturating_add(1); } entries }
 }
 #[cfg(test)]
