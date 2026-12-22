@@ -24,6 +24,7 @@ impl PortAdapter {
         let kind = match packet.kind {
             PacketKind::Signal => EventKind::Readable,
             PacketKind::PeerClosed => EventKind::Closed,
+            PacketKind::Reply => EventKind::Reply,
             PacketKind::Timer | PacketKind::User => EventKind::Reply,
             PacketKind::Irq | PacketKind::PageRequest | PacketKind::Exception => {
                 return Err(Error::Unsupported);
