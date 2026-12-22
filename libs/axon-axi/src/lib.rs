@@ -1,5 +1,7 @@
 #![no_std]
 extern crate alloc;
+
+pub mod dynamic;
 use alloc::{
     format,
     string::{String, ToString},
@@ -1646,7 +1648,10 @@ mod tests {
         for (ok, tag) in [(true, 0u32), (false, 1)] {
             let result = TypeExpr::encode_result(ok, &[9; 8], 8).unwrap();
             assert_eq!(&result[..4], &tag.to_le_bytes());
-            assert_eq!(TypeExpr::decode_result(&result, 8).unwrap(), (ok, vec![9; 8]));
+            assert_eq!(
+                TypeExpr::decode_result(&result, 8).unwrap(),
+                (ok, vec![9; 8])
+            );
         }
     }
 
