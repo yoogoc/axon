@@ -246,7 +246,7 @@ pub(super) fn generate(doc: &Document, protocol: &str, imports: &[&Document]) ->
         imports,
         emitted: BTreeSet::new(),
         output: String::from(
-            "extern crate alloc;\nuse axon_axi::{self as __axi, Message as __Message, message as __wire};\n",
+            "extern crate alloc;\nuse axon_axi::{self as __axi, Message as __Message, message as __wire, rpc::Packet as __Packet};\n",
         ),
     };
     let mut server = String::new();
@@ -255,6 +255,13 @@ pub(super) fn generate(doc: &Document, protocol: &str, imports: &[&Document]) ->
     writeln!(
         server,
         "#[allow(async_fn_in_trait)]\npub trait {prefix}Server {{"
+    )
+    .ok()?;
+    let mut resource_server = String::new();
+    docs(&mut resource_server, p.docs.as_deref(), "");
+    writeln!(
+        resource_server,
+        "#[allow(async_fn_in_trait)]\npub trait {prefix}ResourceServer<H> {{"
     )
     .ok()?;
     let mut client = format!(
@@ -269,9 +276,16 @@ impl<S: __axi::rpc::Inspect> __axi::rpc::Reflect for {prefix}Client<S> {{
 }}
 impl<S: __axi::rpc::Slot> {prefix}Client<S> {{\n"
     );
+    let mut resource_client = format!("impl<S: __axi::rpc::ResourceSlot> {prefix}Client<S> {{\n");
     let mut dispatch = format!(
-        "pub async fn dispatch(server: &impl {prefix}Server, protocol: u32, ordinal: u16, body: &[u8]) -> __wire::WireResult<alloc::vec::Vec<u8>> {{\n    if protocol != PROTOCOL_ID as u32 {{ return Err(__axi::dynamic::Error::UnknownProtocol); }}\n    match ordinal {{\n"
+        "pub async fn dispatch(server: &impl {prefix}Server, protocol: u32, ordinal: u16, body: &[u8]) -> __wire::WireResult<alloc::vec::Vec<u8>> {{\n"
     );
+    let mut resource_dispatch = format!(
+        "pub async fn dispatch_resources<H>(server: &impl {prefix}ResourceServer<H>, protocol: u32, ordinal: u16, packet: __Packet<alloc::vec::Vec<u8>, H>) -> __wire::WireResult<__Packet<alloc::vec::Vec<u8>, H>> {{\n"
+    );
+    for out in [&mut dispatch, &mut resource_dispatch] {
+        out.push_str("    if protocol != PROTOCOL_ID as u32 { return Err(__axi::dynamic::Error::UnknownProtocol); }\n    match ordinal {\n");
+    }
     writeln!(g.output, "pub const PROTOCOL_ID: u64 = {};", p.id).ok()?;
     schema::emit(&mut g.output, doc, p);
     for (index, m) in p.methods.iter().enumerate() {
@@ -280,6 +294,13 @@ impl<S: __axi::rpc::Slot> {prefix}Client<S> {{\n"
             Codec::new(doc, imports, protocol, &m.name, part).ok()?;
         }
         let method = ident(&m.name)?;
+        // A slot may implement both transports, so both sets of inherent
+        // client methods must share a single namespace.
+        if !g.emitted.insert(format!("client.{}", m.name))
+            || !g.emitted.insert(format!("client.{}_resources", m.name))
+        {
+            return None;
+        }
         let base: String = m
             .name
             .split('_')
@@ -295,8 +316,14 @@ impl<S: __axi::rpc::Slot> {prefix}Client<S> {{\n"
         let result = g.ty(doc, &parse_type(m.result.as_deref().unwrap_or("()")).ok()?)?;
         g.record(&request, &fields)?;
         writeln!(g.output, "pub type {response} = {result};").ok()?;
-        docs(&mut server, m.docs.as_deref(), "    ");
-        docs(&mut client, m.docs.as_deref(), "    ");
+        for out in [
+            &mut server,
+            &mut client,
+            &mut resource_server,
+            &mut resource_client,
+        ] {
+            docs(out, m.docs.as_deref(), "    ");
+        }
         writeln!(
             server,
             "    async fn {method}(&self, request: {request}) -> {response};"
@@ -310,9 +337,29 @@ impl<S: __axi::rpc::Slot> {prefix}Client<S> {{\n"
             format!("{call}.encode()")
         };
         writeln!(dispatch,"        {ordinal} => {{\n            if {request}::HAS_HANDLES || {response}::HAS_HANDLES {{ return Err(__axi::dynamic::Error::InvalidSchema); }}\n            {reply}\n        }}").ok()?;
+
+        writeln!(resource_server,
+            "    async fn {method}(&self, request: __Packet<{request}, H>) -> __Packet<{response}, H>;"
+        ).ok()?;
+        writeln!(resource_client,
+            "    pub async fn {method}_resources(&self, request: __Packet<{request}, S::Handle>) -> core::result::Result<__Packet<{response}, S::Handle>, __axi::rpc::CallError<S::Error>> {{
+        __axi::rpc::invoke_resources(&self.slot, PROTOCOL_ID as u32, {ordinal}, request).await
+    }}"
+        ).ok()?;
+        writeln!(
+            resource_dispatch,
+            "        {ordinal} => server.{method}(packet.decode::<{request}>()?).await.encode(),"
+        )
+        .ok()?;
     }
-    server.push_str("}\n");
-    client.push_str("}\n");
-    dispatch.push_str("        _ => Err(__axi::dynamic::Error::UnknownMethod),\n    }\n}\n");
-    Some(g.output + &server + &client + &dispatch)
+    for out in [server, resource_server, client, resource_client] {
+        g.output.push_str(&out);
+        g.output.push_str("}\n");
+    }
+    for out in [dispatch, resource_dispatch] {
+        g.output.push_str(&out);
+        g.output
+            .push_str("        _ => Err(__axi::dynamic::Error::UnknownMethod),\n    }\n}\n");
+    }
+    Some(g.output)
 }
