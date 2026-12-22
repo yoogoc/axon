@@ -1,8 +1,8 @@
 //! Host transport for exercising the real Realm transaction with independent
 //! demo-kvd instances. Only the transport owns the admission gate and storage.
 use axon_realmd::{
-    Error, HandoffBackend, Instance, Lifecycle, LifecycleBackend, Patch, Realm, RealmPlan, Service,
-    ServiceChange, Stage,
+    Error, HandoffBackend, Instance, Lifecycle, LifecycleBackend, Patch, Realm, RealmPlan,
+    RestartLimits, RestartPolicy, RestartStatus, Service, ServiceChange, Stage,
 };
 use std::collections::BTreeMap;
 use std::sync::mpsc;
@@ -302,6 +302,80 @@ fn removal_suspends_only_required_consumers_and_notifies_optional_ones() {
             (KV, ServiceChange::Added),
         ]
     );
+}
+
+#[test]
+fn stale_exits_are_ignored_and_failed_restarts_exhaust_the_budget() {
+    use RestartStatus::*;
+    let host = Host::default();
+    let fault = host.fail_once.clone();
+    let mut realm = Realm::with_backend(&plan(), host).unwrap();
+    realm.start_all().unwrap();
+    let slot = realm.slot(KV).unwrap().clone();
+    realm.replace_with_handoff(KV).unwrap();
+    let limits = RestartLimits {
+        policy: RestartPolicy::OnFailure,
+        max_retries: 3,
+        initial_delay: 5,
+        max_delay: 12,
+    };
+    assert_eq!(
+        realm.report_exit(KV, 1, true, 100, limits),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(slot.call(|_, generation| generation), 2);
+    assert_eq!(
+        realm.report_exit(KV, 2, true, 100, limits),
+        Ok(Waiting { deadline: 105 })
+    );
+    assert_eq!(realm.get(KV).unwrap().lifecycle, Lifecycle::Failed);
+    assert!(slot.route.lock().unwrap().bound.is_none());
+    assert_eq!(realm.get("consumer").unwrap().lifecycle, Lifecycle::Pending);
+    assert!(!realm.poll_restart(KV, 104).unwrap());
+    assert_eq!(realm.start(KV), Err(Error::InvalidState));
+    *fault.lock().unwrap() = Some(Stage::Apply);
+    assert_eq!(
+        realm.poll_restart(KV, 105),
+        Err(Error::Backend {
+            stage: Stage::Apply,
+            status: -42
+        })
+    );
+    assert_eq!(realm.restart_status(KV), Ok(Waiting { deadline: 115 }));
+    assert!(realm.poll_restart(KV, 115).unwrap());
+    assert_eq!(realm.get(KV).unwrap().restarts, 1);
+    assert_eq!(realm.get("consumer").unwrap().lifecycle, Lifecycle::Active);
+    assert_eq!(
+        realm.report_exit(KV, 3, true, 116, limits),
+        Ok(Waiting { deadline: 128 })
+    );
+    *fault.lock().unwrap() = Some(Stage::Rebind);
+    assert_eq!(
+        realm.poll_restart(KV, 128),
+        Err(Error::Backend {
+            stage: Stage::Rebind,
+            status: -42
+        })
+    );
+    assert_eq!(realm.restart_status(KV), Ok(CircuitOpen));
+    assert!(!realm.poll_restart(KV, u64::MAX).unwrap());
+    assert_eq!(realm.restart(KV), Err(Error::InvalidState));
+    realm.reset_supervision(KV).unwrap();
+    realm.start_all().unwrap();
+    assert_eq!(slot.call(|_, generation| generation), 4);
+    assert_eq!(realm.report_exit(KV, 4, false, 130, limits), Ok(Idle));
+    assert_eq!(realm.get(KV).unwrap().lifecycle, Lifecycle::Disposed);
+    realm.start_all().unwrap();
+    let always = RestartLimits {
+        policy: RestartPolicy::Always,
+        ..limits
+    };
+    assert_eq!(
+        realm.report_exit(KV, 5, false, u64::MAX - 1, always),
+        Ok(Waiting { deadline: u64::MAX })
+    );
+    realm.stop(KV).unwrap();
+    assert!(!realm.poll_restart(KV, u64::MAX).unwrap());
 }
 
 #[test]

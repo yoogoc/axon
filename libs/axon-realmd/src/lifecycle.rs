@@ -1,4 +1,4 @@
-use crate::{Error, RealmPlan, Service};
+use crate::{Error, RealmPlan, RestartPolicy, Service};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +114,51 @@ impl LifecycleBackend for PlanOnly {
     fn dispose(&mut self, _: ()) {}
 }
 
+/// Durations use the same monotonic ticks as `report_exit` and `poll_restart`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestartLimits {
+    pub policy: RestartPolicy,
+    pub max_retries: u32,
+    pub initial_delay: u64,
+    pub max_delay: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestartStatus {
+    #[default]
+    Idle,
+    Waiting {
+        deadline: u64,
+    },
+    CircuitOpen,
+}
+
+#[derive(Default)]
+struct Supervisor {
+    attempts: u32,
+    status: RestartStatus,
+    limits: Option<RestartLimits>,
+}
+
+impl Supervisor {
+    fn schedule(&mut self, now: u64, limits: RestartLimits) -> RestartStatus {
+        self.limits = Some(limits);
+        self.status = if self.attempts >= limits.max_retries {
+            RestartStatus::CircuitOpen
+        } else {
+            let factor = 1_u64.checked_shl(self.attempts).unwrap_or(u64::MAX);
+            let delay = limits
+                .initial_delay
+                .saturating_mul(factor)
+                .min(limits.max_delay);
+            RestartStatus::Waiting {
+                deadline: now.saturating_add(delay),
+            }
+        };
+        self.status
+    }
+}
+
 struct Entry<B: LifecycleBackend> {
     instance: Instance,
     dependencies: &'static [&'static str],
@@ -121,6 +166,7 @@ struct Entry<B: LifecycleBackend> {
     provider: Option<B::Provider>,
     /// A previously active consumer waiting for required services to return.
     suspended: bool,
+    supervisor: Supervisor,
 }
 
 pub struct Realm<B: LifecycleBackend = PlanOnly> {
@@ -152,6 +198,7 @@ impl<B: LifecycleBackend> Realm<B> {
                 slot,
                 provider: None,
                 suspended: false,
+                supervisor: Supervisor::default(),
             });
         }
         Ok(Self { entries, backend })
@@ -215,6 +262,9 @@ impl<B: LifecycleBackend> Realm<B> {
         restart: bool,
         bind: impl FnOnce(&mut B, &Entry<B>, &mut B::Provider) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        if self.entries[index].supervisor.status != RestartStatus::Idle {
+            return Err(Error::InvalidState);
+        }
         if !self.ready(index) {
             return Err(Error::MissingDependency);
         }
@@ -313,6 +363,12 @@ impl<B: LifecycleBackend> Realm<B> {
     /// consumers before their providers. Never wake an explicitly stopped one.
     pub fn stop(&mut self, service: &str) -> Result<(), Error> {
         let index = self.index(service)?;
+        self.entries[index].supervisor = Supervisor::default();
+        self.withdraw(index);
+        Ok(())
+    }
+
+    fn withdraw(&mut self, index: usize) {
         self.entries[index].suspended = false;
         self.entries[index].instance.lifecycle = Lifecycle::Disposing;
         for next in index + 1..self.entries.len() {
@@ -333,7 +389,6 @@ impl<B: LifecycleBackend> Realm<B> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Reconcile only consumers suspended by a removal; a failed load is
@@ -354,6 +409,96 @@ impl<B: LifecycleBackend> Realm<B> {
             self.backend.dispose(provider);
         }
         entry.instance.lifecycle = Lifecycle::Disposed;
+    }
+}
+
+impl<B: LifecycleBackend> Realm<B> {
+    /// Immediate policy helper retained for synchronous callers. Supervisors
+    /// with an exception port should use generation-checked `report_exit`.
+    pub fn supervise(
+        &mut self,
+        service: &str,
+        failure: bool,
+        policy: RestartPolicy,
+    ) -> Result<bool, Error> {
+        let index = self.index(service)?;
+        if self.entries[index].supervisor.status != RestartStatus::Idle {
+            return Err(Error::InvalidState);
+        }
+        self.record_exit(index, failure);
+        if !policy.allows(failure) {
+            return Ok(false);
+        }
+        self.restart(service)?;
+        self.resume_pending()?;
+        Ok(true)
+    }
+
+    fn record_exit(&mut self, index: usize, failure: bool) {
+        self.withdraw(index);
+        if failure {
+            self.entries[index].instance.lifecycle = Lifecycle::Failed;
+        }
+    }
+
+    /// Reject delayed exception packets for retired providers. Retire the
+    /// crashed scope immediately, not when its restart timer eventually fires.
+    pub fn report_exit(
+        &mut self,
+        service: &str,
+        generation: u64,
+        failure: bool,
+        now: u64,
+        limits: RestartLimits,
+    ) -> Result<RestartStatus, Error> {
+        let index = self.index(service)?;
+        let instance = self.entries[index].instance;
+        if instance.generation != generation || instance.lifecycle != Lifecycle::Active {
+            return Err(Error::InvalidState);
+        }
+        self.record_exit(index, failure);
+        let supervisor = &mut self.entries[index].supervisor;
+        if limits.policy.allows(failure) {
+            Ok(supervisor.schedule(now, limits))
+        } else {
+            *supervisor = Supervisor::default();
+            Ok(RestartStatus::Idle)
+        }
+    }
+
+    pub fn restart_status(&self, service: &str) -> Result<RestartStatus, Error> {
+        Ok(self.entries[self.index(service)?].supervisor.status)
+    }
+
+    /// Consume at most one due attempt. A failed apply/rebind counts towards
+    /// the cap and schedules the next deadline before returning its error.
+    pub fn poll_restart(&mut self, service: &str, now: u64) -> Result<bool, Error> {
+        let index = self.index(service)?;
+        let supervisor = &self.entries[index].supervisor;
+        let (RestartStatus::Waiting { deadline }, Some(limits)) =
+            (supervisor.status, supervisor.limits)
+        else {
+            return Ok(false);
+        };
+        if now < deadline || !self.ready(index) {
+            return Ok(false);
+        }
+        let supervisor = &mut self.entries[index].supervisor;
+        supervisor.status = RestartStatus::Idle;
+        supervisor.attempts += 1; // schedule checked attempts < max_retries
+        if let Err(error) = self.publish(index, true) {
+            self.entries[index].supervisor.schedule(now, limits);
+            return Err(error);
+        }
+        self.resume_pending()?;
+        Ok(true)
+    }
+
+    /// Clear the retry budget after a healthy interval or operator intervention.
+    pub fn reset_supervision(&mut self, service: &str) -> Result<(), Error> {
+        let index = self.index(service)?;
+        self.entries[index].supervisor = Supervisor::default();
+        Ok(())
     }
 }
 

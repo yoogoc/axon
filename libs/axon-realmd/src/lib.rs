@@ -3,7 +3,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 mod lifecycle;
 pub use lifecycle::{
-    HandoffBackend, Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, ServiceChange, Stage,
+    HandoffBackend, Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, RestartLimits,
+    RestartStatus, ServiceChange, Stage,
 };
 pub mod profile;
 pub mod profile_loader;
@@ -118,26 +119,12 @@ pub enum RestartPolicy {
     OnFailure,
 }
 
-impl<B: LifecycleBackend> Realm<B> {
-    pub fn supervise(
-        &mut self,
-        service: &str,
-        failure: bool,
-        policy: RestartPolicy,
-    ) -> Result<bool, Error> {
-        let instance = self.get(service).ok_or(Error::MissingDependency)?;
-        if !failure {
-            return Ok(false);
-        }
-        match policy {
-            RestartPolicy::Never => Ok(false),
-            RestartPolicy::Always | RestartPolicy::OnFailure => {
-                self.restart(instance.service)?;
-                Ok(true)
-            }
-        }
+impl RestartPolicy {
+    fn allows(self, failure: bool) -> bool {
+        self == Self::Always || (self == Self::OnFailure && failure)
     }
 }
+
 fn visit(
     service: Service,
     services: &[Service],
