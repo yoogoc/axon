@@ -43,6 +43,55 @@ fn extent(disk: &mut [u8], pos: usize, logical: u32, length: u16, physical: u32)
     put32(disk, pos + 8, physical);
 }
 
+fn dirent(disk: &mut [u8], pos: usize, inode: u32, len: usize, name: &[u8]) {
+    put32(disk, pos, inode);
+    put16(disk, pos + 4, len as u16);
+    disk[pos + 6] = name.len() as u8;
+    disk[pos + 8..pos + 8 + name.len()].copy_from_slice(name);
+}
+
+fn directory() -> Vec<u8> {
+    let mut disk = image();
+    put32(&mut disk, ROOT + 4, 2 * B as u32);
+    put16(&mut disk, ROOT + 42, 1);
+    extent(&mut disk, ROOT + 52, 0, 2, 6);
+    dirent(&mut disk, 6 * B, ROOT_INODE, 12, b".");
+    dirent(&mut disk, 6 * B + 12, ROOT_INODE, B - 12, b"..");
+    dirent(&mut disk, 7 * B, 0, 16, b"deleted");
+    dirent(&mut disk, 7 * B + 16, 12, 12, b"\xff");
+    dirent(&mut disk, 7 * B + 28, 12, B - 40, b"file");
+    dirent(&mut disk, 8 * B - 12, 0, 12, b"");
+    disk[8 * B - 5] = 0xde;
+    disk
+}
+
+#[test]
+fn looks_up_raw_names_and_lists_only_live_entries_across_blocks() {
+    let disk = directory();
+    let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
+    let mut names = Vec::new();
+    fs.read_dir(ROOT_INODE, |e| {
+        names.push(e.name.to_vec());
+        core::ops::ControlFlow::<()>::Continue(())
+    })
+    .unwrap();
+    assert_eq!(names, [b".".as_slice(), b"..", b"\xff", b"file"]);
+    assert_eq!(fs.lookup(ROOT_INODE, b"\xff").unwrap().number, 12);
+    assert_eq!(fs.lookup(ROOT_INODE, "deleted"), Err(Error::NotFound));
+    assert_eq!(fs.lookup(ROOT_INODE, "a/b"), Err(Error::InvalidPath));
+    assert_eq!(fs.lookup(12, "file"), Err(Error::NotDirectory));
+}
+
+#[test]
+fn rejects_bad_directory_records_instead_of_looping_or_crossing_blocks() {
+    for (offset, val) in [(0, 17), (4, 0), (4, 4), (4, 11), (4, 1028), (6, 5), (8, 47)] {
+        let mut disk = directory();
+        put16(&mut disk, 6 * B + offset, val);
+        let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
+        assert_eq!(fs.lookup(ROOT_INODE, "file"), Err(Error::CorruptDirectory));
+    }
+}
+
 #[test]
 fn reads_indexed_extents_holes_unwritten_blocks_and_eof() {
     let mut disk = image();

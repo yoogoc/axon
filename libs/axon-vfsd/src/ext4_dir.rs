@@ -1,12 +1,98 @@
-use crate::ext4::{Error, Reader};
+use crate::ext4::{Error, Ext4Fs, Reader, le16, le32};
+use crate::{BlockDevice, Inode};
+use core::ops::ControlFlow;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DirEntry {
+pub struct DirEntry<N = &'static str> {
     pub inode: u32,
-    pub name: &'static str,
+    pub name: N,
+    /// Advisory ext4 file type; zero means unknown.
     pub kind: u8,
 }
+
+fn valid_name(name: &[u8]) -> bool {
+    (1..=255).contains(&name.len()) && !name.contains(&0) && !name.contains(&b'/')
+}
+
+impl<D: BlockDevice> Ext4Fs<D> {
+    /// Visit live entries (including `.` and `..`) in disk order. Names are
+    /// arbitrary bytes borrowed for the duration of the callback. Break early
+    /// without allocating a directory-sized collection, or continue to EOF.
+    pub fn read_dir<T>(
+        &mut self,
+        number: u32,
+        mut visit: impl FnMut(DirEntry<&[u8]>) -> ControlFlow<T>,
+    ) -> Result<Option<T>, Error> {
+        let inode = self.disk_inode(number)?;
+        if !inode.info.is_dir() {
+            return Err(Error::NotDirectory);
+        }
+        let sb = self.superblock();
+        let size = sb.block_size as u64;
+        if inode.info.size == 0
+            || !inode.info.size.is_multiple_of(size)
+            || inode.info.size / size > self.block_count()
+        {
+            return Err(Error::CorruptDirectory);
+        }
+        // HTree nodes masquerade as unused records or padding after `..`.
+        // A linear scan also works for indexed directories without hashing.
+        for logical in 0..inode.info.size / size {
+            let physical = self
+                .map_block(&inode, logical as u32)?
+                .ok_or(Error::CorruptDirectory)?;
+            let mut bytes = self.block(physical)?;
+            while !bytes.is_empty() {
+                if bytes.len() < 8 {
+                    return Err(Error::CorruptDirectory);
+                }
+                let len = le16(bytes, 4) as usize;
+                if len < 8 || !len.is_multiple_of(4) || len > bytes.len() {
+                    return Err(Error::CorruptDirectory);
+                }
+                let record;
+                (record, bytes) = bytes.split_at(len);
+                let inode = le32(record, 0);
+                if inode == 0 {
+                    // deleted, HTree index or checksum tail
+                    continue;
+                }
+                let name = record
+                    .get(8..8 + record[6] as usize)
+                    .ok_or(Error::CorruptDirectory)?;
+                let kind = record[7];
+                if inode > sb.inode_count || kind > 7 || !valid_name(name) {
+                    return Err(Error::CorruptDirectory);
+                }
+                if let ControlFlow::Break(value) = visit(DirEntry { inode, name, kind }) {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Look up one component without following symbolic links.
+    pub fn lookup(&mut self, parent: u32, name: impl AsRef<[u8]>) -> Result<Inode, Error> {
+        let name = name.as_ref();
+        if !valid_name(name) {
+            return Err(Error::InvalidPath);
+        }
+        let number = self
+            .read_dir(parent, |entry| {
+                if entry.name == name {
+                    ControlFlow::Break(entry.inode)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })?
+            .ok_or(Error::NotFound)?;
+        self.inode(number)
+    }
+}
+
 impl Reader {
-    pub fn parse_dir_entry(&self, input: &[u8]) -> Result<DirEntry, Error> {
+    pub fn parse_dir_entry<'a>(&self, input: &'a [u8]) -> Result<DirEntry<&'a str>, Error> {
         if input.len() < 7 {
             return Err(Error::InvalidSuperblock);
         }
@@ -18,8 +104,6 @@ impl Reader {
         }
         let name =
             core::str::from_utf8(&input[6..6 + len]).map_err(|_| Error::InvalidSuperblock)?;
-        let name = alloc::boxed::Box::leak(name.as_bytes().to_vec().into_boxed_slice());
-        let name = core::str::from_utf8(name).map_err(|_| Error::InvalidSuperblock)?;
         Ok(DirEntry { inode, name, kind })
     }
 }
