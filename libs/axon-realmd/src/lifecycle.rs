@@ -713,7 +713,19 @@ impl<B: LifecycleBackend> Realm<B> {
         now: u64,
         limits: RestartLimits,
     ) -> Result<RestartStatus, Error> {
-        let index = self.index(service)?;
+        self.report_exit_in(RealmId::ROOT, service, generation, failure, now, limits)
+    }
+
+    pub fn report_exit_in(
+        &mut self,
+        realm: RealmId,
+        service: &str,
+        generation: u64,
+        failure: bool,
+        now: u64,
+        limits: RestartLimits,
+    ) -> Result<RestartStatus, Error> {
+        let index = self.local(realm, service)?;
         let instance = self.entries[index].instance;
         if instance.generation != generation || instance.lifecycle != Lifecycle::Active {
             return Err(Error::InvalidState);
@@ -729,13 +741,26 @@ impl<B: LifecycleBackend> Realm<B> {
     }
 
     pub fn restart_status(&self, service: &str) -> Result<RestartStatus, Error> {
-        Ok(self.entries[self.index(service)?].supervisor.status)
+        self.restart_status_in(RealmId::ROOT, service)
+    }
+
+    pub fn restart_status_in(&self, realm: RealmId, service: &str) -> Result<RestartStatus, Error> {
+        Ok(self.entries[self.local(realm, service)?].supervisor.status)
     }
 
     /// Consume at most one due attempt. A failed apply/rebind counts towards
     /// the cap and schedules the next deadline before returning its error.
     pub fn poll_restart(&mut self, service: &str, now: u64) -> Result<bool, Error> {
-        let index = self.index(service)?;
+        self.poll_restart_in(RealmId::ROOT, service, now)
+    }
+
+    pub fn poll_restart_in(
+        &mut self,
+        realm: RealmId,
+        service: &str,
+        now: u64,
+    ) -> Result<bool, Error> {
+        let index = self.local(realm, service)?;
         let supervisor = &self.entries[index].supervisor;
         let (RestartStatus::Waiting { deadline }, Some(limits)) =
             (supervisor.status, supervisor.limits)
@@ -752,13 +777,17 @@ impl<B: LifecycleBackend> Realm<B> {
             self.entries[index].supervisor.schedule(now, limits);
             return Err(error);
         }
-        self.resume_pending()?;
+        self.resume_subtree(realm)?;
         Ok(true)
     }
 
     /// Clear the retry budget after a healthy interval or operator intervention.
     pub fn reset_supervision(&mut self, service: &str) -> Result<(), Error> {
-        let index = self.index(service)?;
+        self.reset_supervision_in(RealmId::ROOT, service)
+    }
+
+    pub fn reset_supervision_in(&mut self, realm: RealmId, service: &str) -> Result<(), Error> {
+        let index = self.local(realm, service)?;
         self.entries[index].supervisor = Supervisor::default();
         Ok(())
     }

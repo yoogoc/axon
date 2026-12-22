@@ -159,6 +159,55 @@ fn suspended_shadow_does_not_expose_parent_until_explicit_removal() {
     assert_eq!(tree.resolve(child, "fs").unwrap().realm, ROOT);
 }
 
+#[test]
+fn child_exits_and_retry_budgets_do_not_target_an_inherited_slot() {
+    use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus::*};
+    let limits = RestartLimits {
+        policy: RestartPolicy::OnFailure,
+        max_retries: 1,
+        initial_delay: 5,
+        max_delay: 10,
+    };
+    let net = service("net", &[]);
+    let mut tree = Realm::from_plan(&RealmPlan::build(&[net]).unwrap());
+    let child = tree.create_child_realm(ROOT, &[net], PlanOnly).unwrap();
+    let leaf = tree
+        .create_child_realm(child, &[service("client", &["net"])], PlanOnly)
+        .unwrap();
+    tree.start_all().unwrap();
+    let original = tree.get("net");
+    assert_eq!(
+        tree.report_exit_in(leaf, "net", 1, true, 0, limits),
+        Err(Error::MissingDependency)
+    );
+    assert_eq!(
+        tree.report_exit_in(child, "net", 1, true, 0, limits),
+        Ok(Waiting { deadline: 5 })
+    );
+    assert!(tree.resolve(leaf, "net").is_none());
+    assert!(tree.resolve(leaf, "client").is_none());
+    assert_eq!(tree.poll_restart_in(child, "net", 4), Ok(false));
+    assert_eq!(tree.poll_restart_in(child, "net", 5), Ok(true));
+    assert_eq!(tree.resolve(leaf, "client").unwrap().instance.generation, 2);
+    assert_eq!(
+        tree.report_exit_in(child, "net", 1, true, 6, limits),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(
+        tree.report_exit_in(child, "net", 2, true, 6, limits),
+        Ok(CircuitOpen)
+    );
+    assert_eq!(tree.restart_status("net"), Ok(Idle));
+    assert_eq!(tree.get("net"), original);
+    tree.reset_supervision_in(child, "net").unwrap();
+    assert_eq!(tree.restart_status_in(child, "net"), Ok(Idle));
+    tree.dispose_realm(child).unwrap();
+    assert_eq!(
+        tree.poll_restart_in(child, "net", 20),
+        Err(Error::MissingDependency)
+    );
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Slot(&'static str, &'static str);
 
