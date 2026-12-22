@@ -1459,7 +1459,12 @@
 - **可重复验证**：`13f29b9` 加入 `cargo xtask test-server`。实际启动 QEMU，检查挂载、DHCP、ash 文件读取和缺失文件，在两次独立的宿主 TCP 连接上各比对 5,888 字节，核对正常退出。需要 AAVMF、QEMU 和 `mke2fs`（Windows 默认经 WSL）；交互测试可用 `cargo xtask run --profile server --echo-port 17007`，仅转发主机回环端口到 guest TCP 7。
 - **T2.4**：宿主 demo-kvd 4 个并发客户端、64 次 handoff，最终核对 8,324 个键，零错误、零丢失。此项使用 `Realm` 的宿主后端，不是 EL0 Scope / VMO / Slot 联合验收。
 - **T2.2**：AXI 兼容性检查已接入 `.github/workflows/axi.yml`，本地检查与远端 CI 执行结果分开记录。尚未运行远端 Actions。
-- 此检查点驱动与 ash 同进程，DMA 走引导预留页，设备轮询。原生异步调用、完整 pager、插件隔离、热替换、截获、崩溃回收和持久补丁重放仍需继续实现和验证。
+- **T2.1 / T2.6**：`c7c6cea` 接通 `ipc_call_async` / `ipc_take_reply`，取回权限属于原提交 Port 表项；缓冲区不足或写回失败可用原 token 重试。`4fe8255` 增加同步请求的附属能力转移，超时不向调用者归还所有权不确定的句柄。
+- **T2.2 / T2.10 / T2.12**：`cargo xtask test-server --release` 核对 `slot describe fs` 与完整 AXI 文件一致，通过 Slot 和回复 Port 动态调用 `fs`、`net`、`dev.blk.0`、`dev.net.0`、`dev.console.0`。连续三次换绑 net，保留同一客户端句柄和 DHCP 租约，每次重建 TCP 连接比对 5,888 字节。未验证已有 TCP 连接不断；只有部分方法已实现，JSON 下标不直接授予资源能力。
+- **T2.3 / T2.4**：独立 EL0 demo-counter 经 `NEXT` 转发 8 次 `fs.statfs` 和 1 次 `fs.sync`，不计入 `net.link_up`，插入前后、摘除后及重启后返回值一致。真实断点异常连续触发 3 次重启和第 4 次熔断。将调用回复 Port、每代异常 Port 从根 Scope 移入短期子 Scope 后，根 Scope 的子项、账户、effect、未结算计费、已用及委派配额前后完全一致。
+- **T2.4 原生 handoff**：`a749110` 的 `realm kvd stress` 在 QEMU 单客户端循环中保留同一 Slot，连续 16 次启动独立 EL0 影子进程、排空最后一笔异步 PUT、通过两页 VMO 转移状态、换绑并回收旧代。每轮复查全部已写入键，最终 512 个键，零错误。额外破坏一次快照版本，确认导入失败、代号不变、原实例可读写。压力运行期间还验证 TCP 回显，结束后完整 Scope 统计不变。与上面的宿主多客户端并发测试互补。
+- **T2.4 / T2.8 / T2.11**：`689bd8c` 起，自动测试以独立的可写 virtio-blk 镜像连续冷启动四次，核对 0、2、3、4 条记录与有效补丁层，最终过滤查询各返回两次应用和两次撤销。交互运行保留 `target/axon-<profile>.journal`。目前为 128 KiB 定长卷（最多 255 条，记录及提交头分别校验、FLUSH），异常写入后拒绝继续写，不自动修复损坏卷。AP1 仅覆盖 fs 计数截获与 net 替换，并非通用 AXI Patch 或分段日志。
+- **仍待交付**：驱动与 ash 同进程，DMA 使用引导预留页，设备轮询。仍需完善 Port 执行器、通用插件宿主与 Realm/事件接口、DMA 授权、文件 pager、文件系统和网络数据面、日志及 profile 组合等；上述通过项不等于阶段验收。
 
 ## 后续阶段
 
