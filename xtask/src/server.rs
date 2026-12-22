@@ -248,6 +248,16 @@ fn check_event(term: &mut Terminal, prefix: &str) -> Result<()> {
 fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
     term.check("mount", "dev.blk.0 on / type ext4 (ro)")?;
     term.check("ls /etc", "motd")?;
+    term.command("cd /etc")?;
+    term.check("pwd", "/etc")?;
+    term.check("cd missing/..", "NotFound")?;
+    term.check("pwd", "/etc")?;
+    term.check("cat motd/../motd", "NotDirectory")?;
+    term.check("cat ../etc/./motd", "Welcome to Axon")?;
+    term.command("cd /")?;
+    if term.command("pwd")? != "/" {
+        return Err("failed to restore ash root".into());
+    }
     echo(addr)?;
     term.check("cat /etc/motd", "Welcome to Axon")?;
     term.check("cat /missing", "NotFound")?;
