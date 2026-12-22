@@ -100,6 +100,93 @@ pub enum Error {
     Plan(crate::Error),
 }
 
+/// The private counter has no public service declaration. Reserve a name in
+/// the builtin patch namespace that the Realm allocator can never issue.
+pub const FS_COUNTER: u64 = u64::MAX;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Overrides {
+    pub replace_net: bool,
+    pub fs_counter: Option<bool>,
+}
+
+impl Overrides {
+    /// Validate the complete operation set against trusted declarations before
+    /// touching either provider. Bind by ID as well as by service and code.
+    pub fn validate(patch: &wire::Patch, id: impl Fn(&str) -> Option<u64>) -> Result<Self, Error> {
+        use wire::Operation::*;
+        if patch.operations.is_empty() {
+            return Err(Error::Missing);
+        }
+        let mut result = Self::default();
+        for op in &patch.operations {
+            match op {
+                Replace { instance, manifest }
+                    if id("net") == Some(*instance)
+                        && *manifest == schema("net").unwrap().manifest() =>
+                {
+                    if result.replace_net {
+                        return Err(Error::Duplicate);
+                    }
+                    result.replace_net = true;
+                }
+                Intercept {
+                    key,
+                    instance: FS_COUNTER,
+                }
+                | Unintercept {
+                    key,
+                    instance: FS_COUNTER,
+                } if key == "fs" && id("fs").is_some() => {
+                    if result
+                        .fs_counter
+                        .replace(matches!(op, Intercept { .. }))
+                        .is_some()
+                    {
+                        return Err(Error::Duplicate);
+                    }
+                }
+                _ => return Err(Error::Unsupported),
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn startup(plan: &RealmPlan, bytes: &[u8]) -> Result<Self, Error> {
+        let patch = wire::Patch::decode_with_handles(bytes, 0).map_err(|_| Error::InvalidWire)?;
+        if patch.layer != "startup" {
+            return Err(Error::WrongProfile);
+        }
+        let root = crate::Realm::from_plan(plan);
+        Self::validate(&patch, |key| root.declaration_id(crate::RealmId::ROOT, key))
+    }
+
+    /// Resolve after journal replay and on every later staged runtime change.
+    /// Shadowed writes stay durable without rebinding the selected provider.
+    pub fn resolve(self, runtime: crate::patch::Effective) -> Selection {
+        Selection {
+            net: if self.replace_net {
+                Some(NetSource::Startup)
+            } else {
+                runtime.net.map(NetSource::Runtime)
+            },
+            fs_counter: self.fs_counter.unwrap_or(runtime.fs_counter),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetSource {
+    Startup,
+    Runtime(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub net: Option<NetSource>,
+    pub fs_counter: bool,
+}
+
 /// Consume only canonical Add operations for this profile. The RNG is an
 /// early one-shot probe; it must be present but is not a persistent Slot.
 pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {

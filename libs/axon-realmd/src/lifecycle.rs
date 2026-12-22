@@ -343,6 +343,10 @@ impl<B: LifecycleBackend> Realm<B> {
             .map(|e| (e.id, e.instance))
     }
 
+    pub fn declaration_id(&self, realm: RealmId, service: &str) -> Option<u64> {
+        Some(self.entries[self.local(realm, service).ok()?].id)
+    }
+
     pub(crate) fn backend(&self, realm: RealmId) -> Option<&B> {
         Some(&self.nodes.get(&realm)?.backend)
     }
