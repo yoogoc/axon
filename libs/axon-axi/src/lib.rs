@@ -610,12 +610,23 @@ pub fn validate(document: &Document) -> Result<(), ParseError> {
         let fields = match declaration {
             TypeDecl::Struct { fields, .. } => fields,
             TypeDecl::Enum { variants, .. } => {
-                for variant in variants {
+                for (index, variant) in variants.iter().enumerate() {
+                    if variants[..index].iter().any(|v| v.name == variant.name) {
+                        return Err(ParseError {
+                            position: Position { line: 1, column: 1 },
+                            kind: ErrorKind::DuplicateDeclaration,
+                        });
+                    }
                     validate_fields(&variant.fields)?;
                 }
                 continue;
             }
-            TypeDecl::Resource { .. } => continue,
+            TypeDecl::Resource { base, .. } => {
+                if let Some(base) = base {
+                    validate_type_expr(&parse_type(base)?)?;
+                }
+                continue;
+            }
         };
         validate_fields(fields)?;
     }
@@ -633,6 +644,10 @@ pub fn validate(document: &Document) -> Result<(), ParseError> {
     }
     for protocol in &document.protocols {
         for method in &protocol.methods {
+            validate_fields(&method.arguments)?;
+            if let Some(result) = &method.result {
+                validate_type_expr(&parse_type(result)?)?;
+            }
             for annotation in &method.annotations {
                 if let Annotation::Effect(effect) = annotation
                     && !matches!(effect.as_str(), "read" | "write" | "destructive")
@@ -722,7 +737,7 @@ fn validate_fields(fields: &[Field]) -> Result<(), ParseError> {
 fn validate_type_expr(ty: &TypeExpr) -> Result<(), ParseError> {
     let primitive = matches!(
         ty.name.as_str(),
-        "bool"
+        "()" | "bool"
             | "u8"
             | "u16"
             | "u32"
@@ -744,8 +759,9 @@ fn validate_type_expr(ty: &TypeExpr) -> Result<(), ParseError> {
         && !generic
         && !ty
             .name
-            .chars()
+            .rsplit('.')
             .next()
+            .and_then(|name| name.chars().next())
             .is_some_and(|c| c.is_ascii_uppercase())
     {
         return Err(ParseError {
@@ -754,12 +770,11 @@ fn validate_type_expr(ty: &TypeExpr) -> Result<(), ParseError> {
         });
     }
     let expected = match ty.name.as_str() {
-        "map" => 2,
-        "vec" | "option" | "handle" | "channel" | "slot" => 1,
-        "Result" => 2,
+        "map" | "Result" | "channel" => 2,
+        "vec" | "option" | "handle" | "slot" => 1,
         _ => 0,
     };
-    if generic && ty.arguments.len() != expected {
+    if ty.arguments.len() != expected {
         return Err(ParseError {
             position: Position { line: 1, column: 1 },
             kind: ErrorKind::UnexpectedToken,
@@ -801,8 +816,39 @@ pub fn parse_type(source: &str) -> Result<TypeExpr, ParseError> {
     Ok(ty)
 }
 
+// Keep the full spelling (including nested array dimensions) in the schema,
+// but don't treat whitespace or comments as wire format changes.
+fn type_text(l: &mut Lexer<'_>) -> Result<String, ParseError> {
+    let mut cursor = l.clone();
+    parse_type_expr(l)?;
+    let mut text = String::new();
+    while cursor.offset < l.offset {
+        skip_ws(&mut cursor);
+        if cursor.offset >= l.offset {
+            break;
+        }
+        let byte = peek(&cursor).unwrap();
+        text.push(byte as char);
+        if byte == b',' {
+            text.push(' ');
+        }
+        cursor.advance();
+    }
+    Ok(text)
+}
+
 fn parse_type_expr(l: &mut Lexer<'_>) -> Result<TypeExpr, ParseError> {
     skip_ws(l);
+    if peek(l) == Some(b'(') {
+        l.advance();
+        skip_ws(l);
+        consume(l, b')')?;
+        return Ok(TypeExpr {
+            name: "()".into(),
+            arguments: Vec::new(),
+            array_len: None,
+        });
+    }
     if peek(l) == Some(b'[') {
         l.advance();
         let element = parse_type_expr(l)?;
@@ -931,22 +977,7 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
             let base = if peek(&lexer) == Some(b':') {
                 lexer.advance();
                 skip_ws(&mut lexer);
-                let start = lexer.offset;
-                while let Some(byte) = peek(&lexer) {
-                    if byte.is_ascii_alphanumeric()
-                        || byte == b'_'
-                        || byte == b'.'
-                        || byte == b'<'
-                        || byte == b'>'
-                        || byte == b','
-                        || byte.is_ascii_whitespace()
-                    {
-                        lexer.advance();
-                    } else {
-                        break;
-                    }
-                }
-                Some(source[start..lexer.offset].trim().into())
+                Some(type_text(&mut lexer)?)
             } else {
                 None
             };
@@ -993,38 +1024,14 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
             let method_name = word(&mut lexer, method_start)?.into();
             skip_ws(&mut lexer);
             consume(&mut lexer, b'(')?;
-            let mut arguments = Vec::new();
-            skip_ws(&mut lexer);
-            if peek(&lexer) != Some(b')') {
-                loop {
-                    let field_start = lexer.position();
-                    let field_name = word(&mut lexer, field_start)?.into();
-                    skip_ws(&mut lexer);
-                    consume(&mut lexer, b':')?;
-                    skip_ws(&mut lexer);
-                    let ty_position = lexer.position();
-                    let ty = word(&mut lexer, ty_position)?.into();
-                    arguments.push(Field {
-                        name: field_name,
-                        ty,
-                    });
-                    skip_ws(&mut lexer);
-                    if peek(&lexer) == Some(b',') {
-                        lexer.advance();
-                        skip_ws(&mut lexer);
-                    } else {
-                        break;
-                    }
-                }
-            }
+            let arguments = parse_fields_until(&mut lexer, b')')?;
             consume(&mut lexer, b')')?;
             skip_ws(&mut lexer);
             let result = if peek(&lexer) == Some(b'-') {
                 lexer.advance();
                 consume(&mut lexer, b'>')?;
                 skip_ws(&mut lexer);
-                let result_position = lexer.position();
-                Some(word(&mut lexer, result_position)?.into())
+                Some(type_text(&mut lexer)?)
             } else {
                 None
             };
@@ -1050,6 +1057,7 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
     })
 }
 
+#[derive(Clone)]
 struct Lexer<'a> {
     source: &'a str,
     offset: usize,
@@ -1136,7 +1144,7 @@ fn parse_fields_until(l: &mut Lexer<'_>, end: u8) -> Result<Vec<Field>, ParseErr
         skip_ws(l);
         consume(l, b':')?;
         skip_ws(l);
-        let ty = word(l, l.position())?.into();
+        let ty = type_text(l)?;
         fields.push(Field { name, ty });
         skip_ws(l);
         if peek(l) == Some(b',') {
@@ -1159,31 +1167,7 @@ fn parse_fields(l: &mut Lexer<'_>) -> Result<Vec<Field>, ParseError> {
         skip_ws(l);
         consume(l, b':')?;
         skip_ws(l);
-        let ty = if peek(l) == Some(b'[') {
-            let start = l.offset;
-            while let Some(byte) = peek(l) {
-                l.advance();
-                if byte == b']' {
-                    break;
-                }
-            }
-            l.source[start..l.offset].into()
-        } else {
-            let start = l.offset;
-            while let Some(byte) = peek(l) {
-                if byte.is_ascii_alphanumeric()
-                    || byte == b'_'
-                    || byte == b'.'
-                    || byte == b'<'
-                    || byte == b'>'
-                {
-                    l.advance();
-                } else {
-                    break;
-                }
-            }
-            l.source[start..l.offset].into()
-        };
+        let ty = type_text(l)?;
         fields.push(Field { name, ty });
         skip_ws(l);
         if peek(l) == Some(b',') || peek(l) == Some(b';') {
@@ -1359,11 +1343,8 @@ fn skip_ws(l: &mut Lexer<'_>) {
             && l.source.as_bytes().get(l.offset + 1) == Some(&b'/')
             && l.source.as_bytes().get(l.offset + 2) != Some(&b'/')
         {
-            while let Some(b) = peek(l) {
+            while peek(l).is_some_and(|b| b != b'\n') {
                 l.advance();
-                if b == b'\n' {
-                    break;
-                }
             }
             continue;
         }
@@ -1616,6 +1597,46 @@ mod tests {
         let encoded = TypeExpr::encode_enum(2, &[0; 8], 8).unwrap();
         assert!(TypeExpr::decode_enum_checked(&encoded, 8, 2).is_err());
         assert_eq!(TypeExpr::decode_enum_checked(&encoded, 8, 3).unwrap().0, 2);
+    }
+
+    #[test]
+    fn signatures_preserve_nested_types_but_ignore_formatting() {
+        let schema = parse_and_validate(
+            "package p; enum Ip { V4(addr: [u8; 4]) }
+             struct Args { values: map<string, vec<Ip>> }
+             resource Stream: channel<Args, Ip>;
+             protocol P { call(s: option<slot<P>>) -> Result<(), Error>; }",
+        )
+        .unwrap();
+        let compact = parse_and_validate(
+            "package p; enum Ip { V4(addr:[u8;4]) }
+             struct Args { values:map<string,vec<Ip>> }
+             resource Stream:channel<Args,Ip>;
+             protocol P { call(s:option<slot<P>>) -> Result< (), /* reason */ Error >; }",
+        )
+        .unwrap();
+        assert_eq!(schema, compact);
+        assert_eq!(
+            schema.protocols[0].methods[0].result.as_deref(),
+            Some("Result<(), Error>")
+        );
+    }
+
+    #[test]
+    fn invalid_signatures_fail_validation() {
+        for item in [
+            "resource S: channel<Op>;",
+            "enum E { A, A }",
+            "protocol P { run(a: u32, a: u32); }",
+            "protocol P { run(a: vec<u32, u32>); }",
+            "protocol P { run() -> Result<u32>; }",
+            "protocol P { run() -> bool<u8>; }",
+        ] {
+            assert!(
+                parse_and_validate(&format!("package p; {item}")).is_err(),
+                "{item}"
+            );
+        }
     }
 
     #[test]
