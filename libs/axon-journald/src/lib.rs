@@ -2,6 +2,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 pub mod buffer;
+pub mod flush;
 pub mod codec;
 pub mod segment;
 pub use segment::{Segment, SegmentStore};
