@@ -13,6 +13,7 @@ pub enum Mode {
 pub enum Error {
     Full,
     NotFound,
+    InvalidCapacity,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
@@ -26,18 +27,22 @@ pub struct Subscription {
     pub cursor: usize,
 }
 
+#[derive(Debug)]
 pub struct Bus {
     capacity: usize,
     events: Vec<Event>,
     subscriptions: Vec<Subscription>,
 }
 impl Bus {
-    pub fn new(capacity: usize) -> Self {
-        Self {
+    pub fn new(capacity: usize) -> Result<Self, Error> {
+        if capacity == 0 {
+            return Err(Error::InvalidCapacity);
+        }
+        Ok(Self {
             capacity,
             events: Vec::new(),
             subscriptions: Vec::new(),
-        }
+        })
     }
     pub fn subscribe(&mut self, topic: &'static str, mode: Mode) {
         self.subscriptions.push(Subscription {
@@ -128,7 +133,7 @@ mod tests {
     use super::*;
     #[test]
     fn bounded_bus_publishes_and_polls_topics() {
-        let mut bus = Bus::new(1);
+        let mut bus = Bus::new(1).unwrap();
         bus.subscribe("log", Mode::Broadcast);
         bus.publish(Event {
             topic: "log",
@@ -146,7 +151,7 @@ mod tests {
     }
     #[test]
     fn subscriptions_can_be_removed_and_counted() {
-        let mut bus = Bus::new(2);
+        let mut bus = Bus::new(2).unwrap();
         bus.subscribe("log", Mode::Broadcast);
         bus.subscribe("log", Mode::Sticky);
         assert_eq!(bus.subscriber_count("log"), 2);
@@ -157,7 +162,7 @@ mod tests {
 
     #[test]
     fn drain_topic_preserves_other_topic_events() {
-        let mut bus = Bus::new(4);
+        let mut bus = Bus::new(4).unwrap();
         bus.publish(Event {
             topic: "a",
             data: [1; 16],
@@ -180,7 +185,7 @@ mod tests {
 
     #[test]
     fn poll_all_drains_subscribed_topic() {
-        let mut bus = Bus::new(3);
+        let mut bus = Bus::new(3).unwrap();
         bus.subscribe("log", Mode::Broadcast);
         bus.publish(Event {
             topic: "log",
@@ -198,7 +203,7 @@ mod tests {
 
     #[test]
     fn clear_returns_removed_event_count() {
-        let mut bus = Bus::new(2);
+        let mut bus = Bus::new(2).unwrap();
         bus.publish(Event {
             topic: "log",
             data: [0; 16],
@@ -209,8 +214,13 @@ mod tests {
     }
 
     #[test]
+    fn zero_capacity_is_rejected() {
+        assert!(matches!(Bus::new(0), Err(Error::InvalidCapacity)));
+    }
+
+    #[test]
     fn unknown_topics_are_rejected() {
-        let mut bus = Bus::new(2);
+        let mut bus = Bus::new(2).unwrap();
         assert_eq!(bus.poll("missing"), Err(Error::NotFound));
     }
 }
