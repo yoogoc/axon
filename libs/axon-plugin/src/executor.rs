@@ -128,6 +128,14 @@ mod tests {
         assert!(ex.is_empty());
     }
     #[test]
+    fn run_until_idle_drains_multiple_ready_waves() {
+        let mut ex = Executor::new();
+        ex.spawn(async {}).unwrap();
+        ex.spawn(async {}).unwrap();
+        assert_eq!(ex.run_until_idle(), 2);
+        assert!(ex.is_empty());
+    }
+    #[test]
     fn runs_ready_tasks_and_retains_pending_tasks() {
         let mut ex = Executor::new();
         ex.spawn(async {}).unwrap();
