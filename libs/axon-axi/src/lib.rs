@@ -2,11 +2,7 @@
 extern crate alloc;
 
 pub mod dynamic;
-use alloc::{
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{format, string::String, vec::Vec};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
@@ -953,20 +949,12 @@ fn type_word<'a>(l: &mut Lexer<'a>, p: Position) -> Result<&'a str, ParseError> 
     }
 }
 
-fn protocol_id(package: &str, protocol: &str, version: u16) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in package
-        .bytes()
-        .chain(b".".iter().copied())
-        .chain(protocol.bytes())
-        .chain(b"@".iter().copied())
-        .chain(version.to_string().bytes())
-    {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+/// AXI protocol ID: XXH3-64 of `package.Protocol@major` in UTF-8.
+/// Use the low 32 bits for the IPC message header's protocol field.
+pub fn protocol_id(package: &str, protocol: &str, version: u16) -> u64 {
+    xxhash_rust::const_xxh3::xxh3_64(format!("{package}.{protocol}@{version}").as_bytes())
 }
+
 pub fn parse(source: &str) -> Result<Document, ParseError> {
     let mut lexer = Lexer {
         source,
@@ -1859,6 +1847,10 @@ mod tests {
     fn parser_assigns_stable_protocol_id() {
         let document = parse("package net; protocol P {}").unwrap();
         assert_eq!(document.protocols[0].id, protocol_id("net", "P", 1));
+        assert_eq!(
+            protocol_id("axon.net", "Socket", 1),
+            xxhash_rust::const_xxh3::xxh3_64(b"axon.net.Socket@1")
+        );
     }
     #[test]
     fn protocol_id_changes_with_package_version() {

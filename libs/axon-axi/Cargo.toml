@@ -5,3 +5,4 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+xxhash-rust = { version = "=0.8.15", default-features = false, features = ["const_xxh3"] }
