@@ -82,6 +82,13 @@ impl<const N: usize> SplitQueue<N> {
         Ok(())
     }
 
+    pub fn next_available(&mut self) -> Option<u16> {
+        if self.available_len == 0 { return None; }
+        let index = self.available[0];
+        self.available.copy_within(1..self.available_len, 0);
+        self.available_len -= 1;
+        Some(index)
+    }
     pub fn complete(&mut self, element: UsedElement) -> Result<Descriptor, Error> {
         if element.id as usize >= N { return Err(Error::QueueUnavailable); }
         let descriptor = self.descriptors[element.id as usize].take().ok_or(Error::QueueUnavailable)?;
@@ -142,6 +149,8 @@ mod tests {
         let descriptor = Descriptor { addr: 0x1000, len: 512, flags: DESC_NEXT, next: 1 };
         queue.submit(0, descriptor).unwrap();
         assert_eq!(queue.pending(), 1);
+        assert_eq!(queue.next_available(), Some(0));
+        assert_eq!(queue.pending(), 0);
         assert_eq!(queue.complete(UsedElement { id: 0, len: 512 }).unwrap(), descriptor);
         assert_eq!(queue.completed(), 1);
     }
