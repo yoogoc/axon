@@ -105,7 +105,7 @@ pub fn run(release: bool) -> Result<()> {
     let path = format!("target/test-server-{}.journal", std::process::id());
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
-    for records in [0, 3, 4, 5] {
+    for records in [0, 3, 4, 6] {
         if records == 3 {
             startup_override(&options)?;
             crate::image::prepare(release, &options.cmdline, options.profile)?;
@@ -165,7 +165,7 @@ fn minimal(release: bool) -> Result<()> {
     options.journal = Some(path.clone());
     let (mut term, child, boot) = launch(&options)?;
     if !boot.contains("init: profile minimal")
-        || !boot.contains("realmd: AXI profile planned 8 services")
+        || !boot.contains("realmd: AXI profile planned 9 services")
         || boot.contains("netd: DHCPv4 lease ")
     {
         return Err("wrong minimal composition".into());
@@ -214,7 +214,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     let (mut term, child, boot) = launch(options)?;
     for marker in [
         "init: profile server",
-        "realmd: AXI profile planned 10 services",
+        "realmd: AXI profile planned 11 services",
         "(ext4, ro), /etc/motd verified",
         "netd: DHCPv4 lease ",
     ] {
@@ -288,8 +288,22 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             term.check("patch revert 1", "patch committed id=1")?;
             term.check("patch revert 1", "not active")?;
             term.check("patch ls", base)?;
+            term.check("slot describe log", "axon.log.Sink@1")?;
+            term.check(r#"call log write {"record":{"level":"Error","target":"bad target","message":"skip","fields":{}}}"#, "call: Status(-1)")?;
+            if !term.command("journal query log")?.is_empty() {
+                return Err("invalid log was persisted".into());
+            }
+            term.check(
+                &format!("call log write {LOG_REQUEST}"),
+                r#"[Warn] driver.test: "retry" {"iface": "eth0", "reason": "late"}"#,
+            )?;
+            check_log(&mut term)?;
         }
-        5 => {
+        6 => {
+            if boot.contains("driver.test: ") {
+                return Err("re-emitted historical log".into());
+            }
+            check_log(&mut term)?;
             term.check("patch ls", base)?;
             term.check("realm counter status", "fs counter off")?;
             for (filter, expected) in [
@@ -307,6 +321,36 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     term.check("call net link_up {}", "true")?;
     echo(addr)?;
     shutdown(term, child)
+}
+
+const LOG_REQUEST: &str = r#"{"record":{"level":"Warn","target":"driver.test","message":"retry","fields":{"iface":"eth0","reason":"late"}}}"#;
+
+fn check_log(term: &mut Terminal) -> Result<()> {
+    use axon_axi::{
+        Message,
+        dynamic::{self, Part},
+    };
+    use axon_realmd::journal::wire::{EventKind, QueryResponse};
+    let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.log.axi"))
+        .map_err(|_| "bad log schema")?;
+    let expected = dynamic::encode(&doc, "Sink", "write", Part::Arguments, LOG_REQUEST)
+        .map_err(|_| "invalid sample log")?;
+    let rows = term.command(r#"call journal query {"filter":{"realm":0,"scope":null,"kind":"Log"},"range":{"first_seq":0,"limit":2}}"#)?;
+    let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.journal.axi"))
+        .map_err(|_| "bad journal schema")?;
+    let body = dynamic::encode(&doc, "Journal", "query", Part::Return, &rows)
+        .map_err(|_| "invalid query response")?;
+    let records = QueryResponse::decode(&body)
+        .map_err(|_| "bad journal bytes")?
+        .map_err(|_| "failed log query")?;
+    if !matches!(records.as_slice(), [entry] if entry.seq == 5 && entry.realm == 0 && entry.scope != 0 && entry.time != 0 && entry.kind == EventKind::Log && entry.payload.0 == expected)
+    {
+        return Err(format!("bad persisted log: {rows}").into());
+    }
+    term.check(
+        "journal query log",
+        r#"seq=5 log Warn driver.test: "retry" {"iface": "eth0", "reason": "late"}"#,
+    )
 }
 
 fn check_event(term: &mut Terminal, prefix: &str) -> Result<()> {
