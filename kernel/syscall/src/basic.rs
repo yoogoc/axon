@@ -1,0 +1,397 @@
+use crate::{Handler, ScopeCalls};
+use axon_abi::{Handle, Instant, Status};
+use axon_kmem::accounted::BlockAllocator;
+use axon_object::{handle_table::HandleTable, quota::Quota, scope::Scope};
+
+/// Borrow the caller's handle table and its accounting owner for dispatch.
+/// This is not a process runnable-state token: the process loop must separately
+/// stop execution on termination. Table/capability operations retain their own
+/// publication, expiry, revocation and Scope-disposal checks.
+pub struct Basic<'a, A: BlockAllocator, C> {
+    owner: &'a Scope<A>,
+    table: &'a HandleTable<A>,
+    clock: C,
+}
+impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
+    /// `clock` is the trusted kernel monotonic clock, not a user-supplied time.
+    /// It runs before entering any table/capability locks.
+    pub fn new(owner: &'a Scope<A>, table: &'a HandleTable<A>, clock: C) -> Result<Self, Status> {
+        if table.info().scope != owner.id() {
+            return Err(Status::INVALID_ARGS);
+        }
+        Ok(Self {
+            owner,
+            table,
+            clock,
+        })
+    }
+}
+impl<A: BlockAllocator + Send + Sync + 'static, C> Basic<'_, A, C> {
+    fn publish(
+        &self,
+        owner: &Scope<A>,
+        object: axon_object::ObjectRef<A>,
+        now: Instant,
+    ) -> Result<Handle, Status> {
+        use axon_object::capability::{CapTree, Grant};
+        let cap = CapTree::new(
+            owner,
+            object,
+            Grant {
+                rights: axon_abi::Rights::ALL,
+                badge: 0,
+                expiry: None,
+            },
+            now,
+        )?;
+        self.table.insert_cap(self.owner, cap.root(), now)
+    }
+}
+impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler for Basic<'_, A, C> {
+    fn notify_create(&mut self, scope: Handle) -> Result<Handle, Status> {
+        let now = (self.clock)();
+        let controller = self
+            .table
+            .lookup_object::<axon_object::scope_object::ScopeObject<A>>(
+                scope,
+                now,
+                axon_abi::Rights::MANAGE,
+            )?;
+        controller.with_scope(|owner| {
+            axon_object::notification::Notification::new_with(owner, |object| {
+                self.publish(owner, object.clone(), now)
+            })
+        })
+    }
+    fn port_create(&mut self, scope: Handle, capacity: u64) -> Result<Handle, Status> {
+        let now = (self.clock)();
+        let controller = self
+            .table
+            .lookup_object::<axon_object::scope_object::ScopeObject<A>>(
+                scope,
+                now,
+                axon_abi::Rights::MANAGE,
+            )?;
+        controller.with_scope(|owner| {
+            axon_object::port::Port::new_with(
+                owner,
+                capacity.try_into().map_err(|_| Status::INVALID_ARGS)?,
+                |object| self.publish(owner, object.clone(), now),
+            )
+        })
+    }
+    fn notify_signal(&mut self, notification: Handle, bits: u64) -> Result<(), Status> {
+        self.table
+            .lookup_object::<axon_object::notification::Notification<A>>(
+                notification,
+                (self.clock)(),
+                axon_abi::Rights::SIGNAL,
+            )?
+            .signal(bits)
+    }
+    fn port_bind(
+        &mut self,
+        port: Handle,
+        notification: Handle,
+        mask: u64,
+        key: u64,
+        mode: u64,
+    ) -> Result<(), Status> {
+        let now = (self.clock)();
+        let dest = self.table.lookup_object::<axon_object::port::Port<A>>(
+            port,
+            now,
+            axon_abi::Rights::WRITE,
+        )?;
+        let once = match mode {
+            0 => true,
+            1 => false,
+            _ => return Err(Status::INVALID_ARGS),
+        };
+        let cap = self
+            .table
+            .lookup(notification, now, axon_abi::Rights::WAIT)?;
+        let object: axon_object::scope::ScopedArc<dyn core::any::Any + Send + Sync, A> =
+            cap.object().clone();
+        match object.downcast::<axon_object::notification::Notification<A>>() {
+            Ok(source) => source.bind(&dest, mask, key, once),
+            Err(other) => other
+                .downcast::<axon_object::slot::Slot<A>>()
+                .map_err(|_| Status::BAD_HANDLE)?
+                .bind_port(&dest, mask, key, once),
+        }
+    }
+    fn futex_wait(&mut self, _: u64, _: u64, _: Instant) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn futex_wake(&mut self, _: u64, _: u64) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn futex_requeue(&mut self, _: u64, _: u64, _: u64, _: u64) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn port_wait(
+        &mut self,
+        _: Handle,
+        _: Instant,
+    ) -> Result<(u64, u64, u64, u64, u64, u64, u64), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn ipc_call(
+        &mut self,
+        _: Handle,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: Instant,
+    ) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn ipc_reply_recv(
+        &mut self,
+        _: Handle,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: Instant,
+    ) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn ipc_send(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn slot_intercept(
+        &mut self,
+        slot: Handle,
+        interceptor: Handle,
+        position: u64,
+    ) -> Result<u64, Status> {
+        use axon_abi::Rights;
+        use axon_object::slot::Slot;
+        let now = (self.clock)();
+        let slot = self
+            .table
+            .lookup_object::<Slot<A>>(slot, now, Rights::MANAGE)?;
+        let ep = self
+            .table
+            .lookup_object::<axon_object::endpoint::Endpoint<A>>(
+                interceptor,
+                now,
+                Rights::WRITE | Rights::DUP,
+            )?;
+        Slot::intercept(
+            &slot,
+            self.owner,
+            ep,
+            usize::try_from(position).map_err(|_| Status::INVALID_ARGS)?,
+        )
+    }
+    fn slot_detach(&mut self, slot: Handle, id: u64) -> Result<(), Status> {
+        self.table
+            .lookup_object::<axon_object::slot::Slot<A>>(
+                slot,
+                (self.clock)(),
+                axon_abi::Rights::MANAGE,
+            )?
+            .detach(id)
+    }
+    fn chan_create(&mut self, _: Handle, _: u64, _: u64) -> Result<(Handle, Handle), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn chan_map(&mut self, _: Handle) -> Result<(u64, u64, u64, u64, u64), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn chan_ring(&mut self, _: Handle) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn chan_take(&mut self, _: Handle) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn slot_create(&mut self, scope: Handle, key: u64, protocol_id: u64) -> Result<Handle, Status> {
+        let now = (self.clock)();
+        let controller = self
+            .table
+            .lookup_object::<axon_object::scope_object::ScopeObject<A>>(
+                scope,
+                now,
+                axon_abi::Rights::MANAGE,
+            )?;
+        let protocol = u32::try_from(protocol_id).map_err(|_| Status::INVALID_ARGS)?;
+        controller.with_scope(|owner| {
+            axon_object::slot::Slot::new_with(owner, key, protocol, |s| {
+                self.publish(owner, s.clone(), now)
+            })
+        })
+    }
+    fn slot_rebind(&mut self, slot: Handle, provider: Handle) -> Result<(), Status> {
+        use axon_abi::Rights;
+        let now = (self.clock)();
+        let slot =
+            self.table
+                .lookup_object::<axon_object::slot::Slot<A>>(slot, now, Rights::MANAGE)?;
+        let ep = self
+            .table
+            .lookup_object::<axon_object::endpoint::Endpoint<A>>(
+                provider,
+                now,
+                Rights::WRITE | Rights::DUP,
+            )?;
+        axon_object::slot::Slot::rebind(&slot, self.owner, ep).map(|_| ())
+    }
+    fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
+        let now = (self.clock)();
+        let controller = self
+            .table
+            .lookup_object::<axon_object::scope_object::ScopeObject<A>>(
+                scope,
+                now,
+                axon_abi::Rights::MANAGE,
+            )?;
+        controller.with_scope(|owner| {
+            axon_object::endpoint::Endpoint::with_protocol(
+                owner,
+                u32::try_from(protocol_id).map_err(|_| Status::INVALID_ARGS)?,
+                |object| self.publish(owner, object.clone(), now),
+            )
+        })
+    }
+    fn vmo_create(&mut self, _: Handle, _: u64) -> Result<Handle, Status> {
+        // The native adapter supplies its owned-RAM frame source.
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_clone(&mut self, _: Handle, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_supply(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmar_map(
+        &mut self,
+        _: Handle,
+        _: Handle,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmar_unmap(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmar_protect(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_read(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        // Requires the native user-memory and frame-source adapters.
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_write(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn scope_dispose(&mut self, _: Handle, _: Instant) -> Result<(), Status> {
+        // Completion requires a running-thread wait adapter.
+        Err(Status::BAD_STATE)
+    }
+    fn scope_set_disposer(&mut self, scope: Handle, notification: Handle) -> Result<(), Status> {
+        ScopeCalls::new(self.table, (self.clock)()).set_disposer(scope, notification)
+    }
+    fn scope_dispose_ack(&mut self, scope: Handle) -> Result<(), Status> {
+        ScopeCalls::new(self.table, (self.clock)()).dispose_ack(scope)
+    }
+    fn scope_info(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn scope_create(
+        &mut self,
+        parent: Handle,
+        kernel_bytes: u64,
+        objects: u64,
+        handles: u64,
+        phys_pages: u64,
+    ) -> Result<Handle, Status> {
+        ScopeCalls::new(self.table, (self.clock)()).create(
+            self.owner,
+            parent,
+            Quota {
+                kernel_bytes,
+                objects,
+                handles,
+                phys_pages,
+            },
+        )
+    }
+    fn proc_bind_exception_port(&mut self, _: Handle, _: Handle) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn thread_resume_exception(&mut self, _: Handle, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn proc_start(
+        &mut self,
+        _: Handle,
+        _: Handle,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: Handle,
+    ) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn proc_create(
+        &mut self,
+        _: Handle,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> Result<(Handle, Handle, Handle), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn thread_create(&mut self, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn thread_start(&mut self, _: Handle, _: u64, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn thread_read_state(&mut self, _: Handle, _: u32, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn thread_write_state(&mut self, _: Handle, _: u32, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn sched_configure(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn thread_kick(&mut self, _: Handle) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn thread_exit(&mut self) -> Result<(), Status> {
+        // Only a running-thread adapter may acknowledge an exit request.
+        Err(Status::BAD_STATE)
+    }
+    fn ipc_buffer(&mut self) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn debuglog_write(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn clock_get(&mut self) -> Result<Instant, Status> {
+        Ok((self.clock)())
+    }
+    fn handle_close(&mut self, handle: Handle) -> Result<(), Status> {
+        // Cleanup does not need rights or a fresh clock sample. Expired entries
+        // remain closable, but stale generation/check bits still fail.
+        self.table.close(handle)
+    }
+    fn handle_dup(&mut self, handle: Handle) -> Result<Handle, Status> {
+        self.table.duplicate(self.owner, handle, (self.clock)())
+    }
+    fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
+        self.table.revoke(handle, (self.clock)()).map(|_| ())
+    }
+}

@@ -11,21 +11,31 @@ const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 
 pub trait TableMemory {
+    /// Ownership query for validating a root before safe user execution. A
+    /// backend which does not support execution can keep the rejecting default.
+    fn contains_table(&self, _table: u64) -> bool {
+        false
+    }
     /// Returns an owned, zeroed, page-aligned physical table page.
     fn allocate(&mut self) -> Result<u64, MapError>;
+    /// Return one owned table page. Leaf data pages belong to the VMO, not this
+    /// table hierarchy, and are never passed here by ArmPageTable.
     fn free(&mut self, table: u64);
     fn read(&self, table: u64, index: usize) -> u64;
     fn write(&mut self, table: u64, index: usize, value: u64);
     /// DSB/TLBI/DSB/ISB as required, including break-before-make completion.
     fn invalidate(&self, range: VRange, cpus: CpuSet);
+    /// Stop managed installations before invalidation and page reclamation.
+    fn retire(&mut self, _root: u64, _kind: TableKind) {}
     /// # Safety
     /// Same contract as PageTable::activate; the backend configures the CPU.
-    unsafe fn activate(&mut self, root: u64, asid: Asid);
+    unsafe fn activate(&mut self, root: u64, asid: Asid, kind: TableKind);
 }
 
 pub struct ArmPageTable<M: TableMemory> {
     root: u64,
     memory: M,
+    kind: TableKind,
 }
 
 #[derive(Clone, Copy)]
@@ -45,8 +55,11 @@ fn index(va: u64, level: usize) -> usize {
 fn is_table(descriptor: u64, level: usize) -> bool {
     level < 3 && descriptor & 3 == TABLE
 }
-fn canonical(va: u64) -> bool {
-    va >> 48 == 0 || va >> 48 == 0xffff
+fn contains(kind: TableKind, va: u64) -> bool {
+    match kind {
+        TableKind::Kernel => va >> 48 == 0xffff,
+        TableKind::User => (PAGE_SIZE..1 << 48).contains(&va),
+    }
 }
 
 fn attributes(flags: MapFlags) -> u64 {
@@ -88,28 +101,97 @@ fn flags(descriptor: u64) -> MapFlags {
     }
 }
 
-fn validate_range(va: u64, size: usize) -> Result<(), MapError> {
+fn validate_range(kind: TableKind, va: u64, size: usize) -> Result<(), MapError> {
     if size == 0 || va & 4095 != 0 || size & 4095 != 0 {
         return Err(MapError::InvalidAddress);
     }
     let last = va
         .checked_add(size as u64 - 1)
         .ok_or(MapError::InvalidAddress)?;
-    if !canonical(va) || !canonical(last) || va >> 48 != 0xffff || last >> 48 != 0xffff {
+    if !contains(kind, va) || !contains(kind, last) {
         return Err(MapError::InvalidAddress);
     }
     Ok(())
 }
 
 impl<M: TableMemory> ArmPageTable<M> {
+    /// Validate the complete hierarchy, including non-present entries, before
+    /// executing untrusted instructions. Only canonical user normal-RAM 4 KiB
+    /// leaves are accepted. Every child must belong to this memory backend;
+    /// traversal has a fixed maximum depth even if descriptors are corrupted.
+    /// The callback proves each leaf's retained data-page ownership separately.
+    pub fn validate_user_pages(
+        &self,
+        mut retained: impl FnMut(VAddr, PAddr) -> bool,
+    ) -> Result<(), UserRunError> {
+        if self.kind != TableKind::User {
+            return Err(UserRunError::Table(MapError::InvalidFlags));
+        }
+        self.validate_user_level(self.root, 0, 0, &mut retained)
+    }
+    fn validate_user_level(
+        &self,
+        table: PAddr,
+        base: VAddr,
+        level: usize,
+        retained: &mut impl FnMut(VAddr, PAddr) -> bool,
+    ) -> Result<(), UserRunError> {
+        let corrupt = UserRunError::Table(MapError::CorruptTable);
+        if !self.memory.contains_table(table) {
+            return Err(corrupt);
+        }
+        for index in 0..512 {
+            let descriptor = self.memory.read(table, index);
+            if descriptor == 0 {
+                continue;
+            }
+            let pa = descriptor & ADDRESS;
+            let va = base + index as u64 * span(level);
+            if is_table(descriptor, level) {
+                if descriptor != pa | TABLE {
+                    return Err(corrupt);
+                }
+                self.validate_user_level(pa, va, level + 1, retained)?;
+            } else {
+                let flags = flags(descriptor);
+                if level != 3
+                    || !contains(TableKind::User, va)
+                    || !flags.user
+                    || flags.memory != MemoryType::Normal
+                    || flags.validate().is_err()
+                    || descriptor != pa | attributes(flags) | TABLE
+                {
+                    return Err(corrupt);
+                }
+                if !retained(va, pa) {
+                    return Err(UserRunError::InvalidBacking);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn new(mut memory: M, kind: TableKind) -> Result<Self, MapError> {
+        let root = memory.allocate()?;
+        Ok(Self { root, memory, kind })
+    }
     pub fn root(&self) -> u64 {
         self.root
+    }
+    pub fn kind(&self) -> TableKind {
+        self.kind
     }
     pub fn memory(&self) -> &M {
         &self.memory
     }
     pub fn memory_mut(&mut self) -> &mut M {
         &mut self.memory
+    }
+    fn validate_flags(&self, flags: MapFlags) -> Result<(), MapError> {
+        flags.validate()?;
+        if flags.user != (self.kind == TableKind::User) {
+            return Err(MapError::InvalidFlags);
+        }
+        Ok(())
     }
 
     fn walk(&self, va: u64) -> Result<Entry, MapError> {
@@ -136,17 +218,20 @@ impl<M: TableMemory> ArmPageTable<M> {
     }
 
     fn replace(&mut self, entry: Entry, value: u64, va: u64) {
-        let page = va & !4095;
+        // A cached block may be represented by several smaller translations.
+        // Replacing/splitting its descriptor must invalidate the entire slot,
+        // including walk caches, not merely the faulting 4 KiB address.
+        let bytes = span(entry.level);
+        let start = va & !(bytes - 1);
+        let range = start..start.saturating_add(bytes);
         // Invalidate the old descriptor before changing PA, size or attributes.
         if entry.descriptor & VALID != 0 {
             self.memory.write(entry.table, entry.index, 0);
-            self.memory
-                .invalidate(page..page.saturating_add(PAGE_SIZE), u64::MAX);
+            self.memory.invalidate(range.clone(), u64::MAX);
         }
         if value != 0 {
             self.memory.write(entry.table, entry.index, value);
-            self.memory
-                .invalidate(page..page.saturating_add(PAGE_SIZE), u64::MAX);
+            self.memory.invalidate(range, u64::MAX);
         }
     }
 
@@ -194,7 +279,7 @@ impl<M: TableMemory> ArmPageTable<M> {
     // Split partial blocks and verify the whole interval before modifying any
     // mapping permissions. OOM may refine table structure but preserves mappings.
     fn prepare(&mut self, va: u64, size: usize) -> Result<(), MapError> {
-        validate_range(va, size)?;
+        validate_range(self.kind, va, size)?;
         let mut done = 0;
         while done < size as u64 {
             let address = va + done;
@@ -229,18 +314,47 @@ impl<M: TableMemory> ArmPageTable<M> {
         }
         empty
     }
+
+    fn free_tree(&mut self, table: u64, level: usize) {
+        for i in 0..512 {
+            let descriptor = self.memory.read(table, i);
+            self.memory.write(table, i, 0);
+            if descriptor & VALID != 0 && is_table(descriptor, level) {
+                self.free_tree(descriptor & ADDRESS, level + 1);
+            }
+        }
+        self.memory.free(table);
+    }
+}
+
+impl<M: TableMemory> Drop for ArmPageTable<M> {
+    fn drop(&mut self) {
+        // Managed contexts stop their installations here; raw activate's caller
+        // must already have stopped every CPU using this root. With no possible
+        // refills, invalidate cached translations before
+        // returning any table storage. Recursion is bounded by four levels;
+        // teardown allocates nothing and does not free mapped VMO data pages.
+        self.memory.retire(self.root, self.kind);
+        self.memory.invalidate(0..u64::MAX, u64::MAX);
+        self.free_tree(self.root, 0);
+    }
 }
 
 impl<M: TableMemory> PageTable for ArmPageTable<M> {
     type Memory = M;
-    fn new_kernel(mut memory: M) -> Result<Self, MapError> {
-        let root = memory.allocate()?;
-        Ok(Self { root, memory })
+    fn new_kernel(memory: M) -> Result<Self, MapError> {
+        Self::new(memory, TableKind::Kernel)
+    }
+    fn new_user(memory: M) -> Result<Self, MapError> {
+        Self::new(memory, TableKind::User)
+    }
+    fn user_range() -> VRange {
+        PAGE_SIZE..1 << 48
     }
 
     fn map(&mut self, va: u64, pa: u64, size: usize, flags: MapFlags) -> Result<(), MapError> {
-        validate_range(va, size)?;
-        flags.validate()?;
+        validate_range(self.kind, va, size)?;
+        self.validate_flags(flags)?;
         if pa & 4095 != 0
             || pa
                 .checked_add(size as u64 - 1)
@@ -288,7 +402,7 @@ impl<M: TableMemory> PageTable for ArmPageTable<M> {
     }
 
     fn protect(&mut self, va: u64, size: usize, flags: MapFlags) -> Result<(), MapError> {
-        flags.validate()?;
+        self.validate_flags(flags)?;
         self.prepare(va, size)?;
         let mut done = 0;
         while done < size as u64 {
@@ -301,7 +415,7 @@ impl<M: TableMemory> PageTable for ArmPageTable<M> {
     }
 
     fn translate(&self, va: u64) -> Option<(u64, MapFlags)> {
-        if !canonical(va) || va >> 48 != 0xffff {
+        if !contains(self.kind, va) {
             return None;
         }
         let entry = self.walk(va).ok()?;
@@ -315,7 +429,7 @@ impl<M: TableMemory> PageTable for ArmPageTable<M> {
     unsafe fn activate(&mut self, asid: Asid) {
         // SAFETY: the caller upholds the PageTable activation contract.
         unsafe {
-            self.memory.activate(self.root, asid);
+            self.memory.activate(self.root, asid, self.kind);
         }
     }
     fn flush(&self, range: VRange, cpus: CpuSet) {

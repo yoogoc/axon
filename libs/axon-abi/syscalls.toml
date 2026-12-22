@@ -1,0 +1,443 @@
+# Explicit, append-only numbers. Do not renumber/reuse released entries.
+# This first group covers the clock and existing handle-table operations.
+# Add remaining M1 calls with their implementation and wire-layout tests.
+version = 1
+common_errors = ["INVALID_ARGS", "BAD_STATE", "NOT_SUPPORTED"]
+
+[[syscall]]
+number = 0
+name = "clock_get"
+args = []
+returns = [{ name = "now", type = "instant" }]
+rights = []
+errors = []
+
+[[syscall]]
+number = 1
+name = "handle_close"
+args = [{ name = "handle", type = "handle" }]
+returns = []
+rights = [{ arg = "handle", flags = [] }]
+errors = ["BAD_HANDLE"]
+
+[[syscall]]
+number = 2
+name = "handle_dup"
+args = [{ name = "handle", type = "handle" }]
+returns = [{ name = "duplicate", type = "handle" }]
+rights = [{ arg = "handle", flags = ["DUP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 3
+name = "handle_revoke"
+args = [{ name = "handle", type = "handle" }]
+returns = []
+rights = [{ arg = "handle", flags = ["REVOKE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]
+
+# Successful exit does not return to EL0. No execution context => BAD_STATE.
+[[syscall]]
+number = 4
+name = "thread_exit"
+args = []
+returns = []
+rights = []
+errors = []
+
+# Native fixed images; exact sizes/layouts live in thread_state. User addresses
+# are full u64 byte addresses, never kernel pointers. Successful calls return ().
+[[syscall]]
+number = 5
+name = "thread_read_state"
+args = [{ name = "thread", type = "handle" }, { name = "flavor", type = "u32" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "thread", flags = ["INSPECT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+[[syscall]]
+number = 6
+name = "thread_write_state"
+args = [{ name = "thread", type = "handle" }, { name = "flavor", type = "u32" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "thread", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+[[syscall]]
+number = 7
+name = "thread_kick"
+args = [{ name = "thread", type = "handle" }]
+returns = []
+rights = [{ arg = "thread", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]
+
+[[syscall]]
+number = 8
+name = "thread_start"
+args = [{ name = "thread", type = "handle" }, { name = "entry", type = "u64" }, { name = "sp", type = "u64" }, { name = "arg0", type = "u64" }, { name = "arg1", type = "u64" }]
+returns = []
+rights = [{ arg = "thread", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "CANCELED"]
+
+[[syscall]]
+number = 9
+name = "thread_create"
+args = [{ name = "process", type = "handle" }, { name = "name", type = "u64" }, { name = "name_len", type = "u64" }]
+returns = [{ name = "thread", type = "handle" }]
+rights = [{ arg = "process", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+# Quota dimensions are full u64 words in x1-x4; name is an address/byte length.
+# All three fresh handles become visible together and return in x1-x3.
+[[syscall]]
+number = 10
+name = "proc_create"
+args = [{ name = "parent_scope", type = "handle" }, { name = "kernel_bytes", type = "u64" }, { name = "objects", type = "u64" }, { name = "handles", type = "u64" }, { name = "phys_pages", type = "u64" }, { name = "name", type = "u64" }, { name = "name_len", type = "u64" }]
+returns = [{ name = "process", type = "handle" }, { name = "root_vmar", type = "handle" }, { name = "scope", type = "handle" }]
+rights = [{ arg = "parent_scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+[[syscall]]
+number = 11
+name = "proc_start"
+args = [{ name = "process", type = "handle" }, { name = "thread", type = "handle" }, { name = "entry", type = "u64" }, { name = "sp", type = "u64" }, { name = "arg0", type = "u64" }, { name = "bootstrap_handle", type = "handle" }]
+returns = []
+rights = [{ arg = "process", flags = ["MANAGE"] }, { arg = "thread", flags = ["MANAGE"] }, { arg = "bootstrap_handle", flags = ["TRANSFER"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "CANCELED"]
+
+# INVALID port explicitly unbinds; otherwise Port SIGNAL authority is required.
+[[syscall]]
+number = 12
+name = "proc_bind_exception_port"
+args = [{ name = "process", type = "handle" }, { name = "port", type = "handle" }]
+returns = []
+rights = [{ arg = "process", flags = ["MANAGE"] }, { arg = "port", flags = ["SIGNAL"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "PEER_CLOSED"]
+
+[[syscall]]
+number = 13
+name = "thread_resume_exception"
+args = [{ name = "thread", type = "handle" }, { name = "sequence", type = "u64" }]
+returns = []
+rights = [{ arg = "thread", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]
+
+[[syscall]]
+number = 14
+name = "scope_create"
+args = [{ name = "parent", type = "handle" }, { name = "kernel_bytes", type = "u64" }, { name = "objects", type = "u64" }, { name = "handles", type = "u64" }, { name = "phys_pages", type = "u64" }]
+returns = [{ name = "scope", type = "handle" }]
+rights = [{ arg = "parent", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 15
+name = "scope_info"
+args = [{ name = "scope", type = "handle" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "scope", flags = ["INSPECT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+# INVALID notification explicitly clears the disposer binding.
+[[syscall]]
+number = 16
+name = "scope_set_disposer"
+args = [{ name = "scope", type = "handle" }, { name = "notification", type = "handle" }]
+returns = []
+rights = [{ arg = "scope", flags = ["MANAGE"] }, { arg = "notification", flags = ["SIGNAL"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PEER_CLOSED"]
+
+[[syscall]]
+number = 17
+name = "scope_dispose_ack"
+args = [{ name = "scope", type = "handle" }]
+returns = []
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]
+
+[[syscall]]
+number = 18
+name = "scope_dispose"
+args = [{ name = "scope", type = "handle" }, { name = "deadline", type = "instant" }]
+returns = []
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "CANCELED"]
+
+# Anonymous sparse VMO; byte size rounds up to 4 KiB, zero is valid.
+[[syscall]]
+number = 19
+name = "vmo_create"
+args = [{ name = "scope", type = "handle" }, { name = "size", type = "u64" }]
+returns = [{ name = "vmo", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+# Read bytes from a VMO into the caller's buffer. Empty reads succeed without
+# committing pages. Paged VMOs may return SHOULD_WAIT while the pager supplies.
+[[syscall]]
+number = 20
+name = "vmo_read"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "vmo", flags = ["READ"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+# Write bytes from the caller's buffer into a VMO. Empty writes succeed without
+# committing pages. CoW pages are copied on first write; physical VMOs reject.
+[[syscall]]
+number = 21
+name = "vmo_write"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "vmo", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+# Clone a VMO with copy-on-write semantics within a target scope's quota.
+# The clone shares unmodified pages with the parent; writes to either side
+# trigger a private copy. `offset` and `len` select the byte window of the
+# source VMO that the clone covers (0 / 0 = full range).
+[[syscall]]
+number = 22
+name = "vmo_clone"
+args = [{ name = "vmo", type = "handle" }, { name = "scope", type = "handle" }, { name = "offset", type = "u64" }, { name = "len", type = "u64" }]
+returns = [{ name = "clone", type = "handle" }]
+rights = [{ arg = "vmo", flags = ["DUP"] }, { arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+# Supply a single page to a pager VMO. The caller writes PAGE_SIZE bytes from
+# `buffer` into the VMO at the page-aligned `offset`. The `request` token
+# identifies the outstanding page-in request so stale or duplicate replies are
+# harmless. Invalid offsets, non-pager VMOs and clones are rejected.
+[[syscall]]
+number = 23
+name = "vmo_supply"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "request", type = "u64" }, { name = "buffer", type = "u64" }]
+returns = []
+rights = [{ arg = "vmo", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "PEER_CLOSED"]
+
+# Map a range of a VMO into a VMAR. When bit 4 (FIXED) of `flags` is set,
+# `offset` is the absolute placement address; otherwise it is the minimum
+# alignment (0 = PAGE_SIZE) and the kernel chooses the address. Bits 0-1 set
+# writable/executable (W^X enforced); bits 2-3 select memory type. No data
+# page or PTE is installed: faults fill lazily.
+[[syscall]]
+number = 24
+name = "vmar_map"
+args = [{ name = "vmar", type = "handle" }, { name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "vmo_offset", type = "u64" }, { name = "len", type = "u64" }, { name = "flags", type = "u64" }]
+returns = [{ name = "address", type = "u64" }]
+rights = [{ arg = "vmar", flags = ["MAP"] }, { arg = "vmo", flags = ["MAP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "ALREADY_EXISTS"]
+
+# Unmap a page-aligned absolute range within a VMAR. Holes are accepted;
+# child VMAR reservations remain intact. Split storage is prepared first so
+# failure preserves both metadata and PTEs.
+[[syscall]]
+number = 25
+name = "vmar_unmap"
+args = [{ name = "vmar", type = "handle" }, { name = "address", type = "u64" }, { name = "len", type = "u64" }]
+returns = []
+rights = [{ arg = "vmar", flags = ["MAP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS"]
+
+# Change permissions over a fully mapped absolute range within a VMAR. Holes
+# reject the entire operation. Cache attributes and user ownership cannot
+# change. Affected PTEs are revoked; subsequent faults install new flags.
+[[syscall]]
+number = 26
+name = "vmar_protect"
+args = [{ name = "vmar", type = "handle" }, { name = "address", type = "u64" }, { name = "len", type = "u64" }, { name = "flags", type = "u64" }]
+returns = []
+rights = [{ arg = "vmar", flags = ["MAP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NOT_FOUND"]
+
+# Split a bounded current scheduling context into a prepared child.
+[[syscall]]
+number = 27
+name = "sched_configure"
+args = [{ name = "thread", type = "handle" }, { name = "period_ns", type = "u64" }, { name = "budget_ns", type = "u64" }, { name = "priority", type = "u64" }]
+returns = []
+rights = [{ arg = "thread", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_RESOURCES"]
+
+[[syscall]]
+number = 28
+name = "endpoint_create"
+args = [{ name = "scope", type = "handle" }, { name = "protocol_id", type = "u64" }]
+returns = [{ name = "endpoint", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+# Pointer-based fallback: two header words and a payload address.
+[[syscall]]
+number = 29
+name = "ipc_send"
+args = [{ name = "endpoint", type = "handle" }, { name = "header_lo", type = "u64" }, { name = "header_hi", type = "u64" }, { name = "payload", type = "u64" }]
+returns = []
+rights = [{ arg = "endpoint", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED", "SHOULD_WAIT"]
+
+# Input is a header + payload pointer. Output: badge, two header words, payload.
+# reply_recv with zero header words and null payload performs receive only.
+[[syscall]]
+number = 30
+name = "ipc_call"
+args = [{ name = "endpoint", type = "handle" }, { name = "header_lo", type = "u64" }, { name = "header_hi", type = "u64" }, { name = "payload", type = "u64" }, { name = "output", type = "u64" }, { name = "deadline", type = "instant" }]
+returns = []
+rights = [{ arg = "endpoint", flags = ["WRITE"] }]
+errors = ["PROTOCOL_MISMATCH", "BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED", "SHOULD_WAIT", "CANCELED", "TIMED_OUT"]
+
+# Input is a header + payload pointer. Output: badge, two header words, payload.
+# reply_recv with zero header words and null payload performs receive only.
+[[syscall]]
+number = 31
+name = "ipc_reply_recv"
+args = [{ name = "endpoint", type = "handle" }, { name = "header_lo", type = "u64" }, { name = "header_hi", type = "u64" }, { name = "payload", type = "u64" }, { name = "output", type = "u64" }, { name = "deadline", type = "instant" }]
+returns = []
+rights = [{ arg = "endpoint", flags = ["READ"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED", "SHOULD_WAIT", "CANCELED", "TIMED_OUT"]
+
+# Current thread's fixed page. The address is valid for this thread's lifetime.
+[[syscall]]
+number = 32
+name = "ipc_buffer"
+args = []
+returns = [{ name = "address", type = "u64" }]
+rights = []
+errors = []
+
+[[syscall]]
+number = 33
+name = "notify_create"
+args = [{ name = "scope", type = "handle" }]
+returns = [{ name = "notification", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 34
+name = "port_create"
+args = [{ name = "scope", type = "handle" }, { name = "capacity", type = "u64" }]
+returns = [{ name = "port", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 35
+name = "notify_signal"
+args = [{ name = "notification", type = "handle" }, { name = "bits", type = "u64" }]
+returns = []
+rights = [{ arg = "notification", flags = ["SIGNAL"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PEER_CLOSED"]
+
+[[syscall]]
+number = 36
+name = "port_bind"
+args = [{ name = "port", type = "handle" }, { name = "notification", type = "handle" }, { name = "mask", type = "u64" }, { name = "key", type = "u64" }, { name = "mode", type = "u64" }]
+returns = []
+rights = [{ arg = "port", flags = ["WRITE"] }, { arg = "notification", flags = ["WAIT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PEER_CLOSED", "ALREADY_EXISTS", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 37
+name = "port_wait"
+args = [{ name = "port", type = "handle" }, { name = "deadline", type = "instant" }]
+returns = [{ name = "key", type = "u64" }, { name = "kind", type = "u64" }, { name = "signals", type = "u64" }, { name = "data0", type = "u64" }, { name = "data1", type = "u64" }, { name = "data2", type = "u64" }, { name = "data3", type = "u64" }]
+rights = [{ arg = "port", flags = ["WAIT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PEER_CLOSED", "TIMED_OUT", "CANCELED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 38
+name = "futex_wait"
+args = [{ name = "address", type = "u64" }, { name = "expected", type = "u64" }, { name = "deadline", type = "instant" }]
+returns = []
+rights = []
+errors = ["INVALID_ADDRESS", "ACCESS_DENIED", "TIMED_OUT", "CANCELED", "SHOULD_WAIT", "NO_MEMORY"]
+
+[[syscall]]
+number = 39
+name = "futex_wake"
+args = [{ name = "address", type = "u64" }, { name = "count", type = "u64" }]
+returns = [{ name = "woken", type = "u64" }]
+rights = []
+errors = ["INVALID_ADDRESS", "ACCESS_DENIED", "TIMED_OUT", "CANCELED", "SHOULD_WAIT", "NO_MEMORY"]
+
+[[syscall]]
+number = 40
+name = "futex_requeue"
+args = [{ name = "address", type = "u64" }, { name = "count", type = "u64" }, { name = "target", type = "u64" }, { name = "limit", type = "u64" }]
+returns = [{ name = "affected", type = "u64" }]
+rights = []
+errors = ["INVALID_ADDRESS", "ACCESS_DENIED", "TIMED_OUT", "CANCELED", "SHOULD_WAIT", "NO_MEMORY"]
+
+[[syscall]]
+number = 41
+name = "slot_create"
+args = [{ name = "scope", type = "handle" }, { name = "key", type = "u64" }, { name = "protocol_id", type = "u64" }]
+returns = [{ name = "slot", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 42
+name = "slot_rebind"
+args = [{ name = "slot", type = "handle" }, { name = "provider", type = "handle" }]
+returns = []
+rights = [{ arg = "slot", flags = ["MANAGE"] }, { arg = "provider", flags = ["WRITE", "DUP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PROTOCOL_MISMATCH", "PEER_CLOSED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 43
+name = "slot_intercept"
+args = [{ name = "slot", type = "handle" }, { name = "interceptor", type = "handle" }, { name = "position", type = "u64" }]
+returns = [{ name = "interceptor_id", type = "u64" }]
+rights = [{ arg = "slot", flags = ["MANAGE"] }, { arg = "interceptor", flags = ["WRITE", "DUP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PROTOCOL_MISMATCH", "PEER_CLOSED", "NO_MEMORY", "NO_RESOURCES", "CANCELED"]
+
+[[syscall]]
+number = 44
+name = "slot_detach"
+args = [{ name = "slot", type = "handle" }, { name = "interceptor_id", type = "u64" }]
+returns = []
+rights = [{ arg = "slot", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]
+
+[[syscall]]
+number = 45
+name = "chan_create"
+args = [{ name = "scope", type = "handle" }, { name = "entries", type = "u64" }, { name = "entry_size", type = "u64" }]
+returns = [{ name = "chan_a", type = "handle" }, { name = "chan_b", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 46
+name = "chan_map"
+args = [{ name = "channel", type = "handle" }]
+returns = [{ name = "address", type = "u64" }, { name = "length", type = "u64" }, { name = "entries", type = "u64" }, { name = "entry_size", type = "u64" }, { name = "side", type = "u64" }]
+rights = [{ arg = "channel", flags = ["MAP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 47
+name = "chan_ring"
+args = [{ name = "channel", type = "handle" }]
+returns = []
+rights = [{ arg = "channel", flags = ["SIGNAL"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED"]
+
+[[syscall]]
+number = 48
+name = "chan_take"
+args = [{ name = "channel", type = "handle" }]
+returns = [{ name = "signals", type = "u64" }]
+rights = [{ arg = "channel", flags = ["WAIT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "PEER_CLOSED"]
+
+[[syscall]]
+number = 49
+name = "debuglog_write"
+args = [{ name = "log", type = "handle" }, { name = "buffer", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "log", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY"]

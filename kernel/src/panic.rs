@@ -1,3 +1,4 @@
+use axon_hal::interrupt::{IpiKind, IpiTarget, IrqController};
 use core::{
     panic::PanicInfo,
     sync::atomic::{AtomicBool, Ordering},
@@ -29,9 +30,15 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         print(format_args!("  #{index:02} {lr:#018x}\n"));
         index += 1;
     });
+    // If ktest caught this panic (expected failure), resume the test runner
+    // without halting other CPUs.
     if crate::ktest::record_panic(info) {
         PANICKING.store(false, Ordering::SeqCst);
         crate::sched::exit();
+    }
+    // Real panic — stop all other CPUs so they don't corrupt shared state.
+    if let Some(chip) = crate::irq::try_chip() {
+        let _ = chip.send_ipi(IpiTarget::AllOther, IpiKind::Stop);
     }
     axon_hal::halt()
 }

@@ -1,6 +1,6 @@
 use super::{boot::BootInfo, context::ContextId, gicv3::Gic, mmu, timer::Timer};
 use crate::{
-    arch::{Arch, ContextError, CpuId, ThreadContext},
+    arch::{Arch, ContextError, CpuId, ThreadContext, UserFpContext},
     sync,
 };
 use core::ops::Range;
@@ -19,9 +19,8 @@ impl Arch for Cpu {
         boot.initialize_console();
     }
     fn cpu_id() -> CpuId {
-        // Only the BSP runs in M0; its logical ID is independent of MPIDR's
-        // physical affinity. M1 replaces this with the discovered CPU topology.
-        CpuId(0)
+        // Entry initialization assigns the logical ID independently of MPIDR.
+        CpuId(super::cpu_entry::cpu_id() as u32)
     }
     fn asid_bits() -> u8 {
         let mmfr0: u64;
@@ -48,8 +47,14 @@ impl Arch for Cpu {
     }
 }
 impl ThreadContext for ContextId {
+    const CAPACITY: usize = super::context::CAPACITY;
+    const STACK_BYTES: usize = super::mmu::STACK_SIZE;
+    const STATE_BYTES: usize = super::context::STATE_BYTES;
     fn create(name: &'static str, entry: extern "C" fn() -> !) -> Result<Self, ContextError> {
         super::context::create(name, entry).ok_or(ContextError::Unavailable)
+    }
+    fn cancel(self) -> Result<(), ContextError> {
+        super::context::cancel(self)
     }
     fn current() -> Self {
         super::context::current_id()
@@ -65,5 +70,14 @@ impl ThreadContext for ContextId {
     }
     fn destroy(self) {
         super::context::destroy(self);
+    }
+}
+impl UserFpContext for ContextId {
+    type FpState = crate::arm_fpsimd::State;
+    fn read_fp(self) -> Result<Self::FpState, ContextError> {
+        super::context::with_stopped(self, || super::fpsimd::read(self))
+    }
+    fn write_fp(self, state: &Self::FpState) -> Result<(), ContextError> {
+        super::context::with_stopped(self, || super::fpsimd::write(self, state))
     }
 }

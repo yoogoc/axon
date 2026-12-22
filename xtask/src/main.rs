@@ -1,5 +1,6 @@
 use std::{env, path::Path, process::Command};
 
+mod bootfs;
 mod check_arch;
 mod image;
 mod qemu;
@@ -45,7 +46,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("symbolize") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => symbolize::run(args.len() == 2)?,
-        _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] | symbolize [--release] | check-arch | clean".into()),
+        _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | clean".into()),
     }
     Ok(())
 }

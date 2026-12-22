@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "kernel/hal", "kernel/kmem", "kernel/ktest-macros", "xtask"]
-default-members = ["kernel/hal", "kernel/kmem", "xtask"]
+members = ["user", "kernel", "kernel/hal", "kernel/kmem", "kernel/object", "kernel/vm", "kernel/process", "kernel/syscall", "kernel/ktest-macros", "libs/axon-abi", "libs/axon-sys", "libs/axon-rt", "libs/axon-boot", "tools/syscall-gen", "xtask"]
+default-members = ["kernel/hal", "kernel/kmem", "kernel/object", "kernel/vm", "kernel/process", "kernel/syscall", "libs/axon-abi", "libs/axon-sys", "libs/axon-rt", "libs/axon-boot", "xtask"]
 
 [workspace.package]
 version = "0.1.0"

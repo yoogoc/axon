@@ -24,20 +24,13 @@ pub fn registers() -> Registers {
 }
 
 pub fn cpu_id() -> u64 {
-    let mpidr: u64;
-    // SAFETY: reading the current CPU's affinity register at EL1.
-    unsafe {
-        core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack));
-    }
-    mpidr & 0xff
+    // Defer to the per-CPU entry's logical ID once the entry subsystem is up.
+    // Before that (early boot), cpu_entry::cpu_id() returns 0, which is correct
+    // for the BSP. This avoids relying on raw MPIDR Aff0 matching logical IDs.
+    super::cpu_entry::cpu_id() as u64
 }
 
-use core::{
-    ops::Range,
-    sync::atomic::{AtomicUsize, Ordering},
-};
-pub(super) static STACK_LOW: AtomicUsize = AtomicUsize::new(0);
-static STACK_HIGH: AtomicUsize = AtomicUsize::new(0);
+use core::ops::Range;
 
 pub(super) fn boot_stack_bounds() -> Range<usize> {
     unsafe extern "C" {
@@ -48,11 +41,10 @@ pub(super) fn boot_stack_bounds() -> Range<usize> {
         ..core::ptr::addr_of!(__boot_stack_top) as usize
 }
 pub(super) fn set_stack_bounds(bounds: Range<usize>) {
-    STACK_LOW.store(bounds.start, Ordering::Relaxed);
-    STACK_HIGH.store(bounds.end, Ordering::Relaxed);
+    super::cpu_entry::set_stack_bounds(bounds);
 }
 pub fn in_stack_guard(address: u64) -> bool {
-    let low = STACK_LOW.load(Ordering::Relaxed);
+    let low = super::cpu_entry::stack_bounds().start;
     low != 0 && (low.saturating_sub(4096)..low).contains(&(address as usize))
 }
 pub(super) fn emergency_stack_bounds() -> Range<usize> {
@@ -66,8 +58,8 @@ pub(super) fn emergency_stack_bounds() -> Range<usize> {
 
 /// Read only complete, aligned records inside the current live stack.
 pub fn backtrace(mut visit: impl FnMut(usize)) {
-    let mut low = STACK_LOW.load(Ordering::Relaxed);
-    let mut high = STACK_HIGH.load(Ordering::Relaxed);
+    let bounds = super::cpu_entry::stack_bounds();
+    let (mut low, mut high) = (bounds.start, bounds.end);
     if low == 0 {
         let bounds = boot_stack_bounds();
         low = bounds.start;

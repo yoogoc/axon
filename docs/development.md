@@ -20,6 +20,11 @@ cargo +nightly-2026-10-01 xtask check-arch
 ```
 
 Apple Silicon 的普通启动默认 HVF，其他宿主默认 TCG；测试默认 TCG。
+TCG 测试使用固定指令时钟 `-icount shift=3,align=off,sleep=off`，验证虚拟计时与
+唤醒逻辑，避免宿主暂停 vCPU 导致偶发超过一个 tick。该模式不能用于硬件性能结论；
+QEMU 也不模拟真实每指令周期（见 [icount 说明](https://www.qemu.org/docs/master/devel/tcg-icount.html)）。
+`xtask test --wall-clock` 可复测普通 TCG 时钟，日志增加 `-wall-clock` 后缀。
+HVF 测试、普通 `run` 和 GDB 的时钟不变；多核并发与性能验收另行使用正常时钟。
 `run --gdb` 强制 TCG，并在 TCP 1234 等待调试器；`--release`、`--smp N`、
 `--mem 2G`、`--cmdline 'log=debug'` 可以组合使用。M0 只调度启动 CPU。
 运行结束可在 IDE 停止任务或向终端发送 Ctrl-C。
@@ -67,7 +72,7 @@ scripts/aarch64-gdb target/aarch64-unknown-none-softfloat/debug/axon-kernel \
 cargo +nightly-2026-10-01 fmt --all --check
 cargo +nightly-2026-10-01 test --workspace
 cargo +nightly-2026-10-01 clippy --workspace --all-targets -- -D warnings
-cargo +nightly-2026-10-01 clippy -p axon-kernel \
+cargo +nightly-2026-10-01 clippy -p axon-kernel -p axon-syscall -p axon-sys \
   --target aarch64-unknown-none-softfloat -- -D warnings
 ```
 

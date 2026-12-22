@@ -1,0 +1,11 @@
+[package]
+name = "axon-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axon-abi = { path = "../axon-abi" }
+
+[build-dependencies]
+axon-syscall-gen = { path = "../../tools/syscall-gen" }

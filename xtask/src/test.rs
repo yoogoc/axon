@@ -20,16 +20,30 @@ impl Error for TestFailures {}
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let inject_failure = args.iter().any(|arg| arg == "--inject-failure");
+    let wall_clock = args.iter().any(|arg| arg == "--wall-clock");
     let options_args: Vec<_> = args
         .iter()
-        .filter(|arg| arg.as_str() != "--inject-failure")
+        .filter(|arg| !matches!(arg.as_str(), "--inject-failure" | "--wall-clock"))
         .cloned()
         .collect();
-    if options_args
-        .iter()
-        .any(|arg| !matches!(arg.as_str(), "--release" | "--accel" | "tcg" | "hvf"))
+    // Validate remaining args: allow --release, --accel tcg|hvf, and --smp N.
     {
-        return Err("test accepts only --release, --accel tcg|hvf and --inject-failure".into());
+        let mut it = options_args.iter().map(String::as_str).peekable();
+        while let Some(arg) = it.next() {
+            match arg {
+                "--release" | "tcg" | "hvf" => {}
+                "--accel" | "--smp" => {
+                    // consume the value token
+                    let _ = it.next();
+                }
+                _ => {
+                    return Err(
+                        "test accepts only --release, --accel tcg|hvf, --smp N, --inject-failure and --wall-clock"
+                            .into(),
+                    );
+                }
+            }
+        }
     }
     let mut options = crate::qemu::Options::parse(
         &[vec!["--accel".into(), "tcg".into()], options_args].concat(),
@@ -43,20 +57,29 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     crate::build(options.release)?;
     crate::image::prepare(options.release, &options.cmdline)?;
     let log = format!(
-        "target/ktest-{}-{}{}.log",
+        "target/ktest-{}-{}{}{}.log",
         options.accel,
         if options.release { "release" } else { "debug" },
         if inject_failure {
             "-injected-failure"
         } else {
             ""
+        },
+        if wall_clock && options.accel == "tcg" {
+            "-wall-clock"
+        } else {
+            ""
         }
     );
-    let status = run_child(
-        crate::qemu::command(&options)?,
-        Path::new(&log),
-        Duration::from_secs(120),
-    );
+    let mut command = crate::qemu::command(&options)?;
+    if options.accel == "tcg" && !wall_clock {
+        // Fixed virtual time keeps host scheduling pauses out of deadline
+        // correctness tests. This mode does not measure hardware performance.
+        // Ordinary run/GDB and HVF retain their normal clock behavior.
+        command.args(["-icount", "shift=3,align=off,sleep=off"]);
+        println!("TCG correctness clock: fixed instruction counting (8 ns/instruction)");
+    }
+    let status = run_child(command, Path::new(&log), Duration::from_secs(180));
     let output = fs::read_to_string(&log)?;
     for line in output.lines().filter(|line| line.starts_with("KTEST ")) {
         println!("{line}");

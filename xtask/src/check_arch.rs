@@ -39,10 +39,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut files = Vec::new();
     for path in [
         "kernel/src/sched",
+        "kernel/src/user",
         "kernel/src/time.rs",
         "kernel/src/irq.rs",
         "kernel/src/runqueue.rs",
         "kernel/src/timequeue.rs",
+        "kernel/object/src",
+        "kernel/vm/src",
+        "kernel/process/src",
+        "kernel/syscall/src",
     ] {
         collect(Path::new(path), &mut files)?;
     }

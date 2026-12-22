@@ -5,6 +5,41 @@ const VERSION: &str = "12.9.4";
 const SHA256: &str = "847334bc4bc142de996fbd132806b89ed73ac9ab34dbc1e90cfebf1fcc68c2b1";
 
 pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::Error>> {
+    // Keep user linker flags and build products separate from the kernel.
+    let status = Command::new("rustup")
+        .args([
+            "run",
+            "nightly-2026-10-01",
+            "cargo",
+            "build",
+            "-Zjson-target-spec",
+            "-Zbuild-std=core,alloc",
+            "-Zbuild-std-features=compiler-builtins-mem",
+            "-p",
+            "axon-userspace",
+            "--features",
+            "freestanding",
+            "--target",
+            "targets/aarch64-unknown-axon.json",
+            "--release",
+        ])
+        .env("RUSTFLAGS", "-C link-arg=-Tuser/user.ld -C strip=symbols")
+        .status()?;
+    if !status.success() {
+        return Err("userspace build failed".into());
+    }
+    let bin = Path::new("target")
+        .join("aarch64-unknown-axon")
+        .join("release");
+    let init = fs::read(bin.join("init"))?;
+    let fuzz = fs::read(bin.join("fuzz"))?;
+    let runner = fs::read(bin.join("utest-runner"))?;
+    for (name, bytes) in [("init", &init), ("utest-runner", &runner), ("fuzz", &fuzz)] {
+        axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
+            .map_err(|e| format!("invalid {name}: {e:?}"))?;
+    }
+    let archive_bytes =
+        crate::bootfs::pack(&mut [("init", &init), ("utest-runner", &runner), ("fuzz", &fuzz)])?;
     let cache = Path::new("target/limine");
     fs::create_dir_all(cache)?;
     let archive = cache.join(format!("limine-{VERSION}.tar.gz"));
@@ -54,6 +89,7 @@ pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::E
         cache.join("limine-binary/BOOTAA64.EFI"),
         esp.join("EFI/BOOT/BOOTAA64.EFI"),
     )?;
+    fs::write(esp.join("boot/bootfs"), archive_bytes)?;
     let profile = if release { "release" } else { "debug" };
     fs::copy(
         format!("target/{}/{profile}/axon-kernel", super::TARGET),
@@ -62,7 +98,7 @@ pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::E
     fs::write(
         esp.join("boot/limine/limine.conf"),
         format!(
-            "timeout: 0\n/Axon\n    protocol: limine\n    kaslr: no\n    path: boot():/boot/axon-kernel\n    cmdline: {cmdline}\n"
+            "timeout: 0\n/Axon\n    protocol: limine\n    kaslr: no\n    path: boot():/boot/axon-kernel\n    module_path: boot():/boot/bootfs\n    cmdline: {cmdline}\n"
         ),
     )?;
     Ok(())

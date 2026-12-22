@@ -35,6 +35,7 @@ pub struct FrameStats {
 #[derive(Debug)]
 pub struct FrameBlock {
     address: usize,
+    mapped_address: usize,
     order: u8,
     owner: usize,
 }
@@ -44,6 +45,11 @@ impl FrameBlock {
     }
     pub fn order(&self) -> u8 {
         self.order
+    }
+    /// Address in the writable mapping admitted by `Buddy::add_region`.
+    /// The allocation token owns the bytes until returned to its allocator.
+    pub fn mapped_address(&self) -> usize {
+        self.mapped_address
     }
     pub fn size(&self) -> usize {
         block_size(self.order)
@@ -151,6 +157,7 @@ impl Buddy {
         self.stats.free_pages -= 1 << order;
         Ok(Some(FrameBlock {
             address,
+            mapped_address: self.hhdm + address,
             order,
             owner: self.id,
         }))

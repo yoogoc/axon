@@ -1,15 +1,23 @@
 use super::{boot::BootInfo, mmu::IO_BASE};
+use crate::devices::MAX_CPUS;
 use crate::interrupt::*;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+static LOCAL_GICR: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// GICR virtual address region, saved during BSP init for AP redistributor lookup.
+static GICR_VA_START: AtomicUsize = AtomicUsize::new(0);
+static GICR_VA_END: AtomicUsize = AtomicUsize::new(0);
+
+/// Per-CPU MPIDR affinity indexed by logical CPU ID.
+/// `u64::MAX` = not yet registered.
+static CPU_AFFINITY: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
 
 #[derive(Clone, Copy)]
 pub struct Gic {
     distributor: usize,
-    redistributor: usize,
     irq_count: u32,
-    affinity: u64,
 }
 
 fn read32(base: usize, offset: usize) -> u32 {
@@ -63,6 +71,8 @@ impl Gic {
         let packed = ((mpidr >> 8) & 0xff00_0000) | (mpidr & 0xffffff);
         let start = IO_BASE as usize + devices.gicr.base;
         let end = start + devices.gicr.size;
+        GICR_VA_START.store(start, Ordering::Release);
+        GICR_VA_END.store(end, Ordering::Release);
         let mut redistributor = start;
         loop {
             assert!(
@@ -130,11 +140,12 @@ impl Gic {
                 "msr icc_bpr1_el1, xzr", "msr icc_igrpen1_el1, {enable}", "isb", "dsb sy",
                 ctlr=in(reg) ctlr, pmr=in(reg) 0xffu64, enable=in(reg) 1u64, options(nostack));
         }
+        // Register BSP affinity (logical CPU 0) for IPI targeting.
+        LOCAL_GICR[0].store(redistributor, Ordering::Release);
+        CPU_AFFINITY[0].store(affinity, Ordering::Release);
         Self {
             distributor,
-            redistributor,
             irq_count,
-            affinity,
         }
     }
     pub fn irq_count(&self) -> u32 {
@@ -145,7 +156,9 @@ impl Gic {
             return Err(IrqError::OutOfRange);
         }
         Ok(if irq.0 < 32 {
-            (self.redistributor + 0x10000, offset, 1 << irq.0)
+            let local = LOCAL_GICR[super::cpu_entry::cpu_id()].load(Ordering::Acquire);
+            assert_ne!(local, 0);
+            (local + 0x10000, offset, 1 << irq.0)
         } else {
             (
                 self.distributor,
@@ -154,6 +167,98 @@ impl Gic {
             )
         })
     }
+}
+
+/// Pack a CPU affinity value into the ICC_SGI1R_EL1 target-list format.
+fn sgi_target(affinity: u64) -> Result<u64, IrqError> {
+    let aff0 = affinity & 0xff;
+    if aff0 >= 16 {
+        return Err(IrqError::UnsupportedCpu);
+    }
+    Ok((affinity & 0xff0000) << 16
+        | (affinity & 0xff00) << 8
+        | (affinity & 0xff00000000) << 16
+        | (1 << aff0))
+}
+
+/// Initialize the GIC redistributor and CPU interface for the calling AP.
+/// Must be called with exceptions masked (DAIF set).
+pub(super) fn initialize_local() {
+    let mpidr: u64;
+    // SAFETY: read the calling CPU's MPIDR_EL1 at EL1.
+    unsafe {
+        core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack));
+    }
+    let affinity = mpidr & 0xff00_ffffff;
+    let packed = ((mpidr >> 8) & 0xff00_0000) | (mpidr & 0xffffff);
+
+    let start = GICR_VA_START.load(Ordering::Acquire);
+    let end = GICR_VA_END.load(Ordering::Acquire);
+    assert!(start != 0, "GIC not initialized by BSP");
+
+    // Scan GICR frames to find this CPU's redistributor.
+    let mut redistributor = start;
+    loop {
+        assert!(redistributor + 0x20000 <= end, "AP redistributor not found");
+        let typer = read64(redistributor, 8);
+        if typer >> 32 == packed {
+            break;
+        }
+        assert_eq!(typer & (1 << 4), 0, "AP redistributor not found (last)");
+        redistributor += if typer & 2 != 0 { 0x40000 } else { 0x20000 };
+    }
+
+    // Wake the redistributor.
+    write32(redistributor, 0x14, read32(redistributor, 0x14) & !(1 << 1));
+    wait_clear(redistributor, 0x14, 1 << 2);
+
+    // Configure the SGI/PPI bank (redistributor + 0x10000).
+    let sgi = redistributor + 0x10000;
+    write32(sgi, 0x180, u32::MAX); // ICENABLER: disable all SGI/PPI
+    write32(sgi, 0x280, u32::MAX); // ICACTIVER: deactivate all
+    write32(sgi, 0x80, u32::MAX); // IGROUPR: all Group 1
+    for offset in (0x400..0x420).step_by(4) {
+        write32(sgi, offset, 0xa0a0_a0a0); // IPRIORITYR: 0xa0
+    }
+    write32(sgi, 0xc04, 0); // ICFGR1: all PPIs level-triggered
+
+    wait_clear(redistributor, 0, 1 << 3);
+
+    // Enable the GIC system-register CPU interface.
+    // SAFETY: system register writes at EL1 with exceptions masked.
+    unsafe {
+        let mut sre: u64;
+        core::arch::asm!("mrs {}, icc_sre_el1", out(reg) sre, options(nomem, nostack));
+        sre |= 1;
+        core::arch::asm!("msr icc_sre_el1, {}", "isb", in(reg) sre, options(nostack));
+        core::arch::asm!("mrs {}, icc_sre_el1", out(reg) sre, options(nomem, nostack));
+        assert_ne!(sre & 1, 0, "GIC SRE unavailable on AP");
+        let mut ctlr: u64;
+        core::arch::asm!("mrs {}, icc_ctlr_el1", out(reg) ctlr, options(nomem, nostack));
+        ctlr &= !2; // EOImode=0
+        core::arch::asm!(
+            "msr icc_ctlr_el1, {ctlr}",
+            "msr icc_pmr_el1, {pmr}",
+            "msr icc_bpr1_el1, xzr",
+            "msr icc_igrpen1_el1, {enable}",
+            "isb",
+            "dsb sy",
+            ctlr = in(reg) ctlr,
+            pmr = in(reg) 0xffu64,
+            enable = in(reg) 1u64,
+            options(nostack),
+        );
+    }
+
+    // Enable the three IPI SGIs (Reschedule=0, TlbShootdown=1, Stop=2) on
+    // this AP's redistributor. The BSP's handlers are already in the global
+    // handler table, so dispatch will route them correctly.
+    write32(sgi, 0x100, 0x7); // ISENABLER0: enable SGIs 0-2
+
+    // Register this CPU's affinity in the topology table.
+    let cpu_id = super::cpu_entry::cpu_id();
+    LOCAL_GICR[cpu_id].store(redistributor, Ordering::Release);
+    CPU_AFFINITY[cpu_id].store(affinity, Ordering::Release);
 }
 
 impl IrqController for Gic {
@@ -180,7 +285,7 @@ impl IrqController for Gic {
         let (base, offset, bit) = self.register(irq, 0x180)?;
         write32(base, offset, bit);
         if irq.0 < 32 {
-            wait_clear(self.redistributor, 0, 1 << 3);
+            wait_clear(base - 0x10000, 0, 1 << 3);
         } else {
             wait_clear(self.distributor, 0, 1 << 31);
         }
@@ -204,19 +309,24 @@ impl IrqController for Gic {
     fn send_ipi(&self, target: IpiTarget, kind: IpiKind) -> Result<(), IrqError> {
         let target = match target {
             IpiTarget::AllOther => 1 << 40,
-            IpiTarget::ThisCpu | IpiTarget::Cpu(0) => {
-                // M0 has only logical CPU0. M1 installs the logical-to-affinity
-                // topology before accepting any other logical CPU identifier.
-                let aff0 = self.affinity & 255;
-                if aff0 >= 16 {
+            IpiTarget::ThisCpu => {
+                let mpidr: u64;
+                // SAFETY: read calling CPU's MPIDR at EL1.
+                unsafe {
+                    core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack));
+                }
+                sgi_target(mpidr & 0xff00_ffffff)?
+            }
+            IpiTarget::Cpu(id) => {
+                let aff = CPU_AFFINITY
+                    .get(id as usize)
+                    .map(|a| a.load(Ordering::Acquire))
+                    .unwrap_or(u64::MAX);
+                if aff == u64::MAX {
                     return Err(IrqError::UnsupportedCpu);
                 }
-                (self.affinity & 0xff0000) << 16
-                    | (self.affinity & 0xff00) << 8
-                    | (self.affinity & 0xff00000000) << 16
-                    | (1 << aff0)
+                sgi_target(aff)?
             }
-            IpiTarget::Cpu(_) => return Err(IrqError::UnsupportedCpu),
         };
         let value = target | ((kind as u64) << 24);
         // SAFETY: target affinity fields and SGI ID are bounded above.

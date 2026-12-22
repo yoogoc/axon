@@ -7,11 +7,23 @@
 extern crate alloc;
 
 #[cfg(target_os = "none")]
+mod capability_test;
+#[cfg(target_os = "none")]
 mod console;
 #[cfg(target_os = "none")]
 mod context_test;
 #[cfg(target_os = "none")]
+mod effect_test;
+#[cfg(target_os = "none")]
 mod exception;
+#[cfg(target_os = "none")]
+mod handle_table_test;
+#[cfg(target_os = "none")]
+mod handle_test;
+#[cfg(target_os = "none")]
+mod init;
+#[cfg(target_os = "none")]
+mod ipc_test;
 #[cfg(target_os = "none")]
 mod irq;
 #[cfg(target_os = "none")]
@@ -21,11 +33,51 @@ mod ktest_cases;
 #[cfg(target_os = "none")]
 mod memory_test;
 #[cfg(target_os = "none")]
+mod notification_test;
+#[cfg(target_os = "none")]
+mod object_test;
+#[cfg(target_os = "none")]
+mod paged_vmo_test;
+#[cfg(target_os = "none")]
 mod panic;
+#[cfg(target_os = "none")]
+mod physical_vmo_test;
+#[cfg(target_os = "none")]
+mod port_test;
+#[cfg(target_os = "none")]
+mod process_test;
+#[cfg(target_os = "none")]
+mod region_map_test;
 #[cfg(target_os = "none")]
 mod sched;
 #[cfg(target_os = "none")]
+mod scope_capability_test;
+#[cfg(target_os = "none")]
+mod scope_disposal;
+#[cfg(target_os = "none")]
+mod scope_disposal_test;
+#[cfg(target_os = "none")]
+mod scope_driver_test;
+#[cfg(target_os = "none")]
+mod scope_test;
+#[cfg(target_os = "none")]
+mod scope_tree_test;
+#[cfg(target_os = "none")]
+mod syscall_test;
+#[cfg(target_os = "none")]
+mod thread_test;
+#[cfg(target_os = "none")]
 mod time;
+#[cfg(target_os = "none")]
+mod user;
+#[cfg(target_os = "none")]
+mod user_table_test;
+#[cfg(target_os = "none")]
+mod user_test;
+#[cfg(target_os = "none")]
+mod vmar_test;
+#[cfg(target_os = "none")]
+mod vmo_test;
 
 #[cfg(target_os = "none")]
 #[alloc_error_handler]
@@ -73,6 +125,11 @@ fn kernel_main() -> ! {
         devices.psci,
         devices.bootargs
     );
+    log::info!(
+        "CPUs: {} (MPIDRs: {:?})",
+        devices.cpus.count(),
+        devices.cpus.mpidrs()
+    );
     log::debug!("kernel command line: {:?}", boot.cmdline());
     let frames = boot.take_frames();
     let initial = frames.stats();
@@ -83,6 +140,16 @@ fn kernel_main() -> ! {
         initial.free_blocks
     );
     let reclaimed = axon_hal::mmu::initialize(&boot, frames);
+    let archive = boot.bootfs().expect("missing bootfs module");
+    let fs = axon_boot::BootFs::parse(archive).expect("bootfs validation");
+    let init = fs.get("init").expect("missing init");
+    let image = axon_boot::elf::Elf::parse(init, 183, 0x6000_0000).expect("init ELF");
+    log::info!(
+        "bootfs: {} bytes, init entry {:#x}",
+        archive.len(),
+        image.entry()
+    );
+    axon_hal::managed_asid::initialize().expect("user ASID namespace");
     let (root, tcr, sctlr) = axon_hal::mmu::registers();
     log::info!(
         "MMU: TTBR1={root:#x} TCR={tcr:#x} SCTLR={sctlr:#x} tables={} reclaimed={} pages",
@@ -114,12 +181,20 @@ fn kernel_main() -> ! {
     let boot_context = axon_hal::context::initialize();
     sched::init(boot_context);
     time::init(devices.timer_irq);
+    scope_disposal::init().expect("Scope disposal service");
+    irq::register_ipi_handlers();
+    axon_hal::set_ap_entry(sched::enter_ap);
+    let ap_count = axon_hal::boot_secondary_cpus(&devices);
+    if ap_count > 0 {
+        log::info!("SMP: {ap_count} secondary CPU(s) online");
+    }
     axon_hal::sync::enable_interrupts();
     if boot.cmdline().split_whitespace().any(|arg| arg == "ktest") {
         let inject_failure = boot
             .cmdline()
             .split_whitespace()
             .any(|arg| arg == "ktest-fail");
+        physical_vmo_test::initialize(devices.uart);
         ktest::run(devices.psci, inject_failure);
     }
     for arg in boot.cmdline().split_whitespace() {
@@ -150,7 +225,25 @@ fn kernel_main() -> ! {
     {
         panic::probe();
     }
-    sched::exit()
+    kprintln!("Starting init at EL0");
+    let fuzz_seconds = boot
+        .cmdline()
+        .split_whitespace()
+        .find_map(|arg| arg.strip_prefix("fuzz-seconds="))
+        .map_or(0, |s| s.parse::<u32>().expect("fuzz duration"))
+        .min(3600);
+    init::run(
+        &image,
+        fuzz_seconds,
+        archive,
+        (ap_count + 1) as u64,
+        devices
+            .memory_bytes
+            .map_or(boot.usable_bytes(), |n| n as u64),
+    )
+    .expect("init launch and utest report");
+    kprintln!("UTEST PASS: init launched utest-runner and received success");
+    axon_hal::system_off(devices.psci)
 }
 
 // Keep workspace checks usable on the development host.

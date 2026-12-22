@@ -17,6 +17,7 @@ static MEMORY: SpinLock<Option<ArmPageTable<PhysicalTables>>> = SpinLock::new(No
 pub struct Features {
     pub physical_bits: u8,
     pub pan: bool,
+    pub uao: bool,
     pub bti: bool,
     pub pac: bool,
 }
@@ -97,7 +98,10 @@ impl TableMemory for PhysicalTables {
             }
         }
     }
-    unsafe fn activate(&mut self, root: u64, asid: Asid) {
+    unsafe fn activate(&mut self, root: u64, asid: Asid, kind: TableKind) {
+        // This bootstrap allocator exclusively owns the TTBR1 hierarchy. User
+        // activation needs its own Scope-owned backend and must preserve TTBR1.
+        assert_eq!(kind, TableKind::Kernel, "bootstrap tables are kernel-only");
         let mmfr0: u64;
         // SAFETY: EL1 system register accesses; caller guarantees live mappings.
         unsafe {
@@ -131,27 +135,68 @@ impl TableMemory for PhysicalTables {
             core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
             sctlr |= 1 << 19; // WXN: writable mappings cannot execute at EL1.
             core::arch::asm!("msr sctlr_el1, {}", "isb", in(reg) sctlr, options(nostack));
-            if features().pan {
-                // MSR PAN,#1; encoding permits assembly for the baseline CPU.
-                core::arch::asm!(".inst 0xd500419f", options(nomem, nostack));
-            }
+            enable_user_access_checks();
         }
         self.active = true;
     }
 }
 
+/// Establish the per-CPU user-access policy rather than inheriting firmware's
+/// PSTATE. UAO must stay clear so LDTR/STTR retain EL0 permission checks.
+/// Translate a kernel virtual address to its physical address using the
+/// hardware page-table walker. Returns `None` for unmapped addresses.
+pub fn va_to_pa(va: u64) -> Option<u64> {
+    hardware_translate(va)
+}
+
+/// Next slot index for AP boot stacks. Starts at 128 (above the 0-127 range
+/// used by the context switch backend) so the two pools never collide.
+static AP_STACK_SLOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(128);
+
+/// Allocate a kernel stack for a secondary AP. Returns the stack-top virtual
+/// address (the stack grows downward). The caller is responsible for freeing
+/// the stack when the AP is shut down.
+pub fn allocate_ap_stack() -> Option<u64> {
+    let slot = AP_STACK_SLOT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    assert!(slot < 192, "too many AP stacks");
+    let stack = KernelStack::allocate(slot)?;
+    let top = stack.bounds().end as u64;
+    // Leak the stack — it lives for the CPU's entire lifetime. The CPU will
+    // never deallocate its own boot stack. A proper shutdown path can be added
+    // in a future milestone.
+    core::mem::forget(stack);
+    Some(top)
+}
+
+pub(super) fn enable_user_access_checks() {
+    let features = features();
+    // SAFETY: feature-gated PSTATE writes at EL1. Encodings allow the baseline
+    // softfloat build to run on CPUs both with and without these extensions.
+    unsafe {
+        if features.pan {
+            core::arch::asm!(".inst 0xd500419f", options(nomem, nostack)); // PAN=1
+        }
+        if features.uao {
+            core::arch::asm!(".inst 0xd500407f", options(nomem, nostack)); // UAO=0
+        }
+        core::arch::asm!("isb", options(nomem, nostack));
+    }
+}
+
 pub fn features() -> Features {
-    let (mmfr0, mmfr1, pfr1, isar1): (u64, u64, u64, u64);
+    let (mmfr0, mmfr1, mmfr2, pfr1, isar1): (u64, u64, u64, u64, u64);
     // SAFETY: read-only architectural feature discovery at EL1.
     unsafe {
         core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack));
         core::arch::asm!("mrs {}, id_aa64mmfr1_el1", out(reg) mmfr1, options(nomem, nostack));
+        core::arch::asm!("mrs {}, id_aa64mmfr2_el1", out(reg) mmfr2, options(nomem, nostack));
         core::arch::asm!("mrs {}, id_aa64pfr1_el1", out(reg) pfr1, options(nomem, nostack));
         core::arch::asm!("mrs {}, id_aa64isar1_el1", out(reg) isar1, options(nomem, nostack));
     }
     Features {
         physical_bits: [32, 36, 40, 42, 44, 48][(mmfr0 & 15).min(5) as usize],
         pan: (mmfr1 >> 20) & 15 != 0,
+        uao: (mmfr2 >> 4) & 15 == 1,
         bti: pfr1 & 15 != 0,
         pac: (isar1 >> 4) & 255 != 0,
     }
@@ -285,6 +330,28 @@ pub fn translate(va: u64) -> Option<(u64, MapFlags)> {
 }
 pub fn frame_stats() -> FrameStats {
     MEMORY.lock().as_ref().unwrap().memory().frames.stats()
+}
+/// HHDM-backed frames for slab caches. The memory lock is held only while
+/// removing/returning whole blocks, never while allocating individual slots.
+pub(crate) fn allocate_frames(order: u8) -> Option<FrameBlock> {
+    MEMORY
+        .lock()
+        .as_mut()
+        .expect("MMU not initialized")
+        .memory_mut()
+        .frames
+        .alloc_frames(order)
+        .expect("frame corruption")
+}
+pub(crate) fn release_frames(block: FrameBlock) {
+    MEMORY
+        .lock()
+        .as_mut()
+        .expect("MMU not initialized")
+        .memory_mut()
+        .frames
+        .free_frames(block)
+        .expect("physical frame release failed");
 }
 pub fn table_count() -> usize {
     MEMORY
@@ -429,7 +496,7 @@ pub(super) struct KernelStack {
 }
 impl KernelStack {
     pub(super) fn allocate(slot: usize) -> Option<Self> {
-        assert!(slot < 128);
+        assert!(slot < 192);
         let bottom = STACK_BASE + slot as u64 * STACK_STRIDE + 4096;
         let mut memory = MEMORY.lock();
         let pt = memory.as_mut()?;

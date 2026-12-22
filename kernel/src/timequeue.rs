@@ -1,8 +1,7 @@
 use alloc::collections::BTreeMap;
+pub use axon_abi::Instant;
 use core::task::Waker;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Instant(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TimerId(Instant, u64);
 

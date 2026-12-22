@@ -1,0 +1,10 @@
+[package]
+name = "axon-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axon-abi = { path = "../axon-abi" }
+axon-boot = { path = "../axon-boot" }
+axon-sys = { path = "../axon-sys" }

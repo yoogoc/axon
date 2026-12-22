@@ -1,0 +1,566 @@
+use super::{
+    Region, Table,
+    memory::{Memory, Missing},
+};
+use axon_abi::{
+    Handle, Instant, Status,
+    syscall::{Call, Reply},
+};
+use axon_hal::{
+    data_frames::RamFrames,
+    slab::SlabAllocator,
+    table_pages::TablePages,
+    user_context::State,
+    user_tables::{RamTablePages, UserContext},
+};
+use axon_object::{
+    handle_table::HandleTable,
+    quota::Quota,
+    scope::{DisposalArm, DisposalWait, Scope},
+};
+use axon_syscall::{
+    Basic, Handler, ProcessCalls, ScopeCalls, ThreadCalls, VmarCalls, VmoCalls, dispatch,
+};
+use axon_vm::table_pages::ScopedTablePages;
+
+type Threads<'a> =
+    ThreadCalls<'a, SlabAllocator, RamFrames, Table, crate::sched::Task<State>, Memory<'a>>;
+type Processes<'a> = ProcessCalls<'a, SlabAllocator, RamFrames, Table, Memory<'a>>;
+type PortRef = super::ScopedArc<axon_object::port::Port<SlabAllocator>, SlabAllocator>;
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline IPC must not allocate a box on each syscall"
+)]
+pub(super) enum Outcome {
+    Futex(super::futex::Ticket, Instant),
+    Port(PortRef, Instant),
+    Complete { reply: Reply, exit: bool },
+    Pending(Missing),
+    Ipc(super::ipc::Request),
+    Disposal(DisposalWait<SlabAllocator>),
+}
+type Vmars<'a> = VmarCalls<'a, SlabAllocator, RamFrames, Table>;
+struct Running<'a, H> {
+    owner: &'a Scope<SlabAllocator>,
+    table: &'a super::ScopedArc<HandleTable<SlabAllocator>, SlabAllocator>,
+    basic: H,
+    threads: Threads<'a>,
+    processes: Processes<'a>,
+    scopes: ScopeCalls<'a, SlabAllocator>,
+    vmos: VmoCalls<'a, SlabAllocator, RamFrames>,
+    vmars: Vmars<'a>,
+    scope_memory: Memory<'a>,
+    exit: bool,
+    futex: Option<(super::futex::Ticket, Instant)>,
+    port_wait: Option<(PortRef, Instant)>,
+    ipc: Option<super::ipc::Request>,
+    disposal: Option<DisposalWait<SlabAllocator>>,
+}
+impl<H: Handler> Handler for Running<'_, H> {
+    fn notify_create(&mut self, scope: Handle) -> Result<Handle, Status> {
+        self.basic.notify_create(scope)
+    }
+    fn port_create(&mut self, scope: Handle, capacity: u64) -> Result<Handle, Status> {
+        self.basic.port_create(scope, capacity)
+    }
+    fn notify_signal(&mut self, notification: Handle, bits: u64) -> Result<(), Status> {
+        self.basic.notify_signal(notification, bits)
+    }
+    fn port_bind(
+        &mut self,
+        port: Handle,
+        notification: Handle,
+        mask: u64,
+        key: u64,
+        mode: u64,
+    ) -> Result<(), Status> {
+        let now = crate::time::now();
+        if let Ok(end) = self.table.lookup_object::<super::channel::End>(
+            notification,
+            now,
+            axon_abi::Rights::WAIT,
+        ) {
+            let dest = self
+                .table
+                .lookup_object::<axon_object::port::Port<SlabAllocator>>(
+                    port,
+                    now,
+                    axon_abi::Rights::WRITE,
+                )?;
+            return end.bind(
+                &dest,
+                mask,
+                key,
+                match mode {
+                    0 => true,
+                    1 => false,
+                    _ => return Err(Status::INVALID_ARGS),
+                },
+            );
+        }
+        self.basic.port_bind(port, notification, mask, key, mode)
+    }
+    fn futex_wait(&mut self, address: u64, expected: u64, deadline: Instant) -> Result<(), Status> {
+        self.futex = Some((
+            super::futex::compare(&mut self.scope_memory, address, expected)?,
+            deadline,
+        ));
+        Err(Status::SHOULD_WAIT)
+    }
+    fn futex_wake(&mut self, address: u64, count: u64) -> Result<u64, Status> {
+        super::futex::wake(&mut self.scope_memory, address, count, None)
+    }
+    fn futex_requeue(
+        &mut self,
+        address: u64,
+        count: u64,
+        target: u64,
+        limit: u64,
+    ) -> Result<u64, Status> {
+        super::futex::wake(
+            &mut self.scope_memory,
+            address,
+            count,
+            Some((target, limit)),
+        )
+    }
+    fn port_wait(
+        &mut self,
+        port: Handle,
+        deadline: Instant,
+    ) -> Result<(u64, u64, u64, u64, u64, u64, u64), Status> {
+        let port = self
+            .table
+            .lookup_object::<axon_object::port::Port<SlabAllocator>>(
+                port,
+                crate::time::now(),
+                axon_abi::Rights::WAIT,
+            )?;
+        self.port_wait = Some((port, deadline));
+        Err(Status::SHOULD_WAIT)
+    }
+    fn ipc_call(
+        &mut self,
+        endpoint: Handle,
+        lo: u64,
+        hi: u64,
+        payload: u64,
+        output: u64,
+        deadline: Instant,
+    ) -> Result<(), Status> {
+        self.ipc = Some(super::ipc::Request::prepare(
+            self.owner,
+            self.table,
+            &mut self.scope_memory,
+            endpoint,
+            [lo, hi],
+            payload,
+            output,
+            deadline,
+            true,
+        )?);
+        Ok(())
+    }
+    fn ipc_reply_recv(
+        &mut self,
+        endpoint: Handle,
+        lo: u64,
+        hi: u64,
+        payload: u64,
+        output: u64,
+        deadline: Instant,
+    ) -> Result<(), Status> {
+        self.ipc = Some(super::ipc::Request::prepare(
+            self.owner,
+            self.table,
+            &mut self.scope_memory,
+            endpoint,
+            [lo, hi],
+            payload,
+            output,
+            deadline,
+            false,
+        )?);
+        Ok(())
+    }
+    fn ipc_send(&mut self, handle: Handle, lo: u64, hi: u64, payload: u64) -> Result<(), Status> {
+        use axon_abi::{MsgHeader, Rights};
+        use axon_object::endpoint::Endpoint;
+        let (ep, badge) = self.table.lookup_badged::<Endpoint<SlabAllocator>>(
+            handle,
+            crate::time::now(),
+            Rights::WRITE,
+        )?;
+        let header = MsgHeader::from_words([lo, hi])?;
+        if header.flags & MsgHeader::ONEWAY == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let message = super::ipc::snapshot(
+            self.owner,
+            self.table,
+            &mut self.scope_memory,
+            header,
+            payload,
+        )?;
+        Endpoint::submit(&ep, badge, message)?;
+        Ok(())
+    }
+    fn slot_intercept(&mut self, slot: Handle, ep: Handle, pos: u64) -> Result<u64, Status> {
+        self.basic.slot_intercept(slot, ep, pos)
+    }
+    fn slot_detach(&mut self, slot: Handle, id: u64) -> Result<(), Status> {
+        self.basic.slot_detach(slot, id)
+    }
+    fn chan_create(
+        &mut self,
+        scope: Handle,
+        entries: u64,
+        entry_size: u64,
+    ) -> Result<(Handle, Handle), Status> {
+        super::channel::create(self.owner, self.table, scope, entries, entry_size)
+    }
+    fn chan_map(&mut self, channel: Handle) -> Result<(u64, u64, u64, u64, u64), Status> {
+        super::channel::map(self.owner, self.table, self.scope_memory.root, channel)
+    }
+    fn chan_ring(&mut self, channel: Handle) -> Result<(), Status> {
+        self.table
+            .lookup_object::<super::channel::End>(
+                channel,
+                crate::time::now(),
+                axon_abi::Rights::SIGNAL,
+            )?
+            .ring()
+    }
+    fn chan_take(&mut self, channel: Handle) -> Result<u64, Status> {
+        self.table
+            .lookup_object::<super::channel::End>(
+                channel,
+                crate::time::now(),
+                axon_abi::Rights::WAIT,
+            )?
+            .take()
+    }
+    fn slot_create(&mut self, scope: Handle, key: u64, protocol_id: u64) -> Result<Handle, Status> {
+        self.basic.slot_create(scope, key, protocol_id)
+    }
+    fn slot_rebind(&mut self, slot: Handle, provider: Handle) -> Result<(), Status> {
+        self.basic.slot_rebind(slot, provider)
+    }
+    fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
+        self.basic.endpoint_create(scope, protocol_id)
+    }
+    fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos.create(self.owner, scope, size, RamFrames)
+    }
+    fn vmo_clone(
+        &mut self,
+        vmo: Handle,
+        scope: Handle,
+        offset: u64,
+        len: u64,
+    ) -> Result<Handle, Status> {
+        self.vmos.clone(self.owner, vmo, scope, offset, len)
+    }
+    fn vmo_supply(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        request: u64,
+        buffer: u64,
+    ) -> Result<(), Status> {
+        self.vmos
+            .supply(vmo, offset, request, buffer, &mut self.scope_memory)
+    }
+    fn vmar_map(
+        &mut self,
+        vmar: Handle,
+        vmo: Handle,
+        offset: u64,
+        vmo_offset: u64,
+        len: u64,
+        flags: u64,
+    ) -> Result<u64, Status> {
+        self.vmars.map(
+            self.owner,
+            vmar,
+            vmo,
+            offset,
+            vmo_offset,
+            len,
+            flags,
+            super::placement_sample,
+        )
+    }
+    fn vmar_unmap(&mut self, vmar: Handle, address: u64, len: u64) -> Result<(), Status> {
+        self.vmars.unmap(vmar, address, len)
+    }
+    fn vmar_protect(
+        &mut self,
+        vmar: Handle,
+        address: u64,
+        len: u64,
+        flags: u64,
+    ) -> Result<(), Status> {
+        self.vmars.protect(vmar, address, len, flags)
+    }
+    fn vmo_read(&mut self, vmo: Handle, offset: u64, buffer: u64, size: u64) -> Result<(), Status> {
+        self.vmos
+            .read(vmo, offset, buffer, size, &mut self.scope_memory)
+    }
+    fn vmo_write(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        buffer: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        self.vmos
+            .write(vmo, offset, buffer, size, &mut self.scope_memory)
+    }
+    fn scope_dispose(&mut self, scope: Handle, deadline: Instant) -> Result<(), Status> {
+        match self.scopes.dispose(
+            self.owner,
+            scope,
+            deadline,
+            crate::scope_disposal::queue(),
+            || {
+                self.owner
+                    .allocate_arc(super::ThreadWake(crate::sched::current().0))
+                    .map(|wake| wake as _)
+            },
+        )? {
+            DisposalArm::Ready => Ok(()),
+            DisposalArm::Pending(wait) => {
+                self.disposal = Some(wait);
+                // call() transfers the guard before any reply reaches EL0.
+                Ok(())
+            }
+        }
+    }
+    fn scope_set_disposer(&mut self, scope: Handle, notification: Handle) -> Result<(), Status> {
+        self.basic.scope_set_disposer(scope, notification)
+    }
+    fn scope_dispose_ack(&mut self, scope: Handle) -> Result<(), Status> {
+        self.basic.scope_dispose_ack(scope)
+    }
+    fn scope_info(&mut self, scope: Handle, buffer: u64, size: u64) -> Result<(), Status> {
+        self.scopes
+            .info(scope, buffer, size, &mut self.scope_memory)
+    }
+    fn scope_create(
+        &mut self,
+        parent: Handle,
+        kernel_bytes: u64,
+        objects: u64,
+        handles: u64,
+        phys_pages: u64,
+    ) -> Result<Handle, Status> {
+        self.basic
+            .scope_create(parent, kernel_bytes, objects, handles, phys_pages)
+    }
+    fn proc_bind_exception_port(&mut self, process: Handle, port: Handle) -> Result<(), Status> {
+        self.processes.bind_exception_port(process, port)
+    }
+    fn thread_resume_exception(&mut self, thread: Handle, sequence: u64) -> Result<(), Status> {
+        self.threads.resume_exception(thread, sequence)
+    }
+    fn proc_start(
+        &mut self,
+        process: Handle,
+        thread: Handle,
+        entry: u64,
+        sp: u64,
+        arg0: u64,
+        bootstrap_handle: Handle,
+    ) -> Result<(), Status> {
+        self.processes.start::<crate::sched::Task<State>>(
+            self.owner,
+            process,
+            thread,
+            bootstrap_handle,
+            State::new(entry, sp, arg0, 0),
+            |mut state, handle| {
+                state.x[1] = u64::from(handle.as_raw());
+                state
+            },
+        )
+    }
+    fn proc_create(
+        &mut self,
+        parent_scope: Handle,
+        kernel_bytes: u64,
+        objects: u64,
+        handles: u64,
+        phys_pages: u64,
+        name: u64,
+        name_len: u64,
+    ) -> Result<(Handle, Handle, Handle), Status> {
+        self.processes.create(
+            self.owner,
+            parent_scope,
+            Quota {
+                kernel_bytes,
+                objects,
+                handles,
+                phys_pages,
+            },
+            name,
+            name_len,
+            |owner| {
+                Ok(TablePages::new(
+                    ScopedTablePages::new(owner, RamTablePages),
+                    UserContext::default(),
+                    owner.allocator(),
+                ))
+            },
+        )
+    }
+    fn thread_create(
+        &mut self,
+        process: Handle,
+        name: u64,
+        name_len: u64,
+    ) -> Result<Handle, Status> {
+        self.threads
+            .create(self.owner, process, name, name_len, |owner, runner| {
+                super::prepare_task(owner, 20, runner)
+            })
+    }
+    fn thread_start(
+        &mut self,
+        thread: Handle,
+        entry: u64,
+        sp: u64,
+        arg0: u64,
+        arg1: u64,
+    ) -> Result<(), Status> {
+        self.threads
+            .start(thread, State::new(entry, sp, arg0, arg1))
+    }
+    fn thread_read_state(
+        &mut self,
+        thread: Handle,
+        flavor: u32,
+        buffer: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        self.threads.read_state(thread, flavor, buffer, size)
+    }
+    fn thread_write_state(
+        &mut self,
+        thread: Handle,
+        flavor: u32,
+        buffer: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        self.threads.write_state(thread, flavor, buffer, size)
+    }
+    fn sched_configure(
+        &mut self,
+        thread: Handle,
+        period_ns: u64,
+        budget_ns: u64,
+        priority: u64,
+    ) -> Result<(), Status> {
+        self.threads.configure_prepared(thread, |id| {
+            crate::sched::split_budget(
+                id,
+                period_ns,
+                budget_ns,
+                priority.try_into().map_err(|_| Status::INVALID_ARGS)?,
+            )
+        })
+    }
+    fn thread_kick(&mut self, thread: Handle) -> Result<(), Status> {
+        self.threads.kick(thread)
+    }
+    fn ipc_buffer(&mut self) -> Result<u64, Status> {
+        axon_abi::ipc::buffer_address(crate::sched::slot_index(crate::sched::current().0))
+            .ok_or(Status::BAD_STATE)
+    }
+    fn debuglog_write(&mut self, log: Handle, buffer: u64, size: u64) -> Result<(), Status> {
+        use axon_syscall::UserMemory;
+        self.table.lookup_object::<crate::init::DebugLog>(
+            log,
+            crate::time::now(),
+            axon_abi::Rights::WRITE,
+        )?;
+        let mut bytes = [0; 256];
+        let dst = bytes
+            .get_mut(..usize::try_from(size).map_err(|_| Status::INVALID_ARGS)?)
+            .ok_or(Status::INVALID_ARGS)?;
+        self.scope_memory.read(buffer, dst)?;
+        let text = core::str::from_utf8(dst).map_err(|_| Status::INVALID_ARGS)?;
+        if text.chars().any(char::is_control) {
+            return Err(Status::INVALID_ARGS);
+        }
+        crate::kprintln!("[user] {text}");
+        Ok(())
+    }
+    fn clock_get(&mut self) -> Result<Instant, Status> {
+        self.basic.clock_get()
+    }
+    fn handle_close(&mut self, handle: Handle) -> Result<(), Status> {
+        self.basic.handle_close(handle)
+    }
+    fn handle_dup(&mut self, handle: Handle) -> Result<Handle, Status> {
+        self.basic.handle_dup(handle)
+    }
+    fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
+        self.basic.handle_revoke(handle)
+    }
+    fn thread_exit(&mut self) -> Result<(), Status> {
+        self.exit = true;
+        Ok(())
+    }
+}
+pub(super) fn call(
+    owner: &Scope<SlabAllocator>,
+    table: &super::ScopedArc<HandleTable<SlabAllocator>, SlabAllocator>,
+    root: &Region,
+    call: Call,
+) -> Result<Outcome, Status> {
+    let now = crate::time::now();
+    let mut handler = Running {
+        owner,
+        table,
+        basic: Basic::new(owner, table, crate::time::now)?,
+        threads: Threads::new(table, now, Memory::new(root)),
+        processes: Processes::new(table, now, now.0 as u8, Memory::new(root)),
+        scopes: ScopeCalls::new(table, now),
+        vmos: VmoCalls::new(table, now),
+        vmars: Vmars::new(table, now),
+        scope_memory: Memory::new(root),
+        exit: false,
+        port_wait: None,
+        futex: None,
+        ipc: None,
+        disposal: None,
+    };
+    let reply = dispatch(&mut handler, call);
+    if let Some((ticket, deadline)) = handler.futex {
+        return Ok(Outcome::Futex(ticket, deadline));
+    }
+    if let Some((port, deadline)) = handler.port_wait {
+        return Ok(Outcome::Port(port, deadline));
+    }
+    if let Some(request) = handler.ipc {
+        return Ok(Outcome::Ipc(request));
+    }
+    if let Some(wait) = handler.disposal {
+        return Ok(Outcome::Disposal(wait));
+    }
+    if let Some(missing) = handler
+        .threads
+        .memory()
+        .pending
+        .or(handler.processes.memory().pending)
+        .or(handler.scope_memory.pending)
+    {
+        return Ok(Outcome::Pending(missing));
+    }
+    Ok(Outcome::Complete {
+        reply,
+        exit: handler.exit,
+    })
+}

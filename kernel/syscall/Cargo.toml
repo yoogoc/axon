@@ -1,0 +1,16 @@
+[package]
+name = "axon-syscall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axon-abi = { path = "../../libs/axon-abi" }
+axon-hal = { path = "../hal" }
+axon-kmem = { path = "../kmem" }
+axon-object = { path = "../object" }
+axon-process = { path = "../process" }
+axon-vm = { path = "../vm" }
+
+[build-dependencies]
+axon-syscall-gen = { path = "../../tools/syscall-gen" }

@@ -40,7 +40,7 @@ pub fn run(method: PsciMethod, inject_failure: bool) -> ! {
     for case in cases {
         crate::kprintln!("KTEST BEGIN {}", case.name);
         let irq = sync::disable_interrupts();
-        let thread = crate::sched::spawn(case.name, 20, move || {
+        let thread = crate::sched::spawn_on_bsp(case.name, 20, move || {
             (case.run)();
             complete(
                 case.expected_panic.is_none(),

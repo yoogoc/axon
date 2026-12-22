@@ -1,0 +1,16 @@
+[package]
+name = "axon-object"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axon-abi = { path = "../../libs/axon-abi" }
+axon-hal = { path = "../hal" }
+axon-kmem = { path = "../kmem" }
+
+[dev-dependencies]
+proptest = "1.9"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
