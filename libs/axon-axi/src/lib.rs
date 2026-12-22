@@ -5,6 +5,7 @@ use alloc::{string::String, vec::Vec};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
     pub package: String,
+    pub package_version: u16,
     pub protocols: Vec<Protocol>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +48,19 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
         column: 1,
     };
     let package = expect_package(&mut lexer)?;
+    skip_ws(&mut lexer);
+    let package_version = if peek(&lexer) == Some(b'@') {
+        lexer.advance();
+        let version_position = lexer.position();
+        word(&mut lexer, version_position)?
+            .parse()
+            .map_err(|_| ParseError {
+                position: version_position,
+                kind: ErrorKind::UnexpectedToken,
+            })?
+    } else {
+        1
+    };
     skip_ws(&mut lexer);
     consume(&mut lexer, b';')?;
     skip_ws(&mut lexer);
@@ -116,7 +130,11 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
         protocols.push(Protocol { name, methods });
         skip_ws(&mut lexer);
     }
-    Ok(Document { package, protocols })
+    Ok(Document {
+        package,
+        package_version,
+        protocols,
+    })
 }
 
 struct Lexer<'a> {
@@ -224,6 +242,7 @@ mod tests {
             ),
             Ok(Document {
                 package: "axon.net".into(),
+                package_version: 1,
                 protocols: vec![Protocol {
                     name: "Socket".into(),
                     methods: vec![
