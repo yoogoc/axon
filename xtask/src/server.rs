@@ -105,7 +105,7 @@ pub fn run(release: bool) -> Result<()> {
     let path = format!("target/test-server-{}.journal", std::process::id());
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
-    for records in [0, 3, 4, 6] {
+    for records in [0, 3, 4, 6, 7, 8] {
         if records == 3 {
             startup_override(&options)?;
             crate::image::prepare(release, &options.cmdline, options.profile)?;
@@ -114,7 +114,7 @@ pub fn run(release: bool) -> Result<()> {
     }
     std::fs::remove_file(path)?;
     println!(
-        "\nSERVER PASS: ext4, DHCP, AXI, replacement, demo-kvd handoff, interception, crash recovery and patch replay across five server boots"
+        "\nSERVER PASS: ext4, DHCP, AXI, replacement, demo-kvd handoff, interception, crash recovery and patch replay across seven server boots"
     );
     Ok(())
 }
@@ -235,6 +235,8 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     let base = "active=[] fs_counter=false net=None";
     let counter = "active=[1] fs_counter=true net=None";
     let both = "active=[1,2] fs_counter=false net=Some(2)";
+    let apply = r#"realm apply_patch {"realm":0,"patch":{"layer":"runtime","operations":[{"Intercept":{"key":"fs","instance":18446744073709551615}}]}}"#;
+    let revert = r#"realm revert_patch {"realm":0,"patch_id":3}"#;
     match records {
         0 => {
             term.check("patch ls", base)?;
@@ -315,6 +317,48 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
                     return Err(format!("bad filtered query: {reply}").into());
                 }
             }
+            let before = term.command("journal tail")?;
+            term.check(&format!("call {apply}"), r#"{"Err":"PermissionDenied"}"#)?;
+            term.check(
+                &format!("call --approve {}", apply.replace("runtime", "startup")),
+                r#"{"Err":"InvalidPatch"}"#,
+            )?;
+            term.check(
+                &format!(
+                    "call --approve {}",
+                    apply.replace("18446744073709551615", "1")
+                ),
+                r#"{"Err":"InvalidPatch"}"#,
+            )?;
+            term.check(
+                &format!(
+                    "call --approve {}",
+                    apply.replace("\"realm\":0", "\"realm\":1")
+                ),
+                r#"{"Err":"PermissionDenied"}"#,
+            )?;
+            if term.command("journal tail")? != before {
+                return Err("rejected patch changed journal".into());
+            }
+            term.check("realm counter status", "fs counter off")?;
+            term.check(&format!("call --approve {apply}"), r#"{"Ok":3}"#)?;
+            term.check(&format!("call {revert}"), r#"{"Err":"PermissionDenied"}"#)?;
+            term.check("patch ls", "active=[3] fs_counter=true net=None")?;
+            term.check("journal query apply", "seq=6 apply id=3 ")?;
+        }
+        7 => {
+            term.check("patch ls", "active=[3] fs_counter=true net=None")?;
+            term.check("call fs sync {}", r#"{"Ok":null}"#)?;
+            term.check("realm counter status", "on calls=1 ")?;
+            term.check(&format!("call --approve {revert}"), r#"{"Ok":null}"#)?;
+            term.check(&format!("call --approve {revert}"), r#"{"Err":"NotFound"}"#)?;
+            term.check("realm counter status", "fs counter off")?;
+        }
+        8 => {
+            term.check("patch ls", base)?;
+            term.check("journal query revert", "seq=7 revert id=3 ")?;
+            term.check("realm counter status", "fs counter off")?;
+            check_log(&mut term)?;
         }
         _ => unreachable!(),
     }
