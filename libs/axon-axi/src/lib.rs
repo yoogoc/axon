@@ -406,7 +406,10 @@ fn compatible_type(old: &TypeDecl, new: &TypeDecl) -> bool {
                 ..
             },
         ) => {
-            old_variants == &new_variants[..old_variants.len().min(new_variants.len())]
+            old_variants
+                .iter()
+                .zip(new_variants)
+                .all(|(old, new)| old == new)
                 && new_variants.len() >= old_variants.len()
         }
         (TypeDecl::Resource { base: a, .. }, TypeDecl::Resource { base: b, .. }) => a == b,
@@ -1214,6 +1217,20 @@ mod tests {
         let encoded = ty.encode_value(b"hello").unwrap();
         assert_eq!(encoded.len(), 16);
         assert_eq!(ty.decode_value(&encoded).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn compatibility_allows_appending_enum_variants() {
+        let baseline = parse_and_validate("package net; enum E { A, B }").unwrap();
+        let current = parse_and_validate("package net; enum E { A, B, C }").unwrap();
+        assert!(check_compatibility(&baseline, &current).is_ok());
+    }
+
+    #[test]
+    fn compatibility_rejects_reordered_enum_variants() {
+        let baseline = parse_and_validate("package net; enum E { A, B }").unwrap();
+        let current = parse_and_validate("package net; enum E { B, A }").unwrap();
+        assert!(check_compatibility(&baseline, &current).is_err());
     }
 
     #[test]
