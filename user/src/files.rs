@@ -5,6 +5,14 @@ use core::{fmt::Write, ops::ControlFlow};
 
 const ROOT_DEVICE: &str = "dev.blk.0";
 
+pub fn offset_path(arg: &str) -> Option<(u64, &str)> {
+    let Some(args) = arg.strip_prefix("-o ") else {
+        return Some((0, arg));
+    };
+    let (offset, path) = args.split_once(' ')?;
+    (!path.is_empty()).then_some((offset.parse().ok()?, path))
+}
+
 /// Five hot blocks plus scratch use at most 24 KiB of payload on the 256 KiB heap.
 pub fn mount_root<D: BlockDevice>(device: D) -> Result<Ext4Fs<D>, Ext4Error> {
     Ext4Fs::mount_cached(device, 5)
@@ -89,6 +97,15 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
         u32::try_from(resolved.id).map_err(|_| Ext4Error::InvalidInode.into())
     }
 
+    pub fn open_regular(&mut self, arg: &str) -> Result<axon_vfsd::Inode, ResolveError> {
+        let number = self.inode(arg)?;
+        let file = self.root.inode(number)?;
+        if !file.is_file() {
+            return Err(Ext4Error::NotFile.into());
+        }
+        Ok(file)
+    }
+
     pub fn read_file(
         &mut self,
         arg: &str,
@@ -143,17 +160,8 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
                 result
             }
             "cat" if !arg.is_empty() => {
-                let (offset, path) = if let Some(args) = arg.strip_prefix("-o ") {
-                    if let Some((offset, path)) = args.split_once(' ')
-                        && let Ok(offset) = offset.parse::<u64>()
-                        && !path.is_empty()
-                    {
-                        (offset, path)
-                    } else {
-                        return out.write_str("cat: invalid arguments\r\n");
-                    }
-                } else {
-                    (0, arg)
+                let Some((offset, path)) = offset_path(arg) else {
+                    return out.write_str("cat: invalid arguments\r\n");
                 };
                 // Bound output and allocations so a large file cannot monopolize the NIC loop.
                 let mut data = alloc::vec![0; 8193];
