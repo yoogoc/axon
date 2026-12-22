@@ -964,6 +964,12 @@ mod tests {
         assert_eq!(document.protocols[0].id, protocol_id("net", "P", 1));
     }
     #[test]
+    fn protocol_id_changes_with_package_version() {
+        let v1 = protocol_id("net", "P", 1);
+        let v2 = protocol_id("net", "P", 2);
+        assert_ne!(v1, v2);
+    }
+    #[test]
     fn package_parser_reports_position() {
         let e = parse("pack").unwrap_err();
         assert_eq!(e.position, Position { line: 1, column: 1 });
