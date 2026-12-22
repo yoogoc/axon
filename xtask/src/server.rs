@@ -106,12 +106,51 @@ pub fn run(release: bool) -> Result<()> {
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
     for records in [0, 3, 4, 5] {
+        if records == 3 {
+            startup_override(&options)?;
+            crate::image::prepare(release, &options.cmdline, options.profile)?;
+        }
         session(&mut options, records)?;
     }
     std::fs::remove_file(path)?;
     println!(
-        "\nSERVER PASS: ext4, DHCP, AXI, replacement, demo-kvd handoff, interception, crash recovery and patch replay across four boots"
+        "\nSERVER PASS: ext4, DHCP, AXI, replacement, demo-kvd handoff, interception, crash recovery and patch replay across five server boots"
     );
+    Ok(())
+}
+
+fn startup_override(options: &qemu::Options) -> Result<()> {
+    let disk = options.journal.as_ref().ok_or("no test journal")?;
+    let before = std::fs::read(disk)?;
+    crate::image::prepare_with_patch(
+        options.release,
+        &options.cmdline,
+        options.profile,
+        Some(std::path::Path::new("examples/patches/audit.yml")),
+    )?;
+    let (mut term, child, boot) = launch(options)?;
+    if !boot.contains("journald: replayed 3 records") {
+        return Err("startup layer lost journal records".into());
+    }
+    term.check(
+        "patch ls",
+        "active=[1,2] fs_counter=true net=startup startup.fs_counter=true",
+    )?;
+    term.check("call fs sync {}", r#"{"Ok":null}"#)?;
+    term.check("realm counter status", "fs counter on calls=1 ")?;
+    term.check("call net link_up {}", "true")?;
+    let tree = term.command("realm ls")?;
+    if !tree
+        .lines()
+        .any(|line| line.starts_with("/net ") && line.contains("Active generation=2 "))
+    {
+        return Err(format!("expected exactly one net replacement: {tree}").into());
+    }
+    shutdown(term, child)?;
+    if before != std::fs::read(disk)? {
+        return Err("temporary layer modified durable journal".into());
+    }
+    println!("STARTUP PASS: temporary overrides above 3 records, journal byte-identical");
     Ok(())
 }
 
