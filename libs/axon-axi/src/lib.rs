@@ -24,6 +24,12 @@ pub struct Method {
     pub name: String,
     pub arguments: Vec<Field>,
     pub result: Option<String>,
+    pub annotations: Vec<Annotation>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Annotation {
+    Effect(String),
+    Idempotent,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -101,6 +107,8 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
                 break;
             }
             let method_start = lexer.position();
+            let annotations = parse_annotations(&mut lexer)?;
+            skip_ws(&mut lexer);
             let method_name = word(&mut lexer, method_start)?.into();
             skip_ws(&mut lexer);
             consume(&mut lexer, b'(')?;
@@ -145,6 +153,7 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
                 name: method_name,
                 arguments,
                 result,
+                annotations,
             });
         }
         protocols.push(Protocol { name, methods });
@@ -199,6 +208,37 @@ fn parse_version(l: &mut Lexer<'_>) -> Result<u16, ParseError> {
 fn starts_with(l: &Lexer<'_>, word: &str) -> bool {
     l.source[l.offset..].starts_with(word)
 }
+fn parse_annotations(l: &mut Lexer<'_>) -> Result<Vec<Annotation>, ParseError> {
+    let mut annotations = Vec::new();
+    loop {
+        skip_ws(l);
+        if peek(l) != Some(b'@') {
+            return Ok(annotations);
+        }
+        l.advance();
+        let position = l.position();
+        let name = word(l, position)?;
+        match name {
+            "idempotent" => annotations.push(Annotation::Idempotent),
+            "effect" => {
+                skip_ws(l);
+                consume(l, b'(')?;
+                skip_ws(l);
+                let value = word(l, l.position())?.into();
+                skip_ws(l);
+                consume(l, b')')?;
+                annotations.push(Annotation::Effect(value));
+            }
+            _ => {
+                return Err(ParseError {
+                    position,
+                    kind: ErrorKind::UnexpectedToken,
+                });
+            }
+        }
+    }
+}
+
 fn expect_word(l: &mut Lexer<'_>, expected: &str, p: Position) -> Result<(), ParseError> {
     if word(l, p)? == expected {
         Ok(())
@@ -273,7 +313,7 @@ mod tests {
     fn parser_retains_protocol_methods_and_fields() {
         assert_eq!(
             parse(
-                "package axon.net @2; import axon.common @1; protocol Socket { connect(addr: SocketAddr, timeout_ms: u32) -> Result; local_addr(); }"
+                "package axon.net @2; import axon.common @1; protocol Socket { @effect(write) @idempotent connect(addr: SocketAddr, timeout_ms: u32) -> Result; local_addr(); }"
             ),
             Ok(Document {
                 package: "axon.net".into(),
@@ -297,12 +337,17 @@ mod tests {
                                     ty: "u32".into()
                                 }
                             ],
-                            result: Some("Result".into())
+                            result: Some("Result".into()),
+                            annotations: vec![
+                                Annotation::Effect("write".into()),
+                                Annotation::Idempotent,
+                            ]
                         },
                         Method {
                             name: "local_addr".into(),
                             arguments: Vec::new(),
-                            result: None
+                            result: None,
+                            annotations: Vec::new()
                         }
                     ]
                 }]
