@@ -131,6 +131,11 @@ fn type_name(declaration: &TypeDecl) -> &str {
     }
 }
 
+pub fn parse_and_validate(source: &str) -> Result<Document, ParseError> {
+    let document = parse(source)?;
+    validate(&document)?;
+    Ok(document)
+}
 pub fn parse_type(source: &str) -> Result<TypeExpr, ParseError> {
     let mut lexer = Lexer {
         source,
@@ -894,6 +899,15 @@ mod tests {
         let document = parse("package net; protocol P {} protocol P {}").unwrap();
         assert_eq!(
             validate(&document).unwrap_err().kind,
+            ErrorKind::DuplicateDeclaration
+        );
+    }
+    #[test]
+    fn parse_and_validate_rejects_duplicate_protocols() {
+        assert_eq!(
+            parse_and_validate("package net; protocol P {} protocol P {}")
+                .unwrap_err()
+                .kind,
             ErrorKind::DuplicateDeclaration
         );
     }
