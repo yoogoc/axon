@@ -65,6 +65,35 @@ pub enum ScopeState {
     Disposing,
     Disposed,
 }
+#[inline]
+fn disposal_ready(phase: ScopeState, logical_done: bool, charges: usize, children: usize) -> bool {
+    phase == ScopeState::Disposing && logical_done && charges == 0 && children == 0
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn disposal_ready_requires_all_guards() {
+    let phase = if kani::any() {
+        ScopeState::Disposing
+    } else {
+        ScopeState::Active
+    };
+    let done = kani::any::<bool>();
+    let charges = kani::any::<usize>();
+    let children = kani::any::<usize>();
+    if disposal_ready(phase, done, charges, children) {
+        assert_eq!(phase, ScopeState::Disposing);
+        assert!(done);
+        assert_eq!(charges, 0);
+        assert_eq!(children, 0);
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn disposal_ready_cannot_complete_active_scope() {
+    assert!(!disposal_ready(ScopeState::Active, true, 0, 0));
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopeInfo {
     pub koid: Koid,
@@ -139,14 +168,15 @@ impl<A: BlockAllocator> Account<A> {
         loop {
             let ledger = {
                 let mut state = current.inner.lock();
-                if state.phase != ScopeState::Disposing
-                    || !state.logical_done
-                    || state.charges != 0
-                    || state
+                if !disposal_ready(
+                    state.phase,
+                    state.logical_done,
+                    state.charges,
+                    state
                         .ledger
                         .as_ref()
-                        .is_none_or(|ledger| ledger.info().children != 0)
-                {
+                        .map_or(0, |ledger| ledger.info().children),
+                ) {
                     return;
                 }
                 state.ledger.take().unwrap()
