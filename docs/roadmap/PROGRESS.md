@@ -1485,6 +1485,10 @@
 - **T2.7 设备清单**：`85907e4`、`61de14f`、`d935be2` 从 DTB 校验 32 个 MMIO 窗口及 SPI，以单条 136 字节消息交付驱动映射与元数据。`d5ad1c7`、`b4d956d`、`49fdac2`、`c176805` 对真实 DeviceID 做一次预探测；QEMU minimal / server 分别列出 4 / 5 个设备。逐条比对 Manager list、describe、探测日志和 Sysgraph 实例 ID。SPI 是元数据，不授予 IRQ 权限。
 - **T2.11 / T2.12 结构化日志**：`91c139f`、`7b634d8`、`ed4f3f4` 至 `78754cf` 接入 AXI Sink、16 条本地历史、控制台及共享卷。minimal / server 分别启动 9 / 11 个服务；五次 server 启动读到 0、3、3、4、6 条记录。非法 target 未入卷；冷启动后 `seq=5` 日志 AXI 内容逐字节相同，未重新输出。仍是同步写入固定卷，非分段文件或内核日志汇聚。
 - **回归**：`78754cf` 工作区 809 项通过，格式、严格 Clippy、架构边界（63 个核心源文件）与本地 AXI 基线通过；内核 debug、release、SMP4 各 72/72，故障注入仅 `framework::injected_failure` 失败，后继测试通过，退出码 1。boot 单核和四核均曾在 `0x6ffefed8` 越过栈下界；`47420c8` 将嵌套 IPC 自测缓冲区移到堆，同一 init 镜像在两种配置均 `stage=9 status=0 exit=0`、UTEST PASS。
+- **T2.4 / T2.12**：`418be32`、`aa43ce0`、`01390ab`、`b946de3`、`aff36fc` 统一 AP1 文件与一次性审批的 Manager Slot 调用。仅允许根 Realm 的可信 net 替换和 fs 截获操作。七次 server 冷启动记录数为 0、3（临时层）、3、4、6、7、8；未授权、错误层、错误实例或 Realm 不修改 journal；自动 ID 3 在 `seq=6` 提交，`seq=7` 撤销，重启恢复基线。`a99bd34`、`610fcfe` 验证 `realm ls /team/job` 的管理根隔离与递归删除后失效。
+- **T2.7 / T2.9**：`a5d0b59`、`624ad90` 在构建期编译四个可信驱动的 TOML 匹配表，guest 仅领取匹配的 MMIO transport。`b464427`、`00e8fa4` 为只读 ext4 根引入每设备 LRU（含 scratch 最多 24 KiB），journal 仍直接读写。devmgr 11 项、vfsd 38 项宿主测试及 Linux 真实 1 / 2 / 4 KiB 块镜像测试通过。`f9a5588` 将单核、四核 boot 串口判定加入 CI；本地两种配置均正常退出，未触发远端 Actions。
+- **T2.2 / T2.5**：`cb952ca`、`6b4c22f` 生成独立 AXI 载荷与依赖，八种系统事件均与动态 codec 逐字节一致。`0e9978d` 限制这些名称只能由持有对应 Broker 的宿主通过活跃会话发布，普通客户端即使提供合法载荷也不能伪造或持久化。
+- **T2.8 / T2.10**：`6007733` 从实际 DMA 队列取得根盘序列号，ash 的 `call dev.blk.0 get_id {}` 返回 `"AXON-ROOT-01"`。`a2299a0`、`b7407cb` 使用协商后的 STATUS 及配置代数读取 MAC 和链路；断链时阻止帧 I/O，保留租约到期处理。virtio / netd 共 29 项宿主测试、minimal 和七次 server 原生启动通过。
 - **仍待交付**：驱动与 ash 同进程，DMA 使用引导预留页，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、DMA 授权、文件 pager、文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
