@@ -125,6 +125,13 @@ impl Reactor {
             .iter()
             .any(|event| event.key == key && event.kind == EventKind::Reply)
     }
+    pub fn retain_replies(&mut self, key: u64) -> usize {
+        let before = self.queue.len();
+        self.queue
+            .retain(|event| event.kind != EventKind::Reply || event.key == key);
+        before - self.queue.len()
+    }
+
     pub fn pop(&mut self) -> Option<Event> {
         self.queue.pop_front()
     }
@@ -222,6 +229,36 @@ mod tests {
         );
         assert!(!reactor.has_reply(7));
     }
+    #[test]
+    fn retain_replies_keeps_only_requested_key() {
+        let mut reactor = Reactor::new(3).unwrap();
+        reactor
+            .push(Event {
+                key: 1,
+                kind: EventKind::Reply,
+                data: [0; 4],
+            })
+            .unwrap();
+        reactor
+            .push(Event {
+                key: 2,
+                kind: EventKind::Reply,
+                data: [0; 4],
+            })
+            .unwrap();
+        reactor
+            .push(Event {
+                key: 3,
+                kind: EventKind::Readable,
+                data: [0; 4],
+            })
+            .unwrap();
+        assert_eq!(reactor.retain_replies(2), 1);
+        assert!(reactor.has_reply(2));
+        assert!(!reactor.has_reply(1));
+        assert_eq!(reactor.len(), 2);
+    }
+
     #[test]
     fn clear_returns_count_and_reopens_capacity() {
         let mut reactor = Reactor::new(2).unwrap();
