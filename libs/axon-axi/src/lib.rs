@@ -176,6 +176,23 @@ pub fn check_compatibility(baseline: &Document, current: &Document) -> Result<()
             kind: ErrorKind::UnexpectedToken,
         });
     }
+    for old_type in &baseline.types {
+        let old_name = type_name(old_type);
+        let new_type = current
+            .types
+            .iter()
+            .find(|item| type_name(item) == old_name)
+            .ok_or(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::DuplicateDeclaration,
+            })?;
+        if !compatible_type(old_type, new_type) {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+    }
     for old_protocol in &baseline.protocols {
         let new_protocol = current
             .protocols
@@ -288,6 +305,36 @@ pub fn validate(document: &Document) -> Result<(), ParseError> {
     Ok(())
 }
 
+fn compatible_type(old: &TypeDecl, new: &TypeDecl) -> bool {
+    match (old, new) {
+        (
+            TypeDecl::Struct {
+                fields: old_fields, ..
+            },
+            TypeDecl::Struct {
+                fields: new_fields, ..
+            },
+        ) => {
+            old_fields.iter().zip(new_fields).all(|(a, b)| a == b)
+                && new_fields.len() >= old_fields.len()
+        }
+        (
+            TypeDecl::Enum {
+                variants: old_variants,
+                ..
+            },
+            TypeDecl::Enum {
+                variants: new_variants,
+                ..
+            },
+        ) => {
+            old_variants == &new_variants[..old_variants.len().min(new_variants.len())]
+                && new_variants.len() >= old_variants.len()
+        }
+        (TypeDecl::Resource { base: a, .. }, TypeDecl::Resource { base: b, .. }) => a == b,
+        _ => false,
+    }
+}
 fn validate_fields(fields: &[Field]) -> Result<(), ParseError> {
     for (index, field) in fields.iter().enumerate() {
         if fields[index + 1..]
