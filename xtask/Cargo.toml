@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 axon-boot = { path = "../libs/axon-boot" }
+axon-axi = { path = "../libs/axon-axi" }
 sha2 = "0.10.9"
 addr2line = "0.25.1"
 proc-macro2 = "1"

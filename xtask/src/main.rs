@@ -1,5 +1,6 @@
 use std::{env, path::Path, process::Command};
 
+mod axi;
 mod bootfs;
 mod check_arch;
 mod image;
@@ -36,6 +37,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("test") => test::run(&args[1..])?,
         Some("check-arch") if args.len() == 1 => check_arch::run()?,
+        Some("axi-check") => axi::check(&args[1..])?,
         Some("clean") if args.len() == 1 => {
             for path in ["target/esp", "target/limine"] {
                 match std::fs::remove_dir_all(path) {
