@@ -12,11 +12,23 @@ use axon_sys::OwnedHandle;
 pub struct Slot {
     reactor: Reactor,
     handle: OwnedHandle,
+    wait_for_admission: bool,
 }
 
 impl Slot {
     pub fn new(reactor: Reactor, handle: OwnedHandle) -> Self {
-        Self { reactor, handle }
+        Self {
+            reactor,
+            handle,
+            wait_for_admission: false,
+        }
+    }
+
+    /// For byte-only calls behind a caller-supplied timeout. Wait for a busy
+    /// Endpoint to admit the request; never retry after a successful submission.
+    pub fn wait_for_admission(mut self) -> Self {
+        self.wait_for_admission = true;
+        self
     }
 }
 
@@ -76,11 +88,18 @@ impl Slot {
             ..Default::default()
         };
         let mut frame = vec![0; MAX_FRAME];
-        let mut reply = self
-            .reactor
-            .submit_with_handles(self.handle.as_handle(), header, body, handles)?
-            .receive(&mut frame)
-            .await?;
+        let pending = if self.wait_for_admission && handles.is_empty() {
+            loop {
+                match self.reactor.submit(self.handle.as_handle(), header, body) {
+                    Err(Status::SHOULD_WAIT) => self.reactor.sleep(100_000).await?,
+                    result => break result?,
+                }
+            }
+        } else {
+            self.reactor
+                .submit_with_handles(self.handle.as_handle(), header, body, handles)?
+        };
+        let mut reply = pending.receive(&mut frame).await?;
         let expected = MsgHeader {
             len: reply.payload.len() as u32,
             handles: reply.header.handles,
