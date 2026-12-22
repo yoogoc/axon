@@ -7,7 +7,50 @@ use axon_object::resource::DmaResource;
 const PAGE: u64 = PAGE_SIZE as u64;
 const MAX_SIZE: u64 = MAX_CONTIGUOUS_PAGES as u64 * PAGE;
 
+/// Independent page leases survive CPU unmap and VMO teardown. The driver
+/// must quiesce hardware before releasing the last pin.
+pub struct PinnedPages<A: BlockAllocator, F: Frame> {
+    pages: Vec<PageRef<A, F>, ScopeAllocator<A>>,
+}
+impl<A: BlockAllocator, F: Frame> PinnedPages<A, F> {
+    pub fn addresses(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.pages.iter().map(|page| page.address())
+    }
+}
+
 impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
+    pub fn pin_dma(
+        &self,
+        owner: &Scope<A>,
+        authority: &CapRef<A>,
+        now: Instant,
+        offset: u64,
+        len: u64,
+    ) -> Result<PinnedPages<A, S::Frame>, Status> {
+        let issuer = DmaResource::authorize(authority, now)?;
+        if self.kind != VmoKind::Contiguous(issuer) || self.info().scope != owner.id() {
+            return Err(Status::ACCESS_DENIED);
+        }
+        if len == 0 || !(offset | len).is_multiple_of(PAGE) {
+            return Err(Status::INVALID_ARGS);
+        }
+        if offset > self.size || len > self.size - offset {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        self.budget.check_active()?;
+        let mut pages = Vec::new_in(owner.allocator());
+        pages
+            .try_reserve_exact((len / PAGE) as usize)
+            .map_err(|_| Status::NO_MEMORY)?;
+        // Reserve before taking the lock; clone only resident pages, never fault.
+        let state = self.state.lock();
+        let head = self.ready_head(&state)?;
+        for index in offset / PAGE..(offset + len) / PAGE {
+            pages.push(head.pages.get(index).ok_or(Status::BAD_STATE)?.clone());
+        }
+        Ok(PinnedPages { pages })
+    }
+
     pub(crate) fn is_dma(&self) -> bool {
         matches!(self.kind, VmoKind::Contiguous(_))
     }

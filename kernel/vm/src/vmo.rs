@@ -23,6 +23,7 @@ use axon_object::{
     scope::{Charge, Scope, ScopeAllocator, ScopeBudget, ScopedArc, ScopedWeak},
     wait::{WaitQueue, WaitRegistration, Waiter, WakeRef},
 };
+pub use dma::PinnedPages;
 
 pub struct CommittedPage<A: BlockAllocator, F: Frame> {
     frame: F,

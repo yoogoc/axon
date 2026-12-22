@@ -103,6 +103,108 @@ fn contiguous_ram_is_eager_stable_and_never_executable() {
 }
 
 #[test]
+fn overlapping_pins_retain_only_their_pages_after_unmap_and_vmo_teardown() {
+    let (backend, owner, source) = fixture();
+    let auth = grant(&owner);
+    let dma = Vmo::contiguous_with(
+        &owner,
+        auth.root(),
+        Instant(0),
+        16384,
+        4096,
+        source.clone(),
+        |v| Ok(v.clone()),
+    )
+    .unwrap();
+    let space = root(&owner, &source);
+    let mapping = space
+        .map(&owner, &dma, request(0, dma.size()), no_entropy)
+        .unwrap();
+    space
+        .fault(mapping.range.start, FaultAccess::Write)
+        .unwrap();
+    let base = dma.commit_page(0).unwrap().address();
+    let before = owner.info().quota.used.phys_pages;
+    let left = dma
+        .pin_dma(&owner, auth.root(), Instant(0), 0, 8192)
+        .unwrap();
+    let right = dma
+        .pin_dma(&owner, auth.root(), Instant(0), 4096, 8192)
+        .unwrap();
+    assert_eq!(owner.info().quota.used.phys_pages, before);
+    space.unmap(mapping.range.start, dma.size()).unwrap();
+    drop((space, auth));
+    owner.begin_dispose();
+    assert_eq!(left.addresses().collect::<Vec<_>>(), [base, base + 4096]);
+    assert_eq!(
+        right.addresses().collect::<Vec<_>>(),
+        [base + 4096, base + 8192]
+    );
+    assert_eq!(source.0.frames.load(Ordering::Relaxed), 3);
+    drop(left);
+    assert_eq!(owner.info().quota.used.phys_pages, 2);
+    drop(right);
+    assert_eq!(owner.info().quota.used.phys_pages, 0);
+    drop(dma);
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn pin_checks_origin_owner_and_entire_range_before_retaining_ram() {
+    let (backend, owner, source) = fixture();
+    let other = Scope::root(quota(), backend.clone()).unwrap();
+    let auth = grant(&owner);
+    let wrong = grant(&owner);
+    let dma = Vmo::contiguous_with(
+        &owner,
+        auth.root(),
+        Instant(0),
+        8192,
+        4096,
+        source.clone(),
+        |v| Ok(v.clone()),
+    )
+    .unwrap();
+    let anon = Vmo::anonymous(&owner, 4096, source.clone()).unwrap();
+    let before = owner.info();
+    assert_eq!(
+        anon.pin_dma(&owner, auth.root(), Instant(0), 0, 4096).err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        dma.pin_dma(&other, auth.root(), Instant(0), 0, 4096).err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        dma.pin_dma(&owner, wrong.root(), Instant(0), 0, 4096).err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    let pin = |offset, len| {
+        dma.pin_dma(&owner, auth.root(), Instant(0), offset, len)
+            .err()
+    };
+    for (offset, len) in [(0, 0), (1, 4096), (0, 4097)] {
+        assert_eq!(pin(offset, len), Some(Status::INVALID_ARGS));
+    }
+    for (offset, len) in [
+        (4096, 8192),
+        (8192, 4096),
+        (u64::MAX - 4095, 4096),
+        (4096, u64::MAX - 4095),
+    ] {
+        assert_eq!(pin(offset, len), Some(Status::INVALID_ADDRESS));
+    }
+    backend.fail(true);
+    assert_eq!(pin(0, 4096), Some(Status::NO_MEMORY));
+    backend.fail(false);
+    assert_eq!(owner.info(), before);
+    CapNode::revoke(auth.root(), Instant(0)).unwrap();
+    assert_eq!(pin(0, 4096), Some(Status::BAD_HANDLE));
+    drop((auth, wrong, dma, anon, other));
+    recovered(backend, owner, source);
+}
+
+#[test]
 fn page_budget_is_reserved_before_requesting_the_run() {
     let (backend, owner, source) = fixture();
     let auth = grant(&owner);
