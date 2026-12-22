@@ -37,6 +37,62 @@ fn image() -> Vec<u8> {
     disk
 }
 
+fn extent(disk: &mut [u8], pos: usize, logical: u32, length: u16, physical: u32) {
+    put32(disk, pos, logical);
+    put16(disk, pos + 4, length);
+    put32(disk, pos + 8, physical);
+}
+
+#[test]
+fn reads_indexed_extents_holes_unwritten_blocks_and_eof() {
+    let mut disk = image();
+    put32(&mut disk, FILE + 4, 3 * B as u32 + 2);
+    put16(&mut disk, FILE + 42, 2);
+    put16(&mut disk, FILE + 46, 1);
+    for (index, block, key) in [(0, 7, 0), (1, 8, 2)] {
+        let pos = FILE + 52 + index * 12;
+        put32(&mut disk, pos, key);
+        put32(&mut disk, pos + 4, block as u32);
+        put16(&mut disk, block * B, 0xf30a);
+        put16(&mut disk, block * B + 2, 1 + index as u16);
+        put16(&mut disk, block * B + 4, 84);
+    }
+    extent(&mut disk, 7 * B + 12, 0, 1, 9);
+    extent(&mut disk, 8 * B + 12, 2, 0x8001, 10);
+    extent(&mut disk, 8 * B + 24, 3, 1, 11);
+    disk[9 * B..12 * B].fill(42);
+    let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
+    let mut out = [9; 2 * B + 5];
+    assert_eq!(fs.read_at(12, B as u64 - 1, &mut out), Ok(2 * B + 3));
+    assert_eq!(out[0], 42);
+    assert_eq!(&out[1..1 + 2 * B], &[0; 2 * B]);
+    assert_eq!(&out[1 + 2 * B..], &[42, 42, 9, 9]);
+    assert_eq!(fs.read_at(12, u64::MAX, &mut out), Ok(0));
+    assert_eq!(fs.read_at(ROOT_INODE, 0, &mut out), Err(Error::NotFile));
+}
+
+#[test]
+fn rejects_invalid_extent_headers_ranges_and_depth() {
+    for (off, val) in [
+        (0, 0),
+        (2, 5),
+        (4, 0),
+        (6, 6),
+        (6, 1),
+        (16, 0),
+        (18, 1),
+        (20, 32),
+    ] {
+        let mut disk = image();
+        put32(&mut disk, FILE + 4, 1);
+        put16(&mut disk, FILE + 42, 1);
+        extent(&mut disk, FILE + 52, 0, 1, 9);
+        put16(&mut disk, FILE + 40 + off, val);
+        let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
+        assert_eq!(fs.read_at(12, 0, &mut [0]), Err(Error::CorruptExtent));
+    }
+}
+
 #[test]
 fn mounts_and_checks_inode_numbers_and_high_sizes() {
     let mut disk = image();

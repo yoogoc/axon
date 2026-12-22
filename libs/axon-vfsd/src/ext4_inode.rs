@@ -22,9 +22,18 @@ impl Inode {
     }
 }
 
+pub(crate) struct DiskInode {
+    pub info: Inode,
+    pub blocks: [u8; 60],
+}
+
 impl<D: BlockDevice> Ext4Fs<D> {
     /// Read the inode table, not the advisory file type in a directory entry.
     pub fn inode(&mut self, number: u32) -> Result<Inode, Error> {
+        Ok(self.disk_inode(number)?.info)
+    }
+
+    pub(crate) fn disk_inode(&mut self, number: u32) -> Result<DiskInode, Error> {
         let block_size = self.superblock().block_size;
         let raw = self.inode_bytes(number)?;
         let inode = Inode {
@@ -42,7 +51,10 @@ impl<D: BlockDevice> Ext4Fs<D> {
         if flags & UNSUPPORTED != 0 || (inode.is_dir() || inode.is_file()) && flags & EXTENTS == 0 {
             return Err(Error::UnsupportedFeature);
         }
-        Ok(inode)
+        Ok(DiskInode {
+            info: inode,
+            blocks: raw[40..100].try_into().unwrap(),
+        })
     }
 }
 
