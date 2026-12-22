@@ -35,6 +35,9 @@ test = false
 bench = false
 required-features = ["freestanding"]
 
+[build-dependencies]
+axon-axi = { path = "../libs/axon-axi" }
+
 [dependencies]
 axon-journald = { path = "../libs/axon-journald" }
 axon-axi = { path = "../libs/axon-axi" }
