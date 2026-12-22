@@ -66,6 +66,14 @@ impl Ctx {
         Ok(())
     }
 
+    fn close_admission(&self) {
+        self.disposed.set(true);
+        if let Some(gate) = &self.registry.visibility {
+            gate.set(false);
+        }
+        self.effects.wake();
+    }
+
     /// Normal unload. Await every asynchronous disposer in reverse order
     /// before acknowledging kernel disposal. No RefCell borrow crosses a poll.
     pub async fn dispose_async(&self) -> Result<(), Error> {
@@ -79,8 +87,7 @@ impl Ctx {
             return Err(Error::Busy);
         }
         let _drain = Drain(&self.effects.draining);
-        self.disposed.set(true);
-        self.effects.wake();
+        self.close_admission();
         poll_fn(|cx| {
             loop {
                 let effect = self.effects.stack.borrow_mut().pop();
@@ -113,8 +120,7 @@ impl Ctx {
         if self.effects.draining.replace(true) {
             return;
         }
-        self.disposed.set(true);
-        self.effects.wake();
+        self.close_admission();
         loop {
             let effect = self.effects.stack.borrow_mut().pop();
             match effect {

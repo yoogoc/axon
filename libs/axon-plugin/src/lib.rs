@@ -6,6 +6,7 @@ use axon_axi::Message;
 pub use axon_plugin_macros::plugin;
 use core::any::Any;
 use core::cell::Cell;
+pub mod colocated;
 mod effects;
 mod events;
 pub use axon_events::{Dispatch as Mode, Next, TypedEvent as Event};
@@ -47,7 +48,7 @@ pub trait Plugin: Sized + 'static {
     fn apply(ctx: &Ctx, config: Self::Config) -> impl Future<Output = Result<(), Error>>;
 }
 
-pub struct Host<P: Plugin> {
+pub struct Host<P> {
     ctx: Rc<Ctx>,
     apply: Option<ApplyFuture>,
     _plugin: core::marker::PhantomData<P>,
@@ -66,12 +67,27 @@ impl<P: Plugin> Host<P> {
     /// Lifecycle apply carries bytes, not an attachment table. Reject forged
     /// indices and noncanonical input before invoking any plugin code.
     pub fn from_wire(ctx: Ctx, bytes: &[u8]) -> Result<Self, Error> {
+        Self::decode::<P>(ctx, bytes)
+    }
+    fn start(ctx: Ctx, config: P::Config, snapshot: Result<P::Config, Error>) -> Self {
+        Self::prepare::<P>(ctx, config, snapshot)
+    }
+}
+
+// The driver needs no type information after constructing the apply future.
+// A heterogeneous host can therefore use the same driver with an erased marker.
+impl<M> Host<M> {
+    fn decode<P: Plugin>(ctx: Ctx, bytes: &[u8]) -> Result<Self, Error> {
         let config = P::Config::decode_with_handles(bytes, 0).map_err(|_| Error::InvalidConfig)?;
         let snapshot =
             P::Config::decode_with_handles(bytes, 0).map_err(|_| Error::InvalidConfig)?;
-        Ok(Self::start(ctx, config, Ok(snapshot)))
+        Ok(Self::prepare::<P>(ctx, config, Ok(snapshot)))
     }
-    fn start(mut ctx: Ctx, config: P::Config, snapshot: Result<P::Config, Error>) -> Self {
+    fn prepare<P: Plugin>(
+        mut ctx: Ctx,
+        config: P::Config,
+        snapshot: Result<P::Config, Error>,
+    ) -> Self {
         let config = snapshot.map(|snapshot| {
             ctx.config = Some(Box::new(snapshot));
             config
@@ -159,7 +175,7 @@ impl<P: Plugin> Host<P> {
         self.ctx.dispose();
     }
 }
-impl<P: Plugin> Drop for Host<P> {
+impl<P> Drop for Host<P> {
     fn drop(&mut self) {
         self.dispose();
     }
