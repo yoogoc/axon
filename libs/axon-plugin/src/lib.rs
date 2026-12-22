@@ -87,6 +87,14 @@ mod tests {
     use super::*;
     static SERVICES: [ServiceKey<'static>; 2] = [ServiceKey::new("net"), ServiceKey::new("log")];
     #[test]
+    fn provisioning_is_guarded_by_disposal_and_registry() {
+        let ctx = Ctx::new(&SERVICES);
+        assert_eq!(ctx.provide("net"), Err(Error::AlreadyRegistered));
+        assert_eq!(ctx.provide("missing"), Err(Error::NotFound));
+        ctx.dispose();
+        assert_eq!(ctx.provide("missing"), Err(Error::Disposed));
+    }
+    #[test]
     fn context_resolves_declared_services_without_fabricating_one() {
         let ctx = Ctx::new(&SERVICES);
         assert_eq!(ctx.get("net").unwrap().as_str(), "net");
