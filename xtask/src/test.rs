@@ -55,7 +55,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     .into();
     crate::build(options.release)?;
-    crate::image::prepare(options.release, &options.cmdline)?;
+    crate::image::prepare(options.release, &options.cmdline, options.profile)?;
     let log = format!(
         "target/ktest-{}-{}{}{}.log",
         options.accel,

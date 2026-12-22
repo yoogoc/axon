@@ -4,7 +4,11 @@ use std::{fs, path::Path, process::Command};
 const VERSION: &str = "12.9.4";
 const SHA256: &str = "847334bc4bc142de996fbd132806b89ed73ac9ab34dbc1e90cfebf1fcc68c2b1";
 
-pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn prepare(
+    release: bool,
+    cmdline: &str,
+    profile: super::qemu::Profile,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Keep user linker flags and build products separate from the kernel.
     let status = Command::new("rustup")
         .args([
@@ -38,8 +42,13 @@ pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::E
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
     }
-    let archive_bytes =
-        crate::bootfs::pack(&mut [("init", &init), ("utest-runner", &runner), ("fuzz", &fuzz)])?;
+    let profile_manifest = format!("{}\n", profile.name());
+    let archive_bytes = crate::bootfs::pack(&mut [
+        ("init", &init),
+        ("utest-runner", &runner),
+        ("fuzz", &fuzz),
+        ("profile", profile_manifest.as_bytes()),
+    ])?;
     let cache = Path::new("target/limine");
     fs::create_dir_all(cache)?;
     let archive = cache.join(format!("limine-{VERSION}.tar.gz"));

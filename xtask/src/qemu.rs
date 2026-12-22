@@ -1,5 +1,31 @@
 use std::{env, path::PathBuf, process::Command};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Boot,
+    Minimal,
+    Server,
+}
+
+impl Profile {
+    pub fn parse(name: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        match name {
+            "boot" => Ok(Self::Boot),
+            "minimal" => Ok(Self::Minimal),
+            "server" => Ok(Self::Server),
+            _ => Err("unknown profile".into()),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Boot => "boot",
+            Self::Minimal => "minimal",
+            Self::Server => "server",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Options {
     pub accel: String,
@@ -8,6 +34,7 @@ pub struct Options {
     pub gdb: bool,
     pub release: bool,
     pub cmdline: String,
+    pub profile: Profile,
 }
 
 impl Options {
@@ -24,6 +51,7 @@ impl Options {
             gdb: false,
             release: false,
             cmdline: "log=debug".into(),
+            profile: Profile::Boot,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {

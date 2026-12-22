@@ -29,15 +29,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("run") => {
             let mut run_args = args[1..].to_vec();
-            if let Some(index) = run_args.iter().position(|arg| arg == "--profile") {
-                if index + 1 >= run_args.len() { return Err("--profile requires boot|minimal|server".into()); }
-                let profile = run_args[index + 1].as_str();
-                if !matches!(profile, "boot" | "minimal" | "server") { return Err("unknown profile".into()); }
+            let profile = if let Some(index) = run_args.iter().position(|arg| arg == "--profile") {
+                if index + 1 >= run_args.len() {
+                    return Err("--profile requires boot|minimal|server".into());
+                }
+                let profile = qemu::Profile::parse(&run_args[index + 1])?;
                 run_args.drain(index..=index + 1);
-            }
-            let options = qemu::Options::parse(&run_args)?;
+                profile
+            } else {
+                qemu::Profile::Boot
+            };
+            let mut options = qemu::Options::parse(&run_args)?;
+            options.profile = profile;
             build(options.release)?;
-            image::prepare(options.release, &options.cmdline)?;
+            image::prepare(options.release, &options.cmdline, profile)?;
             if !qemu::command(&options)?.status()?.success() {
                 return Err("QEMU failed".into());
             }
