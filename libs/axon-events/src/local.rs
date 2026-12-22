@@ -130,6 +130,13 @@ struct Entry {
     mode: Dispatch,
     // Only the registry is erased; events, futures and outputs stay typed.
     handler: Box<dyn Any>,
+    visibility: Option<Rc<Cell<bool>>>,
+}
+
+impl Entry {
+    fn visible(&self) -> bool {
+        self.visibility.as_ref().is_none_or(|gate| gate.get())
+    }
 }
 
 struct State {
@@ -161,6 +168,7 @@ impl Dispatcher {
         Realm {
             id,
             state: self.0.clone(),
+            visibility: None,
         }
     }
 }
@@ -170,6 +178,7 @@ impl Dispatcher {
 pub struct Realm {
     id: u64,
     state: Rc<State>,
+    visibility: Option<Rc<Cell<bool>>>,
 }
 
 /// Non-cloneable removal capability. The numeric ID is diagnostic, not a
@@ -230,6 +239,13 @@ fn validate<E: Event>() -> Result<(), DispatchError> {
 }
 
 impl Realm {
+    /// Reserve subscriptions during plugin apply without exposing them to new
+    /// publications. Visibility changes never alter an in-flight snapshot.
+    pub fn with_visibility(mut self, gate: Rc<Cell<bool>>) -> Self {
+        self.visibility = Some(gate);
+        self
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -294,6 +310,7 @@ impl Realm {
             event: TypeId::of::<E>(),
             mode,
             handler: Box::new(handler),
+            visibility: self.visibility.clone(),
         });
         self.state.last_id.set(id);
         Ok(SubscriptionHandle {
@@ -307,7 +324,9 @@ impl Realm {
             .entries
             .borrow()
             .iter()
-            .filter(|e| e.realm == self.id && e.event == TypeId::of::<E>() && e.mode == mode)
+            .filter(|e| {
+                e.realm == self.id && e.event == TypeId::of::<E>() && e.mode == mode && e.visible()
+            })
             .count()
     }
 
@@ -326,7 +345,7 @@ impl Realm {
             .entries
             .borrow()
             .iter()
-            .filter(|e| e.realm == self.id && e.name == E::NAME)
+            .filter(|e| e.realm == self.id && e.name == E::NAME && e.visible())
         {
             if entry.event != TypeId::of::<E>() {
                 return Err(DispatchError::TypeMismatch);

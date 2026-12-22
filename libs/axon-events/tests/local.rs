@@ -43,6 +43,31 @@ impl TypedEvent for Link {
 }
 
 #[test]
+fn unpublished_handlers_reserve_capacity_but_do_not_enter_snapshots() {
+    let realm = Dispatcher::new(1).unwrap().realm(7);
+    let gate = Rc::new(Cell::new(false));
+    let pending = realm.clone().with_visibility(gate.clone());
+    let _route = pending
+        .on::<Link>(Serial, async |link| {
+            yield_once().await;
+            Some(link.0)
+        })
+        .unwrap();
+    assert!(matches!(
+        realm.on::<Link>(Serial, async |_| None),
+        Err(DispatchError::Full)
+    ));
+    assert_eq!(realm.subscriber_count::<Link>(Serial), 0);
+    assert_eq!(ready(realm.serial(Link(1))), Ok(vec![]));
+    gate.set(true);
+    let mut call = pin!(realm.serial(Link(2)));
+    assert_eq!(poll(call.as_mut()), Poll::Pending);
+    gate.set(false);
+    assert_eq!(ready(realm.serial(Link(3))), Ok(vec![]));
+    assert_eq!(poll(call.as_mut()), Poll::Ready(Ok(vec![2])));
+}
+
+#[test]
 fn realm_and_type_isolation_even_for_the_same_name() {
     #[derive(Clone)]
     struct Other;
