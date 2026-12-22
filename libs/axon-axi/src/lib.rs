@@ -6,7 +6,13 @@ use alloc::{string::String, vec::Vec};
 pub struct Document {
     pub package: String,
     pub package_version: u16,
+    pub imports: Vec<Import>,
     pub protocols: Vec<Protocol>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Import {
+    pub path: String,
+    pub version: u16,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Protocol {
@@ -64,6 +70,20 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
     skip_ws(&mut lexer);
     consume(&mut lexer, b';')?;
     skip_ws(&mut lexer);
+    let mut imports = Vec::new();
+    while starts_with(&lexer, "import") {
+        let import_position = lexer.position();
+        expect_word(&mut lexer, "import", import_position)?;
+        skip_ws(&mut lexer);
+        let path_position = lexer.position();
+        let path = word(&mut lexer, path_position)?.into();
+        skip_ws(&mut lexer);
+        let version = parse_version(&mut lexer)?;
+        skip_ws(&mut lexer);
+        consume(&mut lexer, b';')?;
+        skip_ws(&mut lexer);
+        imports.push(Import { path, version });
+    }
     let mut protocols = Vec::new();
     while lexer.offset < source.len() {
         let start = lexer.position();
@@ -133,6 +153,7 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
     Ok(Document {
         package,
         package_version,
+        imports,
         protocols,
     })
 }
@@ -163,6 +184,20 @@ fn expect_package(l: &mut Lexer<'_>) -> Result<String, ParseError> {
     expect_word(l, "package", p)?;
     skip_ws(l);
     Ok(word(l, l.position())?.into())
+}
+fn parse_version(l: &mut Lexer<'_>) -> Result<u16, ParseError> {
+    if peek(l) != Some(b'@') {
+        return Ok(1);
+    }
+    l.advance();
+    let position = l.position();
+    word(l, position)?.parse().map_err(|_| ParseError {
+        position,
+        kind: ErrorKind::UnexpectedToken,
+    })
+}
+fn starts_with(l: &Lexer<'_>, word: &str) -> bool {
+    l.source[l.offset..].starts_with(word)
 }
 fn expect_word(l: &mut Lexer<'_>, expected: &str, p: Position) -> Result<(), ParseError> {
     if word(l, p)? == expected {
@@ -243,6 +278,7 @@ mod tests {
             Ok(Document {
                 package: "axon.net".into(),
                 package_version: 2,
+                imports: Vec::new(),
                 protocols: vec![Protocol {
                     name: "Socket".into(),
                     methods: vec![
