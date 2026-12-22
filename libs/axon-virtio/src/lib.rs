@@ -4,6 +4,7 @@ pub mod block;
 pub mod dma;
 pub mod drivers;
 pub mod net;
+pub mod rng;
 
 pub mod mmio {
     pub const MAGIC_VALUE: usize = 0x000;
