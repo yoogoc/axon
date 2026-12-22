@@ -17,4 +17,4 @@ impl Journal {
     pub fn tail_from(&self, sequence: u64) -> Vec<Entry> { self.entries.iter().copied().filter(|entry| entry.seq >= sequence).collect() }
 }
 #[cfg(test)]
-mod tests { use super::*; #[test] fn appends_sequenced_entries() { let mut j = Journal::new(2); assert_eq!(j.append(10, 1, 3, b"boot").unwrap(), 0); assert_eq!(j.append(11, 1, 4, b"ready").unwrap(), 1); assert_eq!(j.append(12, 1, 5, b"full"), Err(Error::Full)); assert_eq!(j.len(), 2); } }
+mod tests { use super::*; #[test] fn appends_sequenced_entries() { let mut j = Journal::new(2); assert_eq!(j.append(10, 1, 3, b"boot").unwrap(), 0); assert_eq!(j.append(11, 1, 4, b"ready").unwrap(), 1); assert_eq!(j.append(12, 1, 5, b"full"), Err(Error::Full)); assert_eq!(j.len(), 2); } #[test] fn filters_and_tails_entries() { let mut j = Journal::new(3); j.append(1, 1, 7, b"a").unwrap(); j.append(2, 1, 8, b"b").unwrap(); j.append(3, 1, 7, b"c").unwrap(); assert_eq!(j.query_kind(7).len(), 2); assert_eq!(j.tail_from(1).len(), 2); } }
