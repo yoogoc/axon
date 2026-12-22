@@ -190,6 +190,7 @@ version = "0.1.0"
 dependencies = [
  "axon-abi",
  "axon-boot",
+ "axon-netd",
  "axon-realmd",
  "axon-rt",
  "axon-sys",

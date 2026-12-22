@@ -3,6 +3,7 @@
 extern crate alloc;
 mod devices;
 mod disk;
+mod network;
 #[global_allocator]
 static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, Status, ipc::RegisterMessage, syscall::number};
@@ -72,6 +73,11 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     axon_rt::println!("devmgr: dev.rng.0 returned {} bytes", seed.len());
     let _root = if profile != axon_realmd::Profile::Boot {
         Some(disk::Disk::mount(&mut devices)?)
+    } else {
+        None
+    };
+    let _network = if profile == axon_realmd::Profile::Server {
+        Some(network::Nic::configure(&mut devices)?)
     } else {
         None
     };
