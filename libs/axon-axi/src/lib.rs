@@ -153,6 +153,50 @@ impl TypeExpr {
         Some((fixed, (tail + 7) & !7))
     }
 
+    /// Encode a variable value as an aligned `(offset, len)` descriptor plus tail.
+    pub fn encode_value(&self, value: &[u8]) -> Result<Vec<u8>, ParseError> {
+        let (fixed, tail) = self.wire_layout(value.len()).ok_or(ParseError {
+            position: Position { line: 1, column: 1 },
+            kind: ErrorKind::UnexpectedToken,
+        })?;
+        if tail == 0 {
+            return self.encode_wire(value);
+        }
+        let mut encoded = Vec::with_capacity(fixed + tail);
+        encoded.extend_from_slice(&(fixed as u32).to_le_bytes());
+        encoded.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(value);
+        encoded.resize(fixed + tail, 0);
+        Ok(encoded)
+    }
+
+    /// Decode a variable value from an aligned descriptor and tail.
+    pub fn decode_value(&self, encoded: &[u8]) -> Result<Vec<u8>, ParseError> {
+        let fixed = self.wire_size().ok_or(ParseError {
+            position: Position { line: 1, column: 1 },
+            kind: ErrorKind::UnexpectedToken,
+        })?;
+        if encoded.len() < fixed || fixed < 8 {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        let offset = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
+        let end = offset.checked_add(len).ok_or(ParseError {
+            position: Position { line: 1, column: 1 },
+            kind: ErrorKind::UnexpectedToken,
+        })?;
+        if offset < fixed || end > encoded.len() {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        Ok(encoded[offset..end].to_vec())
+    }
+
     /// Encode one fixed-width value. Variable-length values use an 8-byte
     /// descriptor in the fixed section; their tail is supplied by the caller.
     pub fn encode_wire(&self, value: &[u8]) -> Result<Vec<u8>, ParseError> {
@@ -1162,6 +1206,14 @@ mod tests {
         let ty = parse_type("bytes").unwrap();
         assert_eq!(ty.wire_layout(9), Some((8, 16)));
         assert_eq!(ty.wire_layout(0), Some((8, 0)));
+    }
+
+    #[test]
+    fn variable_wire_values_round_trip_with_aligned_tail() {
+        let ty = parse_type("bytes").unwrap();
+        let encoded = ty.encode_value(b"hello").unwrap();
+        assert_eq!(encoded.len(), 16);
+        assert_eq!(ty.decode_value(&encoded).unwrap(), b"hello");
     }
 
     #[test]
