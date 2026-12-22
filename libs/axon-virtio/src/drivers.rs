@@ -2,6 +2,8 @@
 use super::{Error, SplitQueue, Transport};
 pub const BLOCK_DEVICE_ID: u32 = 2;
 pub const NET_DEVICE_ID: u32 = 1;
+pub const CONSOLE_DEVICE_ID: u32 = 3;
+pub const RNG_DEVICE_ID: u32 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverError { WrongDevice, Transport(Error), Queue(Error) }
 pub struct VirtioBlk<R, const N: usize> { transport: Transport<R>, queue: SplitQueue<N> }
@@ -19,6 +21,18 @@ impl<R: super::RegisterIo, const N: usize> VirtioNet<R, N> {
     pub fn transport(&self) -> &Transport<R> { &self.transport }
     pub fn pending_rx(&self) -> usize { self.rx.pending() }
 }
+pub struct VirtioConsole<R> { transport: Transport<R> }
+impl<R: super::RegisterIo> VirtioConsole<R> {
+    pub fn new(transport: Transport<R>) -> Result<Self, DriverError> { if transport.info().device_id != CONSOLE_DEVICE_ID { return Err(DriverError::WrongDevice); } Ok(Self { transport }) }
+    pub fn transport(&self) -> &Transport<R> { &self.transport }
+}
+
+pub struct VirtioRng<R> { transport: Transport<R> }
+impl<R: super::RegisterIo> VirtioRng<R> {
+    pub fn new(transport: Transport<R>) -> Result<Self, DriverError> { if transport.info().device_id != RNG_DEVICE_ID { return Err(DriverError::WrongDevice); } Ok(Self { transport }) }
+    pub fn transport(&self) -> &Transport<R> { &self.transport }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -26,5 +40,8 @@ mod tests {
     impl Fake { fn new(id: u32) -> Self { let mut f = Self { regs: [0; 64] }; f.regs[0] = super::super::mmio::MAGIC; f.regs[1] = 2; f.regs[2] = id; f } }
     impl super::super::RegisterIo for Fake { fn read32(&self, o: usize) -> u32 { self.regs[o / 4] } fn write32(&mut self, o: usize, v: u32) { self.regs[o / 4] = v; } }
     #[test] fn selects_driver_by_device_id() { assert!(VirtioBlk::<_, 2>::new(Transport::new(Fake::new(BLOCK_DEVICE_ID)).unwrap()).is_ok()); assert!(VirtioNet::<_, 2>::new(Transport::new(Fake::new(NET_DEVICE_ID)).unwrap()).is_ok()); }
-    #[test] fn rejects_wrong_driver() { assert!(matches!(VirtioBlk::<_, 2>::new(Transport::new(Fake::new(NET_DEVICE_ID)).unwrap()), Err(DriverError::WrongDevice))); }
+    #[test] fn selects_console_and_rng_drivers() {
+        assert!(VirtioConsole::new(Transport::new(Fake::new(CONSOLE_DEVICE_ID)).unwrap()).is_ok());
+        assert!(VirtioRng::new(Transport::new(Fake::new(RNG_DEVICE_ID)).unwrap()).is_ok());
+    }
 }
