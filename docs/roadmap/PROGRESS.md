@@ -1412,7 +1412,7 @@
 - **vmo_supply** (T1.5, commit `0e58fa8`, branch `codex/m1-kernel-core`)
   新增 syscall 23 `vmo_supply`：向 pager VMO 供应单个 PAGE_SIZE 页面，调用者从用户
   缓冲区读取整页数据写入 VMO 的页对齐偏移处。request token 匹配未完成的 page-in
-  请求，过期或重复 token 被静默忽略；仅原始 pager VMO（非 clone）接受 supply。
+  请求，过期或重复 token 返回 `NOT_FOUND`，不覆盖数据；仅原始 pager VMO（非 clone）接受 supply。
   ABI 定义带 WRITE 权限约束；handler 查找 VMO 后从用户空间读取整页到栈缓冲，
   调用 supply_page 转发；native dispatch 接线；Basic 路径返回 BAD_STATE 桩。
   线格式测试：hostile boundary 更新至 24、稳定目录 24 条、WRITE 权限校验、
@@ -1497,7 +1497,10 @@
 - **T2.6**：`76f8f55`、`92b4573` 在一次 buddy 分配中拆分独占帧，归还未用尾部；`364568e`、`d3d393a` 实现受具体 DMA Resource 授权的连续 RAM VMO（按页计费、不可执行、不可 CoW）。`7ac87a3`、`131883e`、`a8a3f56`、`5ec5bd3` 接入 syscall 57–59：`vmo_create_contiguous(resource,size,align)`、`vmo_pin(resource,vmo,offset,len,output,capacity)`、`vmo_unpin(pin)`。pin 限同一签发者及调用 Scope，按页保留强引用；capacity 和返回 count 以小端 u64 地址为单位，失败时须丢弃全部输出。回归覆盖部分写入、分配/发布失败、撤销后释放及重复关闭。`7ea7353` 原生 EL0 在两个缺页间重试，确认完成前无 pin 句柄，返回的三个地址与 64 KiB 对齐的实际页映射一致，结束后 Scope、buddy、slab 和页表计数恢复。
 - **T2.6 / T2.8**：`cb53bb3` 将七个实际 virtio 队列迁至内核授权、32 KiB 对齐的连续 DMA VMO。init 只获得固定映射和七个地址；内核将这一次引导分配保留至关机，避免异常退出时硬件仍访问已回收的帧。并非独立驱动持有 Resource 或已支持动态回收。
 - **回归**：`cb53bb3` 工作区 856 项、格式、工作区与双端 AArch64 严格 Clippy、架构检查（66 个核心文件）、AXI 对 main 基线均通过。内核 debug、release、SMP4 各 73/73；故障注入 74 通过、仅预期 1 项失败，后继用例通过且退出码 1。boot 单核和四核 UTEST PASS；一次 minimal、七次 server 均验证连续页，移除 10 / 12 项，`stage=11 status=0 exit=0`，entropy、启动覆盖、链路和 TCP 恢复通过。
-- **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、独立驱动 DMA 授权与停机回收、文件 pager、文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
+- **T2.6**：`02dbaeb`、`0417efb`、`8904650`、`29f2d41` 实现永久失败页、事务式 Pager 工厂和 syscall 60–62。`8734982` 原生 EL0 验证同一 Port 的双 VMO 路由：目标缺页返回 `SHOULD_WAIT`，供页输入缺页则挂起，另一线程供页后自动重试；失败、重复回复、Port 关闭及回收均有断言。`97cc2fc`、`6def97d` 以弱登记保留 Scope 撤销能力，最后一个用户源句柄关闭后，映射和子快照仍可读已供页，未解决的请求被唤醒；宿主 128 轮创建、供页、关闭无 Scope 漂移。`d6c205a` 的 `obj_koid`（63）要求 INSPECT，供用户态核对工厂和源 VMO 的真实身份。
+- **T2.9 / T2.12**：`cc589c7`、`0d2bd2b` 将只读根的 motd、ash `cat` 和 AP1 读取接入 EL0 pager。路径解析后按该挂载的 inode 和文件偏移缓存两个 16 KiB 窗口；私有 Port 单请求、同步 ext4 读块、末页补零，错误走 `vmo_fail`。`ead3c9e`、`da55148` 以 `cat -o` 验证跨页及跨窗口读取、EOF、8192 字节截断、路径别名和连续淘汰。`8536ca5`、`c346d86`、`39077c0` 为整页未命中增加一次同窗口预读，`vmo_prefetch`（64）只填充未被请求的空页，不替换数据、待处理请求或失败状态。
+- **回归**：`39077c0` 工作区 866 项、格式、工作区和双端 AArch64 严格 Clippy、架构检查（67 个核心文件）、AXI 对 main 基线通过。QEMU 内核 debug、release、SMP4 各 74/74；故障注入 75 通过、仅 1 项预期失败，后继用例通过且退出码 1。单核和四核 boot 均 UTEST PASS；一次 minimal、七次 server 均通过 PageRequest 校验和正常退出。minimal 与首次 server 各执行九轮窗口淘汰，预热后完整 Scope 一致，均为 `supplied=32 prefetched=1 hits=5`，补丁重放、启动覆盖、Entropy、链路和 TCP 恢复通过。
+- **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、独立驱动 DMA 授权与停机回收、文件 mmap 和脏页写回、文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
 
