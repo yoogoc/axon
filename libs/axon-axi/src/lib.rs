@@ -436,7 +436,10 @@ impl TypeExpr {
             position: Position { line: 1, column: 1 },
             kind: ErrorKind::UnexpectedToken,
         })?;
-        if tail == 0 {
+        if tail == 0
+            && (self.array_len.is_some()
+                || !matches!(self.name.as_str(), "bytes" | "string" | "vec" | "map"))
+        {
             return self.encode_wire(value);
         }
         let mut encoded = Vec::with_capacity(fixed + tail);
@@ -1561,6 +1564,9 @@ mod tests {
         let encoded = ty.encode_value(b"hello").unwrap();
         assert_eq!(encoded.len(), 16);
         assert_eq!(ty.decode_value(&encoded).unwrap(), b"hello");
+        let empty = ty.encode_value(b"").unwrap();
+        assert_eq!(empty, 8u64.to_le_bytes());
+        assert!(ty.decode_value(&empty).unwrap().is_empty());
     }
 
     #[test]
