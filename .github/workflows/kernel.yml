@@ -63,6 +63,18 @@ jobs:
         run: cargo xtask test
       - name: Kernel tests (release)
         run: cargo xtask test --release
+      - name: Verify EL0 boot on one and four CPUs
+        shell: bash
+        run: |
+          set -euo pipefail
+          for cpus in 1 4; do
+            log="target/boot-smp${cpus}.log"
+            timeout -k 10s 180s cargo xtask run --release --profile boot --accel tcg --smp "$cpus" 2>&1 | tee "$log"
+            grep -Fq "init: $cpus CPUs," "$log"
+            grep -Fq 'init stage=9 status=0 exit=0' "$log"
+            grep -Fq 'UTEST PASS:' "$log"
+            if grep -Ei 'panic:|scope drift|unhandled EL0 fault' "$log"; then exit 1; fi
+          done
       - name: Verify test failures propagate
         run: |
           set +e
@@ -79,5 +91,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: qemu-serial
-          path: target/ktest-*.log
+          path: |
+            target/ktest-*.log
+            target/boot-smp*.log
           if-no-files-found: ignore
