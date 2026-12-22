@@ -181,11 +181,19 @@ impl Ctx {
     pub fn client<P: ?Sized>(&self, key: &str) -> Result<Client<P>, Error> {
         Ok(Client::new(self.get(key)?))
     }
-    pub fn dispatch_events(&self, reactor: &mut crate::reactor::Reactor) -> usize {
+    pub fn dispatch_events_with(
+        &self,
+        reactor: &mut crate::reactor::Reactor,
+        handler: impl FnMut(crate::reactor::Event),
+    ) -> usize {
         if self.is_disposed() {
             return 0;
         }
-        reactor.dispatch(|_| {})
+        reactor.dispatch(handler)
+    }
+
+    pub fn dispatch_events(&self, reactor: &mut crate::reactor::Reactor) -> usize {
+        self.dispatch_events_with(reactor, |_| {})
     }
 }
 
