@@ -23,7 +23,7 @@ use std::{
 #[path = "events/volume.rs"]
 mod volume;
 
-const NAME: &str = "net/link-up";
+const NAME: &str = "test/pulse";
 const ROOT: RealmId = RealmId::ROOT;
 
 fn ready<F: Future>(future: F) -> F::Output {
@@ -153,6 +153,65 @@ fn publish(session: &Session<Loopback>, mode: Dispatch) -> bus::PublishResponse 
 }
 
 #[test]
+fn reserved_events_require_the_owning_broker_and_a_live_source() {
+    use axon_realmd::events::system::{LinkUp, NAMES, Notification};
+    let mut tree = Realm::from_plan(&RealmPlan::build(&[]).unwrap());
+    let child = tree.create_child_realm(ROOT, &[], PlanOnly).unwrap();
+    let broker = Broker::new(Loopback, ());
+    let source = broker.session(ROOT).unwrap();
+    let receiver = broker.session(ROOT).unwrap();
+    let other = broker.session(child).unwrap();
+    let trace = Rc::new(Trace::default());
+    let expected = Notification::LinkUp(LinkUp {
+        iface: "eth0".into(),
+    });
+    for session in [&receiver, &other] {
+        ready(session.subscribe(Packet {
+            body: bus::SubscribeRequest {
+                name: expected.name().into(),
+                target: HandleIndex(0),
+            },
+            handles: vec![Target::new(&trace, None)],
+        }))
+        .body
+        .unwrap();
+    }
+    for &name in NAMES {
+        for durable in [false, true] {
+            let mut forged = request(Dispatch::Emit);
+            forged.body.event.name = name.into();
+            forged.body.event.durable = durable;
+            forged.body.event.payload = Bytes(expected.encode().unwrap());
+            assert_eq!(
+                ready(source.publish(forged)).body,
+                Err(BusError::PermissionDenied)
+            );
+        }
+    }
+    assert_eq!(
+        ready(Broker::new(Loopback, ()).notify(&source, &expected)),
+        Err(BusError::PermissionDenied)
+    );
+    assert!(trace.events.borrow().is_empty());
+    ready(broker.notify(&source, &expected)).unwrap();
+    let events = trace.events.borrow();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].realm, 0);
+    assert!(!events[0].durable);
+    assert_eq!(
+        Notification::decode(&events[0].name, &events[0].payload.0).unwrap(),
+        expected
+    );
+    drop(events);
+    source.close();
+    assert_eq!(
+        ready(broker.notify(&source, &expected)),
+        Err(BusError::Disconnected)
+    );
+    assert_eq!(trace.events.borrow().len(), 1);
+}
+
+#[test]
 fn realm_and_session_authority_are_not_wire_fields() {
     let mut tree = Realm::from_plan(&RealmPlan::build(&[]).unwrap());
     let child = tree.create_child_realm(ROOT, &[], PlanOnly).unwrap();
@@ -174,7 +233,7 @@ fn realm_and_session_authority_are_not_wire_fields() {
     assert_eq!(ready(other.publish(packet)).body, Ok(vec![Bytes(vec![3])]));
     assert_eq!(trace.events.borrow()[0].realm, child.as_u64());
     let mut packet = request(Dispatch::Serial);
-    packet.body.event.name = "net/link-down".into();
+    packet.body.event.name = "test/other".into();
     assert_eq!(ready(peer.publish(packet)).body, Ok(vec![]));
     assert_eq!(publish(&peer, Dispatch::Serial), Ok(vec![Bytes(vec![2])]));
     assert_eq!(trace.events.borrow().len(), 2);

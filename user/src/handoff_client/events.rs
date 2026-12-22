@@ -14,7 +14,7 @@ use axon_rt::{
 use axon_sys::OwnedHandle;
 use core::cell::Cell;
 
-const NAME: &str = "net/link-up";
+const NAME: &str = "test/pulse";
 struct Listener(Cell<u8>);
 impl subscriber::SubscriberServer for Listener {
     async fn on_event(&self, request: subscriber::OnEventRequest) -> subscriber::OnEventResponse {

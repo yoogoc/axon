@@ -180,6 +180,7 @@ version = "0.1.0"
 dependencies = [
  "axon-abi",
  "axon-axi",
+ "axon-events",
  "axon-journald",
  "axon-logd",
  "axon-rt",

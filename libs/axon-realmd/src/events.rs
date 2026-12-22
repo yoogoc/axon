@@ -30,6 +30,7 @@ use core::{
     task::Poll,
 };
 
+pub use axon_events::system;
 pub mod durable;
 pub mod bus {
     include!(concat!(env!("OUT_DIR"), "/Bus.rs"));
@@ -268,6 +269,34 @@ impl Drop for Permit<'_> {
     }
 }
 
+impl<T: Transport, J: Journal> Broker<T, J> {
+    /// Only the host owns the broker. A Session alone cannot emit notifications.
+    /// Reports describe committed state and do not replay into the journal.
+    pub async fn notify(
+        &self,
+        source: &Session<T, J>,
+        notification: &system::Notification,
+    ) -> Result<(), BusError> {
+        if !core::ptr::eq(self, source.broker.as_ref()) {
+            return Err(BusError::PermissionDenied);
+        }
+        source.check_open()?;
+        let event = Event {
+            name: notification.name().into(),
+            realm: source.realm.as_u64(),
+            payload: Bytes(notification.encode().map_err(|_| BusError::Disconnected)?),
+            durable: false,
+        };
+        source
+            .publish_event(bus::PublishRequest {
+                event,
+                mode: Dispatch::Emit,
+            })
+            .await
+            .map(|_| ())
+    }
+}
+
 type Reply = Result<Option<Bytes>, BusError>;
 impl<T: Transport, J: Journal> Session<T, J> {
     async fn deliver(&self, id: u64, event: &Event) -> Reply {
@@ -437,7 +466,8 @@ impl<T: Transport, J: Journal> bus::BusResourceServer<T::Handle> for Session<T, 
         &self,
         request: Packet<bus::PublishRequest, T::Handle>,
     ) -> Packet<PublishResponse, T::Handle> {
-        if !request.handles.is_empty() {
+        if !request.handles.is_empty() || system::NAMES.contains(&request.body.event.name.as_str())
+        {
             return plain(Err(BusError::PermissionDenied));
         }
         plain(self.publish_event(request.body).await)
