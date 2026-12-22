@@ -61,6 +61,36 @@ impl Document {
         }
         Some(output)
     }
+    /// Render a JSON Schema-like object for this protocol.
+    pub fn to_json_schema(&self, protocol: &str) -> Option<String> {
+        let schema = self.describe(protocol)?;
+        let mut output = format!(
+            "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"{}\",\"protocol_id\":{},\"methods\":[",
+            schema.protocol, schema.id
+        );
+        for (index, method) in schema.methods.iter().enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            output.push_str(&format!("{{\"name\":\"{}\",\"arguments\":[", method.name));
+            for (field_index, field) in method.arguments.iter().enumerate() {
+                if field_index != 0 {
+                    output.push(',');
+                }
+                output.push_str(&format!(
+                    "{{\"name\":\"{}\",\"type\":\"{}\"}}",
+                    field.name, field.ty
+                ));
+            }
+            output.push_str("]");
+            if let Some(result) = &method.result {
+                output.push_str(&format!(",\"result\":\"{}\"", result));
+            }
+            output.push('}');
+        }
+        output.push_str("]}");
+        Some(output)
+    }
     pub fn describe(&self, protocol: &str) -> Option<ProtocolSchema> {
         self.protocols
             .iter()
@@ -1281,6 +1311,14 @@ mod tests {
         let markdown = document.to_markdown("P").unwrap();
         assert!(markdown.contains("# P"));
         assert!(markdown.contains("`value`: `u32`"));
+    }
+
+    #[test]
+    fn document_renders_json_schema() {
+        let document = parse("package net; protocol P { ping(value: u32) -> u32; }").unwrap();
+        let schema = document.to_json_schema("P").unwrap();
+        assert!(schema.contains("\"title\":\"P\""));
+        assert!(schema.contains("\"type\":\"u32\""));
     }
 
     #[test]
