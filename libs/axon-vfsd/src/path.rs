@@ -31,6 +31,20 @@ pub struct ResolvedPath {
     pub local_path: Vec<u8>,
 }
 
+impl ResolvedPath {
+    /// Canonical path as seen by the Realm, preserving the selected bind mount.
+    pub fn into_absolute_path(self) -> Vec<u8> {
+        if self.mount.path == "/" {
+            return self.local_path;
+        }
+        let mut path = self.mount.path.as_bytes().to_vec();
+        if self.local_path != b"/" {
+            path.extend_from_slice(&self.local_path);
+        }
+        path
+    }
+}
+
 /// A mounted directory tree. Look up just one name without following links;
 /// only the namespace knows where an absolute target or `..` should lead.
 pub trait PathSource {

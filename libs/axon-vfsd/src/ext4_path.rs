@@ -1,5 +1,5 @@
-use crate::path::{MAX_LINKS, MAX_PATH, valid_absolute};
-use crate::{BlockDevice, Ext4Error as Error, Ext4Fs, Inode, ROOT_INODE};
+use crate::path::MAX_PATH;
+use crate::{BlockDevice, Ext4Error as Error, Ext4Fs, Inode, Namespace, ResolveError};
 use alloc::{vec, vec::Vec};
 
 impl<D: BlockDevice> Ext4Fs<D> {
@@ -25,63 +25,27 @@ impl<D: BlockDevice> Ext4Fs<D> {
         Ok(target)
     }
 
+    // Standalone reads (including the boot disk probe) see just this mount.
+    fn resolve_number(&mut self, path: impl AsRef<[u8]>) -> Result<u32, Error> {
+        let ns = Namespace::with_root("ext4", true);
+        let file = ns
+            .resolve_path(path, &mut [("ext4", self)])
+            .map_err(|error| match error {
+                ResolveError::InvalidPath => Error::InvalidPath,
+                ResolveError::NotFound => Error::NotFound,
+                ResolveError::NotDirectory => Error::NotDirectory,
+                ResolveError::TooManySymlinks => Error::TooManySymlinks,
+                ResolveError::Ext4(e) => e,
+                ResolveError::MissingSource | ResolveError::AmbiguousSource => Error::InvalidPath,
+            })?;
+        u32::try_from(file.id).map_err(|_| Error::InvalidInode)
+    }
+
     /// Resolve an absolute path inside this mount. Follow at most 40 symlinks;
     /// `..` cannot escape the root, even with a forged on-disk parent entry.
     pub fn resolve_path(&mut self, path: impl AsRef<[u8]>) -> Result<Inode, Error> {
-        let path = path.as_ref();
-        if !valid_absolute(path) {
-            return Err(Error::InvalidPath);
-        }
-        let mut pending = path.to_vec();
-        let mut cursor = 0;
-        let mut links = 0;
-        let mut parents = Vec::new();
-        let root = self.inode(ROOT_INODE)?;
-        let mut current = root;
-        while cursor < pending.len() {
-            if !current.is_dir() {
-                return Err(Error::NotDirectory);
-            }
-            if pending[cursor] == b'/' {
-                cursor += 1;
-                continue;
-            }
-            let start = cursor;
-            while cursor < pending.len() && pending[cursor] != b'/' {
-                cursor += 1;
-            }
-            match &pending[start..cursor] {
-                b"." => continue,
-                b".." => current = parents.pop().unwrap_or(root),
-                name => {
-                    let next = self.lookup(current.number, name)?;
-                    if !next.is_symlink() {
-                        if parents.len() >= MAX_PATH / 2 {
-                            return Err(Error::InvalidPath);
-                        }
-                        parents.push(current);
-                        current = next;
-                        continue;
-                    }
-                    if links == MAX_LINKS {
-                        return Err(Error::TooManySymlinks);
-                    }
-                    links += 1;
-                    let mut target = self.read_link(next.number)?;
-                    if target.len() + (pending.len() - cursor) > MAX_PATH {
-                        return Err(Error::InvalidPath);
-                    }
-                    if target.starts_with(b"/") {
-                        parents.clear();
-                        current = root;
-                    }
-                    target.extend_from_slice(&pending[cursor..]);
-                    pending = target;
-                    cursor = 0;
-                }
-            }
-        }
-        Ok(current)
+        let number = self.resolve_number(path)?;
+        self.inode(number)
     }
 
     /// Resolve a path and read a bounded range. For repeated reads, resolve
@@ -92,7 +56,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize, Error> {
-        let file = self.resolve_path(path)?;
-        self.read_at(file.number, offset, out)
+        let number = self.resolve_number(path)?;
+        self.read_at(number, offset, out)
     }
 }

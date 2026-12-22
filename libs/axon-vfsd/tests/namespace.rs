@@ -108,9 +108,11 @@ fn nested_mounts_cover_entries_and_dotdot_restores_the_visible_parent() {
     let via_alias = ns.resolve_path("/jump/abs", sources).unwrap();
     assert_eq!(via_alias.mount, mount("/alias", "disk"));
     assert_eq!(via_alias.id, file.id);
+    assert_eq!(via_alias.into_absolute_path(), b"/alias/dir/file");
     let top = ns.resolve_path("/data/dir/rel/../../..", sources).unwrap();
     assert_eq!(top.mount.path, "/");
     assert_eq!(top.local_path, b"/");
+    assert_eq!(top.into_absolute_path(), b"/");
     assert_eq!(
         ns.resolve_path("/alias/dir/rel", sources),
         Err(ResolveError::NotFound)

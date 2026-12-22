@@ -52,6 +52,22 @@ impl Namespace {
         }
     }
 
+    /// Start a view with a single binding at `/`.
+    pub fn with_root(filesystem: &'static str, read_only: bool) -> Self {
+        let mut ns = Self::new();
+        ns.mount(Mount {
+            path: "/",
+            filesystem,
+            read_only,
+        })
+        .expect("valid root in an empty namespace");
+        ns
+    }
+
+    pub fn mounts(&self) -> impl Iterator<Item = &Mount> {
+        self.mounts.values()
+    }
+
     /// Snapshot the mount table for a child Realm, without copying file data.
     pub fn inherit(&self) -> Self {
         self.clone()
