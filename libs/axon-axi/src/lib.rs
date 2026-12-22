@@ -1009,6 +1009,20 @@ mod tests {
         );
     }
     #[test]
+    fn validator_rejects_zero_package_version() {
+        let document = Document {
+            package: "net".into(),
+            package_version: 0,
+            imports: Vec::new(),
+            types: Vec::new(),
+            protocols: Vec::new(),
+        };
+        assert_eq!(
+            validate(&document).unwrap_err().kind,
+            ErrorKind::InvalidVersion
+        );
+    }
+    #[test]
     fn package_parser_reports_position() {
         let e = parse("pack").unwrap_err();
         assert_eq!(e.position, Position { line: 1, column: 1 });
