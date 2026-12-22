@@ -53,6 +53,17 @@ impl Executor {
         }
         completed
     }
+    pub fn run(&mut self) -> usize {
+        let mut total = 0;
+        while !self.tasks.is_empty() {
+            let completed = self.run_until_stalled();
+            total += completed;
+            if completed == 0 {
+                break;
+            }
+        }
+        total
+    }
     pub fn len(&self) -> usize {
         self.tasks.len()
     }
