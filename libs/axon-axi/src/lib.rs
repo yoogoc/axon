@@ -169,13 +169,17 @@ fn take_word<'a>(l: &mut Lexer<'a>) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     #[test]
     fn package_parser_reports_position() {
         assert_eq!(
-            parse("package net.core;"),
+            parse("package net.core; protocol Socket {}"),
             Ok(Document {
                 package: "net.core".into(),
-                protocols: Vec::new()
+                protocols: vec![Protocol {
+                    name: "Socket".into(),
+                    methods: Vec::new()
+                }]
             })
         );
         let e = parse("pack").unwrap_err();
