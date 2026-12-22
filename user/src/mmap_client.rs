@@ -186,7 +186,56 @@ fn exercise(
         slot: Slot::new(runtime.reactor(), slot),
     };
     let (length, view) = runtime.block_on(request_view(&client, offset))??;
-    Ok((length, checksum(region, view, length)?))
+    let hash = checksum(region, view, length)?;
+    runtime.block_on(check_reads(&client, offset, length, hash))??;
+    Ok((length, hash))
+}
+
+async fn check_reads(
+    client: &NodeClient<Slot>,
+    offset: u64,
+    length: u64,
+    expected: u64,
+) -> Result<(), Status> {
+    let read = async |offset, len| {
+        client
+            .read(node::ReadRequest { offset, len })
+            .await
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?
+            .map(|bytes| bytes.0)
+            .map_err(|_| Status::BAD_STATE)
+    };
+    let end = offset + length;
+    for (start, len) in [(0, 0), (end, 1), (u64::MAX, u32::MAX)] {
+        if !read(start, len).await?.is_empty() {
+            return Err(Status::BAD_STATE);
+        }
+    }
+    let mut pos = offset;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    while pos < end {
+        // Ask for more than fits in a message. The second read crosses a
+        // page boundary when the file is long enough.
+        let bytes = read(pos, u32::MAX).await?;
+        let count = bytes.len() as u64;
+        if count == 0 || count > end - pos {
+            return Err(Status::BAD_STATE);
+        }
+        for byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+        pos += count;
+    }
+    if hash != expected {
+        return Err(Status::BAD_STATE);
+    }
+    if offset != 0 {
+        let cold = read(0, 1).await?;
+        if cold.len() != 1 || read(0, 1).await? != cold {
+            return Err(Status::BAD_STATE);
+        }
+    }
+    Ok(())
 }
 
 async fn request_view(

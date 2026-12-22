@@ -908,6 +908,7 @@ fn check_mmap(term: &mut Terminal) -> Result<()> {
     }
     term.check("pager", "ext4 supplied=32 prefetched=1 hits=5")?;
     println!("MMAP PASS: EL0 Node views, CPU faults, grant checks, EOF padding and stable Scope");
+    println!("NODE READ PASS: AXI short reads match mapped bytes, cold page and EOF verified");
     Ok(())
 }
 

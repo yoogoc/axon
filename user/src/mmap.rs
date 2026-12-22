@@ -128,7 +128,13 @@ fn run(
         }
     }
     let file = session.file().ok_or(Status::BAD_STATE)?;
-    if bytes == 0 || file.size.checked_sub(offset) != Some(bytes) || faults != bytes.div_ceil(PAGE)
+    // After unmap the client reads the same range over AXI. The only new
+    // supply allowed is a cold first page for a nonzero mapping offset.
+    let expected_supplies = faults + u64::from(offset != 0);
+    if bytes == 0
+        || file.size.checked_sub(offset) != Some(bytes)
+        || faults != bytes.div_ceil(PAGE)
+        || session.supplied() != expected_supplies
     {
         return Err(Status::BAD_STATE);
     }
