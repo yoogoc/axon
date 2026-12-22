@@ -43,10 +43,16 @@ impl Ctx {
         Self { services }
     }
     pub fn try_get(&self, key: &str) -> Option<ServiceKey<'static>> {
+        if key.is_empty() {
+            return None;
+        }
         self.services
             .iter()
             .copied()
             .find(|service| service.0 == key)
+    }
+    pub const fn service_count(&self) -> usize {
+        self.services.len()
     }
     pub fn get(&self, key: &str) -> Result<ServiceKey<'static>, Error> {
         self.try_get(key).ok_or(Error::NotFound)
@@ -62,6 +68,8 @@ mod tests {
         let ctx = Ctx::new(&SERVICES);
         assert_eq!(ctx.get("net").unwrap().as_str(), "net");
         assert_eq!(ctx.try_get("missing"), None);
+        assert_eq!(ctx.try_get(""), None);
+        assert_eq!(ctx.service_count(), 2);
         assert_eq!(ctx.get("missing"), Err(Error::NotFound));
     }
 }
