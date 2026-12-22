@@ -82,6 +82,7 @@ pub fn recover<D: Device>(volume: &mut Volume<D>) -> Result<PatchLayers, Error> 
             .replay(record.kind, record.payload)
             .map_err(|_| Error::Corrupt),
         DURABLE_EVENT => decode_event(record).map(|_| ()),
+        crate::journal::LOG => crate::journal::decode_log(record).map(|_| ()),
         _ => Err(Error::Corrupt),
     })?;
     Ok(layers)

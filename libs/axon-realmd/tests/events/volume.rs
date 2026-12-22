@@ -238,6 +238,61 @@ fn query_pages_resume_without_loss_and_fit_dynamic_and_typed_clients() {
 }
 
 #[test]
+fn logs_survive_cold_recovery_without_replaying_outputs_or_changing_patch_order() {
+    use axon_logd::sink::wire::{Level, Record as Log};
+    use axon_realmd::journal::LOG;
+    let (v, flushes) = volume(usize::MAX);
+    let patch = encode_patch(4, &[Action::ReplaceNet]).unwrap();
+    let log = Log {
+        level: Level::Warn,
+        target: "net".into(),
+        message: "retry".into(),
+        fields: [("iface".into(), "eth0".into())].into(),
+    };
+    let bytes = log.encode().unwrap();
+    for r in [
+        record(APPLY, &patch),
+        record(LOG, &bytes),
+        record(REVERT, &patch),
+    ] {
+        v.borrow_mut().append(r).unwrap();
+    }
+    let disk = Rc::into_inner(v).unwrap().into_inner().into_device();
+    let mut cold = Volume::open(disk).unwrap();
+    assert_eq!(recover(&mut cold).unwrap().effective(), Default::default());
+    let reader = Reader::new(Rc::new(RefCell::new(cold)), ROOT);
+    let mut q = query(0, 1);
+    q.filter.kind = Some(EventKind::Log);
+    let rows = ready(reader.query(q)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].seq, rows[0].scope), (1, 37));
+    assert_eq!(rows[0].payload.0, bytes);
+    assert_eq!(flushes.get(), 6);
+    let bad = Log {
+        target: "spoof\r".into(),
+        ..log
+    }
+    .encode()
+    .unwrap();
+    for invalid in [
+        record(LOG, &bad),
+        record(LOG, &patch),
+        Record {
+            realm: 2,
+            ..record(LOG, &bytes)
+        },
+        Record {
+            scope: 0,
+            ..record(LOG, &bytes)
+        },
+    ] {
+        let (v, _) = volume(usize::MAX);
+        v.borrow_mut().append(invalid).unwrap();
+        assert_eq!(recover(&mut v.borrow_mut()), Err(Error::Corrupt));
+    }
+}
+
+#[test]
 fn valid_sector_crc_does_not_authorize_bad_records() {
     let encoded = event().encode().unwrap();
     let invalid_name = bus::Event {

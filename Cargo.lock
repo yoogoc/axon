@@ -175,6 +175,7 @@ dependencies = [
  "axon-abi",
  "axon-axi",
  "axon-journald",
+ "axon-logd",
  "axon-rt",
  "axon-sys",
 ]

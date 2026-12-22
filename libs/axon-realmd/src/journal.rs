@@ -26,6 +26,16 @@ impl<D> Reader<D> {
     }
 }
 
+/// `axon.journal.EventKind.Log` ordinal. This volume currently has one root log sink.
+pub const LOG: u16 = 4;
+
+pub fn decode_log(record: Record<'_>) -> Result<axon_logd::sink::wire::Record, Error> {
+    if record.kind != LOG || record.realm != DISK_ROOT || record.scope == 0 {
+        return Err(Error::Corrupt);
+    }
+    axon_logd::sink::decode_payload(record.payload).ok_or(Error::Corrupt)
+}
+
 fn checked_kind(record: Record<'_>) -> Result<EventKind, Error> {
     match record.kind {
         APPLY | REVERT if record.realm == DISK_ROOT => {
@@ -35,6 +45,10 @@ fn checked_kind(record: Record<'_>) -> Result<EventKind, Error> {
             } else {
                 EventKind::PatchReverted
             })
+        }
+        LOG => {
+            decode_log(record)?;
+            Ok(EventKind::Log)
         }
         DURABLE_EVENT => {
             decode_event(record)?;
