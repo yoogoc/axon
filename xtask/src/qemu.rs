@@ -11,6 +11,7 @@ pub struct Options {
     pub release: bool,
     pub cmdline: String,
     pub profile: Profile,
+    pub echo_port: Option<std::num::NonZeroU16>,
 }
 
 impl Options {
@@ -28,12 +29,20 @@ impl Options {
             release: false,
             cmdline: "log=debug".into(),
             profile: Profile::Boot,
+            echo_port: None,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--gdb" => result.gdb = true,
                 "--release" => result.release = true,
+                "--echo-port" => {
+                    result.echo_port = Some(
+                        args.next()
+                            .ok_or("--echo-port requires a TCP port")?
+                            .parse()?,
+                    );
+                }
                 "--cmdline" => {
                     result.cmdline = args.next().ok_or("--cmdline requires a value")?.clone();
                     if result.cmdline.contains(['\n', '\r', '\0']) {
@@ -63,7 +72,7 @@ impl Options {
     }
 }
 
-fn add_devices(command: &mut Command, profile: Profile) {
+fn add_devices(command: &mut Command, profile: Profile, echo_port: Option<std::num::NonZeroU16>) {
     // The PCI ESP is firmware-only. Guest drivers use modern MMIO transports.
     command.args([
         "-global",
@@ -89,9 +98,13 @@ fn add_devices(command: &mut Command, profile: Profile) {
         ]);
     }
     if profile == Profile::Server {
+        let mut backend = String::from("user,id=lan");
+        if let Some(port) = echo_port {
+            backend.push_str(&format!(",hostfwd=tcp:127.0.0.1:{port}-:7"));
+        }
         command.args([
             "-netdev",
-            "user,id=lan",
+            &backend,
             "-device",
             "virtio-net-device,netdev=lan",
         ]);
@@ -150,7 +163,10 @@ pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>>
             "-boot",
             "menu=on,splash-time=0",
         ]);
-    add_devices(&mut command, options.profile);
+    if options.echo_port.is_some() && options.profile != Profile::Server {
+        return Err("--echo-port requires --profile server".into());
+    }
+    add_devices(&mut command, options.profile, options.echo_port);
     if options.gdb {
         command.args(["-s", "-S"]);
     }
@@ -182,7 +198,7 @@ mod tests {
     fn profile_network_selection() {
         for profile in [Profile::Boot, Profile::Minimal, Profile::Server] {
             let mut command = std::process::Command::new("qemu-system-aarch64");
-            super::add_devices(&mut command, profile);
+            super::add_devices(&mut command, profile, None);
             let has = |value: &str| command.get_args().any(|arg| arg == value);
             assert!(has("virtio-mmio.force-legacy=false"));
             assert!(has("virtio-rng-device"));
@@ -207,6 +223,20 @@ mod tests {
     fn gdb_always_uses_tcg_regardless_of_argument_order() {
         for args in [["--gdb", "--accel", "hvf"], ["--accel", "hvf", "--gdb"]] {
             assert_eq!(parse(&args).unwrap().accel, "tcg");
+        }
+    }
+    #[test]
+    fn forwards_echo_only_on_loopback() {
+        let port = parse(&["--echo-port", "17007"]).unwrap().echo_port;
+        let mut command = std::process::Command::new("qemu-system-aarch64");
+        super::add_devices(&mut command, Profile::Server, port);
+        assert!(
+            command
+                .get_args()
+                .any(|arg| arg == "user,id=lan,hostfwd=tcp:127.0.0.1:17007-:7")
+        );
+        for bad in ["0", "65536", "7,hostfwd=tcp::8-:8"] {
+            assert!(parse(&["--echo-port", bad]).is_err());
         }
     }
     #[test]
