@@ -1067,7 +1067,9 @@ dependencies = [
  "axon-journald",
  "axon-realmd",
  "proc-macro2",
+ "serde",
  "sha2",
+ "toml",
 ]
 
 [[package]]
