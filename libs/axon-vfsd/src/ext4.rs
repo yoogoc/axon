@@ -150,9 +150,8 @@ impl<D: BlockDevice> Ext4Fs<D> {
             layout,
             data,
         };
-        if !fs.inode(ROOT_INODE)?.is_dir() {
-            return Err(Error::NotDirectory);
-        }
+        let root = fs.directory_inode(ROOT_INODE)?;
+        fs.map_block(&root, 0)?.ok_or(Error::CorruptDirectory)?;
         Ok(fs)
     }
 

@@ -34,6 +34,9 @@ fn image() -> Vec<u8> {
         put16(&mut disk, pos + 40, 0xf30a);
         put16(&mut disk, pos + 44, 4);
     }
+    put32(&mut disk, ROOT + 4, B as u32);
+    put16(&mut disk, ROOT + 42, 1);
+    extent(&mut disk, ROOT + 52, 0, 1, 6);
     disk
 }
 
@@ -53,7 +56,6 @@ fn dirent(disk: &mut [u8], pos: usize, inode: u32, len: usize, name: &[u8]) {
 fn directory() -> Vec<u8> {
     let mut disk = image();
     put32(&mut disk, ROOT + 4, 2 * B as u32);
-    put16(&mut disk, ROOT + 42, 1);
     extent(&mut disk, ROOT + 52, 0, 2, 6);
     dirent(&mut disk, 6 * B, ROOT_INODE, 12, b".");
     dirent(&mut disk, 6 * B + 12, ROOT_INODE, B - 12, b"..");
@@ -193,6 +195,30 @@ fn rejects_invalid_extent_headers_ranges_and_depth() {
         let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
         assert_eq!(fs.read_at(12, 0, &mut [0]), Err(Error::CorruptExtent));
     }
+}
+
+#[test]
+fn mount_rejects_unusable_root_and_overflowing_64_bit_tables() {
+    for (offset, val, error) in [
+        (0, 0x81a4, Error::NotDirectory),
+        (4, 0, Error::CorruptDirectory),
+        (4, 1, Error::CorruptDirectory),
+        (40, 0, Error::CorruptExtent),
+        (42, 0, Error::CorruptDirectory),
+    ] {
+        let mut disk = image();
+        put16(&mut disk, ROOT + offset, val);
+        assert_eq!(Ext4Fs::mount(disk.as_slice()).err(), Some(error));
+    }
+    let mut disk = image();
+    put32(&mut disk, B + 96, 0xc2);
+    put16(&mut disk, B + 254, 64);
+    put32(&mut disk, 2 * B + 8, u32::MAX);
+    put32(&mut disk, 2 * B + 40, u32::MAX);
+    assert_eq!(
+        Ext4Fs::mount(disk.as_slice()).err(),
+        Some(Error::InvalidInode)
+    );
 }
 
 #[test]

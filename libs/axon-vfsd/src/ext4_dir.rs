@@ -1,4 +1,5 @@
 use crate::ext4::{Error, Ext4Fs, Reader, le16, le32};
+use crate::ext4_inode::DiskInode;
 use crate::{BlockDevice, Inode};
 use core::ops::ControlFlow;
 
@@ -15,6 +16,21 @@ fn valid_name(name: &[u8]) -> bool {
 }
 
 impl<D: BlockDevice> Ext4Fs<D> {
+    pub(crate) fn directory_inode(&mut self, number: u32) -> Result<DiskInode, Error> {
+        let inode = self.disk_inode(number)?;
+        if !inode.info.is_dir() {
+            return Err(Error::NotDirectory);
+        }
+        let size = self.superblock().block_size as u64;
+        if inode.info.size == 0
+            || !inode.info.size.is_multiple_of(size)
+            || inode.info.size / size > self.block_count()
+        {
+            return Err(Error::CorruptDirectory);
+        }
+        Ok(inode)
+    }
+
     /// Visit live entries (including `.` and `..`) in disk order. Names are
     /// arbitrary bytes borrowed for the duration of the callback. Break early
     /// without allocating a directory-sized collection, or continue to EOF.
@@ -23,18 +39,9 @@ impl<D: BlockDevice> Ext4Fs<D> {
         number: u32,
         mut visit: impl FnMut(DirEntry<&[u8]>) -> ControlFlow<T>,
     ) -> Result<Option<T>, Error> {
-        let inode = self.disk_inode(number)?;
-        if !inode.info.is_dir() {
-            return Err(Error::NotDirectory);
-        }
+        let inode = self.directory_inode(number)?;
         let sb = self.superblock();
         let size = sb.block_size as u64;
-        if inode.info.size == 0
-            || !inode.info.size.is_multiple_of(size)
-            || inode.info.size / size > self.block_count()
-        {
-            return Err(Error::CorruptDirectory);
-        }
         // HTree nodes masquerade as unused records or padding after `..`.
         // A linear scan also works for indexed directories without hashing.
         for logical in 0..inode.info.size / size {
