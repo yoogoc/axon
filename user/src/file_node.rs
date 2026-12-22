@@ -1,7 +1,11 @@
 //! Temporary read-only Node for a regular file resolved by the init host.
 use alloc::{vec, vec::Vec};
 use axon_abi::{Handle, Status};
-use axon_axi::{message::HandleIndex, rpc::Packet};
+use axon_axi::{
+    Message,
+    message::{Bytes, HandleIndex},
+    rpc::Packet,
+};
 use axon_rt::executor::Request;
 use axon_sys::OwnedHandle;
 use axon_vfsd::Inode;
@@ -15,8 +19,9 @@ use node::*;
 pub const PROTOCOL: u64 = node::PROTOCOL_ID;
 const PAGE: u64 = 4096;
 
-pub struct FileNode {
+pub struct FileNode<R> {
     pub file: Inode,
+    pub read_at: R,
     /// The host retains ownership of the file's pager VMO.
     pub source: Handle,
 }
@@ -36,7 +41,7 @@ fn io(status: Status) -> FsError {
     }
 }
 
-impl FileNode {
+impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<R> {
     pub async fn reply(&self, request: Request) -> Result<Packet<Vec<u8>, OwnedHandle>, Status> {
         let header = request.header;
         if header.flags != 0 || header.handles != 0 || !request.handles.is_empty() {
@@ -75,7 +80,7 @@ impl FileNode {
     }
 }
 
-impl NodeResourceServer<OwnedHandle> for FileNode {
+impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> NodeResourceServer<OwnedHandle> for FileNode<R> {
     async fn getattr(&self, _: Owned<GetattrRequest>) -> Owned<GetattrResponse> {
         plain(Ok(Attributes {
             inode: u64::from(self.file.number),
@@ -96,8 +101,23 @@ impl NodeResourceServer<OwnedHandle> for FileNode {
         }
     }
 
-    async fn read(&self, _: Owned<ReadRequest>) -> Owned<ReadResponse> {
-        plain(Err(io(Status::NOT_SUPPORTED)))
+    async fn read(&self, request: Owned<ReadRequest>) -> Owned<ReadResponse> {
+        // Short reads leave room for the aligned AXI result and byte descriptor.
+        const LIMIT: usize =
+            axon_abi::ipc::IPC_BUFFER_BYTES - ReadResponse::WIDTH.next_multiple_of(8);
+        let ReadRequest { offset, len } = request.body;
+        let count = self
+            .file
+            .size
+            .saturating_sub(offset)
+            .min(u64::from(len))
+            .min(LIMIT as u64);
+        let mut bytes = vec![0; count as usize];
+        plain(
+            (self.read_at)(offset, &mut bytes)
+                .map(|()| Bytes(bytes))
+                .map_err(io),
+        )
     }
 
     async fn write(&self, _: Owned<WriteRequest>) -> Owned<WriteResponse> {

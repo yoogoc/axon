@@ -200,6 +200,37 @@ impl MappedFile {
         self.window.vmo.as_handle()
     }
 
+    /// Node.read and mmap share this open's resident pages. A miss is
+    /// serviced synchronously, never by blocking on our own mapping.
+    pub fn read<D: BlockDevice>(
+        &mut self,
+        root: &mut Ext4Fs<D>,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(), Ext4Error> {
+        if out.len() as u64 > self.file.size.saturating_sub(offset) {
+            return Err(IO);
+        }
+        let mut done = 0;
+        while done < out.len() {
+            let pos = offset + done as u64;
+            let count = (out.len() - done).min((PAGE - pos % PAGE) as usize);
+            self.pager.read_page(
+                root,
+                self.file,
+                &self.window,
+                pos,
+                &mut out[done..done + count],
+            )?;
+            done += count;
+        }
+        Ok(())
+    }
+
+    pub fn supplied(&self) -> u64 {
+        self.pager.supplied
+    }
+
     pub fn poll<D: BlockDevice>(&mut self, root: &mut Ext4Fs<D>) -> Result<Option<u64>, Ext4Error> {
         self.pager.serve(root, self.file, &self.window, None)
     }

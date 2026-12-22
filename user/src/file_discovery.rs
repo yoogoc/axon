@@ -102,6 +102,11 @@ impl<'a> Session<'a> {
     pub fn file(&self) -> Option<Inode> {
         self.open.get().map(|open| open.file)
     }
+    pub fn supplied(&self) -> u64 {
+        self.open
+            .get()
+            .map_or(0, |open| open.mapped.borrow().supplied())
+    }
     pub fn poll(&self) -> Result<Option<u64>, Status> {
         let mut host = self.host.borrow_mut();
         crate::ash::poll_services(&mut host)?;
@@ -144,6 +149,13 @@ impl<'a> Session<'a> {
         let source = open.mapped.borrow().source();
         FileNode {
             file: open.file,
+            read_at: |offset, bytes: &mut [u8]| {
+                let mut host = self.host.borrow_mut();
+                open.mapped
+                    .borrow_mut()
+                    .read(&mut host.files.root, offset, bytes)
+                    .map_err(|_| Status::BAD_STATE)
+            },
             source,
         }
         .reply(req)
