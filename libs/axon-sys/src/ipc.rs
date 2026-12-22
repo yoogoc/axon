@@ -3,7 +3,7 @@
 use crate::OwnedHandle;
 use axon_abi::{
     Handle, Instant, MsgHeader, Status,
-    ipc::{FRAME_PREFIX, MAX_FRAME},
+    ipc::{FRAME_PREFIX, IPC_BUFFER_BYTES, MAX_FRAME, MAX_HANDLES},
 };
 
 fn outbound(header: MsgHeader, payload: &[u8]) -> Result<[u64; 2], Status> {
@@ -25,6 +25,72 @@ pub fn call_async(
     let [lo, hi] = outbound(header, payload)?;
     // SAFETY: exact payload length and no handle suffix, borrowed through SVC.
     unsafe { crate::ipc_call_async(slot, lo, hi, payload.as_ptr() as u64, port, key) }
+}
+
+/// Keep the submitted entries alive until the receiver commits its move.
+/// On failure or cancellation, close any unmoved generations. Entries already
+/// moved can never alias a newly issued handle, even after slot exhaustion.
+#[must_use = "retain the request attachments until completion or cancellation"]
+pub struct PendingHandles {
+    entries: [Handle; MAX_HANDLES],
+    len: usize,
+}
+impl Drop for PendingHandles {
+    fn drop(&mut self) {
+        for &entry in &self.entries[..self.len] {
+            // SAFETY: these are the original generations consumed by pack().
+            let _ = unsafe { crate::handle_close(entry) };
+        }
+    }
+}
+
+fn pack(
+    mut header: MsgHeader,
+    payload: &[u8],
+    handles: impl IntoIterator<Item = OwnedHandle>,
+    buffer: &mut [u8; IPC_BUFFER_BYTES + MAX_HANDLES * 4],
+) -> Result<([u64; 2], PendingHandles), Status> {
+    outbound(header, payload)?;
+    let mut pending = PendingHandles {
+        entries: [Handle::INVALID; MAX_HANDLES],
+        len: 0,
+    };
+    let (body, suffix) = buffer.split_at_mut(payload.len());
+    body.copy_from_slice(payload);
+    for handle in handles {
+        let index = pending.len;
+        if index == MAX_HANDLES {
+            return Err(Status::INVALID_ARGS);
+        }
+        let raw = handle.into_raw();
+        pending.entries[index] = raw;
+        pending.len += 1;
+        suffix[index * 4..][..4].copy_from_slice(&raw.as_raw().to_le_bytes());
+    }
+    if pending.len == 0 {
+        return Err(Status::INVALID_ARGS);
+    }
+    header.flags = MsgHeader::HAS_HANDLES;
+    header.handles = pending.len as u8;
+    Ok((header.words()?, pending))
+}
+
+/// Like `call_async`, but consume a nonempty attachment table. Submission
+/// alone does not prove delivery. Drop the Port entry before the returned guard
+/// when canceling a call.
+pub fn call_async_with_handles(
+    slot: Handle,
+    header: MsgHeader,
+    payload: &[u8],
+    handles: impl IntoIterator<Item = OwnedHandle>,
+    port: Handle,
+    key: u64,
+) -> Result<PendingHandles, Status> {
+    let mut bytes = [0; IPC_BUFFER_BYTES + MAX_HANDLES * 4];
+    let ([lo, hi], pending) = pack(header, payload, handles, &mut bytes)?;
+    // SAFETY: the kernel snapshots this initialized body and bounded suffix.
+    unsafe { crate::ipc_call_async(slot, lo, hi, bytes.as_ptr() as u64, port, key)? };
+    Ok(pending)
 }
 
 pub struct Frame<'a> {
@@ -116,29 +182,17 @@ pub fn call<'a>(
 /// side of delivery, so returning the handles would be unsound.
 pub fn call_with_handles<'a, const N: usize>(
     target: Handle,
-    mut header: MsgHeader,
+    header: MsgHeader,
     payload: &[u8],
     handles: [OwnedHandle; N],
     output: &'a mut [u8],
     deadline: Instant,
 ) -> Result<Frame<'a>, Status> {
-    use axon_abi::ipc::{IPC_BUFFER_BYTES, MAX_HANDLES};
     if output.len() < MAX_FRAME {
         return Err(Status::NO_RESOURCES);
     }
-    outbound(header, payload)?;
-    if N == 0 || N > MAX_HANDLES {
-        return Err(Status::INVALID_ARGS);
-    }
-    header.flags = MsgHeader::HAS_HANDLES;
-    header.handles = N as u8;
-    let [lo, hi] = header.words()?;
     let mut bytes = [0; IPC_BUFFER_BYTES + MAX_HANDLES * 4];
-    let (body, suffix) = bytes.split_at_mut(payload.len());
-    body.copy_from_slice(payload);
-    for (chunk, handle) in suffix.as_chunks_mut::<4>().0.iter_mut().zip(&handles) {
-        *chunk = handle.as_handle().as_raw().to_le_bytes();
-    }
+    let ([lo, hi], pending) = pack(header, payload, handles, &mut bytes)?;
     // SAFETY: the kernel snapshots the initialized body and exactly N entries.
     // A reply proves delivery. On error Drop closes any unmoved entries; moved
     // handle values cannot alias later entries (non-wrapping generations).
@@ -152,9 +206,7 @@ pub fn call_with_handles<'a, const N: usize>(
             deadline,
         )?;
     }
-    for handle in handles {
-        let _ = handle.into_raw();
-    }
+    core::mem::forget(pending);
     frame(output)
 }
 
@@ -225,6 +277,41 @@ mod tests {
             reply_recv(h, None, &mut [0; MAX_FRAME - 1], Instant(0)),
             Err(Status::NO_RESOURCES)
         ));
+    }
+
+    #[test]
+    fn packs_unaligned_suffix_and_checks_attachment_limits() {
+        let header = MsgHeader {
+            len: 3,
+            ..Default::default()
+        };
+        let mut buffer = [0; IPC_BUFFER_BYTES + MAX_HANDLES * 4];
+        // Host syscalls are stubs. Model distinct entries without issuing SVC.
+        let entries = |n: usize| {
+            (0..n)
+                .map(|i| unsafe { OwnedHandle::from_raw(Handle::from_raw(0x1234_0001 + i as u32)) })
+        };
+        for n in [0, MAX_HANDLES + 1] {
+            assert_eq!(
+                pack(header, b"abc", entries(n), &mut buffer).err(),
+                Some(Status::INVALID_ARGS)
+            );
+        }
+        let (words, guard) = pack(header, b"abc", entries(MAX_HANDLES), &mut buffer).unwrap();
+        assert_eq!(
+            MsgHeader::from_words(words).unwrap(),
+            MsgHeader {
+                flags: MsgHeader::HAS_HANDLES,
+                handles: MAX_HANDLES as u8,
+                ..header
+            }
+        );
+        assert_eq!(&buffer[..7], b"abc\x01\0\x34\x12");
+        assert_eq!(guard.len, MAX_HANDLES);
+        assert_eq!(
+            &buffer[3 + 4 * (MAX_HANDLES - 1)..][..4],
+            &0x1234_0040u32.to_le_bytes()
+        );
     }
 
     #[test]

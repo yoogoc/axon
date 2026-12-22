@@ -276,14 +276,39 @@ impl Reactor {
         header: MsgHeader,
         payload: &[u8],
     ) -> Result<PendingCall, Status> {
+        self.submit_with_handles(slot, header, payload, Vec::new())
+    }
+
+    /// Each call owns the request's attachments until the receiver moves them
+    /// or cancellation retires this call's Port entry.
+    pub fn submit_with_handles(
+        &self,
+        slot: Handle,
+        header: MsgHeader,
+        payload: &[u8],
+        handles: Vec<OwnedHandle>,
+    ) -> Result<PendingCall, Status> {
         let interest = Interest::new(&self.0.registry, None)?;
         // A separate table entry per call makes Drop an exact cancellation,
         // without closing the shared Port or consuming a sibling's response.
         let entry = self.0.port.try_clone()?;
-        ipc::call_async(slot, header, payload, entry.as_handle(), interest.key)?;
+        let attachments = if handles.is_empty() {
+            ipc::call_async(slot, header, payload, entry.as_handle(), interest.key)?;
+            None
+        } else {
+            Some(ipc::call_async_with_handles(
+                slot,
+                header,
+                payload,
+                handles,
+                entry.as_handle(),
+                interest.key,
+            )?)
+        };
         Ok(PendingCall {
             interest,
             entry,
+            _attachments: attachments.map(alloc::boxed::Box::new),
             _owner: self.clone(),
         })
     }
@@ -306,6 +331,8 @@ impl Reactor {
 pub struct PendingCall {
     interest: Interest,
     entry: OwnedHandle,
+    // Field order: cancel the queued request before closing unmoved handles.
+    _attachments: Option<alloc::boxed::Box<ipc::PendingHandles>>,
     _owner: Reactor,
 }
 impl PendingCall {
