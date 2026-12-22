@@ -253,9 +253,15 @@ impl Reactor {
         Ok(())
     }
 
+    /// Positive relative delays always yield to the reactor. Checking the clock
+    /// twice can turn a short retry delay into a ready loop that starves timers.
     pub async fn sleep(&self, nanos: u64) -> Result<(), Status> {
-        let now = unsafe { axon_sys::clock_get()? };
-        self.sleep_until(Instant(now.0.saturating_add(nanos))).await
+        if nanos != 0 {
+            let now = unsafe { axon_sys::clock_get()? };
+            let deadline = Instant(now.0.saturating_add(nanos));
+            Interest::new(&self.0.registry, Some(deadline))?.await;
+        }
+        Ok(())
     }
 
     /// The operation wins ties. Dropping the losing future deregisters it.

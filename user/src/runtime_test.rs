@@ -20,6 +20,14 @@ pub fn run(parent: Handle) -> Result<(), Status> {
     let sibling = endpoint()?;
     let mut runtime = Runtime::new(parent)?;
     let reactor = runtime.reactor();
+    // A positive relative delay must yield even when shorter than a syscall.
+    // Otherwise a retry loop can prevent its own timeout from being polled.
+    runtime.block_on(async {
+        axon_rt::select! {
+            _ = reactor.sleep(1) => Err(Status::BAD_STATE),
+            result = reactor.sleep(0) => result,
+        }
+    })??;
     let header = MsgHeader {
         protocol: 1,
         len: 1,
