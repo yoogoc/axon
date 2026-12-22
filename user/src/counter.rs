@@ -121,6 +121,12 @@ impl Counter {
         .map(Self)
         .map_err(|_| Status::BAD_STATE)
     }
+    pub fn binding(&self) -> Option<u64> {
+        self.0
+            .provider_in(axon_realmd::RealmId::ROOT, NAME)?
+            .binding
+            .get()
+    }
     pub fn active(&self) -> bool {
         self.0.get(NAME).unwrap().lifecycle == Lifecycle::Active
     }

@@ -48,6 +48,7 @@ const STORAGE: &[Schema] = &[
     schema!("journal", &["dev.blk.0"], "axon.journal", "Journal"),
     schema!("events", &["journal"], "axon.events", "Bus"),
     schema!("realm", &["events"], "axon.realm", "Manager"),
+    schema!("sysgraph", &["realm"], "axon.sysgraph", "Graph"),
 ];
 const NETWORK: &[Schema] = &[
     schema!("net", &["dev.net.0"], "axon.net", "Interface"),
@@ -183,6 +184,27 @@ impl LifecycleBackend for Host {
     }
 }
 
+fn graph_scope(scope: Handle, dma: bool) -> Option<axon_realmd::sysgraph::wire::Scope> {
+    let info = scope_info(scope).ok()?;
+    Some(axon_realmd::sysgraph::wire::Scope {
+        id: info.koid.as_raw(),
+        memory_limit: info.limit.kernel_bytes,
+        handle_limit: info.limit.handles.try_into().unwrap_or(u32::MAX),
+        dma,
+    })
+}
+
+impl axon_realmd::sysgraph::InspectBackend for Host {
+    fn realm_scope(&self) -> Option<axon_realmd::sysgraph::wire::Scope> {
+        // Only the trusted boot host maps the preassigned DMA pages. The
+        // per-generation endpoint Scopes never receive those mappings.
+        graph_scope(self.scope(), matches!(self, Self::Root(_)))
+    }
+    fn provider_scope(&self, provider: &Provider) -> Option<axon_realmd::sysgraph::wire::Scope> {
+        graph_scope(provider.scope.as_handle(), false)
+    }
+}
+
 fn scope_info(scope: Handle) -> Result<axon_abi::scope_info::ScopeInfo, Status> {
     use axon_abi::scope_info::ScopeInfo;
     let mut bytes = [0; ScopeInfo::BYTE_LEN];
@@ -247,7 +269,7 @@ impl Services {
                         .map_err(|_| Status::BAD_STATE)?;
                     bus = Some((broker, session));
                 }
-                "realm" => {}
+                "realm" | "sysgraph" => {}
                 "dev.net.0" => nic = Some(Nic::open(devices)?),
                 "net" => network = Some(nic.take().ok_or(Status::BAD_STATE)?.configure(seed)?),
                 _ => return Err(Status::NOT_SUPPORTED),
