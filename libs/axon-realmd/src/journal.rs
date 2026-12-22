@@ -1,0 +1,105 @@
+//! Read-only AXI projection of the boot volume for one authenticated Realm.
+//! Publish durable records through the Bus, not by supplying Entry metadata.
+use crate::{
+    RealmId,
+    events::durable::{DISK_ROOT, DURABLE_EVENT, decode_event},
+    patch::{APPLY, PatchFile, REVERT},
+};
+use alloc::{rc::Rc, vec::Vec};
+use axon_abi::ipc::IPC_BUFFER_BYTES;
+use axon_axi::{Message, dynamic::MAX_VALUES, message::Bytes};
+use axon_journald::volume::{Device, Error, Record, Volume};
+use core::cell::RefCell;
+
+pub mod wire {
+    include!(concat!(env!("OUT_DIR"), "/Journal.rs"));
+}
+use wire::*;
+
+pub struct Reader<D> {
+    volume: Rc<RefCell<Volume<D>>>,
+    realm: RealmId,
+}
+impl<D> Reader<D> {
+    pub fn new(volume: Rc<RefCell<Volume<D>>>, realm: RealmId) -> Self {
+        Self { volume, realm }
+    }
+}
+
+fn checked_kind(record: Record<'_>) -> Result<EventKind, Error> {
+    match record.kind {
+        APPLY | REVERT if record.realm == DISK_ROOT => {
+            PatchFile::decode(record.payload).map_err(|_| Error::Corrupt)?;
+            Ok(if record.kind == APPLY {
+                EventKind::PatchApplied
+            } else {
+                EventKind::PatchReverted
+            })
+        }
+        DURABLE_EVENT => {
+            decode_event(record)?;
+            Ok(EventKind::DurableEvent)
+        }
+        _ => Err(Error::Corrupt),
+    }
+}
+
+impl<D: Device> JournalServer for Reader<D> {
+    async fn append(&self, _: AppendRequest) -> AppendResponse {
+        Err(JournalError::PermissionDenied)
+    }
+
+    /// `first_seq` is inclusive, `limit` counts matches. A page may end early
+    /// at the wire or JSON budget; resume at the last returned sequence + 1.
+    async fn query(&self, request: QueryRequest) -> QueryResponse {
+        let QueryRequest { filter, range } = request;
+        let realm = self.realm.as_u64();
+        if filter.realm.is_some_and(|r| r != realm) {
+            return Err(JournalError::PermissionDenied);
+        }
+        if range.limit == 0 {
+            return Err(JournalError::OutOfRange);
+        }
+        let mut volume = self.volume.try_borrow_mut().map_err(|_| JournalError::Io)?;
+        let mut page = Vec::new();
+        let mut fixed = 0usize;
+        let mut tails = QueryResponse::WIDTH.next_multiple_of(8);
+        // Result + vector, then one record and six fields per entry. The
+        // dynamic codec counts individual bytes as JSON values as well.
+        let mut values = 2;
+        volume
+            .scan(range.first_seq, |seq, record| {
+                if record.realm.checked_sub(1) != Some(realm)
+                    || filter.scope.is_some_and(|s| s != record.scope)
+                {
+                    return Ok(true);
+                }
+                let kind = checked_kind(record)?;
+                if filter.kind.as_ref().is_some_and(|k| k != &kind) {
+                    return Ok(true);
+                }
+                fixed += Entry::WIDTH;
+                tails += record.payload.len().next_multiple_of(8);
+                values += 7 + record.payload.len();
+                if fixed.next_multiple_of(8) + tails > IPC_BUFFER_BYTES || values > MAX_VALUES {
+                    return Ok(false);
+                }
+                page.push(Entry {
+                    seq,
+                    time: record.time,
+                    realm,
+                    scope: record.scope,
+                    kind,
+                    payload: Bytes(record.payload.to_vec()),
+                });
+                Ok(page.len() < range.limit as usize)
+            })
+            .map_err(|_| JournalError::Io)?;
+        Ok(page)
+    }
+
+    // A read-only query Slot does not grant a live Channel subscription.
+    async fn tail(&self, _: TailRequest) -> TailResponse {
+        Err(JournalError::PermissionDenied)
+    }
+}

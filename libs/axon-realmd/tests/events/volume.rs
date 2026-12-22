@@ -145,6 +145,98 @@ fn mixed_reboot_preserves_patch_order_and_does_not_republish_history() {
     assert_eq!((v.count(), flushes.get()), (4, 8));
 }
 
+use axon_realmd::journal::{
+    Reader,
+    wire::{self, EventKind, Filter, JournalError, JournalServer, QueryRequest, Range},
+};
+
+fn query(first_seq: u64, limit: u32) -> QueryRequest {
+    QueryRequest {
+        filter: Filter {
+            realm: None,
+            scope: None,
+            kind: None,
+        },
+        range: Range { first_seq, limit },
+    }
+}
+
+#[test]
+fn query_filters_before_counting_matches_and_cannot_expand_realm_authority() {
+    let (volume, _) = volume(usize::MAX);
+    let reader = Reader::new(volume.clone(), ROOT);
+    let patch = encode_patch(4, &[Action::ReplaceNet]).unwrap();
+    volume.borrow_mut().append(record(APPLY, &patch)).unwrap();
+    let sink = VolumeJournal::new(volume.clone(), 51, || Ok(34));
+    let mut tree = Realm::from_plan(&RealmPlan::build(&[]).unwrap());
+    let child = tree.create_child_realm(ROOT, &[], PlanOnly).unwrap();
+    ready(sink.append(&bus::Event {
+        realm: child.as_u64(),
+        ..event()
+    }))
+    .unwrap();
+    ready(sink.append(&event())).unwrap();
+    volume.borrow_mut().append(record(REVERT, &patch)).unwrap();
+    let mut q = query(0, 1);
+    q.filter.scope = Some(51);
+    let rows = ready(reader.query(q.clone())).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].seq, 2);
+    assert_eq!(rows[0].realm, 0);
+    assert_eq!(rows[0].payload.0, event().encode().unwrap());
+    let other = Reader::new(volume.clone(), child);
+    assert_eq!(ready(other.query(q.clone())).unwrap()[0].seq, 1);
+    q.filter.realm = Some(child.as_u64());
+    assert_eq!(ready(reader.query(q)), Err(JournalError::PermissionDenied));
+    let mut q = query(1, 1);
+    q.filter.kind = Some(EventKind::PatchReverted);
+    assert_eq!(ready(reader.query(q)).unwrap()[0].seq, 3);
+    assert_eq!(
+        ready(reader.query(query(0, 0))),
+        Err(JournalError::OutOfRange)
+    );
+    assert_eq!(
+        ready(reader.append(wire::AppendRequest {
+            entry: rows[0].clone()
+        })),
+        Err(JournalError::PermissionDenied)
+    );
+    assert_eq!(volume.borrow().count(), 4);
+}
+
+#[test]
+fn query_pages_resume_without_loss_and_fit_dynamic_and_typed_clients() {
+    use axon_axi::dynamic::{self, Part};
+    let (volume, _) = volume(usize::MAX);
+    let reader = Reader::new(volume.clone(), ROOT);
+    let sink = VolumeJournal::new(volume.clone(), 51, || Ok(34));
+    for i in 0..35 {
+        let mut e = event();
+        if i == 24 {
+            e.payload.0.resize(416, 255);
+        }
+        ready(sink.append(&e)).unwrap();
+    }
+    let doc =
+        axon_axi::parse_and_validate(include_str!("../../../../axi/axon.journal.axi")).unwrap();
+    let mut first = 0;
+    loop {
+        let body = query(first, u32::MAX).encode().unwrap();
+        let reply = ready(wire::dispatch(&reader, wire::PROTOCOL_ID as u32, 1, &body)).unwrap();
+        assert!(reply.len() <= IPC_BUFFER_BYTES);
+        dynamic::decode(&doc, "Journal", "query", Part::Return, &reply).unwrap();
+        let page = wire::QueryResponse::decode(&reply).unwrap().unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for entry in page {
+            assert_eq!(entry.seq, first);
+            first += 1;
+        }
+    }
+    assert_eq!(first, 35);
+}
+
 #[test]
 fn valid_sector_crc_does_not_authorize_bad_records() {
     let encoded = event().encode().unwrap();

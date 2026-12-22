@@ -7,6 +7,7 @@ pub use lifecycle::{
     ResolvedService, RestartLimits, RestartStatus, ServiceChange, Stage,
 };
 pub mod events;
+pub mod journal;
 pub mod patch;
 pub mod profile;
 pub mod profile_loader;
