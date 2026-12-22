@@ -16,26 +16,33 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Service {
     pub name: &'static str,
+    /// Prefix a key with `?` for an optional dependency that does not order startup.
     pub dependencies: &'static [&'static str],
 }
 
 #[derive(Debug)]
 pub struct RealmPlan {
-    order: Vec<&'static str>,
+    order: Vec<Service>,
 }
 impl RealmPlan {
     pub fn build(services: &[Service]) -> Result<Self, Error> {
+        Self::build_with_cycle(services, &mut Vec::new())
+    }
+
+    /// On a cycle, report the closed path without any acyclic prefix.
+    pub fn build_with_cycle(
+        services: &[Service],
+        cycle: &mut Vec<&'static str>,
+    ) -> Result<Self, Error> {
+        cycle.clear();
+        for (index, service) in services.iter().enumerate() {
+            if services[..index].iter().any(|s| s.name == service.name) {
+                return Err(Error::Duplicate);
+            }
+        }
         let mut order = Vec::new();
-        let mut visiting = Vec::new();
-        let mut visited = Vec::new();
         for service in services {
-            visit(
-                service.name,
-                services,
-                &mut order,
-                &mut visiting,
-                &mut visited,
-            )?;
+            visit(*service, services, &mut order, cycle)?;
         }
         Ok(Self { order })
     }
@@ -45,8 +52,8 @@ impl RealmPlan {
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
-    pub fn iter(&self) -> core::slice::Iter<'_, &'static str> {
-        self.order.iter()
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &&'static str> + DoubleEndedIterator {
+        self.order.iter().map(|service| &service.name)
     }
 }
 
@@ -193,33 +200,32 @@ impl Realm {
     }
 }
 fn visit(
-    name: &'static str,
+    service: Service,
     services: &[Service],
-    order: &mut Vec<&'static str>,
-    visiting: &mut Vec<&'static str>,
-    visited: &mut Vec<&'static str>,
+    order: &mut Vec<Service>,
+    path: &mut Vec<&'static str>,
 ) -> Result<(), Error> {
-    if visited.contains(&name) {
+    if order.iter().any(|s| s.name == service.name) {
         return Ok(());
     }
-    if visiting.contains(&name) {
+    if let Some(first) = path.iter().position(|name| *name == service.name) {
+        path.drain(..first);
+        path.push(service.name);
         return Err(Error::Cycle);
     }
-    let service = services
-        .iter()
-        .find(|service| service.name == name)
-        .ok_or(Error::MissingDependency)?;
-    visiting.push(name);
-    for dependency in service.dependencies {
-        let dependency = services
-            .iter()
-            .find(|service| service.name == *dependency)
-            .ok_or(Error::MissingDependency)?;
-        visit(dependency.name, services, order, visiting, visited)?;
+    path.push(service.name);
+    for &key in service.dependencies {
+        if key.starts_with('?') {
+            continue;
+        }
+        let Some(dependency) = services.iter().find(|s| s.name == key) else {
+            path.clear();
+            return Err(Error::MissingDependency);
+        };
+        visit(*dependency, services, order, path)?;
     }
-    visiting.pop();
-    visited.push(name);
-    order.push(name);
+    path.pop();
+    order.push(service);
     Ok(())
 }
 
@@ -265,6 +271,36 @@ mod tests {
             .unwrap_err(),
             Error::Cycle
         );
+    }
+
+    #[test]
+    fn plan_rejects_ambiguous_slots_and_reports_only_the_cycle() {
+        let a = Service {
+            name: "a",
+            dependencies: &["b"],
+        };
+        let b = Service {
+            name: "b",
+            dependencies: &["a"],
+        };
+        let root = Service {
+            name: "root",
+            dependencies: &["a"],
+        };
+        assert_eq!(RealmPlan::build(&[a, a]).unwrap_err(), Error::Duplicate);
+        let mut cycle = Vec::new();
+        assert_eq!(
+            RealmPlan::build_with_cycle(&[root, a, b], &mut cycle).unwrap_err(),
+            Error::Cycle
+        );
+        assert_eq!(cycle, ["a", "b", "a"]);
+        let optional = Service {
+            name: "b",
+            dependencies: &["?a", "?absent"],
+        };
+        let plan = RealmPlan::build_with_cycle(&[a, optional], &mut cycle).unwrap();
+        assert!(cycle.is_empty());
+        assert_eq!(plan.iter().copied().collect::<Vec<_>>(), ["b", "a"]);
     }
 
     #[test]
