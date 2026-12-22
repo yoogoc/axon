@@ -112,6 +112,21 @@ impl<R: RegisterIo> Transport<R> {
         self.io.write32(mmio::QUEUE_NUM, size);
         Ok(())
     }
+
+    pub fn program_queue(&mut self, index: u32, size: u32, desc: u64, driver: u64, device: u64) -> Result<(), Error> {
+        self.select_queue(index, size)?;
+        self.io.write32(mmio::QUEUE_DESC_LOW, desc as u32);
+        self.io.write32(mmio::QUEUE_DESC_HIGH, (desc >> 32) as u32);
+        self.io.write32(mmio::QUEUE_DRIVER_LOW, driver as u32);
+        self.io.write32(mmio::QUEUE_DRIVER_HIGH, (driver >> 32) as u32);
+        self.io.write32(mmio::QUEUE_DEVICE_LOW, device as u32);
+        self.io.write32(mmio::QUEUE_DEVICE_HIGH, (device >> 32) as u32);
+        self.io.write32(mmio::QUEUE_READY, 1);
+        Ok(())
+    }
+
+    pub fn interrupt_status(&self) -> u32 { self.io.read32(mmio::INTERRUPT_STATUS) }
+    pub fn acknowledge_interrupt(&mut self, status: u32) { self.io.write32(mmio::INTERRUPT_ACK, status); }
 }
 
 #[cfg(test)]
