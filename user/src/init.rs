@@ -61,6 +61,9 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, len as usize) };
     *stage = 1;
     let fs = BootFs::parse(bytes).map_err(|_| Status::INVALID_ARGS)?;
+    let profile = fs.get("profile").ok_or(Status::BAD_STATE)?;
+    let profile = core::str::from_utf8(profile).map_err(|_| Status::INVALID_ARGS)?;
+    axon_rt::println!("init: profile {}", profile.trim_end());
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
         .map_err(|_| Status::INVALID_ARGS)?;
 
