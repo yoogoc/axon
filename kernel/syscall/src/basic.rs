@@ -155,11 +155,11 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn ipc_call(
         &mut self,
         endpoint: Handle,
+        header_lo: u64,
+        header_hi: u64,
         _: u64,
         _: u64,
-        _: u64,
-        _: u64,
-        _: Instant,
+        deadline: Instant,
     ) -> Result<(), Status> {
         let now = (self.clock)();
         let endpoint = self
@@ -169,7 +169,21 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
                 now,
                 axon_abi::Rights::WRITE,
             )?;
-        let _protocol = endpoint.protocol();
+        let header = axon_abi::MsgHeader::from_words([header_lo, header_hi])?;
+        if deadline <= now {
+            return Err(Status::TIMED_OUT);
+        }
+        if header.flags & axon_abi::MsgHeader::ONEWAY != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        if header.handles != 0 || header.len != 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        if header.protocol != endpoint.protocol() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        // A synchronous call requires a scheduler-owned continuation to retain
+        // the Call across syscall return. Basic does not own that continuation.
         Err(Status::NOT_SUPPORTED)
     }
     fn ipc_reply_recv(

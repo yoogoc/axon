@@ -143,6 +143,42 @@ fn ipc_send_rejects_calls_and_payloads() {
 }
 
 #[test]
+fn ipc_call_validates_message_and_reports_pending_call() {
+    let backend = TestAllocator::new();
+    let owner = root_scope(&backend, 8);
+    let table = Table::new(&owner, 1).unwrap();
+    let endpoint = Endpoint::with_protocol(&owner, 9, |ep| Ok(ep.clone())).unwrap();
+    let cap = CapTree::new(
+        &owner,
+        endpoint.clone(),
+        Grant {
+            rights: Rights::WRITE,
+            expiry: None,
+            badge: 0,
+        },
+        Instant(0),
+    )
+    .unwrap();
+    let handle = table.insert_cap(&owner, cap.root(), Instant(0)).unwrap();
+    let mut handler = Basic::new(&owner, &table, || Instant(1)).unwrap();
+    let header = axon_abi::MsgHeader {
+        protocol: 9,
+        ..Default::default()
+    };
+    let [lo, hi] = header.words().unwrap();
+    assert_eq!(
+        response::ipc_call(dispatch(
+            &mut handler,
+            request::ipc_call(handle, lo, hi, 0, 0, Instant(10))
+        )),
+        Err(Status::NOT_SUPPORTED)
+    );
+    drop((table, cap, endpoint));
+    reclaim(owner);
+    empty(&backend);
+}
+
+#[test]
 fn rights_expiry_and_stale_handles_are_checked_by_real_operations() {
     let backend = TestAllocator::new();
     let owner = root_scope(&backend, 16);
