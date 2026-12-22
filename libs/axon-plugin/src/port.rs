@@ -34,6 +34,19 @@ impl PortAdapter {
             kind,
         })
     }
+    pub fn push_packets<I: IntoIterator<Item = PortPacket>>(
+        &mut self,
+        packets: I,
+    ) -> Result<usize, Error>
+    where
+        I::IntoIter: ExactSizeIterator,
+    {
+        let events = packets
+            .into_iter()
+            .map(Self::translate)
+            .collect::<Result<alloc::vec::Vec<_>, _>>()?;
+        self.reactor.extend(events)
+    }
     pub fn pop_event(&mut self) -> Option<Event> {
         self.reactor.pop()
     }
