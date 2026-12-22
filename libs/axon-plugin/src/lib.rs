@@ -16,6 +16,39 @@ pub trait Plugin: Sized + 'static {
     fn apply(ctx: &Ctx, config: Self::Config) -> Pin<Box<dyn Future<Output = Result<(), Error>>>>;
 }
 
+pub struct Host<P: Plugin> {
+    ctx: Ctx,
+    apply: Option<Pin<Box<dyn Future<Output = Result<(), Error>>>>>,
+    _plugin: core::marker::PhantomData<P>,
+}
+impl<P: Plugin> Host<P> {
+    pub fn new(services: &'static [ServiceKey<'static>], config: P::Config) -> Self {
+        let ctx = Ctx::new(services);
+        let apply = Some(P::apply(&ctx, config));
+        Self {
+            ctx,
+            apply,
+            _plugin: core::marker::PhantomData,
+        }
+    }
+    pub fn context(&self) -> &Ctx {
+        &self.ctx
+    }
+    pub fn take_apply_future(
+        &mut self,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<(), Error>>>>> {
+        self.apply.take()
+    }
+    pub fn dispose(&mut self) {
+        self.apply = None;
+        self.ctx.dispose();
+    }
+}
+impl<P: Plugin> Drop for Host<P> {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     AlreadyRegistered,
