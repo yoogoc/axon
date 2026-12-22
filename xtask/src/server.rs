@@ -100,6 +100,7 @@ pub fn run(release: bool) -> Result<()> {
     options.release = release;
     options.cmdline = "log=info".into();
     crate::build(release)?;
+    minimal(release)?;
     crate::image::prepare(release, &options.cmdline, options.profile)?;
     let path = format!("target/test-server-{}.journal", std::process::id());
     crate::journal::provision(&path, true)?;
@@ -114,9 +115,34 @@ pub fn run(release: bool) -> Result<()> {
     Ok(())
 }
 
-fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
-    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-    options.echo_port = std::num::NonZeroU16::new(addr.port());
+fn minimal(release: bool) -> Result<()> {
+    let mut options = qemu::Options::parse(&[])?;
+    options.profile = qemu::Profile::Minimal;
+    options.release = release;
+    options.cmdline = "log=info".into();
+    crate::image::prepare(release, &options.cmdline, options.profile)?;
+    let path = format!("target/test-minimal-{}.journal", std::process::id());
+    crate::journal::provision(&path, true)?;
+    options.journal = Some(path.clone());
+    let (mut term, child, boot) = launch(&options)?;
+    if !boot.contains("init: profile minimal")
+        || !boot.contains("realmd: AXI profile planned 7 services")
+        || boot.contains("netd: DHCPv4 lease ")
+    {
+        return Err("wrong minimal composition".into());
+    }
+    term.check("cat /etc/motd", "Welcome to Axon")?;
+    term.check("slot describe net", "slot: not found")?;
+    term.check("slot describe dev.net.0", "slot: not found")?;
+    term.check("call net addresses {}", "call: Status(-10)")?;
+    term.check(r#"call realm list {"parent":0}"#, r#"{"Ok":[]}"#)?;
+    shutdown(term, child)?;
+    std::fs::remove_file(path)?;
+    println!("MINIMAL PASS: storage and Realm services without network Slots");
+    Ok(())
+}
+
+fn launch(options: &qemu::Options) -> Result<(Terminal, ChildGuard, String)> {
     let mut child = ChildGuard(
         qemu::command(options)?
             .stdin(Stdio::piped())
@@ -139,8 +165,16 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
         pending: Vec::new(),
     };
     let boot = term.expect("ash> ", Duration::from_secs(90))?;
+    Ok((term, child, boot))
+}
+
+fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
+    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+    options.echo_port = std::num::NonZeroU16::new(addr.port());
+    let (mut term, child, boot) = launch(options)?;
     for marker in [
         "init: profile server",
+        "realmd: AXI profile planned 9 services",
         "(ext4, ro), /etc/motd verified",
         "netd: DHCPv4 lease ",
     ] {
