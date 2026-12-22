@@ -3,8 +3,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 pub mod profile;
 pub mod profile_loader;
-pub use profile_loader::{bundles_for, parse_profile};
 pub use profile::{Bundle, Profile, ProfileSet};
+pub use profile_loader::{bundles_for, load_profile, parse_profile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
