@@ -47,6 +47,76 @@ impl RealmPlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifecycle {
+    Planned,
+    Running,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Instance {
+    pub service: &'static str,
+    pub lifecycle: Lifecycle,
+    pub restarts: u32,
+}
+
+pub struct Realm {
+    instances: Vec<Instance>,
+}
+impl Realm {
+    pub fn from_plan(plan: &RealmPlan) -> Self {
+        Self {
+            instances: plan
+                .iter()
+                .copied()
+                .map(|service| Instance {
+                    service,
+                    lifecycle: Lifecycle::Planned,
+                    restarts: 0,
+                })
+                .collect(),
+        }
+    }
+    pub fn start(&mut self, service: &str) -> Result<(), Error> {
+        let instance = self
+            .instances
+            .iter_mut()
+            .find(|instance| instance.service == service)
+            .ok_or(Error::MissingDependency)?;
+        if instance.lifecycle == Lifecycle::Failed {
+            return Err(Error::Cycle);
+        }
+        instance.lifecycle = Lifecycle::Running;
+        Ok(())
+    }
+    pub fn stop(&mut self, service: &str) -> Result<(), Error> {
+        let instance = self
+            .instances
+            .iter_mut()
+            .find(|instance| instance.service == service)
+            .ok_or(Error::MissingDependency)?;
+        instance.lifecycle = Lifecycle::Stopped;
+        Ok(())
+    }
+    pub fn restart(&mut self, service: &str) -> Result<(), Error> {
+        let instance = self
+            .instances
+            .iter_mut()
+            .find(|instance| instance.service == service)
+            .ok_or(Error::MissingDependency)?;
+        instance.restarts = instance.restarts.checked_add(1).ok_or(Error::Cycle)?;
+        instance.lifecycle = Lifecycle::Running;
+        Ok(())
+    }
+    pub fn get(&self, service: &str) -> Option<Instance> {
+        self.instances
+            .iter()
+            .copied()
+            .find(|instance| instance.service == service)
+    }
+}
 fn visit(
     name: &'static str,
     services: &[Service],
@@ -110,15 +180,38 @@ mod tests {
             RealmPlan::build(&[
                 Service {
                     name: "a",
-                    dependencies: &["b"]
+                    dependencies: &["b"],
                 },
                 Service {
                     name: "b",
-                    dependencies: &["a"]
+                    dependencies: &["a"],
                 },
             ])
             .unwrap_err(),
             Error::Cycle
         );
+    }
+
+    #[test]
+    fn realm_tracks_lifecycle_and_restarts() {
+        let plan = RealmPlan::build(&[Service {
+            name: "log",
+            dependencies: &[],
+        }])
+        .unwrap();
+        let mut realm = Realm::from_plan(&plan);
+        assert_eq!(realm.get("log").unwrap().lifecycle, Lifecycle::Planned);
+        realm.start("log").unwrap();
+        realm.restart("log").unwrap();
+        assert_eq!(realm.get("log").unwrap().restarts, 1);
+        realm.stop("log").unwrap();
+        assert_eq!(realm.get("log").unwrap().lifecycle, Lifecycle::Stopped);
+    }
+
+    #[test]
+    fn realm_rejects_unknown_services() {
+        let plan = RealmPlan::build(&[]).unwrap();
+        let mut realm = Realm::from_plan(&plan);
+        assert_eq!(realm.start("missing"), Err(Error::MissingDependency));
     }
 }
