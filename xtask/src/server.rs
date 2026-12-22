@@ -51,10 +51,15 @@ impl Terminal {
         }
     }
 
-    fn check(&mut self, command: &str, expected: &str) -> Result<()> {
+    fn command(&mut self, command: &str) -> Result<String> {
         write!(self.input, "{command}\r")?;
         let response = self.expect("ash> ", TIMEOUT)?;
         let (_, body) = response.split_once('\n').ok_or("missing command echo")?;
+        Ok(body.trim_end().to_owned())
+    }
+
+    fn check(&mut self, command: &str, expected: &str) -> Result<()> {
+        let body = self.command(command)?;
         if !body.contains(expected) {
             return Err(format!("{command}: expected {expected:?}, received {body:?}").into());
         }
@@ -122,7 +127,49 @@ pub fn run(release: bool) -> Result<()> {
     echo(addr)?;
     term.check("cat /etc/motd", "Welcome to Axon")?;
     term.check("cat /missing", "NotFound")?;
-    echo(addr)?;
+    term.check(
+        "slot describe fs",
+        &include_str!("../../axi/axon.fs.axi")
+            .trim_end()
+            .replace('\n', "\r\n"),
+    )?;
+    term.check("call fs statfs {}", r#"{"Ok":{"block_size":"#)?;
+    term.check("call fs sync {}", r#"{"Ok":null}"#)?;
+    term.check(
+        "call dev.blk.0 geometry {}",
+        r#"{"block_size":512,"block_count":65536,"read_only":true}"#,
+    )?;
+    term.check("call dev.net.0 link_up {}", "true")?;
+    term.check(
+        r#"call dev.console.0 write {"data":[65,88,73]}"#,
+        r#"AXI{"Ok":3}"#,
+    )?;
+    term.check(
+        "call net addresses {}",
+        r#"[{"V4":{"octets":[10,0,2,15]}}]"#,
+    )?;
+    term.check(
+        "call net routes {}",
+        r#""gateway":{"V4":{"octets":[10,0,2,2]}}"#,
+    )?;
+    term.check(r#"call fs statfs {"extra":1}"#, "call: Status(-1)")?;
+    term.check("call fs absent {}", "call: Status(-10)")?;
+    let mut client = None;
+    for generation in 2..=4 {
+        let response = term.command("realm replace net")?;
+        let handle = response
+            .strip_prefix(&format!("net generation={generation} client="))
+            .ok_or_else(|| format!("unexpected replacement: {response}"))?
+            .parse::<u32>()?;
+        if handle == 0 || handle != *client.get_or_insert(handle) {
+            return Err("net Slot changed across replacement".into());
+        }
+        echo(addr)?;
+        term.check(
+            "call net addresses {}",
+            r#"[{"V4":{"octets":[10,0,2,15]}}]"#,
+        )?;
+    }
     term.input.write_all(b"exit\r")?;
     let stopped = term.expect("Service host stopped", TIMEOUT)?;
     if !stopped.contains("status=0 exit=0") {
@@ -138,6 +185,8 @@ pub fn run(release: bool) -> Result<()> {
     if !child.0.wait()?.success() {
         return Err("QEMU failed".into());
     }
-    println!("\nSERVER PASS: ext4, DHCP, ash and two TCP echo connections");
+    println!(
+        "\nSERVER PASS: ext4, DHCP, ash, dynamic AXI, stable net Slot and TCP echo across three replacements"
+    );
     Ok(())
 }
