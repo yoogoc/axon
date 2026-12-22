@@ -55,6 +55,11 @@ impl Reactor {
     pub fn pop(&mut self) -> Option<Event> {
         self.queue.pop_front()
     }
+    pub fn clear(&mut self) -> usize {
+        let count = self.queue.len();
+        self.queue.clear();
+        count
+    }
     pub fn capacity(&self) -> usize {
         self.capacity
     }
