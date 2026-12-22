@@ -205,6 +205,30 @@ fn launch(options: &qemu::Options) -> Result<(Terminal, ChildGuard, String)> {
         pending: Vec::new(),
     };
     let boot = term.expect("ash> ", Duration::from_secs(90))?;
+    let network = options.profile == qemu::Profile::Server;
+    let expected = if network { 11 } else { 9 };
+    let events = term.command("events")?;
+    let lines: Vec<_> = events.lines().collect();
+    if lines.len() != expected * 2 + 1 + usize::from(network)
+        || lines[expected * 2] != "fs/mounted / dev.blk.0 ext4 read_only=true"
+        || (network && lines.last() != Some(&"net/link-up eth0"))
+    {
+        return Err(format!("missing or replayed startup notifications: {events}").into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for pair in lines[..expected * 2].as_chunks::<2>().0 {
+        let body = pair[0]
+            .strip_prefix("service/added ")
+            .ok_or("missing addition")?;
+        if pair[1] != format!("instance/state {body} Active")
+            || !seen.insert(body.split_once(' ').ok_or("missing instance")?.0)
+        {
+            return Err(format!("wrong activation: {pair:?}").into());
+        }
+    }
+    if seen.contains("net") != network || !seen.contains("fs") {
+        return Err("wrong service announcement set".into());
+    }
     Ok((term, child, boot))
 }
 
@@ -247,6 +271,10 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             term.check("call fs sync {}", r#"{"Ok":null}"#)?;
             term.check("realm counter status", "on calls=1 ")?;
             term.check("slot describe events", "axon.events.Bus@1")?;
+            term.check(
+                r#"call events publish {"event":{"name":"patch/applied","realm":0,"payload":[9,0,0,0,0,0,0,0],"durable":true},"mode":"Emit"}"#,
+                r#"{"Err":"PermissionDenied"}"#,
+            )?;
             term.check(
                 r#"call events publish {"event":{"name":"ash/checkpoint","realm":1,"payload":[1],"durable":true},"mode":"Emit"}"#,
                 r#"{"Err":"PermissionDenied"}"#,
@@ -361,6 +389,36 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             check_log(&mut term)?;
         }
         _ => unreachable!(),
+    }
+    let applied = term.command("events patch/applied")?;
+    let expected = match records {
+        0 => "patch/applied id=1\r\npatch/applied id=2",
+        6 => "patch/applied id=3",
+        _ => "",
+    };
+    if applied != expected {
+        return Err(format!("missing, duplicate or premature patch event: {applied}").into());
+    }
+    let rebound = term.command("events service/rebound")?;
+    let generations: &[u64] = match records {
+        0 => &[2, 3, 4, 5],
+        3 => &[3],
+        _ => &[],
+    };
+    let mut provider = None;
+    if rebound.lines().count() != generations.len()
+        || !rebound.lines().zip(generations).all(|(line, generation)| {
+            let Some(id) = line
+                .strip_prefix("service/rebound net id=")
+                .and_then(|s| s.strip_suffix(&format!(" generation={generation}")))
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                return false;
+            };
+            id != 0 && *provider.get_or_insert(id) == id
+        })
+    {
+        return Err(format!("wrong replacement events: {rebound}").into());
     }
     term.check("call net link_up {}", "true")?;
     echo(addr)?;
@@ -809,9 +867,12 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
 }
 
 fn shutdown(mut term: Terminal, mut child: ChildGuard) -> Result<()> {
+    let count = term.command("slot ls")?.lines().count();
     term.input.write_all(b"exit\r")?;
     let stopped = term.expect("Service host stopped", TIMEOUT)?;
-    if !stopped.contains("status=0 exit=0") {
+    if !stopped.contains(&format!("events: observed {count} service removals"))
+        || !stopped.contains("init stage=11 status=0 exit=0")
+    {
         return Err("unclean guest shutdown".into());
     }
     let deadline = Instant::now() + TIMEOUT;
