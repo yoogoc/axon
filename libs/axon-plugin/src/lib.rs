@@ -172,9 +172,19 @@ impl Ctx {
         }
         Err(Error::NotFound)
     }
-    pub fn register_service(&self, key: &'static str) -> Result<ServiceKey<'static>, Error> {
-        self.provide(key)
+    pub fn provide_server<P: ?Sized, S: Server<P> + 'static>(
+        &self,
+        key: &'static str,
+        server: S,
+    ) -> Result<(), Error> {
+        let registered = self.provide(key)?;
+        let service = server.service();
+        if service.as_str() != registered.as_str() {
+            return Err(Error::InvalidKey);
+        }
+        self.effect(|| {})
     }
+
     pub fn get(&self, key: &str) -> Result<ServiceKey<'static>, Error> {
         self.try_get(key).ok_or(Error::NotFound)
     }
