@@ -44,7 +44,11 @@ fn run(
             PROTOCOL,
         )?);
         axon_sys::slot_rebind(slot.as_handle(), provider.as_handle())?;
-        (provider, slot)
+        use axon_abi::Rights;
+        (
+            provider,
+            slot.restrict(Rights::WRITE | Rights::INSPECT | Rights::TRANSFER)?,
+        )
     };
     let mut runtime = Runtime::new(group)?;
     let reactor = runtime.reactor();

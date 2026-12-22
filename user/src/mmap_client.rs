@@ -32,6 +32,18 @@ pub extern "C" fn _start(_: u64, raw: u64) -> ! {
     }
 }
 
+fn check_slot(slot: &OwnedHandle, protocol: u64) -> Result<(), Status> {
+    // An invalid provider cannot change a route, even if MANAGE leaked.
+    if axon_rt::axi::protocol_id(slot)? != protocol
+        || slot.try_clone().err() != Some(Status::ACCESS_DENIED)
+        || unsafe { axon_sys::slot_rebind(slot.as_handle(), Handle::INVALID) }
+            != Err(Status::ACCESS_DENIED)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    Ok(())
+}
+
 fn run(bootstrap: Handle) -> Result<(), Status> {
     let mut frame = [0; MAX_FRAME];
     let mut request = ipc::reply_recv(bootstrap, None, &mut frame, Instant(u64::MAX))?;
@@ -49,6 +61,12 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     let slot = take()?;
     let report = take()?;
     drop(request);
+    check_slot(&slot, node::PROTOCOL_ID)?;
+    if report.try_clone().err() != Some(Status::ACCESS_DENIED)
+        || unsafe { axon_sys::obj_koid(report.as_handle()) } != Err(Status::ACCESS_DENIED)
+    {
+        return Err(Status::BAD_STATE);
+    }
 
     // Release the launcher to serve Node and pager traffic before any RPC.
     // The reply is published before the private endpoint's next receive times out.

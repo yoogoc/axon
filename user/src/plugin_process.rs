@@ -1,6 +1,6 @@
 //! Per-generation process host. Only a duplicate of the server endpoint
 //! crosses proc_start. The supervisor owns the exception Port and controller.
-use axon_abi::{Handle, Instant, Status};
+use axon_abi::{Handle, Instant, Rights, Status};
 use axon_boot::elf::Elf;
 use axon_sys::OwnedHandle;
 
@@ -131,7 +131,12 @@ impl PluginProcess {
                         bootstrap.as_handle(),
                         header,
                         &offset.to_le_bytes(),
-                        [budget, region, slot, endpoint.try_clone()?],
+                        [
+                            budget,
+                            region,
+                            slot,
+                            endpoint.restrict(Rights::WRITE | Rights::TRANSFER)?,
+                        ],
                         &mut frame,
                         deadline()?,
                     )?;
