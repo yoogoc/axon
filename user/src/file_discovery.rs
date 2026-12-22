@@ -90,6 +90,66 @@ impl<'a> Session<'a> {
             lookup_error: Cell::new(None),
         })
     }
+    fn entries(&self, request: ReaddirRequest) -> ReaddirResponse {
+        use axon_axi::Message;
+        use core::ops::ControlFlow;
+        // Bound both disk work and encoded bytes, even for 255-byte names.
+        const MAX: usize = (axon_abi::ipc::IPC_BUFFER_BYTES
+            - ReaddirResponse::WIDTH.next_multiple_of(8))
+            / (DirectoryEntry::WIDTH.next_multiple_of(8) + 256);
+        let limit = MAX.min(request.limit as usize);
+        let io = |status: Status| FsError::Io {
+            code: status.as_raw().unsigned_abs() as u32,
+        };
+        if limit == 0 {
+            return Err(io(Status::INVALID_ARGS));
+        }
+        let mut host = self.host.borrow_mut();
+        let root = &mut host.files.root;
+        let mut entries = Vec::with_capacity(limit);
+        root.read_dir_from(axon_vfsd::ROOT_INODE, request.cookie, |entry, next| {
+            if matches!(entry.name, b"." | b"..") {
+                return ControlFlow::Continue(());
+            }
+            entries.push((entry.name.to_vec(), entry.inode, next));
+            if entries.len() == limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .map_err(|error| {
+            io(match error {
+                axon_vfsd::Ext4Error::InvalidPath => Status::INVALID_ARGS,
+                _ => Status::BAD_STATE,
+            })
+        })?;
+        // The file type in an ext4 directory record is only advisory. Load
+        // each actual inode after releasing the borrowed directory block.
+        entries
+            .into_iter()
+            .map(|(name, number, next_cookie)| {
+                let name = alloc::string::String::from_utf8(name)
+                    .map_err(|_| io(Status::NOT_SUPPORTED))?;
+                let inode = root.inode(number).map_err(|_| io(Status::BAD_STATE))?;
+                let kind = if inode.is_file() {
+                    NodeKind::File
+                } else if inode.is_dir() {
+                    NodeKind::Directory
+                } else if inode.is_symlink() {
+                    NodeKind::Symlink
+                } else {
+                    return Err(io(Status::NOT_SUPPORTED));
+                };
+                Ok(DirectoryEntry {
+                    name,
+                    inode: u64::from(number),
+                    kind,
+                    next_cookie,
+                })
+            })
+            .collect()
+    }
     pub fn slot(&self) -> Result<OwnedHandle, Status> {
         client_slot(
             self.host
@@ -231,10 +291,8 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
         }
         export(&self.node.slot, FsError::NoSpace)
     }
-    async fn readdir(&self, _: Owned<ReaddirRequest>) -> Owned<ReaddirResponse> {
-        plain(Err(FsError::Io {
-            code: Status::NOT_SUPPORTED.as_raw().unsigned_abs() as u32,
-        }))
+    async fn readdir(&self, request: Owned<ReaddirRequest>) -> Owned<ReaddirResponse> {
+        plain(self.entries(request.body))
     }
     async fn create(&self, _: Owned<CreateRequest>) -> Owned<CreateResponse> {
         plain(Err(FsError::PermissionDenied))
