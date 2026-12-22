@@ -59,6 +59,9 @@ pub struct Services {
     pub network: Option<Stack<Nic>>,
     pub sectors: u64,
     pub realm: Realm<Host>,
+    // ash acquires this client handle only once, not on every replacement.
+    pub net_client: Option<OwnedHandle>,
+    scope: Handle,
 }
 
 pub struct Host {
@@ -161,7 +164,10 @@ impl Services {
             }
             realm.start(key).map_err(failure)?;
         }
+        let net_client = realm.slot("net").map(OwnedHandle::try_clone).transpose()?;
         Ok(Self {
+            scope,
+            net_client,
             files: files.ok_or(Status::BAD_STATE)?,
             console: console.ok_or(Status::BAD_STATE)?,
             network,
@@ -170,7 +176,50 @@ impl Services {
         })
     }
 
+    pub fn replace_net(&mut self) -> Result<u64, Status> {
+        let net = self.network.as_mut().ok_or(Status::NOT_FOUND)?;
+        let replacement = net.prepare_replacement();
+        // The single-threaded host cannot poll a new request between the
+        // successful Slot publication and the infallible socket exchange.
+        self.realm.replace("net").map_err(|error| {
+            axon_rt::println!("realmd: {error:?}");
+            Status::BAD_STATE
+        })?;
+        net.commit_replacement(replacement);
+        Ok(self.realm.get("net").unwrap().generation)
+    }
+
+    pub fn scope_info(&self) -> Result<axon_abi::scope_info::ScopeInfo, Status> {
+        use axon_abi::scope_info::ScopeInfo;
+        let mut bytes = [0; ScopeInfo::BYTE_LEN];
+        // SAFETY: scope is the boot controller; the output is a complete record.
+        unsafe {
+            axon_sys::scope_info(self.scope, bytes.as_mut_ptr() as u64, bytes.len() as u64)?;
+        }
+        ScopeInfo::from_bytes(&bytes)
+    }
+
     pub fn inspect(&mut self, cmd: &str, args: &str) -> fmt::Result {
+        if (cmd, args) == ("realm", "replace net") {
+            return match self.replace_net() {
+                Ok(generation) => write!(
+                    self.console,
+                    "net generation={generation} client={}\r\n",
+                    self.net_client.as_ref().unwrap().as_handle().as_raw()
+                ),
+                Err(e) => write!(self.console, "replace: {e:?}\r\n"),
+            };
+        }
+        if (cmd, args) == ("realm", "scope") {
+            return match self.scope_info() {
+                Ok(s) => write!(
+                    self.console,
+                    "children={} accounts={} effects={} pending={} used={:?} delegated={:?}\r\n",
+                    s.children, s.quota_children, s.effects, s.pending_charges, s.used, s.delegated
+                ),
+                Err(e) => write!(self.console, "scope: {e:?}\r\n"),
+            };
+        }
         let out = &mut self.console;
         let describe = match (cmd, args) {
             ("realm", "ls" | "ls /") => false,
