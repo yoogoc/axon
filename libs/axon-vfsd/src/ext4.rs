@@ -146,6 +146,7 @@ pub const ROOT_INODE: u32 = 2;
 pub struct Ext4Fs<D> {
     blocks: BlockLru<D>,
     layout: Layout,
+    pub(crate) dentries: crate::ext4_dir::Dentries,
 }
 
 impl<D: BlockDevice> Ext4Fs<D> {
@@ -155,6 +156,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     /// Retain up to `capacity` filesystem blocks in addition to scratch.
+    /// Nonzero capacity also enables eight positive or negative dentries.
     pub fn mount_cached(mut device: D, capacity: usize) -> Result<Self, Error> {
         let sectors = device.sector_count();
         if sectors < 4 {
@@ -165,7 +167,12 @@ impl<D: BlockDevice> Ext4Fs<D> {
         let layout = Layout::parse(&raw, sectors)?;
         let blocks = BlockLru::new(device, layout.sb.block_size as usize, capacity)
             .map_err(Error::Device)?;
-        let mut fs = Self { blocks, layout };
+        let dentries = crate::ext4_dir::Dentries::new(capacity != 0)?;
+        let mut fs = Self {
+            blocks,
+            layout,
+            dentries,
+        };
         let root = fs.directory_inode(ROOT_INODE)?;
         fs.map_block(&root, 0)?.ok_or(Error::CorruptDirectory)?;
         Ok(fs)

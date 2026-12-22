@@ -1,7 +1,78 @@
 use crate::ext4::{Error, Ext4Fs, Reader, le16, le32};
 use crate::ext4_inode::DiskInode;
 use crate::{BlockDevice, Inode};
+use alloc::vec::Vec;
 use core::ops::ControlFlow;
+
+/// A component result on a stable read-only mount. Never cache resolved
+/// paths: mount crossings and symlink expansion belong to the current Realm.
+struct Dentry {
+    parent: u32,
+    name: [u8; 255],
+    len: u8,
+    inode: Option<Inode>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct DentryStats {
+    pub hits: u64,
+    pub negative_hits: u64,
+    pub evictions: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Dentries {
+    entries: Vec<Dentry>,
+    stats: DentryStats,
+}
+impl Dentries {
+    const LIMIT: usize = 8;
+
+    pub(crate) fn new(enabled: bool) -> Result<Self, Error> {
+        let mut cache = Self::default();
+        if enabled {
+            cache
+                .entries
+                .try_reserve_exact(Self::LIMIT)
+                .map_err(|_| Error::Device(crate::BlockError::Io))?;
+        }
+        Ok(cache)
+    }
+
+    fn get(&mut self, parent: u32, name: &[u8]) -> Option<Result<Inode, Error>> {
+        let i = self
+            .entries
+            .iter()
+            .position(|e| e.parent == parent && &e.name[..e.len as usize] == name)?;
+        let inode = self.entries[i].inode;
+        self.entries[i..].rotate_left(1);
+        let count = if inode.is_some() {
+            &mut self.stats.hits
+        } else {
+            &mut self.stats.negative_hits
+        };
+        *count = count.saturating_add(1);
+        Some(inode.ok_or(Error::NotFound))
+    }
+
+    fn insert(&mut self, parent: u32, name: &[u8], inode: Option<Inode>) {
+        if self.entries.capacity() == 0 {
+            return;
+        }
+        if self.entries.len() == Self::LIMIT {
+            self.entries.remove(0);
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
+        }
+        let mut entry = Dentry {
+            parent,
+            name: [0; 255],
+            len: name.len() as u8,
+            inode,
+        };
+        entry.name[..name.len()].copy_from_slice(name);
+        self.entries.push(entry);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirEntry<N = &'static str> {
@@ -109,16 +180,25 @@ impl<D: BlockDevice> Ext4Fs<D> {
         if !valid_name(name) {
             return Err(Error::InvalidPath);
         }
-        let number = self
-            .read_dir(parent, |entry| {
-                if entry.name == name {
-                    ControlFlow::Break(entry.inode)
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })?
-            .ok_or(Error::NotFound)?;
-        self.inode(number)
+        if let Some(hit) = self.dentries.get(parent, name) {
+            return hit;
+        }
+        let number = self.read_dir(parent, |entry| {
+            if entry.name == name {
+                ControlFlow::Break(entry.inode)
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+        // Only clean EOF is negative. Disk errors and malformed inodes must
+        // remain visible to subsequent callers and cannot evict a live entry.
+        let inode = number.map(|n| self.inode(n)).transpose()?;
+        self.dentries.insert(parent, name, inode);
+        inode.ok_or(Error::NotFound)
+    }
+
+    pub fn dentry_stats(&self) -> DentryStats {
+        self.dentries.stats
     }
 }
 

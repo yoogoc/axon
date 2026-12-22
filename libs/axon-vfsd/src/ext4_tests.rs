@@ -198,6 +198,65 @@ fn server_root_reuses_metadata_and_file_blocks() {
 }
 
 #[test]
+fn dentries_are_per_mount_raw_parent_scoped_and_lru_bounded() {
+    use crate::DentryStats;
+    let disk = directory();
+    let mut fs = Ext4Fs::mount_cached(disk.as_slice(), 1).unwrap();
+    let mut other = image();
+    dirent(&mut other, 6 * B, 12, B, b"other");
+    let mut second = Ext4Fs::mount_cached(other.as_slice(), 1).unwrap();
+    let file = fs.lookup(ROOT_INODE, b"file").unwrap();
+    assert_eq!(second.lookup(ROOT_INODE, b"file"), Err(Error::NotFound));
+    assert_eq!(fs.lookup(file.number, b"file"), Err(Error::NotDirectory));
+    assert_eq!(fs.lookup(ROOT_INODE, b"\xff"), Ok(file));
+    for n in 1..=6 {
+        assert_eq!(fs.lookup(ROOT_INODE, [n; 255]), Err(Error::NotFound));
+    }
+    assert_eq!(fs.dentry_stats(), DentryStats::default());
+    assert_eq!(fs.lookup(ROOT_INODE, b"file"), Ok(file));
+    assert_eq!(fs.lookup(ROOT_INODE, [1; 255]), Err(Error::NotFound));
+    assert_eq!(fs.lookup(ROOT_INODE, [7; 255]), Err(Error::NotFound));
+    assert_eq!(fs.lookup(ROOT_INODE, b"\xff"), Ok(file)); // evicted before file
+    assert_eq!(fs.lookup(ROOT_INODE, b"file"), Ok(file));
+    assert_eq!(
+        fs.dentry_stats(),
+        DentryStats {
+            hits: 2,
+            negative_hits: 1,
+            evictions: 2
+        }
+    );
+    assert_eq!(second.dentry_stats(), DentryStats::default());
+}
+
+#[test]
+fn dentry_cache_never_turns_a_failed_scan_into_a_negative_result() {
+    struct FailOnce<'a>(&'a [u8], bool);
+    impl BlockDevice for FailOnce<'_> {
+        fn sector_count(&self) -> u64 {
+            self.0.sector_count()
+        }
+        fn read_sectors(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+            if sector == 14 && !self.1 {
+                self.1 = true;
+                return Err(BlockError::Io);
+            }
+            self.0.read_sectors(sector, buf)
+        }
+    }
+    let disk = directory();
+    let mut fs = Ext4Fs::mount_cached(FailOnce(&disk, false), 1).unwrap();
+    assert_eq!(
+        fs.lookup(ROOT_INODE, "file"),
+        Err(Error::Device(BlockError::Io))
+    );
+    assert_eq!(fs.lookup(ROOT_INODE, "file").unwrap().number, 12);
+    assert_eq!(fs.dentry_stats(), crate::DentryStats::default());
+    assert_eq!(fs.lookup(ROOT_INODE, "file").unwrap().number, 12);
+    assert_eq!(fs.dentry_stats().hits, 1);
+}
+
+#[test]
 fn server_reader_only_receives_resolved_root_inodes() {
     #[derive(Default)]
     struct Reads(Vec<(u32, u64, usize)>);
