@@ -1,13 +1,80 @@
 //! One producer and one consumer per direction. Doorbells are separate from
 //! ring publication so a caller can batch many entries into one notification.
 use axon_abi::{
-    Status,
+    Handle, Status,
     channel::{HEADER_BYTES, Layout, Side},
 };
 use core::sync::atomic::{
     AtomicU8, AtomicU32,
     Ordering::{Acquire, Relaxed, Release},
 };
+
+/// A process-local mapping of one Channel end. The ring borrow cannot outlive
+/// the mapping, and the end stays open until after unmap.
+pub struct MappedChannel {
+    end: axon_sys::OwnedHandle,
+    region: Handle,
+    base: u64,
+    len: u64,
+    layout: Layout,
+    side: Side,
+}
+
+impl MappedChannel {
+    /// # Safety
+    /// `region` must be the caller's root VMAR and remain live. Do not unmap
+    /// or protect the range independently. Use the atomic access contract of
+    /// [`Channel::attach`] for every alias, with one producer per direction.
+    pub unsafe fn map(
+        region: Handle,
+        end: axon_sys::OwnedHandle,
+        layout: Layout,
+        side: Side,
+    ) -> Result<Self, Status> {
+        // SAFETY: the kernel chooses a fresh mapping and returns its dimensions.
+        let (base, len, entries, size, index) = unsafe { axon_sys::chan_map(end.as_handle())? };
+        let mut mapping = Self {
+            end,
+            region,
+            base,
+            len,
+            layout,
+            side,
+        };
+        if Layout::new(entries, size)? != layout || index != u64::from(side == Side::B) {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        mapping.ring_buffer()?;
+        Ok(mapping)
+    }
+
+    pub fn end(&self) -> &axon_sys::OwnedHandle {
+        &self.end
+    }
+
+    pub fn ring_buffer(&mut self) -> Result<Channel<'_>, Status> {
+        // SAFETY: this borrow excludes unmap, and map checked the kernel layout.
+        unsafe {
+            Channel::attach(
+                self.base as *mut u8,
+                self.len as usize,
+                self.layout,
+                self.side,
+            )
+        }
+    }
+
+    pub fn notify(&self) -> Result<(), Status> {
+        // SAFETY: the mapping owns this entry.
+        unsafe { axon_sys::chan_ring(self.end.as_handle()) }
+    }
+}
+impl Drop for MappedChannel {
+    fn drop(&mut self) {
+        // SAFETY: no attached ring is still borrowed at drop.
+        let _ = unsafe { axon_sys::vmar_unmap(self.region, self.base, self.len) };
+    }
+}
 
 pub struct Channel<'a> {
     layout: Layout,
@@ -58,19 +125,31 @@ impl<'a> Channel<'a> {
         let start = self.layout.offset(side, cursor) - HEADER_BYTES;
         &self.data[start..start + self.layout.entry_size()]
     }
+    /// Check for completion space before consuming a request. A conforming
+    /// peer can only increase this value until our next push.
+    pub fn writable(&self) -> Result<u32, Status> {
+        self.tx_space().map(|(_, space)| space)
+    }
+    fn tx_space(&self) -> Result<(u32, u32), Status> {
+        let (head, tail) = self.ring(self.tx);
+        let t = tail.load(Relaxed);
+        let used = t.wrapping_sub(head.load(Acquire));
+        let free = self
+            .layout
+            .entries()
+            .checked_sub(used)
+            .ok_or(Status::BAD_STATE)?;
+        Ok((t, free))
+    }
     pub fn push(&mut self, entry: &[u8]) -> Result<(), Status> {
         if entry.len() != self.layout.entry_size() {
             return Err(Status::INVALID_ARGS);
         }
-        let (head, tail) = self.ring(self.tx);
-        let t = tail.load(Relaxed);
-        let used = t.wrapping_sub(head.load(Acquire));
-        if used > self.layout.entries() {
-            return Err(Status::BAD_STATE);
-        }
-        if used == self.layout.entries() {
+        let (t, free) = self.tx_space()?;
+        if free == 0 {
             return Err(Status::SHOULD_WAIT);
         }
+        let (_, tail) = self.ring(self.tx);
         for (dst, &b) in self.entry(self.tx, t).iter().zip(entry) {
             dst.store(b, Relaxed);
         }
@@ -124,8 +203,10 @@ mod tests {
             c.store(u32::MAX - 3, Relaxed);
         }
         for n in 0u32..8 {
+            assert_eq!(a.writable(), Ok(8 - n));
             a.push(&n.to_le_bytes()).unwrap();
         }
+        assert_eq!(a.writable(), Ok(0));
         assert_eq!(a.push(&[0; 4]), Err(Status::SHOULD_WAIT));
         let mut out = [0; 4];
         for n in 0u32..8 {
@@ -134,7 +215,7 @@ mod tests {
         }
         assert_eq!(b.pop(&mut out), Err(Status::SHOULD_WAIT));
         std::thread::scope(|scope| {
-            scope.spawn(move || {
+            scope.spawn(|| {
                 for _ in 0..100_000 {
                     let mut buf = [0; 4];
                     while b.pop(&mut buf) == Err(Status::SHOULD_WAIT) {
@@ -153,5 +234,6 @@ mod tests {
         });
         a.counters[3].store(a.counters[2].load(Relaxed).wrapping_add(9), Relaxed);
         assert_eq!(a.pop(&mut out), Err(Status::BAD_STATE));
+        assert_eq!(b.writable(), Err(Status::BAD_STATE));
     }
 }
