@@ -66,9 +66,15 @@ impl Services {
             len: payload.len() as u32,
             ..Default::default()
         };
-        // SAFETY: the root scope authorizes this temporary reply queue. Close
-        // cancels a submission if serving fails before the reply is collected.
-        let port = unsafe { OwnedHandle::from_raw(axon_sys::port_create(self.scope, 2)?) };
+        // A Port's Scope owns it even after its last handle closes. Use a
+        // short-lived child so cancellation and successful calls both reclaim
+        // the queue without accumulating root Scope effects.
+        // SAFETY: adopt fresh handles, dropping the Port before its controller.
+        let call_scope = unsafe {
+            OwnedHandle::from_raw(axon_sys::scope_create(self.scope, 64 << 10, 2, 2, 0)?)
+        };
+        let port =
+            unsafe { OwnedHandle::from_raw(axon_sys::port_create(call_scope.as_handle(), 2)?) };
         let port = port.as_handle();
         let mut frame = vec![0; MAX_FRAME];
         // An out-of-process interceptor must run and forward through NEXT
