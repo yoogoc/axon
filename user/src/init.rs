@@ -226,7 +226,7 @@ fn fuzz(fs: &BootFs<'_>, scope: Handle, seconds: u64) -> Result<(), Status> {
                 return Err(Status::BAD_STATE);
             }
             batches += 1;
-            if batches % 10 == 0 {
+            if batches.is_multiple_of(10) {
                 axon_rt::println!("fuzz: {batches} checkpoints, stable quota");
             }
             if report.words[0] != 0 {
