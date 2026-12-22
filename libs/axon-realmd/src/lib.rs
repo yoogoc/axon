@@ -157,6 +157,38 @@ impl Realm {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartPolicy {
+    Never,
+    Always,
+    OnFailure,
+}
+
+impl Realm {
+    pub fn supervise(
+        &mut self,
+        service: &str,
+        failure: bool,
+        policy: RestartPolicy,
+    ) -> Result<bool, Error> {
+        let instance = self
+            .instances
+            .iter()
+            .find(|instance| instance.service == service)
+            .copied()
+            .ok_or(Error::MissingDependency)?;
+        if !failure {
+            return Ok(false);
+        }
+        match policy {
+            RestartPolicy::Never => Ok(false),
+            RestartPolicy::Always | RestartPolicy::OnFailure => {
+                self.restart(instance.service)?;
+                Ok(true)
+            }
+        }
+    }
+}
 fn visit(
     name: &'static str,
     services: &[Service],
@@ -268,6 +300,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(realm.get("log").unwrap().lifecycle, Lifecycle::Stopped);
+    }
+
+    #[test]
+    fn supervisor_applies_restart_policy() {
+        let plan = RealmPlan::build(&[Service {
+            name: "log",
+            dependencies: &[],
+        }])
+        .unwrap();
+        let mut realm = Realm::from_plan(&plan);
+        assert!(!realm.supervise("log", true, RestartPolicy::Never).unwrap());
+        assert!(
+            realm
+                .supervise("log", true, RestartPolicy::OnFailure)
+                .unwrap()
+        );
+        assert_eq!(realm.get("log").unwrap().restarts, 1);
     }
 
     #[test]
