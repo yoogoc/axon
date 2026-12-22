@@ -306,6 +306,66 @@ impl Drop for Probe {
 }
 
 #[test]
+fn tracked_objects_follow_external_leases_but_cannot_outlive_scope_authority() {
+    struct Tracked {
+        header: ObjectHeader<TestAllocator>,
+        registration: axon_hal::sync::Once<EffectRegistration<TestAllocator>>,
+    }
+    impl KernelObject for Tracked {
+        fn base(&self) -> &ObjectBase {
+            self.header.base()
+        }
+    }
+    let backend = TestAllocator::new();
+    let scope = owner(&backend);
+    let other = owner(&backend);
+    let before = scope.info();
+    let make = || {
+        scope
+            .track_object_with(
+                ObjKind::Vmo,
+                |header| {
+                    Ok(Tracked {
+                        header,
+                        registration: Default::default(),
+                    })
+                },
+                |object, registration| {
+                    assert!(object.registration.set(registration).is_ok());
+                    Ok(object.clone())
+                },
+            )
+            .unwrap()
+    };
+    for _ in 0..128 {
+        let object = make();
+        let weak = Arc::downgrade(&object);
+        assert_eq!(
+            other
+                .register_effect(EffectEntry::TrackedObject(weak))
+                .err(),
+            Some(Status::INVALID_ARGS)
+        );
+        let handle = ObjectHandle::new(object.clone(), &scope).unwrap();
+        drop(handle);
+        assert!(!object.base().scope_closed());
+        drop(object);
+        assert_eq!(scope.info(), before);
+    }
+    let live = make();
+    scope.begin_dispose();
+    assert!(live.base().scope_closed());
+    assert_eq!(
+        ObjectHandle::new(live.clone(), &other).err(),
+        Some(Status::BAD_HANDLE)
+    );
+    drop(live);
+    scope.try_finish_dispose().unwrap();
+    drop(scope);
+    finish(other, &backend);
+}
+
+#[test]
 fn object_scope_termination_is_distinct_from_last_handle_and_revokes_authority() {
     let backend = TestAllocator::new();
     let scope = owner(&backend);
