@@ -1,6 +1,6 @@
 //! Boot-only Instance provider. The other end of this Slot is utest-runner,
 //! so request and reply transfers must cross two distinct handle tables.
-use alloc::{rc::Rc, vec};
+use alloc::{boxed::Box, rc::Rc, vec};
 use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME, signals};
 use axon_axi::message::HandleIndex;
 use axon_plugin::{
@@ -148,6 +148,7 @@ pub(crate) fn serve(
             }
         })
         .map_err(|_| Status::BAD_STATE)?;
+    let isolated = Cell::new(false);
     let supervise = async {
         axon_rt::select! {
             result = pair.first.supervise(&reactor) => result?,
@@ -163,26 +164,37 @@ pub(crate) fn serve(
         axon_rt::println!("axon-plugin: async cleanup before Scope ACK, kernel capability revoked");
         pair.second.supervise(&reactor).await?;
         pair.check(2).await?;
+        isolated.set(true);
         axon_rt::println!(
             "axon-plugin: host! independent Scopes, service and event isolation passed"
         );
-        reactor
-            .wait_signals(&completion, signals::READABLE)
-            .await
-            .map(|_| ())
+        core::future::pending::<Result<(), Status>>().await
     };
+    // Keep the nested service futures out of the stack-resident select tree:
+    // init has a 64 KiB stack, including Reactor and AXI codec call frames.
+    let lifecycle = Box::pin(instance.serve(&endpoint));
+    let supervise = Box::pin(supervise);
+    let report_ready = reactor.wait_signals(&completion, signals::READABLE);
     runtime
         .block_on(reactor.timeout(
-            async {
+            async move {
                 axon_rt::select! {
-                    result = instance.serve(&endpoint) => result.and(Err(Status::BAD_STATE)),
+                    result = lifecycle => result.and(Err(Status::BAD_STATE)),
                     result = supervise => result,
+                    result = report_ready => result.map(|_| ()),
                 }
             },
             deadline,
         ))?
         .flatten()?;
-    if !cleaned.get() {
+    if !cleaned.get() || !isolated.get() {
+        let frame = ipc::reply_recv(report, None, &mut frame, Instant(0))?;
+        if let Ok(code) = frame.payload.try_into() {
+            axon_rt::println!(
+                "utest-runner: early report status={}",
+                i64::from_le_bytes(code)
+            );
+        }
         return Err(Status::BAD_STATE);
     }
     axon_rt::println!("axon-plugin: Instance apply, health, VMO handoff and async dispose passed");

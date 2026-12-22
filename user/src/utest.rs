@@ -8,7 +8,7 @@ use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::RegisterMessage, syscall
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(_: u64, raw: u64) -> ! {
     let endpoint = Handle::from_raw(raw as u32);
-    let passed = run(endpoint).is_ok() as u64;
+    let passed = run(endpoint).map_or_else(|error| error.as_raw() as u64, |()| 1);
     let report = RegisterMessage::new(
         MsgHeader {
             len: 8,
