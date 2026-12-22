@@ -46,6 +46,7 @@ pub struct Method {
     pub arguments: Vec<Field>,
     pub result: Option<String>,
     pub annotations: Vec<Annotation>,
+    pub docs: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Annotation {
@@ -183,6 +184,7 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
                 break;
             }
             let method_start = lexer.position();
+            let docs = parse_doc_comment(&mut lexer);
             let annotations = parse_annotations(&mut lexer)?;
             skip_ws(&mut lexer);
             let method_name = word(&mut lexer, method_start)?.into();
@@ -230,6 +232,7 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
                 arguments,
                 result,
                 annotations,
+                docs,
             });
         }
         protocols.push(Protocol { name, methods });
@@ -320,6 +323,22 @@ fn parse_fields(l: &mut Lexer<'_>) -> Result<Vec<Field>, ParseError> {
         }
     }
     Ok(fields)
+}
+fn parse_doc_comment(l: &mut Lexer<'_>) -> Option<String> {
+    skip_ws(l);
+    if !l.source[l.offset..].starts_with("///") {
+        return None;
+    }
+    l.offset += 3;
+    l.column += 3;
+    let start = l.offset;
+    while let Some(byte) = peek(l) {
+        if byte == b'\n' {
+            break;
+        }
+        l.advance();
+    }
+    Some(l.source[start..l.offset].trim().into())
 }
 fn parse_annotations(l: &mut Lexer<'_>) -> Result<Vec<Annotation>, ParseError> {
     let mut annotations = Vec::new();
@@ -510,13 +529,15 @@ mod tests {
                             annotations: vec![
                                 Annotation::Effect("write".into()),
                                 Annotation::Idempotent,
-                            ]
+                            ],
+                            docs: None
                         },
                         Method {
                             name: "local_addr".into(),
                             arguments: Vec::new(),
                             result: None,
-                            annotations: Vec::new()
+                            annotations: Vec::new(),
+                            docs: None
                         }
                     ]
                 }]
@@ -566,6 +587,14 @@ mod tests {
                 name: "Stream".into(),
                 base: Some("channel".into())
             }]
+        );
+    }
+    #[test]
+    fn parser_retains_doc_comments() {
+        let document = parse("package net; protocol P { /// opens a stream\n run(); }").unwrap();
+        assert_eq!(
+            document.protocols[0].methods[0].docs.as_deref(),
+            Some("opens a stream")
         );
     }
     #[test]
