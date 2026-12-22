@@ -92,6 +92,53 @@ fn factory_routes_by_pager_and_original_vmo_and_faults_end_on_port_close() {
 }
 
 #[test]
+fn user_pager_eviction_reclaims_sources_without_invalidating_resident_leases() {
+    let f = RwFixture::new();
+    let calls = f.calls();
+    let handle = port(&f, Rights::ALL);
+    let queue = f
+        .table
+        .lookup_object::<Port<TestAllocator>>(handle, Instant(1), Rights::WAIT)
+        .unwrap();
+    let mut mem = MockMemory::new(8192, 4096);
+    mem.data.fill(37);
+    let mut cycle = || {
+        let factory = calls.pager_create(&f.caller, handle).unwrap();
+        let h = calls
+            .create_paged(&f.caller, factory, 8192, f.source.clone())
+            .unwrap();
+        let dup = f.table.duplicate(&f.caller, h, Instant(1)).unwrap();
+        f.table.close(factory).unwrap();
+        f.table.close(h).unwrap();
+        assert_eq!(
+            calls.read(dup, 0, 8192, 1, &mut mem),
+            Err(Status::SHOULD_WAIT)
+        );
+        let token = queue.try_recv().unwrap().data[3];
+        calls.supply(dup, 0, token, 8192, &mut mem).unwrap();
+        let live = f
+            .table
+            .lookup_object::<Vmo<TestAllocator, RamSource>>(dup, Instant(1), Rights::MAP)
+            .unwrap();
+        f.table.close(dup).unwrap();
+        let mut byte = [0];
+        live.commit_page(0).unwrap().read(0, &mut byte).unwrap();
+        assert_eq!(byte, [37]);
+        assert_eq!(live.commit_page(4096).err(), Some(Status::PEER_CLOSED));
+        assert_eq!(queue.try_recv(), Err(Status::SHOULD_WAIT));
+    };
+    cycle();
+    let before = f.caller.info();
+    assert_eq!(before.quota.used.phys_pages, 0);
+    for _ in 0..128 {
+        cycle();
+        assert_eq!(f.caller.info(), before);
+    }
+    drop(queue);
+    f.recovered();
+}
+
+#[test]
 fn exhausted_handle_budget_rolls_back_factories_and_paged_sources() {
     let f = RwFixture::new();
     let calls = f.calls();

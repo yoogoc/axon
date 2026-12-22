@@ -6,6 +6,7 @@ use axon_object::{KernelObject, ObjectBase, ObjectHeader, port::Port, scope::Sco
 
 struct Pager<A: BlockAllocator> {
     port: ScopedArc<Port<A>, A>,
+    registration: axon_hal::sync::Once<axon_object::effect::EffectRegistration<A>>,
     header: ObjectHeader<A>,
 }
 impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for Pager<A> {
@@ -29,10 +30,22 @@ where
         if port.port_info().closed {
             return Err(Status::PEER_CLOSED);
         }
-        caller.create_object_with(
+        caller.track_object_with(
             ObjKind::Pager,
-            |header| Ok(Pager { port, header }),
-            |pager| self.publish_local(caller, pager.clone(), Rights::MANAGE | Rights::INSPECT),
+            |header| {
+                Ok(Pager {
+                    port,
+                    header,
+                    registration: Default::default(),
+                })
+            },
+            |pager, registration| {
+                pager
+                    .registration
+                    .set(registration)
+                    .map_err(|_| Status::BAD_STATE)?;
+                self.publish_local(caller, pager.clone(), Rights::MANAGE | Rights::INSPECT)
+            },
         )
     }
 

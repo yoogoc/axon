@@ -251,8 +251,12 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         port: ScopedArc<Port<A>, A>,
         key: u64,
     ) -> Result<ScopedArc<Self, A>, Status> {
-        Self::paged_with(owner, size, source, port, key, |vmo| Ok(vmo.clone()))
+        owner.create_object(ObjKind::Vmo, |header| {
+            Self::paged_source(owner, size, source, port, key, header)
+        })
     }
+    /// User pager sources are retained by their handles and mappings rather
+    /// than by the Scope. The publisher must install the first source handle.
     pub fn paged_with<U>(
         owner: &Scope<A>,
         size: u64,
@@ -261,40 +265,59 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         key: u64,
         publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<U, Status>,
     ) -> Result<U, Status> {
+        owner.track_object_with(
+            ObjKind::Vmo,
+            |header| Self::paged_source(owner, size, source, port, key, header),
+            |vmo, registration| {
+                {
+                    let mut state = vmo.state.lock();
+                    let view = state.pager.as_mut().ok_or(Status::BAD_STATE)?;
+                    view.registration = Some(registration);
+                }
+                publish(vmo)
+            },
+        )
+    }
+    fn paged_source(
+        owner: &Scope<A>,
+        size: u64,
+        source: S,
+        port: ScopedArc<Port<A>, A>,
+        key: u64,
+        header: ObjectHeader<A>,
+    ) -> Result<Self, Status> {
         let size = size
             .checked_add(PAGE_SIZE as u64 - 1)
             .ok_or(Status::INVALID_ARGS)?
             & !(PAGE_SIZE as u64 - 1);
-        owner.lease_object(ObjKind::Vmo, |header| {
-            let head = Layer::new(size / PAGE_SIZE as u64, None, &owner.allocator())
-                .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
-            let pager = Pager::new(owner, port, header.base().info().koid, key)?;
-            Ok(Self {
-                state: SpinLock::new(State {
-                    head: Some(head),
-                    pager: Some(pager::View {
-                        pager,
-                        offset: 0,
-                        root: true,
-                    }),
-                    cow_copies: 0,
-                    mappings: Radix::new(owner.allocator()),
-                    next_mapping: 1,
-                    changing: false,
-                    close_requested: false,
-                    closed: false,
+        let head = Layer::new(size / PAGE_SIZE as u64, None, &owner.allocator())
+            .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
+        let pager = Pager::new(owner, port, header.base().info().koid, key)?;
+        Ok(Self {
+            state: SpinLock::new(State {
+                head: Some(head),
+                pager: Some(pager::View {
+                    pager,
+                    offset: 0,
+                    root: true,
+                    registration: None,
                 }),
-                source: Some(source),
-                waiters: Some(WaitQueue::new(owner)?),
-                physical: None,
-                budget: owner.budget(),
-                allocator: owner.allocator(),
-                size,
-                kind: VmoKind::Paged,
-                header,
-            })
-        })?
-        .publish(publish)
+                cow_copies: 0,
+                mappings: Radix::new(owner.allocator()),
+                next_mapping: 1,
+                changing: false,
+                close_requested: false,
+                closed: false,
+            }),
+            source: Some(source),
+            waiters: Some(WaitQueue::new(owner)?),
+            physical: None,
+            budget: owner.budget(),
+            allocator: owner.allocator(),
+            size,
+            kind: VmoKind::Paged,
+            header,
+        })
     }
     /// Wrap authorized MMIO without allocating or touching its physical pages.
     /// MANAGE on this exact Resource is required at creation. Device ownership
@@ -812,6 +835,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 pager: view.pager.clone(),
                 offset: view.offset + offset / PAGE_SIZE as u64,
                 root: false,
+                registration: None,
             });
             Ok(Self {
                 state: SpinLock::new(State {
@@ -889,6 +913,23 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
 impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> KernelObject for Vmo<A, S> {
     fn base(&self) -> &ObjectBase {
         self.header.base()
+    }
+    fn on_last_handle_closed(&self) {
+        if self.kind != VmoKind::Paged {
+            return;
+        }
+        // No handle remains to answer holes. Keep already supplied data for
+        // outstanding mappings and descendants, and wake fault waiters.
+        let source = self
+            .state
+            .lock()
+            .pager
+            .as_ref()
+            .filter(|view| view.registration.is_some())
+            .map(|view| view.pager.clone());
+        if let Some(source) = source {
+            source.close();
+        }
     }
     fn on_scope_dispose(&self) {
         self.close();
