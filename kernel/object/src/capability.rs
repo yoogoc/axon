@@ -54,6 +54,14 @@ pub struct CapInfo {
     pub children: usize,
     pub handles: usize,
 }
+/// Atomically marks one capability as revoked and reports whether this caller
+/// performed the first transition. Kept separate from tree traversal so the
+/// state transition can be model-checked without allocator or Arc state.
+#[inline]
+fn mark_revoked(revoked: &AtomicBool) -> bool {
+    !revoked.swap(true, Ordering::AcqRel)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RevokeStats {
     /// Nodes newly marked by this call (concurrent helpers count their own work).
@@ -318,7 +326,7 @@ impl<A: BlockAllocator> CapNode<A> {
     pub(crate) fn dispose_in_scope(root: &CapRef<A>) {
         let newly_revoked = {
             let _gate = root.gate.lock();
-            !root.revoked.swap(true, Ordering::AcqRel)
+            mark_revoked(&root.revoked)
         };
         Self::drain(root, usize::from(newly_revoked));
     }
@@ -404,6 +412,29 @@ impl<A: BlockAllocator> Drop for Membership<A> {
         let removed = self.node.links.lock().handles.remove(self.key);
         drop(removed);
     }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(2)]
+fn revoke_mark_is_one_way() {
+    let state = AtomicBool::new(kani::any());
+    let first = mark_revoked(&state);
+    let second = mark_revoked(&state);
+    assert!(state.load(Ordering::Acquire));
+    assert!(!second);
+    if first {
+        assert!(state.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(2)]
+fn revoke_mark_rejects_revival() {
+    let state = AtomicBool::new(true);
+    assert!(!mark_revoked(&state));
+    assert!(state.load(Ordering::Acquire));
 }
 
 #[cfg(kani)]
