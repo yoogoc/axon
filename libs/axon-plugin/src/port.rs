@@ -122,6 +122,17 @@ mod tests {
         assert!(adapter.is_empty());
     }
     #[test]
+    fn wait_or_returns_event_or_fallback() {
+        let mut adapter = PortAdapter::new(1).unwrap();
+        let fallback = Event {
+            key: 99,
+            kind: EventKind::Closed,
+        };
+        assert_eq!(adapter.wait_or(fallback), fallback);
+        adapter.push_packet(PortPacket::user(7, [0; 4])).unwrap();
+        assert_eq!(adapter.wait_or(fallback).key, 7);
+    }
+    #[test]
     fn translates_supported_port_packets_and_rejects_unknown_kind() {
         let mut adapter = PortAdapter::new(2).unwrap();
         adapter.push_packet(PortPacket::user(11, [0; 4])).unwrap();
