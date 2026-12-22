@@ -13,6 +13,12 @@ pub fn deadline() -> Result<Instant, Status> {
     ))
 }
 
+enum Startup {
+    Provider,
+    Instance,
+    Client { slot: OwnedHandle, offset: u64 },
+}
+
 pub struct PluginProcess {
     pub endpoint: OwnedHandle,
     pub exceptions: OwnedHandle,
@@ -26,7 +32,7 @@ impl PluginProcess {
         name: &str,
         protocol: u32,
     ) -> Result<Self, Status> {
-        Self::start(parent, image, name, protocol.into(), false)
+        Self::start(parent, image, name, protocol.into(), Startup::Provider)
     }
 
     pub fn instance(parent: Handle, image: &Elf<'_>, name: &str) -> Result<Self, Status> {
@@ -35,7 +41,24 @@ impl PluginProcess {
             image,
             name,
             axon_plugin::lifecycle::wire::PROTOCOL_ID,
-            true,
+            Startup::Instance,
+        )
+    }
+
+    pub fn client(
+        parent: Handle,
+        image: &Elf<'_>,
+        name: &str,
+        protocol: u32,
+        slot: OwnedHandle,
+        offset: u64,
+    ) -> Result<Self, Status> {
+        Self::start(
+            parent,
+            image,
+            name,
+            protocol.into(),
+            Startup::Client { slot, offset },
         )
     }
 
@@ -44,14 +67,15 @@ impl PluginProcess {
         image: &Elf<'_>,
         name: &str,
         protocol: u64,
-        lifecycle: bool,
+        startup: Startup,
     ) -> Result<Self, Status> {
+        let needs_bootstrap = !matches!(startup, Startup::Provider);
         let len = name.len() as u64;
         let name = name.as_ptr() as u64;
         // SAFETY: the child has a fresh address space. Adopt every new handle
         // once; closing the controller on early return disposes partial loads.
         unsafe {
-            let pages = if lifecycle { 256 } else { 128 };
+            let pages = if needs_bootstrap { 256 } else { 128 };
             let (process, region, scope) =
                 axon_sys::proc_create(parent, 4 << 20, 64, 32, pages, name, len)?;
             let scope = OwnedHandle::from_raw(scope);
@@ -64,10 +88,19 @@ impl PluginProcess {
                 axon_sys::endpoint_create(scope.as_handle(), protocol as u32 as u64)
                     .map(|h| OwnedHandle::from_raw(h))
             };
-            let endpoint = create()?;
+            // A client's terminal report must survive its automatic process teardown.
+            let endpoint = if matches!(startup, Startup::Client { .. }) {
+                OwnedHandle::from_raw(axon_sys::endpoint_create(parent, protocol)?)
+            } else {
+                create()?
+            };
             let exceptions = OwnedHandle::from_raw(axon_sys::port_create(scope.as_handle(), 2)?);
             axon_sys::proc_bind_exception_port(process.as_handle(), exceptions.as_handle())?;
-            let bootstrap = if lifecycle { Some(create()?) } else { None };
+            let bootstrap = if needs_bootstrap {
+                Some(create()?)
+            } else {
+                None
+            };
             let send = bootstrap.as_ref().unwrap_or(&endpoint).try_clone()?;
             axon_sys::proc_start(
                 process.as_handle(),
@@ -86,13 +119,34 @@ impl PluginProcess {
                     12,
                     80,
                 )?);
-                axon_plugin::process::bootstrap(
-                    &bootstrap,
-                    budget,
-                    region,
-                    endpoint.try_clone()?,
-                    deadline()?,
-                )?;
+                if let Startup::Client { slot, offset } = startup {
+                    let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];
+                    let header = axon_abi::MsgHeader {
+                        protocol: protocol as u32,
+                        method: 1,
+                        len: 8,
+                        ..Default::default()
+                    };
+                    let ack = axon_rt::ipc::call_with_handles(
+                        bootstrap.as_handle(),
+                        header,
+                        &offset.to_le_bytes(),
+                        [budget, region, slot, endpoint.try_clone()?],
+                        &mut frame,
+                        deadline()?,
+                    )?;
+                    if ack.header != (axon_abi::MsgHeader { len: 0, ..header }) {
+                        return Err(Status::PROTOCOL_MISMATCH);
+                    }
+                } else {
+                    axon_plugin::process::bootstrap(
+                        &bootstrap,
+                        budget,
+                        region,
+                        endpoint.try_clone()?,
+                        deadline()?,
+                    )?;
+                }
             }
             Ok(Self {
                 endpoint,
