@@ -940,6 +940,18 @@ mod tests {
     use super::*;
     use alloc::vec;
     #[test]
+    fn document_describes_protocol_schema() {
+        let document =
+            parse("package axon.net @1; protocol Socket { @effect(read) local_addr() -> Result; }")
+                .unwrap();
+        let schema = document.describe("Socket").unwrap();
+        assert_eq!(schema.package, "axon.net");
+        assert_eq!(schema.version, 1);
+        assert_eq!(schema.protocol, "Socket");
+        assert_eq!(schema.methods[0].name, "local_addr");
+        assert!(document.describe("Missing").is_none());
+    }
+    #[test]
     fn parser_retains_protocol_methods_and_fields() {
         assert_eq!(
             parse(
