@@ -5,6 +5,8 @@ pub mod node;
 pub mod cache;
 pub mod block;
 pub mod tmpfs;
+pub mod fat;
+pub use fat::{FatEntry, FatFs};
 pub use tmpfs::{Error as TmpfsError, File, Tmpfs};
 pub use block::{Block, BlockCache};
 pub use cache::{CacheError, Page, PageCache};
