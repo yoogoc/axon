@@ -44,6 +44,17 @@ pub struct Ctx {
     disposed: Cell<bool>,
     effects: RefCell<Vec<Effect>>,
 }
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        if !self.disposed.get() {
+            while let Some(mut effect) = self.effects.get_mut().pop() {
+                if let Some(dispose) = effect.dispose.take() {
+                    dispose();
+                }
+            }
+        }
+    }
+}
 struct Effect {
     dispose: Option<Box<dyn FnOnce()>>,
 }
