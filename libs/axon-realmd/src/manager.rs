@@ -1,5 +1,168 @@
-//! AXI interface to the live Realm tree.
+//! AXI interface to the live Realm tree. The host selects the management
+//! boundary; an untrusted wire ID can only narrow that authority.
+use crate::{Lifecycle, LifecycleBackend, Realm, RealmId};
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use wire::{ManagerServer, RealmError};
 
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/Manager.rs"));
+}
+
+/// Allocate a backend whose resources are delegated from this exact parent.
+/// Dropping the backend releases its controller, including on insertion failure.
+pub trait ChildBackend: LifecycleBackend {
+    fn child(&self) -> Result<Self, RealmError>
+    where
+        Self: Sized;
+}
+
+impl ChildBackend for crate::PlanOnly {
+    fn child(&self) -> Result<Self, RealmError> {
+        Ok(Self)
+    }
+}
+
+pub struct Manager<'a, B: LifecycleBackend> {
+    tree: RefCell<&'a mut Realm<B>>,
+    root: RealmId,
+    revoke: &'a dyn Fn(RealmId),
+}
+
+impl<'a, B: LifecycleBackend> Manager<'a, B> {
+    pub fn new(tree: &'a mut Realm<B>, root: RealmId, revoke: &'a dyn Fn(RealmId)) -> Self {
+        Self {
+            tree: RefCell::new(tree),
+            root,
+            revoke,
+        }
+    }
+}
+
+pub(crate) fn visible<B: LifecycleBackend>(
+    tree: &Realm<B>,
+    root: RealmId,
+    id: u64,
+) -> Result<RealmId, RealmError> {
+    tree.realms()
+        .find(|r| r.as_u64() == id && tree.in_subtree(root, *r))
+        .ok_or(RealmError::NotFound)
+}
+
+pub(crate) fn describe<B: LifecycleBackend>(
+    tree: &Realm<B>,
+    root: RealmId,
+    id: RealmId,
+) -> wire::Realm {
+    let instances = tree
+        .instances_in(id)
+        .map(|(id, instance)| {
+            let state = match instance.lifecycle {
+                Lifecycle::Pending => wire::InstanceState::Pending,
+                Lifecycle::Loading => wire::InstanceState::Loading,
+                Lifecycle::Active => wire::InstanceState::Active,
+                Lifecycle::Disposing => wire::InstanceState::Disposing,
+                Lifecycle::Disposed => wire::InstanceState::Disposed,
+                Lifecycle::Failed => wire::InstanceState::Failed,
+            };
+            wire::Instance {
+                id,
+                name: instance.service.into(),
+                state,
+            }
+        })
+        .collect();
+    wire::Realm {
+        id: id.as_u64(),
+        parent: tree.parent(id).filter(|_| id != root).map(RealmId::as_u64),
+        name: tree.name(id).expect("live realm").into(),
+        instances,
+    }
+}
+
+// list has no cursor. Never present a truncated tree as a complete answer.
+fn bounded<T: axon_axi::Message>(response: Result<T, RealmError>) -> Result<T, RealmError> {
+    use axon_axi::Message;
+    let bytes = response.encode().map_err(|_| RealmError::Busy)?;
+    if bytes.len() > axon_abi::ipc::IPC_BUFFER_BYTES {
+        return Err(RealmError::Busy);
+    }
+    response
+}
+
+impl<B: ChildBackend> ManagerServer for Manager<'_, B> {
+    async fn describe(&self, request: wire::DescribeRequest) -> wire::DescribeResponse {
+        let tree = self.tree.try_borrow().map_err(|_| RealmError::Busy)?;
+        let id = visible(&tree, self.root, request.realm)?;
+        bounded(Ok(describe(&tree, self.root, id)))
+    }
+
+    async fn list(&self, request: wire::ListRequest) -> wire::ListResponse {
+        let tree = self.tree.try_borrow().map_err(|_| RealmError::Busy)?;
+        let parent = visible(&tree, self.root, request.parent)?;
+        let children = tree
+            .realms()
+            .filter(|&r| tree.parent(r) == Some(parent))
+            .map(|id| describe(&tree, self.root, id))
+            .collect();
+        bounded(Ok(children))
+    }
+
+    async fn create_child_realm(
+        &self,
+        request: wire::CreateChildRealmRequest,
+    ) -> wire::CreateChildRealmResponse {
+        let mut tree = self.tree.try_borrow_mut().map_err(|_| RealmError::Busy)?;
+        let parent = visible(&tree, self.root, request.parent)?;
+        let name = request.name;
+        if name.is_empty()
+            || name.len() > 64
+            || matches!(name.as_str(), "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(RealmError::InvalidPatch);
+        }
+        if tree
+            .realms()
+            .any(|r| tree.parent(r) == Some(parent) && tree.name(r) == Some(&name))
+        {
+            return Err(RealmError::AlreadyExists);
+        }
+        // Bound even empty nodes. This also keeps unpaginated lists of
+        // manager-created nodes inside a single IPC response.
+        if tree.realms().len() >= 32 {
+            return Err(RealmError::Busy);
+        }
+        let backend = tree.backend(parent).ok_or(RealmError::NotFound)?.child()?;
+        tree.insert_child(parent, name, backend)
+            .map(RealmId::as_u64)
+            .map_err(|_| RealmError::Busy)
+    }
+
+    async fn dispose_realm(
+        &self,
+        request: wire::DisposeRealmRequest,
+    ) -> wire::DisposeRealmResponse {
+        let mut tree = self.tree.try_borrow_mut().map_err(|_| RealmError::Busy)?;
+        let id = visible(&tree, self.root, request.realm)?;
+        if id == self.root {
+            return Err(RealmError::PermissionDenied);
+        }
+        let removed: Vec<_> = tree.realms().filter(|&r| tree.in_subtree(id, r)).collect();
+        // No new callback may enter a descendant during provider teardown.
+        for realm in removed.into_iter().rev() {
+            (self.revoke)(realm);
+        }
+        tree.dispose_realm(id).map_err(|_| RealmError::Busy)
+    }
+
+    // Managing child scopes does not confer permission to publish code.
+    async fn apply_patch(&self, _: wire::ApplyPatchRequest) -> wire::ApplyPatchResponse {
+        Err(RealmError::PermissionDenied)
+    }
+    async fn revert_patch(&self, _: wire::RevertPatchRequest) -> wire::RevertPatchResponse {
+        Err(RealmError::PermissionDenied)
+    }
 }

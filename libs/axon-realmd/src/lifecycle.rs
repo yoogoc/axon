@@ -184,6 +184,7 @@ impl Supervisor {
 }
 
 struct Entry<B: LifecycleBackend> {
+    id: u64,
     realm: RealmId,
     // Only an explicit removal unmasks an ancestor. A failed, pending or
     // crashed restricted provider must not grant access to a wider slot.
@@ -198,6 +199,7 @@ struct Entry<B: LifecycleBackend> {
 }
 
 struct Node<B> {
+    name: alloc::string::String,
     parent: Option<RealmId>,
     services: BTreeMap<&'static str, usize>,
     backend: B,
@@ -211,6 +213,7 @@ pub struct Realm<B: LifecycleBackend = PlanOnly> {
     entries: Vec<Entry<B>>,
     nodes: BTreeMap<RealmId, Node<B>>,
     next_id: u64,
+    next_instance: u64,
 }
 
 impl Realm {
@@ -225,8 +228,9 @@ impl<B: LifecycleBackend> Realm<B> {
             entries: Vec::new(),
             nodes: BTreeMap::new(),
             next_id: 0,
+            next_instance: 1,
         };
-        tree.insert_node(None, plan, backend)?;
+        tree.insert_node(None, "root".into(), plan, backend)?;
         Ok(tree)
     }
 
@@ -255,17 +259,36 @@ impl<B: LifecycleBackend> Realm<B> {
         let plan = RealmPlan::build_scoped(services, cycle, &|key| {
             self.declarations(parent, key).next().is_some()
         })?;
-        self.insert_node(Some(parent), &plan, backend)
+        self.insert_node(
+            Some(parent),
+            alloc::format!("#{}", self.next_id),
+            &plan,
+            backend,
+        )
+    }
+
+    pub(crate) fn insert_child(
+        &mut self,
+        parent: RealmId,
+        name: alloc::string::String,
+        backend: B,
+    ) -> Result<RealmId, Error> {
+        if !self.nodes.contains_key(&parent) {
+            return Err(Error::MissingDependency);
+        }
+        self.insert_node(Some(parent), name, &RealmPlan::build(&[])?, backend)
     }
 
     fn insert_node(
         &mut self,
         parent: Option<RealmId>,
+        name: alloc::string::String,
         plan: &RealmPlan,
         mut backend: B,
     ) -> Result<RealmId, Error> {
         let realm = RealmId(self.next_id);
         let next_id = self.next_id.checked_add(1).ok_or(Error::CounterOverflow)?;
+        let mut next_instance = self.next_instance;
         let mut entries = Vec::with_capacity(plan.len());
         let mut services = BTreeMap::new();
         for &Service { name, dependencies } in &plan.order {
@@ -273,7 +296,10 @@ impl<B: LifecycleBackend> Realm<B> {
                 .create_slot(name)
                 .map_err(|e| Stage::CreateSlot.error(e))?;
             services.insert(name, self.entries.len() + entries.len());
+            let id = next_instance;
+            next_instance = id.checked_add(1).ok_or(Error::CounterOverflow)?;
             entries.push(Entry {
+                id,
                 realm,
                 removed: false,
                 instance: Instance {
@@ -293,13 +319,36 @@ impl<B: LifecycleBackend> Realm<B> {
         self.nodes.insert(
             realm,
             Node {
+                name,
                 parent,
                 services,
                 backend,
             },
         );
         self.next_id = next_id;
+        self.next_instance = next_instance;
         Ok(realm)
+    }
+
+    pub fn name(&self, realm: RealmId) -> Option<&str> {
+        Some(&self.nodes.get(&realm)?.name)
+    }
+
+    /// Declaration IDs survive replacement and subtree compaction. They are
+    /// distinct from generation numbers, Scope koids and capability handles.
+    pub fn instances_in(&self, realm: RealmId) -> impl Iterator<Item = (u64, Instance)> + '_ {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.realm == realm)
+            .map(|e| (e.id, e.instance))
+    }
+
+    pub(crate) fn backend(&self, realm: RealmId) -> Option<&B> {
+        Some(&self.nodes.get(&realm)?.backend)
+    }
+
+    pub(crate) fn in_subtree(&self, root: RealmId, realm: RealmId) -> bool {
+        self.ancestors(realm).any(|id| id == root)
     }
 
     pub fn parent(&self, realm: RealmId) -> Option<RealmId> {
