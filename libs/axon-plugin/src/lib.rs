@@ -98,6 +98,9 @@ impl<P: ?Sized> Client<P> {
     pub const fn service(&self) -> ServiceKey<'static> {
         self.service
     }
+    pub fn is_available(&self, ctx: &Ctx) -> bool {
+        !ctx.is_disposed() && ctx.try_get(self.service.0).is_some()
+    }
 }
 
 /// by realmd in the next slice; this type deliberately exposes no fake service
