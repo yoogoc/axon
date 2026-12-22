@@ -447,6 +447,13 @@ impl<B: LifecycleBackend> Realm<B> {
         Some(&self.entries[self.index(service).ok()?].slot)
     }
 
+    /// Inspect a committed local provider without falling back to ancestors.
+    pub fn provider_in(&self, realm: RealmId, service: &str) -> Option<&B::Provider> {
+        self.entries[self.local(realm, service).ok()?]
+            .provider
+            .as_ref()
+    }
+
     /// Borrow only a committed provider. The borrow prevents a concurrent
     /// replacement or disposal while a colocated host is serving a request.
     pub fn provider_mut(&mut self, service: &str) -> Option<&mut B::Provider> {

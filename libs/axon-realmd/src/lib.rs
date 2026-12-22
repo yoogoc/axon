@@ -12,6 +12,7 @@ pub mod manager;
 pub mod patch;
 pub mod profile;
 pub mod profile_loader;
+pub mod sysgraph;
 pub use profile::{Bundle, Profile, ProfileSet};
 pub use profile_loader::{bundles_for, load_profile, parse_profile};
 
