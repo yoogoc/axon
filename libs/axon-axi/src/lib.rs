@@ -57,6 +57,12 @@ pub struct Field {
     pub name: String,
     pub ty: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeExpr {
+    pub name: String,
+    pub arguments: Vec<TypeExpr>,
+    pub array_len: Option<usize>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Position {
     pub line: usize,
@@ -269,10 +275,23 @@ fn parse_fields(l: &mut Lexer<'_>) -> Result<Vec<Field>, ParseError> {
         skip_ws(l);
         consume(l, b':')?;
         skip_ws(l);
-        let ty = word(l, l.position())?.into();
+        let ty = if peek(l) == Some(b'[') {
+            let start = l.offset;
+            while let Some(byte) = peek(l) {
+                l.advance();
+                if byte == b']' {
+                    break;
+                }
+            }
+            l.source[start..l.offset].into()
+        } else {
+            word(l, l.position())?.into()
+        };
         fields.push(Field { name, ty });
         skip_ws(l);
         if peek(l) == Some(b',') {
+            l.advance();
+        } else if peek(l) == Some(b';') {
             l.advance();
         } else if peek(l) != Some(b'}') {
             consume(l, b';')?;
@@ -372,7 +391,14 @@ fn expect_word(l: &mut Lexer<'_>, expected: &str, p: Position) -> Result<(), Par
 fn word<'a>(l: &mut Lexer<'a>, p: Position) -> Result<&'a str, ParseError> {
     let start = l.offset;
     while let Some(&b) = l.source.as_bytes().get(l.offset) {
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+        if b.is_ascii_alphanumeric()
+            || b == b'_'
+            || b == b'.'
+            || b == b'<'
+            || b == b'>'
+            || b == b'['
+            || b == b']'
+        {
             l.advance();
         } else {
             break;
@@ -486,6 +512,27 @@ mod tests {
                 Annotation::Since(2),
                 Annotation::Cost { cpu: 3, io: 5 },
             ]
+        );
+    }
+    #[test]
+    fn parser_retains_generic_and_array_types() {
+        let document =
+            parse("package net; struct Message { values: vec<string>, key: [u8;4] }").unwrap();
+        assert_eq!(
+            document.types,
+            vec![TypeDecl::Struct {
+                name: "Message".into(),
+                fields: vec![
+                    Field {
+                        name: "values".into(),
+                        ty: "vec<string>".into()
+                    },
+                    Field {
+                        name: "key".into(),
+                        ty: "[u8;4]".into()
+                    }
+                ]
+            }]
         );
     }
     #[test]
