@@ -5,6 +5,8 @@ pub mod buffer;
 pub mod flush;
 pub mod memory_sink;
 pub mod boot_ring;
+pub mod file_store;
+pub use file_store::{SegmentFile, SegmentFileStore};
 pub use boot_ring::BootRing;
 pub use memory_sink::MemorySink;
 pub mod codec;
