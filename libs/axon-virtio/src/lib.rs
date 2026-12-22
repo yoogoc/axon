@@ -64,12 +64,13 @@ pub struct SplitQueue<const N: usize> {
     available: [u16; N],
     available_len: usize,
     used: [Option<UsedElement>; N],
+    completed_descriptors: [Option<Descriptor>; N],
     used_len: usize,
 }
 
 impl<const N: usize> SplitQueue<N> {
     pub const fn new() -> Self {
-        Self { descriptors: [None; N], available: [0; N], available_len: 0, used: [None; N], used_len: 0 }
+        Self { descriptors: [None; N], available: [0; N], available_len: 0, used: [None; N], completed_descriptors: [None; N], used_len: 0 }
     }
 
     pub fn submit(&mut self, index: u16, descriptor: Descriptor) -> Result<(), Error> {
@@ -108,6 +109,7 @@ impl<const N: usize> SplitQueue<N> {
         let descriptor = self.descriptors[element.id as usize].take().ok_or(Error::QueueUnavailable)?;
         self.used[self.used_len] = Some(element);
         self.used_len += 1;
+        self.completed_descriptors[self.used_len - 1] = Some(descriptor);
         Ok(descriptor)
     }
 
