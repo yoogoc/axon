@@ -1,10 +1,11 @@
 //! Polled Ethernet networking for a single userspace NIC.
 
 use alloc::{boxed::Box, vec, vec::Vec};
-use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketSet};
+use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::dhcpv4;
 use smoltcp::time::Instant;
-use smoltcp::wire::{ETHERNET_HEADER_LEN, EthernetAddress};
+use smoltcp::wire::{ETHERNET_HEADER_LEN, EthernetAddress, IpCidr};
 
 const FRAME_LEN: usize = ETHERNET_HEADER_LEN + 1500;
 const RX_BUDGET: usize = 32;
@@ -89,6 +90,7 @@ pub struct Stack<D> {
     adapter: Adapter<D>,
     iface: Interface,
     sockets: SocketSet<'static>,
+    dhcp: SocketHandle,
 }
 
 impl<D: Ethernet> Stack<D> {
@@ -101,10 +103,13 @@ impl<D: Ethernet> Stack<D> {
         });
         let mut adapter = Adapter::new(device);
         let iface = Interface::new(config, &mut adapter, Instant::from_millis(now_ms));
+        let mut sockets = SocketSet::new(Vec::with_capacity(1));
+        let dhcp = sockets.add(dhcpv4::Socket::new());
         Self {
             adapter,
             iface,
-            sockets: SocketSet::new(Vec::new()),
+            sockets,
+            dhcp,
         }
     }
 
@@ -124,8 +129,33 @@ impl<D: Ethernet> Stack<D> {
         }
         self.iface
             .poll_egress(now, &mut self.adapter, &mut self.sockets);
+        // Lease expiry is detected in egress, including polls with no RX.
+        self.update_dhcp();
     }
 
+    fn update_dhcp(&mut self) {
+        let (address, router) = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
+            Some(dhcpv4::Event::Configured(config)) => (Some(config.address), config.router),
+            Some(dhcpv4::Event::Deconfigured) => (None, None),
+            None => return,
+        };
+        self.iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+            if let Some(cidr) = address {
+                addrs.push(IpCidr::Ipv4(cidr)).expect("one address slot");
+            }
+        });
+        let routes = self.iface.routes_mut();
+        if let Some(gateway) = router {
+            routes
+                .add_default_ipv4_route(gateway)
+                .expect("one route slot");
+        } else {
+            routes.remove_default_ipv4_route();
+        }
+    }
+
+    /// The leased address, or `None` before DHCP ACK and after loss of lease.
     pub fn ipv4(&self) -> Option<[u8; 4]> {
         self.iface.ipv4_addr().map(|addr| addr.octets())
     }
