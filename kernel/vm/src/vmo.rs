@@ -645,6 +645,14 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
     /// stale and duplicate replies do not allocate or overwrite existing pages.
     /// Preparation failure preserves the request, so the pager may retry.
     pub fn supply_page(&self, offset: u64, request: u64, input: &[u8]) -> Result<(), Status> {
+        self.fill_page(offset, Some(request), input)
+    }
+    /// Install speculative data only into an untouched hole. Racing demand
+    /// faults retain their token and must still be answered by the pager.
+    pub fn prefetch_page(&self, offset: u64, input: &[u8]) -> Result<(), Status> {
+        self.fill_page(offset, None, input)
+    }
+    fn fill_page(&self, offset: u64, request: Option<u64>, input: &[u8]) -> Result<(), Status> {
         if offset & (PAGE_SIZE as u64 - 1) != 0 || input.len() != PAGE_SIZE {
             return Err(Status::INVALID_ARGS);
         }

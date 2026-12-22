@@ -132,6 +132,51 @@ fn supply(vmo: &Memory, packet: PortPacket, fill: u8) {
 }
 
 #[test]
+fn read_ahead_only_fills_untouched_holes_and_never_steals_demand_tokens() {
+    let (backend, scope, source) = fixture();
+    let port = Port::new(&scope, 1).unwrap();
+    let root = Vmo::paged(&scope, 12288, source.clone(), port.clone(), 19).unwrap();
+    let slice = root.clone_cow(&scope, 4096, 8192).unwrap();
+    let bytes = &[0x3c; PAGE_SIZE];
+    assert_eq!(slice.prefetch_page(0, bytes), Err(Status::ACCESS_DENIED));
+    assert_eq!(root.prefetch_page(1, bytes), Err(Status::INVALID_ARGS));
+    assert_eq!(
+        root.prefetch_page(12288, bytes),
+        Err(Status::INVALID_ADDRESS)
+    );
+    assert_eq!(root.commit_page(0).err(), Some(Status::SHOULD_WAIT));
+    // A full Port prevents a second request, but does not reserve its hole.
+    assert_eq!(slice.commit_page(0).err(), Some(Status::SHOULD_WAIT));
+    let before = scope.info();
+    backend.fail(true);
+    assert_eq!(root.prefetch_page(4096, bytes), Err(Status::NO_MEMORY));
+    assert_eq!(scope.info(), before);
+    backend.fail(false);
+    root.prefetch_page(4096, bytes).unwrap();
+    assert_eq!(byte(&slice, 0), 0x3c);
+    let packet = port.try_recv().unwrap();
+    assert_eq!(packet.data[1], 0);
+    assert_eq!(root.prefetch_page(0, bytes), Err(Status::ALREADY_EXISTS));
+    root.fail_page(0, packet.data[3]).unwrap();
+    assert_eq!(root.prefetch_page(0, bytes), Err(Status::ALREADY_EXISTS));
+    assert_eq!(root.commit_page(0).err(), Some(Status::INVALID_ADDRESS));
+    assert_eq!(
+        root.prefetch_page(4096, &[9; PAGE_SIZE]),
+        Err(Status::ALREADY_EXISTS)
+    );
+    assert_eq!(root.supply_page(4096, 0, bytes), Err(Status::NOT_FOUND));
+    assert_eq!(byte(&root, 4096), 0x3c);
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    assert_eq!(slice.commit_page(4096).err(), Some(Status::SHOULD_WAIT));
+    let packet = port.try_recv().unwrap();
+    assert_eq!(root.prefetch_page(8192, bytes), Err(Status::ALREADY_EXISTS));
+    supply(&root, packet, 7);
+    assert_eq!(byte(&slice, 4096), 7);
+    drop((slice, root, port));
+    recovered(backend, scope, source);
+}
+
+#[test]
 fn holes_request_once_and_only_matching_supply_can_publish_immutable_data() {
     let (backend, scope, source) = fixture();
     let port = Port::new(&scope, 4).unwrap();

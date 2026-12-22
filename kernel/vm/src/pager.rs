@@ -130,15 +130,21 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
     pub fn supply(
         &self,
         index: u64,
-        request: u64,
+        request: Option<u64>,
         prepare: impl FnOnce() -> Result<PageRef<A, F>, Status>,
     ) -> Result<WakeBatch<A>, Status> {
         let mut state = self.state.lock();
         if state.closed || self.budget.check_active().is_err() {
             return Err(Status::BAD_STATE);
         }
-        if state.requests.get(index) != Some(&Slot::Pending(request)) {
-            return Err(Status::NOT_FOUND);
+        if let Some(token) = request {
+            if state.requests.get(index) != Some(&Slot::Pending(token)) {
+                return Err(Status::NOT_FOUND);
+            }
+        } else if self.port.port_info().closed {
+            return Err(Status::PEER_CLOSED);
+        } else if state.requests.get(index).is_some() || state.pages.get(index).is_some() {
+            return Err(Status::ALREADY_EXISTS);
         }
         assert!(state.pages.get(index).is_none());
         let page = prepare()?;
@@ -146,7 +152,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
             .pages
             .insert(index, page)
             .map_err(|(error, _)| self.allocation_error(error))?;
-        assert_eq!(state.requests.remove(index), Some(Slot::Pending(request)));
+        if let Some(token) = request {
+            assert_eq!(state.requests.remove(index), Some(Slot::Pending(token)));
+        }
         Ok(self.waiters.take_all())
     }
     pub fn fail(&self, index: u64, request: u64) -> Result<WakeBatch<A>, Status> {
