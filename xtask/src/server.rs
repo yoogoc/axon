@@ -252,6 +252,7 @@ fn launch_with_monitor(
     if seen.contains("net") != network
         || !seen.contains("fs")
         || !seen.contains("dev.rng.0")
+        || !boot.contains("devmgr: 7 contiguous DMA pages, alignment 32768")
         || !boot.contains("devmgr: dev.rng.0 returned 16 bytes")
     {
         return Err("wrong service announcement set".into());

@@ -133,15 +133,40 @@ fn driver_memory(
             ..MapFlags::USER_RW
         },
     )?;
-    // Bootstrap alone owns these pages: no VMO handle, clone or arbitrary
-    // physical-address query is delegated to init or its children. Keeping the
-    // VMO in the root Scope pins the pages independently of the driver's VMAR.
-    let pages = Vmo::anonymous(root, DriverMemory::DMA_SIZE, RamFrames)?;
+    // Neither the DMA issuer nor a VMO handle leaves the kernel. Init gets
+    // only its fixed queue mapping and the corresponding device addresses.
+    let authority = CapTree::new(
+        root,
+        axon_object::resource::DmaResource::bootstrap(root)?,
+        Grant {
+            rights: Rights::MANAGE,
+            badge: 0,
+            expiry: None,
+        },
+        now,
+    )?;
+    let pages = Vmo::contiguous_with(
+        root,
+        authority.root(),
+        now,
+        DriverMemory::DMA_SIZE,
+        DriverMemory::DMA_SIZE.next_power_of_two(),
+        RamFrames,
+        |vmo| Ok(vmo.clone()),
+    )?;
+    let pin = pages.pin_dma(root, authority.root(), now, 0, DriverMemory::DMA_SIZE)?;
     let mut physical = [0; DriverMemory::PAGES];
-    for (i, addr) in physical.iter_mut().enumerate() {
-        *addr = pages.commit_page(i as u64 * DriverMemory::PAGE)?.address();
+    for (addr, page) in physical.iter_mut().zip(pin.addresses()) {
+        *addr = page;
     }
     let dma = attach(&pages, 0x9001_0000u64, MapFlags::USER_RW)?;
+    // Init is launched once, then the machine powers off. A fault or watchdog
+    // exit need not reset the hardware, so even root teardown must not recycle
+    // these frames. Only verified device reset could allow earlier reuse.
+    static QUEUES: axon_hal::sync::Once<
+        axon_vm::vmo::PinnedPages<A, axon_hal::data_frames::RamFrame>,
+    > = axon_hal::sync::Once::new();
+    QUEUES.set(pin).map_err(|_| Status::BAD_STATE)?;
     Ok(DriverMemory {
         mmio: mmio.range.start,
         dma: dma.range.start,

@@ -40,6 +40,19 @@ impl Devices {
         let mut buf = alloc::vec![0; MAX_FRAME];
         let record = axon_sys::ipc::reply_recv(endpoint, None, &mut buf, Instant(0))?;
         let (memory, layout) = VirtioLayout::unpack(record.header, record.payload)?;
+        let align = DriverMemory::DMA_SIZE.next_power_of_two();
+        if !memory.physical[0].is_multiple_of(align)
+            || memory
+                .physical
+                .windows(2)
+                .any(|pair| pair[0] + DriverMemory::PAGE != pair[1])
+        {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        axon_rt::println!(
+            "devmgr: {} contiguous DMA pages, alignment {align}",
+            DriverMemory::PAGES
+        );
         let mut inventory = axon_devmgr::DeviceTree::new(layout.irqs.len());
         let mut available = core::array::from_fn(|_| None);
         for (i, slot) in available.iter_mut().enumerate() {
