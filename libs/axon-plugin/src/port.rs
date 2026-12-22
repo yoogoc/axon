@@ -142,6 +142,18 @@ mod tests {
         assert_eq!(adapter.wait_or(fallback).key, 7);
     }
     #[test]
+    fn reply_helper_preserves_key_and_payload() {
+        let mut adapter = PortAdapter::new(1).unwrap();
+        adapter.push_reply(17, [1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            adapter.pop_event(),
+            Some(Event {
+                key: 17,
+                kind: EventKind::Reply
+            })
+        );
+    }
+    #[test]
     fn translates_supported_port_packets_and_rejects_unknown_kind() {
         let mut adapter = PortAdapter::new(2).unwrap();
         adapter.push_packet(PortPacket::user(11, [0; 4])).unwrap();
