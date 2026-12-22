@@ -200,7 +200,7 @@ pub fn check(args: &[String]) -> Result<(), Error> {
                 .json_schema_with_imports(name, &imports)
                 .map_err(|e| format!("{name}: cannot resolve JSON schema: {e:?}"))?,
             "--rust" => current
-                .generate_rust(name)
+                .generate_rust_with_imports(name, &imports)
                 .ok_or("cannot generate Rust bindings")?,
             _ => unreachable!(),
         };

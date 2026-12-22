@@ -3,6 +3,8 @@ extern crate alloc;
 
 pub mod dynamic;
 pub mod message;
+pub mod rpc;
+mod rust;
 use alloc::{format, string::String, vec::Vec};
 pub use message::Message;
 
@@ -92,47 +94,16 @@ impl Document {
         }
         Some(output)
     }
-    /// Generate a minimal no_std Rust trait surface for one protocol.
+    /// Generate one no_std module. Include each protocol in its own module.
     pub fn generate_rust(&self, protocol: &str) -> Option<String> {
-        let protocol = self.protocols.iter().find(|item| item.name == protocol)?;
-        let mut output = String::new();
-        if let Some(docs) = &protocol.docs {
-            for line in docs.split('\n') {
-                output.push_str(&format!("/// {line}\n"));
-            }
-        }
-        output.push_str(&format!("pub trait {}Server {{\n", protocol.name));
-        for method in &protocol.methods {
-            if let Some(docs) = &method.docs {
-                for line in docs.split('\n') {
-                    output.push_str(&format!("    /// {line}\n"));
-                }
-            }
-            output.push_str("    fn ");
-            output.push_str(&method.name);
-            output.push('(');
-            for (index, argument) in method.arguments.iter().enumerate() {
-                if index != 0 {
-                    output.push_str(", ");
-                }
-                output.push_str(&argument.name);
-                output.push_str(": &[");
-                output.push_str(&argument.ty);
-                output.push(']');
-            }
-            output.push(')');
-            if let Some(result) = &method.result {
-                output.push_str(" -> ");
-                output.push_str(result);
-            }
-            output.push_str(";\n");
-        }
-        output.push_str("}\n\n");
-        output.push_str(&format!(
-            "pub struct {}Client<S> {{\n    pub slot: S,\n}}\n",
-            protocol.name
-        ));
-        Some(output)
+        self.generate_rust_with_imports(protocol, &[])
+    }
+    pub fn generate_rust_with_imports(
+        &self,
+        protocol: &str,
+        imports: &[&Document],
+    ) -> Option<String> {
+        rust::generate(self, protocol, imports)
     }
     /// Protocol catalog. Each method's inputSchema and outputSchema can be
     /// extracted independently, without resolving external JSON references.
