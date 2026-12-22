@@ -30,6 +30,7 @@ type EntryRef<A> = ScopedArc<Entry<A>, A>;
 type Snapshot<A> = Arc<EntryRef<A>, ScopeAllocator<A>>;
 type Cell<A> = RcuCell<EntryRef<A>, ScopeAllocator<A>>;
 type MetaPage<A> = Vec<SlotMeta, ScopeAllocator<A>>;
+mod async_call;
 mod transfer;
 pub use transfer::{HandleTransfer, TransferBatch};
 
@@ -223,6 +224,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
             live: AtomicBool::new(false),
             publication,
             state: SpinLock::new(EntryState {
+                replies: None,
                 lease: None,
                 membership: None,
                 effect: None,
@@ -538,6 +540,9 @@ impl<A: BlockAllocator> TableInner<A> {
 }
 
 struct EntryState<A: BlockAllocator> {
+    // Concrete IPC storage contains messages with weak links back to tables.
+    // Erase the type at this boundary to keep auto-trait proofs acyclic.
+    replies: Option<ScopedArc<dyn core::any::Any + Send + Sync, A>>,
     lease: Option<ObjectHandle<A>>,
     membership: Option<Membership<A>>,
     effect: Option<EffectRegistration<A>>,
@@ -557,16 +562,18 @@ impl<A: BlockAllocator> Entry<A> {
             .is_none_or(|gate| gate.load(Ordering::Acquire))
     }
     fn close(&self) -> bool {
-        let (lease, membership, effect) = {
+        let (replies, lease, membership, effect) = {
             let mut state = self.state.lock();
             self.live.store(false, Ordering::Release);
             (
+                state.replies.take(),
                 state.lease.take(),
                 state.membership.take(),
                 state.effect.take(),
             )
         };
         let closed = lease.is_some();
+        drop(replies); // cancel in-flight IPC outside the entry lock
         drop(membership);
         drop(effect);
         drop(lease);

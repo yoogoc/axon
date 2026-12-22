@@ -22,7 +22,7 @@ struct Binding<A: BlockAllocator> {
 impl<A: BlockAllocator> Drop for Binding<A> {
     fn drop(&mut self) {
         if let Some(port) = self.port.upgrade() {
-            port.release_signal(self.id);
+            port.release_packet(self.id);
         }
     }
 }
@@ -158,7 +158,7 @@ impl<A: BlockAllocator> Notification<A> {
                     signals: binding.pending,
                     data: [self.id().as_raw(), 0, 0, 0],
                 };
-                match port.enqueue_signal(binding.id, packet) {
+                match port.enqueue_reserved(binding.id, packet) {
                     Ok(sent) => {
                         binding.pending = 0;
                         if binding.once {

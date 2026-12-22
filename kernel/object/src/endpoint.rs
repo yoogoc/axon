@@ -1,4 +1,4 @@
-//! Bounded synchronous rendezvous. A reply token is unique to one exchange;
+//! Bounded rendezvous. A reply token is unique to one exchange;
 //! callbacks and payload destructors always run outside the state lock.
 use crate::{
     KernelObject, ObjectBase, ObjectHeader,
@@ -154,6 +154,10 @@ impl<A: BlockAllocator> core::fmt::Debug for Message<A> {
     }
 }
 
+pub(crate) trait ReplyTarget<A: BlockAllocator>: Send + Sync {
+    fn finish(&self, result: Result<Message<A>, Status>);
+}
+
 enum Phase<A: BlockAllocator> {
     Idle,
     Queued {
@@ -166,6 +170,7 @@ enum Phase<A: BlockAllocator> {
 }
 struct State<A: BlockAllocator> {
     sequence: u64,
+    completion: Option<ScopedWeak<dyn ReplyTarget<A>, A>>,
     phase: Phase<A>,
     closed: bool,
 }
@@ -216,6 +221,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Endpoint<A> {
                     protocol,
                     state: SpinLock::new(State {
                         sequence: 0,
+                        completion: None,
                         phase: Phase::Idle,
                         closed: false,
                     }),
@@ -244,7 +250,7 @@ impl<A: BlockAllocator> Endpoint<A> {
         badge: u64,
         message: Message<A>,
     ) -> Result<(Option<Call<A>>, Option<u64>), Status> {
-        Self::enqueue(this, badge, message, None)
+        Self::enqueue(this, badge, message, None, None)
     }
     pub fn submit_route(
         route: &Route<A>,
@@ -257,13 +263,31 @@ impl<A: BlockAllocator> Endpoint<A> {
         if message.header.flags & MsgHeader::ONEWAY != 0 {
             return Err(Status::INVALID_ARGS);
         }
-        Self::enqueue(route.endpoint(), badge, message, route.continuation())
+        Self::enqueue(route.endpoint(), badge, message, route.continuation(), None)
+    }
+    pub(crate) fn submit_async(
+        this: &ScopedArc<Self, A>,
+        badge: u64,
+        message: Message<A>,
+        next: Option<Route<A>>,
+        completion: &ScopedArc<dyn ReplyTarget<A>, A>,
+    ) -> Result<Call<A>, Status> {
+        if message.header.flags & MsgHeader::ONEWAY != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        if message.header.protocol != this.protocol {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let (call, _) =
+            Self::enqueue(this, badge, message, next, Some(Arc::downgrade(completion)))?;
+        call.ok_or(Status::BAD_STATE)
     }
     fn enqueue(
         this: &ScopedArc<Self, A>,
         badge: u64,
         message: Message<A>,
         next: Option<Route<A>>,
+        completion: Option<ScopedWeak<dyn ReplyTarget<A>, A>>,
     ) -> Result<(Option<Call<A>>, Option<u64>), Status> {
         let mut state = this.state.lock();
         if state.closed {
@@ -277,6 +301,7 @@ impl<A: BlockAllocator> Endpoint<A> {
             endpoint: this.clone(),
             sequence: state.sequence,
         });
+        state.completion = completion;
         state.phase = Phase::Queued {
             message,
             badge,
@@ -364,8 +389,12 @@ impl<A: BlockAllocator> Endpoint<A> {
             .update(signals::READABLE, signals::PEER_CLOSED);
         let rx = self.receivers.close();
         let tx = self.callers.close();
+        let completion = state.completion.take();
         drop(state);
         drop(discarded);
+        if let Some(target) = completion.and_then(|weak| weak.upgrade()) {
+            target.finish(Err(Status::PEER_CLOSED));
+        }
         rx.wake();
         tx.wake();
     }
@@ -408,7 +437,10 @@ impl<A: BlockAllocator> Drop for Call<A> {
         if state.sequence != self.sequence {
             return;
         }
-        let discarded = core::mem::replace(&mut state.phase, Phase::Idle);
+        let discarded = (
+            core::mem::replace(&mut state.phase, Phase::Idle),
+            state.completion.take(),
+        );
         self.endpoint
             .header
             .base()
@@ -446,6 +478,15 @@ impl<A: BlockAllocator> Reply<A> {
         if message.header.flags & MsgHeader::ONEWAY != 0 {
             return Err(Status::INVALID_ARGS);
         }
+        if let Some(completion) = state.completion.take() {
+            // Free the rendezvous before notifying; the caller may not collect
+            // the result until much later. Never call out under the endpoint lock.
+            state.phase = Phase::Idle;
+            drop(state);
+            let target = completion.upgrade().ok_or(Status::CANCELED)?;
+            target.finish(Ok(message));
+            return Ok(None);
+        }
         state.phase = Phase::Replied(message);
         let wake = self.endpoint.callers.take_all();
         drop(state);
@@ -459,8 +500,12 @@ impl<A: BlockAllocator> Drop for Reply<A> {
             return;
         }
         state.phase = Phase::Idle;
+        let completion = state.completion.take();
         let wake = self.endpoint.callers.take_all();
         drop(state);
+        if let Some(target) = completion.and_then(|weak| weak.upgrade()) {
+            target.finish(Err(Status::CANCELED));
+        }
         wake.wake();
     }
 }
