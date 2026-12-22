@@ -205,9 +205,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         payload: u64,
     ) -> Result<(), Status> {
         let now = (self.clock)();
-        let endpoint = self
+        let (endpoint, badge) = self
             .table
-            .lookup_object::<axon_object::endpoint::Endpoint<A>>(
+            .lookup_badged::<axon_object::endpoint::Endpoint<A>>(
                 endpoint,
                 now,
                 axon_abi::Rights::WRITE,
@@ -223,7 +223,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             return Err(Status::PROTOCOL_MISMATCH);
         }
         let message = axon_object::endpoint::Message::new(header, &[])?;
-        axon_object::endpoint::Endpoint::submit(&endpoint, 0, message).map(|_| ())
+        axon_object::endpoint::Endpoint::submit(&endpoint, badge, message).map(|_| ())
     }
     fn slot_intercept(
         &mut self,

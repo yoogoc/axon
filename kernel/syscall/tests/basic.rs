@@ -94,7 +94,7 @@ fn ipc_send_enqueues_one_way_message_and_validates_protocol() {
         Ok(())
     );
     let delivery = Endpoint::receive(&endpoint).unwrap();
-    assert_eq!(delivery.badge, 0);
+    assert_eq!(delivery.badge, 41);
     assert_eq!(delivery.message.header(), header);
     assert_eq!(
         response::ipc_send(dispatch(
