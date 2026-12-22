@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+pub const SEGMENT_SIZE: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentFile { pub index: u64, pub bytes: &'static [u8], pub checksum: u32 }
@@ -7,7 +8,7 @@ pub struct SegmentFileStore { limit: usize, files: Vec<SegmentFile> }
 impl SegmentFileStore {
     pub const fn new(limit: usize) -> Self { Self { limit, files: Vec::new() } }
     pub fn write(&mut self, index: u64, bytes: &'static [u8]) -> bool {
-        if bytes.len() > self.limit { return false; }
+        if bytes.len() > self.limit.min(SEGMENT_SIZE) { return false; }
         let checksum = bytes.iter().fold(0u32, |sum, byte| sum.wrapping_add(*byte as u32));
         if let Some(file) = self.files.iter_mut().find(|file| file.index == index) { *file = SegmentFile { index, bytes, checksum }; } else { self.files.push(SegmentFile { index, bytes, checksum }); }
         true
