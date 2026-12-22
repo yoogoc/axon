@@ -16,6 +16,14 @@ impl PortAdapter {
             reactor: Reactor::new(capacity)?,
         })
     }
+    pub fn push_reply(&mut self, key: u64, data: [u64; 4]) -> Result<(), Error> {
+        self.push_packet(PortPacket {
+            key,
+            kind: PacketKind::Reply,
+            signals: 0,
+            data,
+        })
+    }
     pub fn push_packet(&mut self, packet: PortPacket) -> Result<(), Error> {
         let event = Self::translate(packet)?;
         self.reactor.push(event)
