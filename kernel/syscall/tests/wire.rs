@@ -88,6 +88,12 @@ impl Handler for Backend {
     fn ipc_take_reply(&mut self, port: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
         self.operation("ipc_take_reply", port)
     }
+    fn ipc_defer_reply(&mut self) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn ipc_finish_reply(&mut self, _: u64, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn ipc_reply_recv(
         &mut self,
         endpoint: Handle,
@@ -564,14 +570,16 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::IPC_TAKE_REPLY,
             number::PORT_UNBIND,
             number::NOTIFY_TAKE,
+            number::IPC_DEFER_REPLY,
+            number::IPC_FINISH_REPLY,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-            46, 47, 48, 49, 50, 51, 52, 53
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 54);
+    assert_eq!(syscall::CALLS.len(), 56);
     assert_eq!(syscall::CALLS[52].rights[0].rights, Rights::WRITE);
     assert_eq!(syscall::CALLS[52].rights[1].rights, Rights::WAIT);
     assert_eq!(syscall::CALLS[53].rights[0].rights, Rights::WAIT);

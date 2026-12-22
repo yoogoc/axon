@@ -259,6 +259,12 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             }
         })
     }
+    fn ipc_defer_reply(&mut self) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn ipc_finish_reply(&mut self, _: u64, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn ipc_reply_recv(
         &mut self,
         _: Handle,

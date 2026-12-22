@@ -17,6 +17,9 @@ use alloc::{sync::Arc, vec::Vec};
 use axon_abi::ipc::INLINE_BYTES;
 use axon_abi::{Handle, Instant, Rights};
 
+mod deferred;
+pub use deferred::DeferredReplies;
+
 enum Payload<A: BlockAllocator> {
     Inline([u8; INLINE_BYTES]),
     Buffered(Vec<u8, ScopeAllocator<A>>),
@@ -511,7 +514,7 @@ impl<A: BlockAllocator> Reply<A> {
             return Err(Status::CANCELED);
         }
         if state.completion.is_some() {
-            if state.deferred.len() >= 64 {
+            if state.deferred.len() >= axon_abi::ipc::MAX_DEFERRED_REPLIES {
                 return Err(Status::NO_RESOURCES);
             }
             state

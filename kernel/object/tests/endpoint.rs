@@ -81,6 +81,37 @@ fn port_readiness_tracks_queue_cancellation_delivery_and_close() {
 }
 
 #[test]
+fn saved_tokens_are_execution_local_single_use_and_canceled_on_exit() {
+    use axon_object::endpoint::DeferredReplies;
+    let scope = owner();
+    let ep = Endpoint::new(&scope).unwrap();
+    let mut thread = DeferredReplies::new(&scope);
+    let mut sibling = DeferredReplies::new(&scope);
+    let exchange = || {
+        let call = Endpoint::submit(&ep, 0, message(0)).unwrap().unwrap();
+        let reply = Endpoint::receive(&ep).unwrap().reply.unwrap();
+        (call, reply)
+    };
+    let (first, reply) = exchange();
+    let key = thread.save(reply).unwrap();
+    assert_eq!(sibling.take(key).err(), Some(Status::NOT_FOUND));
+    assert_eq!(
+        Endpoint::submit(&ep, 0, message(0)).err(),
+        Some(Status::SHOULD_WAIT)
+    );
+    thread.take(key).unwrap().send(message(0)).unwrap();
+    assert_eq!(thread.take(key).err(), Some(Status::NOT_FOUND));
+    assert_eq!(first.try_reply(), Ok(message(0)));
+    let (second, reply) = exchange();
+    assert_ne!(thread.save(reply).unwrap(), key);
+    drop(thread);
+    assert_eq!(second.try_reply(), Err(Status::CANCELED));
+    drop((first, second, ep, sibling));
+    scope.begin_dispose();
+    scope.try_finish_dispose().unwrap();
+}
+
+#[test]
 fn stale_reply_cannot_complete_reused_slot() {
     let scope = owner();
     let ep = Endpoint::new(&scope).unwrap();

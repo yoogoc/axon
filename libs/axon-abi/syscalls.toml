@@ -477,3 +477,21 @@ args = [{ name = "source", type = "handle" }, { name = "mask", type = "u64" }]
 returns = [{ name = "bits", type = "u64" }]
 rights = [{ arg = "source", flags = ["WAIT"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "SHOULD_WAIT", "PEER_CLOSED"]
+
+# Consume the current execution's implicit reply. Failure also releases the slot.
+[[syscall]]
+number = 54
+name = "ipc_defer_reply"
+args = []
+returns = [{ name = "token", type = "u64" }]
+rights = []
+errors = ["NO_MEMORY", "NO_RESOURCES", "CANCELED"]
+
+# Thread-local single-use token. All-zero header and null payload cancel it.
+[[syscall]]
+number = 55
+name = "ipc_finish_reply"
+args = [{ name = "token", type = "u64" }, { name = "header_lo", type = "u64" }, { name = "header_hi", type = "u64" }, { name = "payload", type = "u64" }]
+returns = []
+rights = []
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "CANCELED", "NOT_FOUND", "PEER_CLOSED"]

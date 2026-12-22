@@ -54,6 +54,8 @@ struct Running<'a, H> {
     futex: Option<(super::futex::Ticket, Instant)>,
     port_wait: Option<(PortRef, Instant)>,
     ipc: Option<super::ipc::Request>,
+    reply_slot: &'a mut Option<axon_object::endpoint::Reply<SlabAllocator>>,
+    deferred: &'a mut axon_object::endpoint::DeferredReplies<SlabAllocator>,
     disposal: Option<DisposalWait<SlabAllocator>>,
 }
 impl<H: Handler> Handler for Running<'_, H> {
@@ -220,6 +222,36 @@ impl<H: Handler> Handler for Running<'_, H> {
             (output, capacity),
             crate::time::now,
         )
+    }
+    fn ipc_defer_reply(&mut self) -> Result<u64, Status> {
+        self.deferred
+            .save(self.reply_slot.take().ok_or(Status::BAD_STATE)?)
+    }
+    fn ipc_finish_reply(
+        &mut self,
+        token: u64,
+        lo: u64,
+        hi: u64,
+        payload: u64,
+    ) -> Result<(), Status> {
+        if (lo, hi, payload) == (0, 0, 0) {
+            drop(self.deferred.take(token)?);
+            return Ok(());
+        }
+        let header = axon_abi::MsgHeader::from_words([lo, hi])?;
+        if header.flags != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        // A user page fault can restart dispatch. Consume nothing until the
+        // entire snapshot is ready, exactly as for an implicit reply.
+        let message = super::ipc::snapshot(
+            self.owner,
+            self.table,
+            &mut self.scope_memory,
+            header,
+            payload,
+        )?;
+        self.deferred.take(token)?.send(message)
     }
     fn ipc_reply_recv(
         &mut self,
@@ -579,6 +611,8 @@ pub(super) fn call(
     table: &super::ScopedArc<HandleTable<SlabAllocator>, SlabAllocator>,
     root: &Region,
     call: Call,
+    reply_slot: &mut Option<axon_object::endpoint::Reply<SlabAllocator>>,
+    deferred: &mut axon_object::endpoint::DeferredReplies<SlabAllocator>,
 ) -> Result<Outcome, Status> {
     let now = crate::time::now();
     let mut handler = Running {
@@ -595,6 +629,8 @@ pub(super) fn call(
         port_wait: None,
         futex: None,
         ipc: None,
+        reply_slot,
+        deferred,
         disposal: None,
     };
     let reply = dispatch(&mut handler, call);
