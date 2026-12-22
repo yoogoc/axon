@@ -47,10 +47,56 @@ pub fn parse(source: &str) -> Result<Document, ParseError> {
         column: 1,
     };
     let package = expect_package(&mut lexer)?;
-    Ok(Document {
-        package,
-        protocols: Vec::new(),
-    })
+    skip_ws(&mut lexer);
+    if lexer.source.as_bytes().get(lexer.offset) == Some(&b';') {
+        lexer.offset += 1;
+        lexer.column += 1;
+    }
+    skip_ws(&mut lexer);
+    let mut protocols = Vec::new();
+    while lexer.offset < source.len() {
+        let start = Position {
+            line: lexer.line,
+            column: lexer.column,
+        };
+        if take_word(&mut lexer) != Some("protocol") {
+            return Err(ParseError {
+                position: start,
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        skip_ws(&mut lexer);
+        let name = take_word(&mut lexer)
+            .ok_or(ParseError {
+                position: start,
+                kind: ErrorKind::UnexpectedEnd,
+            })?
+            .into();
+        skip_ws(&mut lexer);
+        if lexer.source.as_bytes().get(lexer.offset) != Some(&b'{') {
+            return Err(ParseError {
+                position: start,
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        lexer.offset += 1;
+        lexer.column += 1;
+        skip_ws(&mut lexer);
+        if lexer.source.as_bytes().get(lexer.offset) != Some(&b'}') {
+            return Err(ParseError {
+                position: start,
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        lexer.offset += 1;
+        lexer.column += 1;
+        protocols.push(Protocol {
+            name,
+            methods: Vec::new(),
+        });
+        skip_ws(&mut lexer);
+    }
+    Ok(Document { package, protocols })
 }
 
 struct Lexer<'a> {
