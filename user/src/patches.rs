@@ -5,24 +5,14 @@ use axon_abi::Status;
 use axon_journald::volume::{Error as Io, Record};
 use axon_realmd::{
     Error,
-    patch::{APPLY, PATCH_LEN, PatchFile, PatchLayers, REVERT},
+    events::durable::{DISK_ROOT, DURABLE_EVENT, decode_event, recover},
+    patch::{APPLY, PATCH_LEN, PatchFile, REVERT},
 };
 use core::fmt::{self, Write};
 
-const ROOT: u64 = 1;
 impl Services {
     pub fn replay_patches(&mut self) -> Result<(), Status> {
-        let mut layers = PatchLayers::default();
-        self.journal
-            .query(0, self.journal.count(), None, |_, entry| {
-                if entry.realm != ROOT {
-                    return Err(Io::Corrupt);
-                }
-                layers
-                    .replay(entry.kind, entry.payload)
-                    .map_err(|_| Io::Corrupt)
-            })
-            .map_err(|_| Status::BAD_STATE)?;
+        let layers = recover(&mut self.journal).map_err(|_| Status::BAD_STATE)?;
         // Do not launch superseded providers or run historical side effects.
         let view = layers.effective();
         if view.net.is_some() {
@@ -89,7 +79,7 @@ impl Services {
             self.journal
                 .append(Record {
                     time,
-                    realm: ROOT,
+                    realm: DISK_ROOT,
                     scope,
                     kind,
                     payload: &bytes,
@@ -148,8 +138,17 @@ impl Services {
         let out = &mut self.console;
         let show = |seq, record: Record<'_>| {
             let op = match record.kind {
-                APPLY => "apply",
-                REVERT => "revert",
+                DURABLE_EVENT => {
+                    let event = decode_event(record)?;
+                    return write!(
+                        out,
+                        "seq={seq} event name={} bytes={} time={} realm={} scope={}\r\n",
+                        event.name, event.payload.0.len(), record.time, record.realm, record.scope
+                    )
+                    .map_err(|_| Io::Io);
+                }
+                APPLY if record.realm == DISK_ROOT => "apply",
+                REVERT if record.realm == DISK_ROOT => "revert",
                 _ => return Err(Io::Corrupt),
             };
             let patch = PatchFile::decode(record.payload).map_err(|_| Io::Corrupt)?;
@@ -164,7 +163,8 @@ impl Services {
             "tail" => self.journal.tail(16, show),
             "query apply" => self.journal.query(0, 32, Some(APPLY), show),
             "query revert" => self.journal.query(0, 32, Some(REVERT), show),
-            _ => return out.write_str("usage: journal tail | journal query apply|revert\r\n"),
+            "query event" => self.journal.query(0, 32, Some(DURABLE_EVENT), show),
+            _ => return out.write_str("usage: journal tail | journal query apply|revert|event\r\n"),
         };
         if let Err(e) = result {
             write!(out, "journal: {e:?}\r\n")?;
