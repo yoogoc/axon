@@ -97,6 +97,10 @@ impl PortAdapter {
         }
     }
 
+    pub fn remove(&mut self, key: u64) -> Option<Event> {
+        self.reactor.pop_reply(key)
+    }
+
     pub fn wait_for(&mut self, key: u64) -> Option<Event> {
         self.reactor.take_reply(key)
     }
@@ -181,6 +185,14 @@ mod tests {
             Some(4)
         );
         assert!(adapter.reply_or_pending(5).is_err());
+    }
+
+    #[test]
+    fn remove_is_an_alias_for_keyed_reply_consumption() {
+        let mut adapter = PortAdapter::new(1).unwrap();
+        adapter.push_reply(8, [0; 4]).unwrap();
+        assert_eq!(adapter.remove(8).unwrap().key, 8);
+        assert!(adapter.remove(8).is_none());
     }
 
     #[test]
