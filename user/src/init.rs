@@ -96,6 +96,12 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         axon_rt::println!("realmd: invalid profile layer: {e:?}");
         Status::INVALID_ARGS
     })?;
+    let startup = fs
+        .get("startup.patch")
+        .map(|bytes| axon_realmd::builtin::Overrides::startup(&plan, bytes))
+        .transpose()
+        .map_err(|_| Status::INVALID_ARGS)?
+        .unwrap_or_default();
     axon_rt::println!("realmd: AXI profile planned {} services", plan.len());
     // SAFETY: the kernel grants this endpoint and its mappings only to init.
     let mut devices = unsafe { devices::Devices::receive(record.drivers)? };
@@ -105,7 +111,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         let seed = u64::from_le_bytes(seed[..8].try_into().unwrap());
         let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
         let mut host = services::Services::start(scope, plan, &mut devices, seed, counter)?;
-        host.replay_patches()?;
+        host.replay_patches(startup)?;
         axon_rt::println!(
             "journald: replayed {} records",
             host.journal.borrow().count()

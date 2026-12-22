@@ -11,10 +11,14 @@ use axon_realmd::{
 use core::fmt::{self, Write};
 
 impl Services {
-    pub fn replay_patches(&mut self) -> Result<(), Status> {
+    pub fn replay_patches(
+        &mut self,
+        startup: axon_realmd::builtin::Overrides,
+    ) -> Result<(), Status> {
         let layers = recover(&mut self.journal.borrow_mut()).map_err(|_| Status::BAD_STATE)?;
         // Do not launch superseded providers or run historical side effects.
-        let view = layers.effective();
+        let view = startup.resolve(layers.effective());
+        self.startup = startup;
         if view.net.is_some() {
             self.replace_net()?;
         }
@@ -35,7 +39,7 @@ impl Services {
         let time = unsafe { axon_sys::clock_get() }
             .map_err(|_| "clock unavailable")?
             .0;
-        let old = self.patches.effective();
+        let old = self.startup.resolve(self.patches.effective());
         let change = if let Some(path) = args.strip_prefix("apply ") {
             let mut bytes = [0; PATCH_LEN + 1];
             let len = self
@@ -52,7 +56,7 @@ impl Services {
         } else {
             return Err("usage: patch apply <file> | patch revert <id> | patch ls");
         };
-        let next = change.next();
+        let next = self.startup.resolve(change.next());
         let (kind, bytes) = change.record();
         let id = PatchFile::decode(&bytes).unwrap().id;
         let replacement = if next.net != old.net {
@@ -120,12 +124,18 @@ impl Services {
                 }
                 write!(self.console, "{id}")?;
             }
-            let view = self.patches.effective();
-            return write!(
-                self.console,
-                "] fs_counter={} net={:?}\r\n",
-                view.fs_counter, view.net
-            );
+            let runtime = self.patches.effective();
+            let view = self.startup.resolve(runtime);
+            write!(self.console, "] fs_counter={} net=", view.fs_counter)?;
+            if self.startup.replace_net {
+                self.console.write_str("startup")?;
+            } else {
+                write!(self.console, "{:?}", runtime.net)?;
+            }
+            if let Some(on) = self.startup.fs_counter {
+                write!(self.console, " startup.fs_counter={on}")?;
+            }
+            return self.console.write_str("\r\n");
         }
         match self.update(args) {
             Ok(id) => write!(self.console, "patch committed id={id}\r\n"),
