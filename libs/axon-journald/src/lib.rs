@@ -1,6 +1,7 @@
 #![no_std]
 extern crate alloc;
 use alloc::vec::Vec;
+pub mod codec;
 pub mod segment;
 pub use segment::{Segment, SegmentStore};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
