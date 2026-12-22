@@ -1,6 +1,7 @@
 #![no_std]
 
-/// Virtio-mmio v2 register offsets used by the transport handshake.
+pub mod drivers;
+
 pub mod mmio {
     pub const MAGIC_VALUE: usize = 0x000;
     pub const VERSION: usize = 0x004;
