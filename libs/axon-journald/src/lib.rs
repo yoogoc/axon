@@ -22,6 +22,7 @@ impl Journal {
     pub fn append(&mut self, time: u64, realm: u64, kind: u16, payload: &'static [u8]) -> Result<u64, Error> { if self.entries.len() == self.capacity { return Err(Error::Full); } let seq = self.next; self.next = self.next.wrapping_add(1); self.entries.push(Entry { seq, time, realm, kind, payload }); Ok(seq) }
     pub fn entries(&self) -> &[Entry] { &self.entries }
     pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
     pub fn query_kind(&self, kind: u16) -> Vec<Entry> { self.entries.iter().copied().filter(|entry| entry.kind == kind).collect() }
     pub fn tail_from(&self, sequence: u64) -> Vec<Entry> { self.entries.iter().copied().filter(|entry| entry.seq >= sequence).collect() }
     pub fn entries_in_range(&self, start: u64, end: u64) -> Vec<Entry> { self.entries.iter().copied().filter(|entry| entry.seq >= start && entry.seq < end).collect() }
