@@ -6,6 +6,7 @@ pub use lifecycle::{
     HandoffBackend, Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, RestartLimits,
     RestartStatus, ServiceChange, Stage,
 };
+pub mod patch;
 pub mod profile;
 pub mod profile_loader;
 pub use profile::{Bundle, Profile, ProfileSet};
