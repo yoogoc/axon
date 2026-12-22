@@ -145,6 +145,17 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
     ) -> Result<(), Status> {
         self.changes.unbind(port, key)
     }
+    pub fn take_changes(&self, mask: u64) -> Result<u64, Status> {
+        if mask & !(signals::PEER_CHANGED | signals::PEER_CLOSED) != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let _guard = self.state.lock();
+        let taken = self.changes.try_take(mask)?;
+        self.base()
+            .signal_state()
+            .update(taken & signals::PEER_CHANGED, 0);
+        Ok(taken)
+    }
     pub fn key(&self) -> u64 {
         self.key
     }
@@ -222,10 +233,10 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             state.provider.replace(binding)
         };
         state.generation = generation;
-        this.base().signal_state().update(0, signals::PEER_CHANGED);
+        this.mark_change();
         drop(state);
         drop(old);
-        let _ = this.changes.signal(signals::PEER_CHANGED);
+        this.changes.flush();
         Ok(if position.is_some() { id } else { generation })
     }
     pub fn detach(&self, id: u64) -> Result<(), Status> {
@@ -251,11 +262,17 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             return false;
         };
         state.generation = state.generation.saturating_add(1);
-        self.base().signal_state().update(0, signals::PEER_CHANGED);
+        self.mark_change();
         drop(state);
         drop(old);
-        let _ = self.changes.signal(signals::PEER_CHANGED);
+        self.changes.flush();
         true
+    }
+    // Keep the public level and consumable bit in sync with take_changes.
+    // Wake callbacks only after the caller drops the Slot state lock.
+    fn mark_change(&self) {
+        self.base().signal_state().update(0, signals::PEER_CHANGED);
+        self.changes.mark(signals::PEER_CHANGED).expect("live slot");
     }
     pub fn route(&self, protocol: u32) -> Result<Route<A>, Status> {
         if protocol != self.protocol {

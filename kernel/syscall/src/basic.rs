@@ -115,10 +115,47 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             cap.object().clone();
         match object.downcast::<axon_object::notification::Notification<A>>() {
             Ok(source) => source.bind(&dest, mask, key, once),
-            Err(other) => other
-                .downcast::<axon_object::slot::Slot<A>>()
-                .map_err(|_| Status::BAD_HANDLE)?
-                .bind_port(&dest, mask, key, once),
+            Err(other) => match other.downcast::<axon_object::slot::Slot<A>>() {
+                Ok(slot) => slot.bind_port(&dest, mask, key, once),
+                Err(other) => other
+                    .downcast::<axon_object::endpoint::Endpoint<A>>()
+                    .map_err(|_| Status::BAD_HANDLE)?
+                    .bind_port(&dest, mask, key, once),
+            },
+        }
+    }
+    fn port_unbind(&mut self, port: Handle, source: Handle, key: u64) -> Result<(), Status> {
+        let now = (self.clock)();
+        let dest = self.table.lookup_object::<axon_object::port::Port<A>>(
+            port,
+            now,
+            axon_abi::Rights::WRITE,
+        )?;
+        let cap = self.table.lookup(source, now, axon_abi::Rights::WAIT)?;
+        let object = cap.object().as_ref() as &dyn core::any::Any;
+        if let Some(note) = object.downcast_ref::<axon_object::notification::Notification<A>>() {
+            note.unbind(&dest, key)
+        } else if let Some(slot) = object.downcast_ref::<axon_object::slot::Slot<A>>() {
+            slot.unbind_port(&dest, key)
+        } else {
+            object
+                .downcast_ref::<axon_object::endpoint::Endpoint<A>>()
+                .ok_or(Status::BAD_HANDLE)?
+                .unbind_port(&dest, key)
+        }
+    }
+    fn notify_take(&mut self, source: Handle, mask: u64) -> Result<u64, Status> {
+        let cap = self
+            .table
+            .lookup(source, (self.clock)(), axon_abi::Rights::WAIT)?;
+        let object = cap.object().as_ref() as &dyn core::any::Any;
+        if let Some(note) = object.downcast_ref::<axon_object::notification::Notification<A>>() {
+            note.try_take(mask)
+        } else {
+            object
+                .downcast_ref::<axon_object::slot::Slot<A>>()
+                .ok_or(Status::BAD_HANDLE)?
+                .take_changes(mask)
         }
     }
     fn futex_wait(&mut self, _: u64, _: u64, _: Instant) -> Result<(), Status> {

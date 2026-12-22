@@ -100,6 +100,26 @@ impl<H: Handler> Handler for Running<'_, H> {
         }
         self.basic.port_bind(port, notification, mask, key, mode)
     }
+    fn port_unbind(&mut self, port: Handle, source: Handle, key: u64) -> Result<(), Status> {
+        let now = crate::time::now();
+        if let Ok(end) =
+            self.table
+                .lookup_object::<super::channel::End>(source, now, axon_abi::Rights::WAIT)
+        {
+            let dest = self
+                .table
+                .lookup_object::<axon_object::port::Port<SlabAllocator>>(
+                    port,
+                    now,
+                    axon_abi::Rights::WRITE,
+                )?;
+            return end.unbind(&dest, key);
+        }
+        self.basic.port_unbind(port, source, key)
+    }
+    fn notify_take(&mut self, source: Handle, mask: u64) -> Result<u64, Status> {
+        self.basic.notify_take(source, mask)
+    }
     fn futex_wait(&mut self, address: u64, expected: u64, deadline: Instant) -> Result<(), Status> {
         self.futex = Some((
             super::futex::compare(&mut self.scope_memory, address, expected)?,

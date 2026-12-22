@@ -41,6 +41,12 @@ impl Handler for Backend {
     fn port_bind(&mut self, _: Handle, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
+    fn port_unbind(&mut self, _: Handle, _: Handle, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn notify_take(&mut self, _: Handle, _: u64) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
     fn futex_wait(&mut self, _: u64, _: u64, _: Instant) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
@@ -417,7 +423,14 @@ fn asynchronous_ipc_keeps_full_width_keys_and_rejects_high_handle_bits() {
 #[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [52, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    let first_unknown = syscall::CALLS.len() as u64;
+    for number in [
+        first_unknown,
+        1000,
+        1 << 32,
+        (1 << 32) | number::HANDLE_DUP,
+        u64::MAX,
+    ] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -549,14 +562,19 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::DEBUGLOG_WRITE,
             number::IPC_CALL_ASYNC,
             number::IPC_TAKE_REPLY,
+            number::PORT_UNBIND,
+            number::NOTIFY_TAKE,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-            46, 47, 48, 49, 50, 51
+            46, 47, 48, 49, 50, 51, 52, 53
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 52);
+    assert_eq!(syscall::CALLS.len(), 54);
+    assert_eq!(syscall::CALLS[52].rights[0].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[52].rights[1].rights, Rights::WAIT);
+    assert_eq!(syscall::CALLS[53].rights[0].rights, Rights::WAIT);
     assert_eq!(syscall::CALLS[50].rights[0].rights, Rights::WRITE);
     assert_eq!(syscall::CALLS[50].rights[1].argument, 4);
     assert_eq!(syscall::CALLS[50].rights[1].rights, Rights::WRITE);

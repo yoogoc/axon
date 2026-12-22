@@ -219,13 +219,19 @@ impl<A: BlockAllocator> Subscriptions<A> {
 }
 impl<A: BlockAllocator> Notification<A> {
     pub fn signal(&self, bits: u64) -> Result<(), Status> {
+        self.mark(bits)?;
+        self.flush();
+        Ok(())
+    }
+    pub(crate) fn mark(&self, bits: u64) -> Result<(), Status> {
         self.ports.mark(bits, || {
             if self.bits.update(0, bits) != 0 {
                 self.readiness().update(0, signals::READABLE);
             }
-        })?;
+        })
+    }
+    pub(crate) fn flush(&self) {
         self.ports.flush();
-        Ok(())
     }
     /// Consume currently pending bits from mask, preserving all other bits.
     /// Buffered signals remain readable after close; once matching bits are

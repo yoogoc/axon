@@ -639,6 +639,19 @@ fn port_case(client: &mut Client<'_>, target: Handle, read_only: Handle) -> Resu
     {
         return Err("port routing");
     }
+    client.invoke(calls::notify_take(note, 0), Status::INVALID_ARGS)?;
+    for bits in [0x81, 2] {
+        let p = client.start(calls::notify_take(note, bits))?;
+        if response::notify_take(client.reply(p, Status::OK)?) != Ok(bits) {
+            return Err("masked notification take");
+        }
+    }
+    client.invoke(calls::notify_take(note, 0xff), Status::SHOULD_WAIT)?;
+    client.invoke(calls::port_unbind(port, note, 98), Status::NOT_FOUND)?;
+    client.invoke(calls::port_unbind(port, note, 99), Status::OK)?;
+    client.invoke(calls::port_unbind(port, note, 99), Status::NOT_FOUND)?;
+    client.invoke(calls::notify_signal(note, 1), Status::OK)?;
+    client.invoke(calls::port_wait(port, Instant(0)), Status::TIMED_OUT)?;
     let waiting = client.start(calls::port_wait(port, Instant(u64::MAX)))?;
     blocked(&waiting.thread)?;
     client.invoke(calls::handle_close(port), Status::OK)?;
