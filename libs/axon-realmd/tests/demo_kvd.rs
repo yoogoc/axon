@@ -216,6 +216,54 @@ fn plan() -> RealmPlan {
 }
 
 #[test]
+fn scoped_handoff_and_patch_rollback_never_replace_an_ancestor() {
+    use axon_realmd::RealmId;
+    let mut tree = Realm::with_backend(&plan(), Host::default()).unwrap();
+    let host = Host::default();
+    let fault = host.fail_once.clone();
+    let child = tree
+        .create_child_realm(
+            RealmId::ROOT,
+            &[Service {
+                name: KV,
+                dependencies: &[],
+            }],
+            host,
+        )
+        .unwrap();
+    let leaf = tree
+        .create_child_realm(child, &[], Host::default())
+        .unwrap();
+    tree.start_all().unwrap();
+    let parent = tree.slot(KV).unwrap().clone();
+    let visible = tree.resolve(leaf, KV).unwrap().slot.clone();
+    parent.put(7, 1);
+    visible.put(7, 2);
+    assert_eq!(
+        tree.replace_with_handoff_in(leaf, KV),
+        Err(Error::MissingDependency)
+    );
+    tree.replace_with_handoff_in(child, KV).unwrap();
+    *fault.lock().unwrap() = Some(Stage::Import);
+    assert_eq!(
+        tree.replace_with_handoff_in(child, KV),
+        Err(Error::Backend {
+            stage: Stage::Import,
+            status: -42
+        })
+    );
+    assert_eq!(
+        tree.replace_transactional_in(child, KV, || Err(Error::InvalidState)),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(visible.get(7), Some(2));
+    assert_eq!(parent.get(7), Some(1));
+    assert_eq!(visible.call(|_, generation| generation), 2);
+    assert_eq!(parent.call(|_, generation| generation), 1);
+    assert!(Arc::ptr_eq(&visible, tree.resolve(leaf, KV).unwrap().slot));
+}
+
+#[test]
 fn demo_kvd_migrates_only_live_providers() {
     let mut realm = Realm::with_backend(&plan(), Host::default()).unwrap();
     assert_eq!(

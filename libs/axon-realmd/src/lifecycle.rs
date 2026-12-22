@@ -443,7 +443,16 @@ impl<B: LifecycleBackend> Realm<B> {
         service: &str,
         persist: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let index = self.index(service)?;
+        self.replace_transactional_in(RealmId::ROOT, service, persist)
+    }
+
+    pub fn replace_transactional_in(
+        &mut self,
+        realm: RealmId,
+        service: &str,
+        persist: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let index = self.local(realm, service)?;
         if self.entries[index].provider.is_none() {
             return Err(Error::InvalidState);
         }
@@ -797,7 +806,11 @@ impl<B: HandoffBackend> Realm<B> {
     /// Replace a running provider with state migration. The only commit point
     /// is the atomic slot rebind: never roll back writes accepted by a new peer.
     pub fn replace_with_handoff(&mut self, service: &str) -> Result<(), Error> {
-        let index = self.index(service)?;
+        self.replace_with_handoff_in(RealmId::ROOT, service)
+    }
+
+    pub fn replace_with_handoff_in(&mut self, realm: RealmId, service: &str) -> Result<(), Error> {
+        let index = self.local(realm, service)?;
         if self.entries[index].provider.is_none() {
             return Err(Error::InvalidState);
         }
