@@ -1,6 +1,6 @@
 //! A colocated instance gets its own kernel budget. Its driver and private
 //! disposal notification live outside that budget so cleanup can still run.
-use crate::{Host, Plugin};
+use crate::Host;
 use axon_abi::{Handle, Status, scope_info::Quota, signals};
 use axon_rt::executor::Reactor;
 use axon_sys::OwnedHandle;
@@ -8,6 +8,9 @@ use axon_sys::OwnedHandle;
 pub struct PluginScope {
     controller: OwnedHandle,
     notice: OwnedHandle,
+    // A parent-owned Notification persists in its owner's effect journal
+    // after the last handle closes. Retire that journal with this driver.
+    _notice_scope: OwnedHandle,
 }
 
 impl PluginScope {
@@ -22,9 +25,14 @@ impl PluginScope {
                 quota.handles,
                 quota.phys_pages,
             )?);
-            let notice = OwnedHandle::from_raw(axon_sys::notify_create(parent)?);
+            let control = OwnedHandle::from_raw(axon_sys::scope_create(parent, 64 << 10, 1, 0, 0)?);
+            let notice = OwnedHandle::from_raw(axon_sys::notify_create(control.as_handle())?);
             axon_sys::scope_set_disposer(controller.as_handle(), notice.as_handle())?;
-            Ok(Self { controller, notice })
+            Ok(Self {
+                controller,
+                notice,
+                _notice_scope: control,
+            })
         }
     }
 
@@ -37,11 +45,7 @@ impl PluginScope {
     /// Drive an applied plugin until an external supervisor requests teardown.
     /// Leave the private signal set: dropping this future during an async
     /// disposer must allow a retry without waiting for a second notification.
-    pub async fn supervise<P: Plugin>(
-        &self,
-        reactor: &Reactor,
-        host: &mut Host<P>,
-    ) -> Result<(), Status> {
+    pub async fn supervise<P>(&self, reactor: &Reactor, host: &mut Host<P>) -> Result<(), Status> {
         let stop = reactor.wait_signals(&self.notice, signals::DISPOSING);
         if host.context().is_disposed() {
             stop.await?;

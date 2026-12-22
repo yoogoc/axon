@@ -9,7 +9,7 @@ use core::cell::Cell;
 pub mod colocated;
 mod effects;
 mod events;
-pub use axon_events::{Dispatch as Mode, Next, TypedEvent as Event};
+pub use axon_events::{Dispatch as Mode, Dispatcher, Next, TypedEvent as Event};
 use core::{future::Future, pin::Pin};
 use effects::Effects;
 pub mod executor;
@@ -251,6 +251,7 @@ pub struct Ctx {
     exports: &'static [ServiceKey<'static>],
     registry: Registry,
     events: Option<axon_events::Realm>,
+    scope: Option<axon_abi::Handle>,
     config: Option<Box<dyn Any>>,
     disposed: Cell<bool>,
     effects: Effects,
@@ -274,6 +275,7 @@ impl Ctx {
             exports,
             registry,
             events: None,
+            scope: None,
             config: None,
             disposed: Cell::new(false),
             effects: Effects::default(),
