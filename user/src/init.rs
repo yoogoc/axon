@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+mod devices;
 #[global_allocator]
 static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, Status, ipc::RegisterMessage, syscall::number};
@@ -64,6 +65,10 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     let profile = fs.get("profile").ok_or(Status::BAD_STATE)?;
     let profile = axon_realmd::Profile::from_manifest(profile).ok_or(Status::INVALID_ARGS)?;
     axon_rt::println!("init: profile {}", profile.name());
+    // SAFETY: the kernel grants this endpoint and its mappings only to init.
+    let mut devices = unsafe { devices::Devices::receive(record.drivers)? };
+    let seed = devices.entropy()?;
+    axon_rt::println!("devmgr: dev.rng.0 returned {} bytes", seed.len());
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
         .map_err(|_| Status::INVALID_ARGS)?;
 

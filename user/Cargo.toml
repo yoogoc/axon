@@ -23,6 +23,7 @@ required-features = ["freestanding"]
 
 [dependencies]
 axon-realmd = { path = "../libs/axon-realmd" }
+axon-virtio = { path = "../libs/axon-virtio" }
 axon-boot = { path = "../libs/axon-boot" }
 axon-abi = { path = "../libs/axon-abi" }
 axon-sys = { path = "../libs/axon-sys" }
