@@ -3,7 +3,10 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+mod drivers;
 pub mod manager;
+
+pub use drivers::MatchedTransport;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Device<'a> {
