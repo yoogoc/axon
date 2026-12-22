@@ -3,6 +3,8 @@
 use crate::{
     KernelObject, ObjectBase, ObjectHeader,
     handle_table::HandleTable,
+    notification::Subscriptions,
+    port::Port,
     scope::{Scope, ScopeAllocator, ScopedArc, ScopedWeak},
     slot::Route,
     wait::{WaitQueue, WaitRegistration, Waiter},
@@ -178,6 +180,7 @@ pub struct Endpoint<A: BlockAllocator> {
     protocol: u32,
     header: ObjectHeader<A>,
     state: SpinLock<State<A>>,
+    ports: Subscriptions<A>,
     receivers: ScopedArc<WaitQueue<A>, A>,
     callers: ScopedArc<WaitQueue<A>, A>,
 }
@@ -217,6 +220,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Endpoint<A> {
             ObjKind::Endpoint,
             |header| {
                 Ok(Self {
+                    ports: Subscriptions::new(owner, header.base().info().koid),
                     header,
                     protocol,
                     state: SpinLock::new(State {
@@ -236,6 +240,22 @@ impl<A: BlockAllocator + Send + Sync + 'static> Endpoint<A> {
 impl<A: BlockAllocator> Endpoint<A> {
     pub fn protocol(&self) -> u32 {
         self.protocol
+    }
+    pub fn bind_port(
+        &self,
+        port: &ScopedArc<Port<A>, A>,
+        mask: u64,
+        key: u64,
+        once: bool,
+    ) -> Result<(), Status> {
+        if mask & !(signals::READABLE | signals::PEER_CLOSED) != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.ports
+            .bind(port, mask, key, once, self.header.base().signal_state())
+    }
+    pub fn unbind_port(&self, port: &ScopedArc<Port<A>, A>, key: u64) -> Result<(), Status> {
+        self.ports.unbind(port, key)
     }
     /// Badge comes from the authorized capability, not the message payload.
     pub fn submit(
@@ -307,12 +327,19 @@ impl<A: BlockAllocator> Endpoint<A> {
             badge,
             next,
         };
-        this.header
-            .base()
-            .signal_state()
-            .update(0, signals::READABLE);
+        // Serialize the level snapshot at bind with publication of this edge.
+        // Only close() can retire the subscriptions, under the same state lock.
+        this.ports
+            .mark(signals::READABLE, || {
+                this.header
+                    .base()
+                    .signal_state()
+                    .update(0, signals::READABLE);
+            })
+            .expect("live endpoint subscriptions");
         let wake = this.receivers.take_all();
         drop(state);
+        this.ports.flush();
         Ok((call, wake.wake_with_hint()))
     }
     pub fn arm_receive(
@@ -377,20 +404,26 @@ impl<A: BlockAllocator> Endpoint<A> {
     }
     fn close(&self) {
         let mut state = self.state.lock();
+        if state.closed {
+            return;
+        }
         state.closed = true;
         let discarded = if !matches!(state.phase, Phase::Replied(_)) {
             Some(core::mem::replace(&mut state.phase, Phase::Idle))
         } else {
             None
         };
-        self.header
-            .base()
-            .signal_state()
-            .update(signals::READABLE, signals::PEER_CLOSED);
+        let level = self.header.base().signal_state();
+        self.ports
+            .mark(signals::PEER_CLOSED, || {
+                level.update(signals::READABLE, signals::PEER_CLOSED);
+            })
+            .expect("first endpoint close");
         let rx = self.receivers.close();
         let tx = self.callers.close();
         let completion = state.completion.take();
         drop(state);
+        self.ports.close(level);
         drop(discarded);
         if let Some(target) = completion.and_then(|weak| weak.upgrade()) {
             target.finish(Err(Status::PEER_CLOSED));

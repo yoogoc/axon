@@ -37,6 +37,50 @@ fn owner() -> Scope<TestAllocator> {
     .unwrap()
 }
 #[test]
+fn port_readiness_tracks_queue_cancellation_delivery_and_close() {
+    use axon_abi::signals::{PEER_CLOSED, READABLE, WRITABLE};
+    use axon_object::{KernelObject, port::Port};
+    let scope = owner();
+    let ep = Endpoint::new(&scope).unwrap();
+    let lease = ObjectHandle::new(ep.clone(), &scope).unwrap();
+    let port = Port::new(&scope, 4).unwrap();
+    assert_eq!(
+        ep.bind_port(&port, WRITABLE, 1, true),
+        Err(Status::INVALID_ARGS)
+    );
+    let queued = Endpoint::submit(&ep, 0, message(0)).unwrap();
+    ep.bind_port(&port, READABLE, 1, true).unwrap();
+    let packet = port.try_recv().unwrap();
+    assert_eq!(
+        (packet.key, packet.signals, packet.data[0]),
+        (1, READABLE, ep.koid().as_raw())
+    );
+    drop(queued);
+    ep.bind_port(&port, READABLE, 2, true).unwrap();
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    ep.unbind_port(&port, 2).unwrap();
+    ep.bind_port(&port, READABLE | PEER_CLOSED, 3, false)
+        .unwrap();
+    Endpoint::submit(&ep, 0, message(MsgHeader::ONEWAY)).unwrap();
+    assert_eq!(port.try_recv().unwrap().key, 3);
+    Endpoint::receive(&ep).unwrap();
+    ep.bind_port(&port, READABLE, 4, true).unwrap();
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    ep.unbind_port(&port, 4).unwrap();
+    drop(lease);
+    assert_eq!(port.try_recv().unwrap().signals, PEER_CLOSED);
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    assert_eq!(
+        ep.bind_port(&port, READABLE, 5, true),
+        Err(Status::PEER_CLOSED)
+    );
+    drop((ep, port));
+    scope.begin_dispose();
+    scope.try_finish_dispose().unwrap();
+    assert_eq!(scope.info().quota.used, Quota::ZERO);
+}
+
+#[test]
 fn stale_reply_cannot_complete_reused_slot() {
     let scope = owner();
     let ep = Endpoint::new(&scope).unwrap();
