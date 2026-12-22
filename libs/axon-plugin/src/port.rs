@@ -50,6 +50,9 @@ impl PortAdapter {
     pub fn pop_event(&mut self) -> Option<Event> {
         self.reactor.pop()
     }
+    pub fn dispatch(&mut self, handler: impl FnMut(Event)) -> usize {
+        self.reactor.dispatch(handler)
+    }
     pub fn is_empty(&self) -> bool {
         self.reactor.is_empty()
     }
