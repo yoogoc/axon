@@ -39,6 +39,45 @@ fn exhaust_split_and_fully_coalesce() {
 }
 
 #[test]
+fn split_preserves_mapping_ownership_and_independent_release() {
+    let mut ram = memory(8);
+    let mut buddy = allocator(&mut ram, 4, 4);
+    let initial = buddy.stats();
+    let block = buddy.alloc_frames(2).unwrap().unwrap();
+    let mapped = block.mapped_address();
+    let allocated = buddy.stats();
+    let (low, high) = block.split().unwrap();
+    let (third, fourth) = high.split().unwrap();
+    assert_eq!(buddy.stats(), allocated);
+    let mut other = Buddy::new(0);
+    for (token, offset, order) in [(fourth, 3, 0), (low, 0, 1), (third, 2, 0)] {
+        assert_eq!(token.order(), order);
+        assert_eq!(token.address(), (4 + offset) * PAGE_SIZE);
+        assert_eq!(token.mapped_address(), mapped + offset * PAGE_SIZE);
+        let (error, token) = other.free_frames(token).unwrap_err();
+        assert_eq!(error, Error::WrongAllocator);
+        let before = buddy.stats().free_pages;
+        buddy.free_frames(token).unwrap();
+        assert_eq!(buddy.stats().free_pages, before + (1 << order));
+    }
+    assert_eq!(buddy.stats(), initial);
+}
+
+#[test]
+fn splitting_one_page_returns_the_original_token() {
+    let mut ram = memory(2);
+    let mut buddy = allocator(&mut ram, 1, 1);
+    let page = buddy.alloc_frames(0).unwrap().unwrap();
+    let mapped = page.mapped_address();
+    let page = page.split().unwrap_err();
+    assert_eq!(page.order(), 0);
+    assert_eq!(page.address(), PAGE_SIZE);
+    assert_eq!(page.mapped_address(), mapped);
+    buddy.free_frames(page).unwrap();
+    assert_eq!(buddy.stats().free_pages, 1);
+}
+
+#[test]
 fn handles_unaligned_regions_without_crossing_reserved_holes() {
     let mut ram = memory(32);
     let mut buddy = allocator(&mut ram, 1, 7);
