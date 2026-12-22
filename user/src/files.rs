@@ -143,9 +143,21 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
                 result
             }
             "cat" if !arg.is_empty() => {
+                let (offset, path) = if let Some(args) = arg.strip_prefix("-o ") {
+                    if let Some((offset, path)) = args.split_once(' ')
+                        && let Ok(offset) = offset.parse::<u64>()
+                        && !path.is_empty()
+                    {
+                        (offset, path)
+                    } else {
+                        return out.write_str("cat: invalid arguments\r\n");
+                    }
+                } else {
+                    (0, arg)
+                };
                 // Bound output and allocations so a large file cannot monopolize the NIC loop.
                 let mut data = alloc::vec![0; 8193];
-                match self.read_file(arg, 0, &mut data) {
+                match self.read_file(path, offset, &mut data) {
                     Ok(n) => {
                         let text = String::from_utf8_lossy(&data[..n.min(8192)]);
                         for line in text.lines() {

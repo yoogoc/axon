@@ -268,6 +268,18 @@ fn server_walks_links_and_bind_mounts_before_applying_dotdot() {
     assert_eq!(files.read_file("./file", 1, &mut buf), Ok(2));
     assert_eq!(buf, *b"bc");
     out.clear();
+    files.command("cat", "-o 1 ./file", &mut out).unwrap();
+    files.command("cat", "-o 3 file", &mut out).unwrap();
+    files
+        .command("cat", "-o 18446744073709551615 file", &mut out)
+        .unwrap();
+    assert_eq!(out, "bc\r\n");
+    for args in ["-o 1", "-o -1 file", "-o 18446744073709551616 file"] {
+        out.clear();
+        files.command("cat", args, &mut out).unwrap();
+        assert_eq!(out, "cat: invalid arguments\r\n");
+    }
+    out.clear();
     files.command("ls", "", &mut out).unwrap();
     assert!(out.contains("12  file\r\n"));
     for path in ["file/", "file/.", "file/../file"] {

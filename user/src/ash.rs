@@ -27,7 +27,7 @@ pub fn run(mut host: Services, kvd: &[u8]) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
-                    host.console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  pager  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\ncall --approve realm apply_patch|revert_patch <json>\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\n")?
+                    host.console.send(b"help  ls [path]  cat [-o offset] path  cd [path]  pwd  mount  pager  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\ncall --approve realm apply_patch|revert_patch <json>\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\n")?
                 }
                 "pager" if arg.is_empty() => {
                     use core::fmt::Write;
