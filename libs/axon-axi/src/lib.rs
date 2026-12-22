@@ -82,6 +82,11 @@ impl Document {
         let protocol = self.protocols.iter().find(|item| item.name == protocol)?;
         let mut output = format!("pub trait {}Server {{\n", protocol.name);
         for method in &protocol.methods {
+            if let Some(docs) = &method.docs {
+                output.push_str("    /// ");
+                output.push_str(docs);
+                output.push('\n');
+            }
             output.push_str("    fn ");
             output.push_str(&method.name);
             output.push('(');
@@ -1577,6 +1582,17 @@ mod tests {
     fn json_schema_escapes_string_fields() {
         assert_eq!(json_escape("a\"b"), "a\\\"b");
         assert_eq!(json_escape("line\n"), "line\\n");
+    }
+
+    #[test]
+    fn rust_generation_preserves_method_docs() {
+        let document = parse("package net; protocol P { /// ping docs\n ping(); }").unwrap();
+        assert!(
+            document
+                .generate_rust("P")
+                .unwrap()
+                .contains("/// ping docs")
+        );
     }
 
     #[test]
