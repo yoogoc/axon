@@ -40,6 +40,14 @@ impl PendingReplies {
         self.keys.push_back(key);
         Ok(())
     }
+    pub fn register_or_replace(&mut self, key: u64) -> Result<bool, Error> {
+        if self.keys.contains(&key) {
+            return Ok(false);
+        }
+        self.register(key)?;
+        Ok(true)
+    }
+
     pub fn complete(&mut self, key: u64) -> bool {
         let Some(index) = self.keys.iter().position(|candidate| *candidate == key) else {
             return false;
@@ -164,6 +172,15 @@ mod tests {
         assert!(!pending.contains(4));
         assert_eq!(pending.cancel_all(), 1);
         assert_eq!(pending.len(), 0);
+    }
+
+    #[test]
+    fn pending_replies_register_or_replace_is_idempotent_and_bounded() {
+        let mut pending = PendingReplies::new(1).unwrap();
+        assert_eq!(pending.register_or_replace(4), Ok(true));
+        assert_eq!(pending.register_or_replace(4), Ok(false));
+        assert_eq!(pending.register_or_replace(9), Err(Error::AtCapacity));
+        assert_eq!(pending.len(), 1);
     }
 
     #[test]
