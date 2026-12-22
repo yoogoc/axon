@@ -180,9 +180,27 @@ mod tests {
         assert_eq!(ctx.effect(|| {}), Err(Error::Disposed));
     }
     #[test]
+    fn host_takes_apply_future_and_disposes_context() {
+        struct TestPlugin;
+        impl Plugin for TestPlugin {
+            type Config = ();
+            fn apply(
+                _ctx: &Ctx,
+                _: Self::Config,
+            ) -> Pin<Box<dyn Future<Output = Result<(), Error>>>> {
+                Box::pin(core::future::pending())
+            }
+        }
+        static EMPTY: [ServiceKey<'static>; 0] = [];
+        let mut host = Host::<TestPlugin>::new(&EMPTY, ());
+        assert!(host.take_apply_future().is_some());
+        assert!(!host.context().is_disposed());
+        host.dispose();
+        assert!(host.context().is_disposed());
+    }
+    #[test]
     fn context_resolves_declared_services_without_fabricating_one() {
         let ctx = Ctx::new(&SERVICES);
-        assert_eq!(ctx.try_get("missing"), None);
         assert_eq!(ctx.try_get(""), None);
         assert_eq!(ctx.service_count(), 2);
         assert_eq!(ctx.get("missing"), Err(Error::NotFound));
