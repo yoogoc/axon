@@ -2,6 +2,7 @@
 #![no_main]
 extern crate alloc;
 mod ash;
+mod call;
 mod console;
 mod devices;
 mod disk;

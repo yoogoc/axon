@@ -61,7 +61,7 @@ pub struct Services {
     pub realm: Realm<Host>,
     // ash acquires this client handle only once, not on every replacement.
     pub net_client: Option<OwnedHandle>,
-    scope: Handle,
+    pub(super) scope: Handle,
 }
 
 pub struct Host {
@@ -69,7 +69,7 @@ pub struct Host {
 }
 
 pub struct Provider {
-    endpoint: OwnedHandle,
+    pub(super) endpoint: OwnedHandle,
     scope: OwnedHandle,
 }
 

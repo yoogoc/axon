@@ -27,8 +27,9 @@ pub fn run(mut host: Services) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
-                    host.console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\nrealm ls [/]  realm scope  realm replace net  slot ls  slot describe <key>\r\n")?
+                    host.console.send(b"help  ls [path]  cat path  cd [path]  pwd  mount  exit\r\nrealm ls [/]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\n")?
                 }
+                "call" => host.call(arg.trim()).map_err(|_| Status::BAD_STATE)?,
                 "realm" | "slot" => host.inspect(cmd, arg.trim()).map_err(|_| Status::BAD_STATE)?,
                 "ls" | "cat" | "cd" | "pwd" | "mount" => host.files
                     .command(cmd, arg.trim(), &mut host.console)
