@@ -65,6 +65,9 @@ dependencies = [
 [[package]]
 name = "axon-events"
 version = "0.1.0"
+dependencies = [
+ "axon-axi",
+]
 
 [[package]]
 name = "axon-hal"

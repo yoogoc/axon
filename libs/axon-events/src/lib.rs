@@ -6,6 +6,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub mod local;
+pub mod system;
 pub use local::{
     Dispatch, DispatchError, Dispatcher, Event as TypedEvent, Next, Realm, SubscriptionHandle, Task,
 };
