@@ -233,6 +233,61 @@ impl TypeExpr {
         Some((fixed, (tail + 7) & !7))
     }
 
+    /// Compute a struct's fixed section from its declared fields.
+    pub fn struct_wire_size(fields: &[Field]) -> Option<usize> {
+        fields.iter().try_fold(0usize, |size, field| {
+            parse_type(&field.ty).ok()?.wire_size()?.checked_add(size)
+        })
+    }
+
+    /// Encode a sequence of fixed-width struct fields in declaration order.
+    pub fn encode_struct(fields: &[Field], values: &[&[u8]]) -> Result<Vec<u8>, ParseError> {
+        if fields.len() != values.len() {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        let mut output = Vec::new();
+        for (field, value) in fields.iter().zip(values) {
+            let ty = parse_type(&field.ty)?;
+            output.extend_from_slice(&ty.encode_wire(value)?);
+        }
+        Ok(output)
+    }
+
+    /// Decode fixed-width struct fields in declaration order.
+    pub fn decode_struct(fields: &[Field], encoded: &[u8]) -> Result<Vec<Vec<u8>>, ParseError> {
+        let mut offset = 0usize;
+        let mut values = Vec::new();
+        for field in fields {
+            let ty = parse_type(&field.ty)?;
+            let size = ty.wire_size().ok_or(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            })?;
+            let end = offset.checked_add(size).ok_or(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            })?;
+            if end > encoded.len() {
+                return Err(ParseError {
+                    position: Position { line: 1, column: 1 },
+                    kind: ErrorKind::UnexpectedToken,
+                });
+            }
+            values.push(ty.decode_wire(&encoded[offset..end])?);
+            offset = end;
+        }
+        if offset != encoded.len() {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::UnexpectedToken,
+            });
+        }
+        Ok(values)
+    }
+
     /// Encode a handle-table index as a little-endian 32-bit value.
     pub fn encode_handle_index(index: u32) -> [u8; 4] {
         index.to_le_bytes()
@@ -1357,6 +1412,26 @@ mod tests {
         let rust = document.generate_rust("P").unwrap();
         assert!(rust.contains("trait PServer"));
         assert!(rust.contains("struct PClient<S>"));
+    }
+
+    #[test]
+    fn struct_wire_values_round_trip_in_field_order() {
+        let fields = vec![
+            Field {
+                name: "a".into(),
+                ty: "u32".into(),
+            },
+            Field {
+                name: "b".into(),
+                ty: "u64".into(),
+            },
+        ];
+        let encoded = TypeExpr::encode_struct(&fields, &[&[1; 8], &[2; 8]]).unwrap();
+        assert_eq!(TypeExpr::struct_wire_size(&fields), Some(16));
+        assert_eq!(
+            TypeExpr::decode_struct(&fields, &encoded).unwrap(),
+            vec![vec![1; 8], vec![2; 8]]
+        );
     }
 
     #[test]
