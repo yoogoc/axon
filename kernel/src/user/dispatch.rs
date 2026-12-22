@@ -347,6 +347,38 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.create(self.owner, scope, size, RamFrames)
     }
+    fn vmo_create_contiguous(
+        &mut self,
+        resource: Handle,
+        size: u64,
+        align: u64,
+    ) -> Result<Handle, Status> {
+        self.vmos
+            .create_contiguous(self.owner, resource, size, align, RamFrames)
+    }
+    fn vmo_pin(
+        &mut self,
+        resource: Handle,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+        output: u64,
+        capacity: u64,
+    ) -> Result<(Handle, u64), Status> {
+        self.vmos.pin(
+            self.owner,
+            resource,
+            vmo,
+            offset,
+            len,
+            output,
+            capacity,
+            &mut self.scope_memory,
+        )
+    }
+    fn vmo_unpin(&mut self, pin: Handle) -> Result<(), Status> {
+        self.vmos.unpin(pin)
+    }
     fn vmo_clone(
         &mut self,
         vmo: Handle,

@@ -507,3 +507,32 @@ args = [{ name = "slot", type = "handle" }]
 returns = [{ name = "protocol_id", type = "u64" }]
 rights = [{ arg = "slot", flags = ["INSPECT"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "PEER_CLOSED"]
+
+# DMA RAM in the calling Scope. Nonzero byte size rounded up to pages;
+# alignment is a power of two in bytes, at least one page.
+[[syscall]]
+number = 57
+name = "vmo_create_contiguous"
+args = [{ name = "resource", type = "handle" }, { name = "size", type = "u64" }, { name = "align", type = "u64" }]
+returns = [{ name = "vmo", type = "handle" }]
+rights = [{ arg = "resource", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES"]
+
+# Nonempty page-aligned byte range; capacity/count in little-endian u64
+# physical addresses. Ignore the entire output buffer on any error.
+[[syscall]]
+number = 58
+name = "vmo_pin"
+args = [{ name = "resource", type = "handle" }, { name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "len", type = "u64" }, { name = "output", type = "u64" }, { name = "capacity", type = "u64" }]
+returns = [{ name = "pin", type = "handle" }, { name = "count", type = "u64" }]
+rights = [{ arg = "resource", flags = ["MANAGE"] }, { arg = "vmo", flags = ["READ", "WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+# Consume the pin after device quiescence, even if the issuer was revoked.
+[[syscall]]
+number = 59
+name = "vmo_unpin"
+args = [{ name = "pin", type = "handle" }]
+returns = []
+rights = [{ arg = "pin", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]

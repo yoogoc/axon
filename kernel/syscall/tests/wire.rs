@@ -4,6 +4,55 @@ use axon_abi::{
 };
 use axon_syscall::{Handler, dispatch};
 
+#[test]
+fn dma_wire_preserves_wide_arguments_and_rejects_truncated_handles() {
+    let mut backend = Backend::default();
+    let resource = Handle::from_raw(0x8000_0001);
+    let vmo = Handle::from_raw(u32::MAX);
+    let (offset, len, output, capacity) = (1 << 48, 1 << 60, u64::MAX - 7, u64::MAX);
+    let create = request::vmo_create_contiguous(resource, len, offset);
+    let pin = request::vmo_pin(resource, vmo, offset, len, output, capacity);
+    let unpin = request::vmo_unpin(vmo);
+    assert_eq!(
+        response::vmo_create_contiguous(dispatch(&mut backend, create)),
+        Ok(vmo)
+    );
+    let reply = dispatch(&mut backend, pin);
+    assert_eq!(
+        reply,
+        Reply::success([u32::MAX as u64, capacity, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(response::vmo_pin(reply), Ok((vmo, capacity)));
+    assert_eq!(response::vmo_unpin(dispatch(&mut backend, unpin)), Ok(()));
+    assert_eq!(
+        backend.vmo_ios,
+        [
+            ("contiguous", resource, len, offset, 0),
+            ("pin", vmo, offset, len, output)
+        ]
+    );
+    assert_eq!(
+        backend.calls,
+        [("contiguous", resource), ("pin", resource), ("unpin", vmo)]
+    );
+    for (mut call, index) in [(create, 0), (pin, 0), (pin, 1), (unpin, 0)] {
+        call.args[index] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.calls.len(), 3);
+    backend.error = Some(Status::ACCESS_DENIED);
+    for call in [create, pin, unpin] {
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::ACCESS_DENIED)
+        );
+    }
+    assert!(response::vmo_pin(Reply::success([1 << 32, 1, 0, 0, 0, 0, 0])).is_err());
+}
+
 #[derive(Default)]
 struct Backend {
     calls: Vec<(&'static str, Handle)>,
@@ -139,6 +188,32 @@ impl Handler for Backend {
         let _ = u32::try_from(protocol_id).map_err(|_| Status::INVALID_ARGS)?;
         self.operation("endpoint_create", scope)?;
         Ok(Handle::from_raw(42))
+    }
+    fn vmo_create_contiguous(
+        &mut self,
+        resource: Handle,
+        size: u64,
+        align: u64,
+    ) -> Result<Handle, Status> {
+        self.vmo_ios.push(("contiguous", resource, size, align, 0));
+        self.operation("contiguous", resource)?;
+        Ok(Handle::from_raw(u32::MAX))
+    }
+    fn vmo_pin(
+        &mut self,
+        resource: Handle,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+        output: u64,
+        capacity: u64,
+    ) -> Result<(Handle, u64), Status> {
+        self.vmo_ios.push(("pin", vmo, offset, len, output));
+        self.operation("pin", resource)?;
+        Ok((Handle::from_raw(u32::MAX), capacity))
+    }
+    fn vmo_unpin(&mut self, pin: Handle) -> Result<(), Status> {
+        self.operation("unpin", pin)
     }
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.push((scope, size));
@@ -576,14 +651,26 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::IPC_DEFER_REPLY,
             number::IPC_FINISH_REPLY,
             number::SLOT_PROTOCOL,
+            number::VMO_CREATE_CONTIGUOUS,
+            number::VMO_PIN,
+            number::VMO_UNPIN,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 57);
+    assert_eq!(syscall::CALLS.len(), 60);
+    for number in 57..=59 {
+        assert_eq!(syscall::CALLS[number].rights[0].argument, 0);
+        assert_eq!(syscall::CALLS[number].rights[0].rights, Rights::MANAGE);
+    }
+    assert_eq!(syscall::CALLS[58].rights[1].argument, 1);
+    assert_eq!(
+        syscall::CALLS[58].rights[1].rights,
+        Rights::READ | Rights::WRITE
+    );
     assert_eq!(syscall::CALLS[56].rights[0].rights, Rights::INSPECT);
     assert_eq!(syscall::CALLS[52].rights[0].rights, Rights::WRITE);
     assert_eq!(syscall::CALLS[52].rights[1].rights, Rights::WAIT);
