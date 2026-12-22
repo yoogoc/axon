@@ -115,6 +115,20 @@ pub fn validate(document: &Document) -> Result<(), ParseError> {
             });
         }
     }
+    for protocol in &document.protocols {
+        for method in &protocol.methods {
+            for annotation in &method.annotations {
+                if let Annotation::Effect(effect) = annotation {
+                    if !matches!(effect.as_str(), "read" | "write" | "destructive") {
+                        return Err(ParseError {
+                            position: Position { line: 1, column: 1 },
+                            kind: ErrorKind::UnexpectedToken,
+                        });
+                    }
+                }
+            }
+        }
+    }
     for (index, left) in document.protocols.iter().enumerate() {
         if document.protocols[index + 1..]
             .iter()
