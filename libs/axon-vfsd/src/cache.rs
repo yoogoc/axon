@@ -17,6 +17,7 @@ impl PageCache {
     pub fn get(&self, file: u64, index: u64) -> Result<Page, CacheError> { self.pages.iter().copied().find(|p| p.file == file && p.index == index).ok_or(CacheError::NotFound) }
     pub fn mark_dirty(&mut self, file: u64, index: u64) -> Result<(), CacheError> { let page = self.pages.iter_mut().find(|p| p.file == file && p.index == index).ok_or(CacheError::NotFound)?; page.dirty = true; Ok(()) }
     pub fn len(&self) -> usize { self.pages.len() }
+    pub fn is_empty(&self) -> bool { self.pages.is_empty() }
 }
 
 #[cfg(test)]
