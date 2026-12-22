@@ -96,6 +96,11 @@ impl<const N: usize> SplitQueue<N> {
         self.used_len -= 1;
         element
     }
+    pub fn reclaim_completed(&mut self) -> Option<(Descriptor, UsedElement)> {
+        let element = self.take_completed()?;
+        let descriptor = self.descriptors[element.id as usize].take()?;
+        Some((descriptor, element))
+    }
 
 
     pub fn complete(&mut self, element: UsedElement) -> Result<Descriptor, Error> {
