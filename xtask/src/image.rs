@@ -4,6 +4,10 @@ use std::{fs, path::Path, process::Command};
 const VERSION: &str = "12.9.4";
 const SHA256: &str = "847334bc4bc142de996fbd132806b89ed73ac9ab34dbc1e90cfebf1fcc68c2b1";
 
+fn profile_manifest(profile: super::qemu::Profile) -> Vec<u8> {
+    format!("{}\n", profile.name()).into_bytes()
+}
+
 pub fn prepare(
     release: bool,
     cmdline: &str,
@@ -42,12 +46,12 @@ pub fn prepare(
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
     }
-    let profile_manifest = format!("{}\n", profile.name());
+    let profile_manifest = profile_manifest(profile);
     let archive_bytes = crate::bootfs::pack(&mut [
         ("init", &init),
         ("utest-runner", &runner),
         ("fuzz", &fuzz),
-        ("profile", profile_manifest.as_bytes()),
+        ("profile", &profile_manifest),
     ])?;
     let cache = Path::new("target/limine");
     fs::create_dir_all(cache)?;
@@ -123,6 +127,18 @@ fn verify(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manifests_selected_profile() {
+        assert_eq!(
+            super::profile_manifest(super::super::qemu::Profile::Boot),
+            b"boot\n"
+        );
+        assert_eq!(
+            super::profile_manifest(super::super::qemu::Profile::Server),
+            b"server\n"
+        );
+    }
+
     #[test]
     fn rejects_corrupted_bootloader() {
         assert!(super::verify(b"corrupt download").is_err());
