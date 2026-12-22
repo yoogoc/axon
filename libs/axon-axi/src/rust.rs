@@ -240,6 +240,34 @@ fn docs(out: &mut String, text: Option<&str>, indent: &str) {
     }
 }
 
+pub(super) fn generate_types(
+    doc: &Document,
+    names: &[&str],
+    imports: &[&Document],
+) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut g = Generator {
+        imports,
+        emitted: BTreeSet::new(),
+        output: String::from(
+            "extern crate alloc;\nuse axon_axi as __axi;\nuse __axi::message as __wire;\n",
+        ),
+    };
+    let mut messages = false;
+    for &name in names {
+        let decl = doc.types.iter().find(|decl| type_name(decl) == name)?;
+        messages |= !matches!(decl, TypeDecl::Resource { .. });
+        Codec::for_type(doc, imports, name).ok()?;
+        g.ty(doc, &parse_type(name).ok()?)?;
+    }
+    if messages {
+        g.output.push_str("use __axi::Message as __Message;\n");
+    }
+    Some(g.output)
+}
+
 pub(super) fn generate(doc: &Document, protocol: &str, imports: &[&Document]) -> Option<String> {
     let p = doc.protocols.iter().find(|p| p.name == protocol)?;
     let mut g = Generator {

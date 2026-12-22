@@ -51,6 +51,14 @@ pub(super) fn resolve<'a>(
     }
 }
 
+pub(super) fn resolve_type<'a>(
+    doc: &'a Document,
+    imports: &[&'a Document],
+    name: &str,
+) -> Result<Layout<'a>> {
+    Builder { imports, left: 256 }.parse(doc, name, 0)
+}
+
 struct Builder<'a, 'i> {
     imports: &'i [&'a Document],
     left: usize,

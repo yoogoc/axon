@@ -44,6 +44,39 @@ fn all_checked_in_method_signatures_resolve_in_both_directions() {
 }
 
 #[test]
+fn standalone_payloads_share_method_layout_and_require_resolved_dependencies() {
+    let graph = schema(include_str!("../../../axi/axon.sysgraph.axi"));
+    let realm = schema(include_str!("../../../axi/axon.realm.axi"));
+    let codec = Codec::for_type(&realm, &[], "Instance").unwrap();
+    round_trip(&codec, r#"{"id":7,"name":"net","state":"Active"}"#);
+    let code = realm
+        .generate_rust_types(&["Instance", "InstanceState"], &[])
+        .unwrap();
+    assert_eq!(code.matches("pub enum InstanceState").count(), 1);
+    assert!(!code.contains("ManagerClient"));
+    assert!(realm.generate_rust_types(&[], &[]).is_none());
+    assert!(realm.generate_rust_types(&["NoSuchType"], &[]).is_none());
+    let recursive = schema("package p; struct Loop { child: Loop }");
+    assert!(recursive.generate_rust_types(&["Loop"], &[]).is_none());
+    assert!(
+        graph
+            .generate_rust_types(&["Snapshot"], &[&realm])
+            .is_some()
+    );
+    let mut wrong = realm.clone();
+    wrong.package_version += 1;
+    assert!(
+        graph
+            .generate_rust_types(&["Snapshot"], &[&wrong])
+            .is_none()
+    );
+    let name = "axon.realm.Instance";
+    assert!(Codec::for_type(&graph, &[], name).is_err());
+    assert!(Codec::for_type(&graph, &[&realm], name).is_ok());
+    assert!(Codec::for_type(&realm, &[], "[u8; 512]").is_err());
+}
+
+#[test]
 fn imported_records_use_their_own_namespace_and_version() {
     let graph = schema(include_str!("../../../axi/axon.sysgraph.axi"));
     let mut realm = schema(include_str!("../../../axi/axon.realm.axi"));

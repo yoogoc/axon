@@ -76,6 +76,10 @@ impl Document {
     pub fn to_markdown(&self, protocol: &str) -> Option<String> {
         Some(markdown::generate(&self.describe(protocol)?))
     }
+    /// Generate selected local payload types and their dependencies without RPC stubs.
+    pub fn generate_rust_types(&self, names: &[&str], imports: &[&Document]) -> Option<String> {
+        rust::generate_types(self, names, imports)
+    }
     /// Generate one no_std module. Include each protocol in its own module.
     pub fn generate_rust(&self, protocol: &str) -> Option<String> {
         self.generate_rust_with_imports(protocol, &[])

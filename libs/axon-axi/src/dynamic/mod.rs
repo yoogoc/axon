@@ -101,6 +101,11 @@ pub fn decode(
 pub struct Codec<'a>(Layout<'a>);
 
 impl<'a> Codec<'a> {
+    /// Resolve a standalone payload such as a typed event carried inside `bytes`.
+    pub fn for_type(doc: &'a Document, imports: &[&'a Document], name: &str) -> Result<Self> {
+        layout::resolve_type(doc, imports, name).map(Self)
+    }
+
     /// Resolve one side of a method from validated documents. Supply imported
     /// documents by reference, e.g. `&[&realm]` for `axon.sysgraph.Graph.snapshot`.
     /// Qualified names resolve only through declared, version-matched imports.
