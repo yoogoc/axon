@@ -140,6 +140,19 @@ impl TypeExpr {
         }
     }
 
+    /// Return the fixed section size and aligned tail size for a value.
+    /// Variable values are represented by an `(offset, len)` descriptor.
+    pub fn wire_layout(&self, tail_len: usize) -> Option<(usize, usize)> {
+        let fixed = self.wire_size()?;
+        let tail = match self.name.as_str() {
+            "string" | "bytes" | "vec" | "map" => tail_len,
+            "option" | "Result" => tail_len,
+            _ if self.array_len.is_some() => tail_len,
+            _ => 0,
+        };
+        Some((fixed, (tail + 7) & !7))
+    }
+
     /// Encode one fixed-width value. Variable-length values use an 8-byte
     /// descriptor in the fixed section; their tail is supplied by the caller.
     pub fn encode_wire(&self, value: &[u8]) -> Result<Vec<u8>, ParseError> {
@@ -1142,6 +1155,13 @@ mod tests {
         assert_eq!(ty.encode_wire(&[1; 8]).unwrap(), vec![1; 8]);
         assert!(ty.encode_wire(&[1, 2]).is_err());
         assert_eq!(ty.decode_wire(&[4; 8]).unwrap(), vec![4; 8]);
+    }
+
+    #[test]
+    fn wire_layout_aligns_variable_tails_to_eight_bytes() {
+        let ty = parse_type("bytes").unwrap();
+        assert_eq!(ty.wire_layout(9), Some((8, 16)));
+        assert_eq!(ty.wire_layout(0), Some((8, 0)));
     }
 
     #[test]
