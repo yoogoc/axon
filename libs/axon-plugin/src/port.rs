@@ -72,6 +72,12 @@ impl PortAdapter {
     pub fn dispatch(&mut self, handler: impl FnMut(Event)) -> usize {
         self.reactor.dispatch(handler)
     }
+    pub fn pending(&self) -> usize {
+        self.reactor.len()
+    }
+    pub fn capacity(&self) -> usize {
+        self.reactor.capacity()
+    }
     pub fn is_empty(&self) -> bool {
         self.reactor.is_empty()
     }
@@ -114,6 +120,15 @@ mod tests {
         assert_eq!(result, Err(Error::Unsupported));
         assert!(adapter.is_empty());
     }
+    #[test]
+    fn adapter_reports_pending_capacity() {
+        let mut adapter = PortAdapter::new(2).unwrap();
+        assert_eq!(adapter.pending(), 0);
+        assert_eq!(adapter.capacity(), 2);
+        adapter.push_packet(PortPacket::user(1, [0; 4])).unwrap();
+        assert_eq!(adapter.pending(), 1);
+    }
+
     #[test]
     fn dispatch_consumes_events_in_fifo_order() {
         let mut adapter = PortAdapter::new(2).unwrap();
