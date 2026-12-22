@@ -82,6 +82,53 @@ pub struct ParseError {
 pub enum ErrorKind {
     UnexpectedEnd,
     UnexpectedToken,
+    DuplicateDeclaration,
+}
+
+pub fn validate(document: &Document) -> Result<(), ParseError> {
+    for (index, left) in document.types.iter().enumerate() {
+        let left_name = type_name(left);
+        if document.types[index + 1..]
+            .iter()
+            .any(|right| type_name(right) == left_name)
+        {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::DuplicateDeclaration,
+            });
+        }
+    }
+    for (index, left) in document.protocols.iter().enumerate() {
+        if document.protocols[index + 1..]
+            .iter()
+            .any(|right| right.name == left.name)
+        {
+            return Err(ParseError {
+                position: Position { line: 1, column: 1 },
+                kind: ErrorKind::DuplicateDeclaration,
+            });
+        }
+        for (method_index, method) in left.methods.iter().enumerate() {
+            if left.methods[method_index + 1..]
+                .iter()
+                .any(|other| other.name == method.name)
+            {
+                return Err(ParseError {
+                    position: Position { line: 1, column: 1 },
+                    kind: ErrorKind::DuplicateDeclaration,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn type_name(declaration: &TypeDecl) -> &str {
+    match declaration {
+        TypeDecl::Struct { name, .. }
+        | TypeDecl::Enum { name, .. }
+        | TypeDecl::Resource { name, .. } => name,
+    }
 }
 
 pub fn parse_type(source: &str) -> Result<TypeExpr, ParseError> {
@@ -841,6 +888,14 @@ mod tests {
     #[test]
     fn parser_skips_block_comments() {
         assert!(parse("/* header */ package net; /* body */ protocol P {}").is_ok());
+    }
+    #[test]
+    fn validator_rejects_duplicate_declarations() {
+        let document = parse("package net; protocol P {} protocol P {}").unwrap();
+        assert_eq!(
+            validate(&document).unwrap_err().kind,
+            ErrorKind::DuplicateDeclaration
+        );
     }
     #[test]
     fn package_parser_reports_position() {
