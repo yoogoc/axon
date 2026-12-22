@@ -379,6 +379,26 @@ fn stale_exits_are_ignored_and_failed_restarts_exhaust_the_budget() {
 }
 
 #[test]
+fn failed_patch_commit_restores_the_previous_route_before_disposal() {
+    let host = Host::default();
+    let fault = host.fail_once.clone();
+    let mut realm = Realm::with_backend(&plan(), host).unwrap();
+    realm.start_all().unwrap();
+    let slot = realm.slot(KV).unwrap().clone();
+    slot.put(9, 42);
+    *fault.lock().unwrap() = Some(Stage::Rebind);
+    assert!(realm.replace_transactional(KV, || unreachable!()).is_err());
+    assert_eq!(
+        realm.replace_transactional(KV, || Err(Error::InvalidState)),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(slot.get(9), Some(42));
+    assert_eq!(realm.get(KV).unwrap().generation, 1);
+    realm.replace_transactional(KV, || Ok(())).unwrap();
+    assert_eq!(slot.call(|_, generation| generation), 2);
+}
+
+#[test]
 fn failed_first_publication_leaves_no_binding_or_generation() {
     let host = Host::default();
     *host.fail_once.lock().unwrap() = Some(Stage::CreateSlot);

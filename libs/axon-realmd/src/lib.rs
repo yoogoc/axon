@@ -19,6 +19,7 @@ pub enum Error {
     Cycle,
     InvalidState,
     CounterOverflow,
+    Persistence,
     Backend { stage: Stage, status: i64 },
 }
 

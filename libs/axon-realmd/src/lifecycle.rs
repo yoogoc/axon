@@ -250,6 +250,32 @@ impl<B: LifecycleBackend> Realm<B> {
         self.publish(index, true)
     }
 
+    /// For a single-threaded host with admission stopped. Keep the old provider
+    /// alive until the durable commit succeeds. If persistence fails, restore its
+    /// route before disposing the candidate. Never resume on a failed rollback.
+    pub fn replace_transactional(
+        &mut self,
+        service: &str,
+        persist: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let index = self.index(service)?;
+        if self.entries[index].provider.is_none() {
+            return Err(Error::InvalidState);
+        }
+        self.publish_with(index, false, |backend, entry, new| {
+            backend
+                .slot_rebind(&entry.slot, new)
+                .map_err(|e| Stage::Rebind.error(e))?;
+            if let Err(error) = persist() {
+                backend
+                    .slot_rebind(&entry.slot, entry.provider.as_ref().unwrap())
+                    .expect("failed to restore provider binding");
+                return Err(error);
+            }
+            Ok(())
+        })
+    }
+
     /// Stateless replacement, without reloading consumers or counting a crash.
     pub fn replace(&mut self, service: &str) -> Result<(), Error> {
         let index = self.index(service)?;
