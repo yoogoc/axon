@@ -1,71 +1,20 @@
 //! The first process hosts the trusted MMIO drivers. Only realmd retains
 //! MANAGE rights to their stable slots and per-generation scope controllers.
 use crate::{console::Console, devices::Devices, disk::Disk, files::Files, network::Nic};
-use alloc::{rc::Rc, vec::Vec};
+use alloc::rc::Rc;
 use axon_abi::{Handle, Instant, Status};
 use axon_netd::stack::Stack;
+pub use axon_realmd::builtin::schema;
 use axon_realmd::events::{Broker, Session, bus::BusError, durable::VolumeJournal};
-use axon_realmd::{Instance, LifecycleBackend, Profile, Realm, RealmPlan, Service};
+use axon_realmd::{Instance, LifecycleBackend, Realm, RealmPlan, builtin::CATALOG};
 use axon_sys::OwnedHandle;
 use axon_vfsd::BlockDevice;
 use core::cell::RefCell;
 use core::fmt::{self, Write};
 
-pub struct Schema {
-    pub service: Service,
-    pub package: &'static str,
-    pub protocol: &'static str,
-    pub source: &'static str,
-}
-
-impl Schema {
-    pub fn protocol_id(&self) -> u64 {
-        axon_axi::protocol_id(self.package, self.protocol, 1)
-    }
-    pub fn id(&self) -> u32 {
-        self.protocol_id() as u32
-    }
-}
-
-macro_rules! schema {
-    ($name:literal, $deps:expr, $pkg:literal, $protocol:literal) => {
-        Schema {
-            service: Service {
-                name: $name,
-                dependencies: $deps,
-            },
-            package: $pkg,
-            protocol: $protocol,
-            source: include_str!(concat!("../../axi/", $pkg, ".axi")),
-        }
-    };
-}
-
-const STORAGE: &[Schema] = &[
-    schema!("fs", &["dev.blk.0"], "axon.fs", "Filesystem"),
-    schema!("dev.blk.0", &[], "axon.dev", "Block"),
-    schema!("dev.console.0", &[], "axon.dev", "Console"),
-    schema!("journal", &["dev.blk.0"], "axon.journal", "Journal"),
-    schema!("events", &["journal"], "axon.events", "Bus"),
-    schema!("realm", &["events"], "axon.realm", "Manager"),
-    schema!("sysgraph", &["realm"], "axon.sysgraph", "Graph"),
-];
-const NETWORK: &[Schema] = &[
-    schema!("net", &["dev.net.0"], "axon.net", "Interface"),
-    schema!("dev.net.0", &[], "axon.dev", "NetDevice"),
-];
-
-pub fn schema(name: &str) -> Option<&'static Schema> {
-    STORAGE
-        .iter()
-        .chain(NETWORK)
-        .find(|s| s.service.name == name)
-}
-
 pub fn package_source(package: &str, version: u16) -> Option<&'static str> {
-    STORAGE
+    CATALOG
         .iter()
-        .chain(NETWORK)
         .find(|s| s.package == package && version == 1)
         .map(|s| s.source)
 }
@@ -216,18 +165,11 @@ fn scope_info(scope: Handle) -> Result<axon_abi::scope_info::ScopeInfo, Status> 
 impl Services {
     pub fn start(
         scope: Handle,
-        profile: Profile,
+        plan: RealmPlan,
         devices: &mut Devices,
         seed: u64,
         counter_image: &'static [u8],
     ) -> Result<Self, Status> {
-        let net = if profile == Profile::Server {
-            NETWORK
-        } else {
-            &[]
-        };
-        let declarations: Vec<_> = STORAGE.iter().chain(net).map(|s| s.service).collect();
-        let plan = RealmPlan::build(&declarations).map_err(|_| Status::BAD_STATE)?;
         let failure = |e| {
             axon_rt::println!("realmd: {e:?}");
             Status::BAD_STATE
@@ -352,11 +294,7 @@ impl Services {
                     Ok(id) => id,
                     Err(e) => return write!(out, "slot: {e:?}\r\n"),
                 };
-                let Some(s) = STORAGE
-                    .iter()
-                    .chain(NETWORK)
-                    .find(|s| s.protocol_id() == id)
-                else {
+                let Some(s) = CATALOG.iter().find(|s| s.protocol_id() == id) else {
                     return write!(out, "slot: unknown protocol {id:#018x}\r\n");
                 };
                 write!(
