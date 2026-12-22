@@ -1,5 +1,6 @@
 use crate::Error;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{
     future::Future,
     pin::Pin,
@@ -26,12 +27,25 @@ fn noop_waker() -> Waker {
 /// return Ready; dropping the executor cancels all remaining tasks.
 pub struct Executor {
     tasks: Vec<Pin<Box<dyn Future<Output = ()>>>>,
+    stopped: Arc<AtomicBool>,
 }
 impl Executor {
-    pub const fn new() -> Self {
-        Self { tasks: Vec::new() }
+    pub fn new() -> Self {
+        Self {
+            tasks: Vec::new(),
+            stopped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
     }
     pub fn spawn<F: Future<Output = ()> + 'static>(&mut self, future: F) -> Result<(), Error> {
+        if self.is_stopped() {
+            return Err(Error::Unsupported);
+        }
         if self.tasks.len() == MAX_TASKS {
             return Err(Error::AtCapacity);
         }
@@ -73,6 +87,7 @@ impl Executor {
 
     pub fn cancel_all(&mut self) -> usize {
         let count = self.tasks.len();
+        self.stopped.store(true, Ordering::Release);
         self.tasks.clear();
         count
     }
