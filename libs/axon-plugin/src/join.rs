@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::rc::Rc;
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
 
@@ -6,8 +6,8 @@ use crate::{Error, executor::Executor};
 
 /// A task's completion result, observed without blocking the reactor.
 pub struct JoinHandle<T> {
-    result: Arc<core::cell::RefCell<Option<T>>>,
-    waker: Arc<core::cell::RefCell<Option<Waker>>>,
+    result: Rc<core::cell::RefCell<Option<T>>>,
+    waker: Rc<core::cell::RefCell<Option<Waker>>>,
 }
 impl<T> JoinHandle<T> {
     pub fn try_take(&self) -> Option<T> {
@@ -37,9 +37,8 @@ impl SpawnExt for Executor {
         &mut self,
         future: F,
     ) -> Result<JoinHandle<T>, Error> {
-        let result = Arc::new(core::cell::RefCell::new(None));
-        let waker: Arc<core::cell::RefCell<Option<Waker>>> =
-            Arc::new(core::cell::RefCell::new(None));
+        let result = Rc::new(core::cell::RefCell::new(None));
+        let waker: Rc<core::cell::RefCell<Option<Waker>>> = Rc::new(core::cell::RefCell::new(None));
         let output = result.clone();
         let output_waker = waker.clone();
         self.spawn(async move {
