@@ -52,6 +52,27 @@ impl Executor {
         self.tasks.push(Box::pin(future));
         Ok(())
     }
+    /// Run a standalone future to completion on this executor.
+    pub fn block_on<F: Future>(&mut self, future: F) -> F::Output {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut future = Box::pin(future);
+        loop {
+            if let core::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+            self.run_until_stalled();
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn spawn_local<F: Future<Output = ()> + 'static>(
+        &mut self,
+        future: F,
+    ) -> Result<(), Error> {
+        self.spawn(future)
+    }
+
     pub fn len(&self) -> usize {
         self.tasks.len()
     }
@@ -115,6 +136,19 @@ impl Default for Executor {
 mod tests {
     use super::*;
     use core::task::Poll;
+    #[test]
+    fn block_on_returns_ready_value() {
+        let mut ex = Executor::new();
+        assert_eq!(ex.block_on(async { 42u32 }), 42);
+    }
+
+    #[test]
+    fn spawn_local_uses_executor_capacity() {
+        let mut ex = Executor::new();
+        ex.spawn_local(async {}).unwrap();
+        assert_eq!(ex.len(), 1);
+    }
+
     #[test]
     fn reports_task_capacity_and_remaining_slots() {
         let mut ex = Executor::new();
