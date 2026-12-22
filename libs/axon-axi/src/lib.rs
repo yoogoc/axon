@@ -989,6 +989,24 @@ mod tests {
         assert!(document.describe("Missing").is_none());
     }
     #[test]
+    fn compatibility_rejects_removed_method() {
+        let baseline = parse("package p @1; protocol S { ping(); }").unwrap();
+        let current = parse("package p @1; protocol S { pong(); }").unwrap();
+        assert_eq!(
+            check_compatibility(&baseline, &current).unwrap_err().kind,
+            ErrorKind::DuplicateDeclaration
+        );
+    }
+
+    #[test]
+    fn compatibility_accepts_unchanged_protocol() {
+        let baseline = parse("package p @1; protocol S { ping(value: u32) -> Result; }").unwrap();
+        let current =
+            parse("package p @1; protocol S { ping(value: u32) -> Result; extra(); }").unwrap();
+        assert_eq!(check_compatibility(&baseline, &current), Ok(()));
+    }
+
+    #[test]
     fn parser_retains_protocol_methods_and_fields() {
         assert_eq!(
             parse(
