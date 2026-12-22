@@ -292,9 +292,50 @@ impl Services {
             };
         }
         let out = &mut self.console;
-        let describe = match (cmd, args) {
-            ("realm", "ls" | "ls /") => false,
-            ("slot", "ls") => true,
+        match (cmd, args) {
+            ("realm", args) if args == "ls" || args.starts_with("ls ") => {
+                let path = args[2..].trim();
+                let Some(id) = self.realm.resolve_path(axon_realmd::RealmId::ROOT, path) else {
+                    return out.write_str("realm: not found\r\n");
+                };
+                let path = path.strip_prefix('/').unwrap_or(path);
+                let separator = if path.is_empty() {
+                    write!(out, "/  root  storage={} sectors\r\n", self.sectors)?;
+                    ""
+                } else {
+                    write!(out, "/{path}/  realm id={}\r\n", id.as_u64())?;
+                    "/"
+                };
+                for child in self
+                    .realm
+                    .realms()
+                    .filter(|&r| self.realm.parent(r) == Some(id))
+                {
+                    let name = self.realm.name(child).unwrap();
+                    write!(
+                        out,
+                        "/{path}{separator}{name}/  realm id={}\r\n",
+                        child.as_u64()
+                    )?;
+                }
+                for (_, instance) in self.realm.instances_in(id) {
+                    write!(
+                        out,
+                        "/{path}{separator}{:<16} {:?} generation={} restarts={}\r\n",
+                        instance.service,
+                        instance.lifecycle,
+                        instance.generation,
+                        instance.restarts
+                    )?;
+                }
+            }
+            ("slot", "ls") => {
+                for instance in self.realm.instances() {
+                    let key = instance.service;
+                    let s = schema(key).unwrap();
+                    write!(out, "{key:<16} {}.{}@1\r\n", s.package, s.protocol)?;
+                }
+            }
             ("slot", args) if args.starts_with("describe ") => {
                 let key = args[9..].trim();
                 let Some(slot) = self.realm.slot(key) else {
@@ -314,25 +355,9 @@ impl Services {
                     s.protocol,
                     s.id()
                 )?;
-                return out.write_str(&s.source.replace('\n', "\r\n"));
+                out.write_str(&s.source.replace('\n', "\r\n"))?;
             }
-            _ => return out.write_str("usage: realm ls [/] | slot ls | slot describe <key>\r\n"),
-        };
-        if !describe {
-            write!(out, "/  root  storage={} sectors\r\n", self.sectors)?;
-        }
-        for instance in self.realm.instances() {
-            let key = instance.service;
-            if describe {
-                let s = schema(key).unwrap();
-                write!(out, "{key:<16} {}.{}@1\r\n", s.package, s.protocol)?;
-            } else {
-                write!(
-                    out,
-                    "/{key:<16} {:?} generation={} restarts={}\r\n",
-                    instance.lifecycle, instance.generation, instance.restarts
-                )?;
-            }
+            _ => out.write_str("usage: realm ls [path] | slot ls | slot describe <key>\r\n")?,
         }
         Ok(())
     }

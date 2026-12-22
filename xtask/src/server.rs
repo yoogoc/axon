@@ -566,7 +566,16 @@ fn check_realms(term: &mut Terminal) -> Result<()> {
         r#"call realm describe {"realm":2}"#,
         r#"{"Ok":{"id":2,"parent":1,"name":"job","instances":[]}}"#,
     )?;
+    term.check("realm ls /", "/team/  realm id=1")?;
+    let branch = term.command("realm ls /team")?;
+    if branch.lines().collect::<Vec<_>>() != ["/team/  realm id=1", "/team/job/  realm id=2"]
+        || term.command("realm ls team/job")? != "/team/job/  realm id=2"
+    {
+        return Err(format!("wrong local Realm listing: {branch}").into());
+    }
+    term.check("realm ls /team/../job", "realm: not found")?;
     term.check(r#"call realm dispose_realm {"realm":1}"#, r#"{"Ok":null}"#)?;
+    term.check("realm ls /team/job", "realm: not found")?;
     term.check(
         r#"call realm describe {"realm":2}"#,
         r#"{"Err":"NotFound"}"#,
