@@ -62,7 +62,13 @@ macro_rules! schema {
 }
 
 pub const CATALOG: &[Schema] = &[
-    schema!("dev.rng.0", "virtio-rng", &[], "axon.dev", "Entropy"),
+    schema!(
+        "dev.rng.0",
+        "virtio-rng",
+        &["devmgr"],
+        "axon.dev",
+        "Entropy"
+    ),
     schema!("fs", "vfsd", &["dev.blk.0"], "axon.fs", "Filesystem"),
     schema!("devmgr", "devmgr", &[], "axon.dev", "Manager"),
     schema!("dev.blk.0", "virtio-blk", &["devmgr"], "axon.dev", "Block"),
@@ -90,7 +96,13 @@ pub const CATALOG: &[Schema] = &[
     schema!("events", "events", &["journal"], "axon.events", "Bus"),
     schema!("realm", "realmd", &["events"], "axon.realm", "Manager"),
     schema!("sysgraph", "sysgraph", &["realm"], "axon.sysgraph", "Graph"),
-    schema!("net", "netd", &["dev.net.0"], "axon.net", "Interface"),
+    schema!(
+        "net",
+        "netd",
+        &["dev.net.0", "dev.rng.0"],
+        "axon.net",
+        "Interface"
+    ),
     schema!(
         "dev.net.0",
         "virtio-net",
@@ -201,8 +213,8 @@ pub struct Selection {
     pub fs_counter: bool,
 }
 
-/// Consume only canonical Add operations for this profile. The RNG is an
-/// early one-shot probe; it must be present but is not a persistent Slot.
+/// Consume only canonical Add operations. Boot runs just the RNG probe;
+/// service profiles bind it in the same DAG as the other drivers.
 pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {
     let patch = wire::Patch::decode_with_handles(bytes, 0).map_err(|_| Error::InvalidWire)?;
     if patch.layer != profile.name() {
@@ -220,7 +232,12 @@ pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {
         }
         match item.service.name {
             "dev.rng.0" if rng => return Err(Error::Duplicate),
-            "dev.rng.0" => rng = true,
+            "dev.rng.0" => {
+                rng = true;
+                if profile != Profile::Boot {
+                    services.push(item.service);
+                }
+            }
             _ if profile == Profile::Boot => return Err(Error::WrongProfile),
             "dev.net.0" | "net" if profile != Profile::Server => return Err(Error::WrongProfile),
             _ => services.push(item.service),

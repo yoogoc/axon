@@ -1,2 +1,2 @@
-# One-shot bootstrap probe. It releases its DMA page before storage starts.
+# Boot probes entropy once; service profiles keep the queue and publish its Slot.
 - add: { key: dev.rng.0, plugin: "@axon/virtio-rng" }

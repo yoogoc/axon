@@ -176,6 +176,24 @@ impl Services {
     ) -> Result<alloc::vec::Vec<u8>, Status> {
         if key == "log" {
             self.log_request(header, body)
+        } else if key == "dev.rng.0" {
+            use axon_devmgr::entropy::{Entropy, wire};
+            let server = Entropy::new(|bytes| {
+                self.rng.fill(bytes).map_err(|e| match e {
+                    Status::TIMED_OUT | Status::SHOULD_WAIT => wire::DeviceError::NotReady,
+                    _ => wire::DeviceError::Io {
+                        code: e.as_raw().unsigned_abs() as u32,
+                    },
+                })
+            });
+            self.runtime
+                .block_on(wire::dispatch(
+                    &server,
+                    header.protocol,
+                    header.method,
+                    body,
+                ))?
+                .map_err(|_| Status::PROTOCOL_MISMATCH)
         } else if key == "dev.blk.0" && method == "get_id" {
             axon_axi::Message::encode(self.block_id.as_ref().map_err(|e| *e)?)
                 .map_err(|_| Status::PROTOCOL_MISMATCH)

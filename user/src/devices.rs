@@ -7,8 +7,9 @@ use axon_abi::{
 use axon_devmgr::MatchedTransport;
 use axon_virtio::{
     Error, Transport,
-    dma::{Buffer, Mmio, Queue},
+    dma::{Mmio, Queue},
     drivers::RNG_DEVICE_ID,
+    rng::{self, ReadError},
 };
 
 pub struct Devices {
@@ -95,9 +96,7 @@ impl Devices {
             .initialize(required, optional)
             .map_err(driver_error)?;
         let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
-        if id != RNG_DEVICE_ID {
-            self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
-        }
+        self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
         axon_rt::println!(
             "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
             self.layout.irqs[i]
@@ -114,37 +113,42 @@ impl Devices {
         unsafe { Queue::attach(&mut device.0, index, page as usize, physical) }
             .map_err(driver_error)
     }
-    pub fn entropy(&mut self) -> Result<[u8; 16], Status> {
-        let mut device = self.take(RNG_DEVICE_ID, 0, 0)?;
-        let mut queue = self.queue(&mut device, 0)?;
+}
+
+pub struct Rng {
+    device: Device,
+    queue: Queue,
+}
+
+impl Rng {
+    pub fn open(devices: &mut Devices) -> Result<Self, Status> {
+        let mut device = devices.take(RNG_DEVICE_ID, 0, 0)?;
+        let queue = devices.queue(&mut device, 0)?;
         device.0.driver_ready().map_err(driver_error)?;
+        Ok(Self { device, queue })
+    }
+
+    pub fn seed(&mut self) -> Result<u64, Status> {
         let mut bytes = [0; 16];
-        let mut n = 0;
-        while n < bytes.len() {
-            let buf = Buffer {
-                offset: 0,
-                len: bytes.len() - n,
-                writable: true,
-            };
-            queue.submit(&mut device.0, &[buf]).map_err(driver_error)?;
-            let len = wait(&mut queue)?;
-            if len == 0 {
-                return Err(Status::BAD_STATE);
-            }
-            queue
-                .read(0, &mut bytes[n..n + len])
-                .map_err(driver_error)?;
-            n += len;
-        }
-        // RNG is a synchronous boot-only probe. Reset the transport before
-        // handing its page back, including zeroing the previous ring indices.
-        drop(device);
-        self.pages -= 1;
-        let page = self.memory.dma + u64::from(self.pages) * DriverMemory::PAGE;
-        // SAFETY: this exclusive queue has no pending DMA after device reset.
-        // It was the last allocated page, and no other queue shares it.
-        unsafe { core::ptr::write_bytes(page as *mut u8, 0, DriverMemory::PAGE as usize) };
-        Ok(bytes)
+        self.fill(&mut bytes)?;
+        axon_rt::println!("devmgr: dev.rng.0 returned {} bytes", bytes.len());
+        Ok(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+    }
+
+    pub fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Status> {
+        // Leave time for the IPC reply before the two-second client deadline.
+        let deadline = now_ms()? + 1000;
+        rng::fill(
+            &mut self.device.0,
+            &mut self.queue,
+            bytes,
+            || !matches!(now_ms(), Ok(now) if now < deadline),
+        )
+        .map_err(|error| match error {
+            ReadError::Timeout => Status::TIMED_OUT,
+            ReadError::Device(Error::QueueUnavailable) => Status::SHOULD_WAIT,
+            ReadError::Device(error) => driver_error(error),
+        })
     }
 }
 

@@ -107,12 +107,9 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     axon_rt::println!("realmd: AXI profile planned {} services", plan.len());
     // SAFETY: the kernel grants this endpoint and its mappings only to init.
     let mut devices = unsafe { devices::Devices::receive(record.drivers)? };
-    let seed = devices.entropy()?;
-    axon_rt::println!("devmgr: dev.rng.0 returned {} bytes", seed.len());
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
-        let seed = u64::from_le_bytes(seed[..8].try_into().unwrap());
         let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
-        let mut host = services::Services::start(scope, plan, &mut devices, seed, counter)?;
+        let mut host = services::Services::start(scope, plan, &mut devices, counter)?;
         host.replay_patches(startup)?;
         host.announce();
         axon_rt::println!(
@@ -125,6 +122,8 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         report(record.completion, *stage, Status::OK);
         return ash::run(host, fs.get("demo-kvd").ok_or(Status::NOT_FOUND)?);
     }
+    // The self-test profile has no persistent driver host.
+    devices::Rng::open(&mut devices)?.seed()?;
     runtime_test::run(scope)?;
     runtime_test::process::run(scope, &fs)?;
     axon_rt::println!("axon-rt: shared Port, timeout cancellation and join passed");

@@ -236,8 +236,8 @@ mod tests {
     fn selected_bundles_pack_and_resolve_before_consumers() {
         for (profile, count) in [
             (Profile::Boot, 0),
-            (Profile::Minimal, 9),
-            (Profile::Server, 11),
+            (Profile::Minimal, 10),
+            (Profile::Server, 12),
         ] {
             let bytes = compile(profile).unwrap();
             let archive = crate::bootfs::pack(&mut [("realm.patch", &bytes)]).unwrap();
@@ -245,6 +245,7 @@ mod tests {
             let plan = builtin::load(profile, fs.get("realm.patch").unwrap()).unwrap();
             let keys: Vec<_> = plan.iter().copied().collect();
             assert_eq!(keys.len(), count);
+            assert_eq!(keys.contains(&"dev.rng.0"), profile != Profile::Boot);
             for (i, key) in keys.iter().enumerate() {
                 let schema = builtin::schema(key).unwrap();
                 let doc = axon_axi::parse_and_validate(schema.source).unwrap();

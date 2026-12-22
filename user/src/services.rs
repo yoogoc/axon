@@ -34,6 +34,7 @@ pub struct Services {
     pub logger: axon_logd::Logger,
     pub console: Console,
     pub network: Option<Stack<Nic>>,
+    pub rng: crate::devices::Rng,
     pub sectors: u64,
     pub block_id: Result<alloc::string::String, Status>,
     // Detach before tearing down the providers and their slots.
@@ -174,7 +175,6 @@ impl Services {
         scope: Handle,
         plan: RealmPlan,
         devices: &mut Devices,
-        seed: u64,
         counter_image: &'static [u8],
     ) -> Result<Self, Status> {
         let failure = |e| {
@@ -187,10 +187,17 @@ impl Services {
         let mut runtime = axon_rt::executor::Runtime::new(scope)?;
         let mut journal = None;
         let mut bus = None;
+        let mut rng = None;
+        let mut seed = None;
         let mut sectors = 0;
         let mut block_id = Err(Status::NOT_FOUND);
         for &key in plan.iter() {
             match key {
+                "dev.rng.0" => {
+                    let mut driver = crate::devices::Rng::open(devices)?;
+                    seed = Some(driver.seed()?);
+                    rng = Some(driver);
+                }
                 "dev.blk.0" => {
                     let mut dev = Disk::open(devices)?;
                     sectors = dev.sector_count();
@@ -227,7 +234,13 @@ impl Services {
                 }
                 "realm" | "sysgraph" | "devmgr" | "log" => {}
                 "dev.net.0" => nic = Some(Nic::open(devices)?),
-                "net" => network = Some(nic.take().ok_or(Status::BAD_STATE)?.configure(seed)?),
+                "net" => {
+                    network = Some(
+                        nic.take()
+                            .ok_or(Status::BAD_STATE)?
+                            .configure(seed.take().ok_or(Status::BAD_STATE)?)?,
+                    )
+                }
                 _ => return Err(Status::NOT_SUPPORTED),
             }
             realm.start(key).map_err(failure)?;
@@ -254,6 +267,7 @@ impl Services {
             carrier: None,
             logger: axon_logd::Logger::new(16),
             inventory: devices.finish_inventory(),
+            rng: rng.ok_or(Status::BAD_STATE)?,
             broker,
             runtime,
             scope,
