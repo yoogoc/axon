@@ -105,6 +105,38 @@ impl Reactor {
 mod tests {
     use super::*;
     #[test]
+    fn keyed_reply_lookup_does_not_consume_other_events() {
+        let mut reactor = Reactor::new(3).unwrap();
+        reactor
+            .push(Event {
+                key: 1,
+                kind: EventKind::Readable,
+            })
+            .unwrap();
+        reactor
+            .push(Event {
+                key: 7,
+                kind: EventKind::Reply,
+            })
+            .unwrap();
+        assert!(reactor.has_reply(7));
+        assert_eq!(
+            reactor.pop_reply(7),
+            Some(Event {
+                key: 7,
+                kind: EventKind::Reply
+            })
+        );
+        assert_eq!(
+            reactor.pop(),
+            Some(Event {
+                key: 1,
+                kind: EventKind::Readable
+            })
+        );
+        assert!(!reactor.has_reply(7));
+    }
+    #[test]
     fn clear_returns_count_and_reopens_capacity() {
         let mut reactor = Reactor::new(2).unwrap();
         reactor
