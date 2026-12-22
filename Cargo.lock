@@ -99,9 +99,6 @@ dependencies = [
 [[package]]
 name = "axon-plugin"
 version = "0.1.0"
-dependencies = [
- "axon-abi",
-]
 
 [[package]]
 name = "axon-process"
