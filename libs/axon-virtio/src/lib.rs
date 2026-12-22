@@ -92,6 +92,10 @@ impl DmaBuffer {
             next: 0,
         }
     }
+
+    pub const fn end_address(self) -> Option<u64> {
+        self.address.checked_add(self.length as u64)
+    }
 }
 
 pub struct SplitQueue<const N: usize> {
@@ -299,7 +303,10 @@ mod tests {
     #[test]
     fn rejects_dma_address_overflow() {
         assert!(DmaBuffer::new(u64::MAX - 1, 4).is_none());
-        assert!(DmaBuffer::new(0x1000, 4096).is_some());
+        assert_eq!(
+            DmaBuffer::new(0x1000, 4096).unwrap().end_address(),
+            Some(0x2000)
+        );
     }
     #[test]
     fn split_queue_submits_and_completes() {
