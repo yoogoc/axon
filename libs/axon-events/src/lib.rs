@@ -103,6 +103,23 @@ impl Bus {
         drained
     }
 
+    pub fn poll_next(&mut self, topic: &str) -> Result<Option<Event>, Error> {
+        let subscription = self
+            .subscriptions
+            .iter_mut()
+            .find(|subscription| subscription.topic == topic)
+            .ok_or(Error::NotFound)?;
+        let index = self.events.iter().position(|event| event.topic == topic);
+        let Some(index) = index else {
+            return Ok(None);
+        };
+        let event = self.events.remove(index);
+        if subscription.mode == Mode::RoundRobin {
+            subscription.cursor = subscription.cursor.saturating_add(1);
+        }
+        Ok(Some(event))
+    }
+
     pub fn poll_all(&mut self, topic: &str) -> Result<Vec<Event>, Error> {
         if !self
             .subscriptions
@@ -216,6 +233,24 @@ mod tests {
     #[test]
     fn zero_capacity_is_rejected() {
         assert!(matches!(Bus::new(0), Err(Error::InvalidCapacity)));
+    }
+
+    #[test]
+    fn poll_next_consumes_only_one_event() {
+        let mut bus = Bus::new(2).unwrap();
+        bus.subscribe("log", Mode::RoundRobin);
+        bus.publish(Event {
+            topic: "log",
+            data: [1; 16],
+        })
+        .unwrap();
+        bus.publish(Event {
+            topic: "log",
+            data: [2; 16],
+        })
+        .unwrap();
+        assert_eq!(bus.poll_next("log").unwrap().unwrap().data, [1; 16]);
+        assert_eq!(bus.len(), 1);
     }
 
     #[test]
