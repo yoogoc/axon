@@ -363,6 +363,35 @@ fn looks_up_raw_names_and_lists_only_live_entries_across_blocks() {
 }
 
 #[test]
+fn directory_cookies_resume_across_blocks_and_reject_interior_positions() {
+    use core::ops::ControlFlow;
+    let disk = directory();
+    let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
+    let mut first = |cookie| {
+        fs.read_dir_from(ROOT_INODE, cookie, |entry, next| {
+            ControlFlow::Break((entry.name.to_vec(), next))
+        })
+    };
+    let block = B as u64;
+    let end = 2 * block;
+    let mut cookie = 0;
+    for (name, next) in [
+        (b".".as_slice(), 12),
+        (b"..", block),
+        (b"\xff", block + 28),
+        (b"file", end - 12),
+    ] {
+        assert_eq!(first(cookie), Ok(Some((name.to_vec(), next))));
+        cookie = next;
+    }
+    assert_eq!(first(cookie), Ok(None));
+    assert_eq!(first(end), Ok(None));
+    for invalid in [1, 4, 16, block + 8, block + 24, end - 8, end + 4, u64::MAX] {
+        assert_eq!(first(invalid), Err(Error::InvalidPath));
+    }
+}
+
+#[test]
 fn rejects_bad_directory_records_instead_of_looping_or_crossing_blocks() {
     for (offset, val) in [(0, 17), (4, 0), (4, 4), (4, 11), (4, 1028), (6, 5), (8, 47)] {
         let mut disk = directory();

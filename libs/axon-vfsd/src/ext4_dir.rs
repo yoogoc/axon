@@ -39,12 +39,28 @@ impl<D: BlockDevice> Ext4Fs<D> {
         number: u32,
         mut visit: impl FnMut(DirEntry<&[u8]>) -> ControlFlow<T>,
     ) -> Result<Option<T>, Error> {
+        self.read_dir_from(number, 0, |entry, _| visit(entry))
+    }
+
+    /// Resume a read-only directory at a record boundary. The callback's
+    /// cookie is the byte position after this entry, not an inode number.
+    /// Reparse the first block from its start: an untrusted cookie must not
+    /// cause bytes inside a filename to be interpreted as a directory record.
+    pub fn read_dir_from<T>(
+        &mut self,
+        number: u32,
+        cookie: u64,
+        mut visit: impl FnMut(DirEntry<&[u8]>, u64) -> ControlFlow<T>,
+    ) -> Result<Option<T>, Error> {
         let inode = self.directory_inode(number)?;
         let sb = self.superblock();
         let size = sb.block_size as u64;
+        if cookie > inode.info.size || !cookie.is_multiple_of(4) {
+            return Err(Error::InvalidPath);
+        }
         // HTree nodes masquerade as unused records or padding after `..`.
         // A linear scan also works for indexed directories without hashing.
-        for logical in 0..inode.info.size / size {
+        for logical in cookie / size..inode.info.size / size {
             let physical = self
                 .map_block(&inode, logical as u32)?
                 .ok_or(Error::CorruptDirectory)?;
@@ -57,8 +73,16 @@ impl<D: BlockDevice> Ext4Fs<D> {
                 if len < 8 || !len.is_multiple_of(4) || len > bytes.len() {
                     return Err(Error::CorruptDirectory);
                 }
+                let start = (logical + 1) * size - bytes.len() as u64;
+                let next = start + len as u64;
                 let record;
                 (record, bytes) = bytes.split_at(len);
+                if start < cookie {
+                    if cookie < next {
+                        return Err(Error::InvalidPath);
+                    }
+                    continue;
+                }
                 let inode = le32(record, 0);
                 if inode == 0 {
                     // deleted, HTree index or checksum tail
@@ -71,7 +95,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
                 if inode > sb.inode_count || kind > 7 || !valid_name(name) {
                     return Err(Error::CorruptDirectory);
                 }
-                if let ControlFlow::Break(value) = visit(DirEntry { inode, name, kind }) {
+                if let ControlFlow::Break(value) = visit(DirEntry { inode, name, kind }, next) {
                     return Ok(Some(value));
                 }
             }
