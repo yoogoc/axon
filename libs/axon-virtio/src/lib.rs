@@ -58,6 +58,8 @@ pub struct UsedElement {
 
 pub const DESC_NEXT: u16 = 1;
 pub const DESC_WRITE: u16 = 2;
+pub const STATUS_FAILED: u32 = 128;
+pub const STATUS_FEATURES_OK: u32 = 8;
 pub struct DmaBuffer { pub address: u64, pub length: u32 }
 impl DmaBuffer { pub const fn new(address: u64, length: u32) -> Option<Self> { if address == 0 || length == 0 { None } else { Some(Self { address, length }) } } pub const fn descriptor(self, flags: u16) -> Descriptor { Descriptor { addr: self.address, len: self.length, flags, next: 0 } } }
 
