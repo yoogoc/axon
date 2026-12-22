@@ -85,14 +85,6 @@ mod tests {
         assert_eq!(reactor.pop().unwrap().key, 1);
         assert_eq!(reactor.pop().unwrap().key, 2);
         assert!(reactor.is_empty());
-        let mut seen = [0; 2];
-        let mut index = 0;
-        assert_eq!(
-            reactor.dispatch(|event| {
-                seen[index] = event.key;
-                index += 1;
-            }),
-            0
-        );
+        assert_eq!(reactor.dispatch(|_| {}), 0);
     }
 }
