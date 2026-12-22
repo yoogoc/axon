@@ -36,6 +36,7 @@
 mod json;
 mod layout;
 mod wire;
+pub(crate) use json::quoted;
 
 use crate::Document;
 use alloc::{string::String, vec::Vec};

@@ -1,5 +1,5 @@
 use axon_axi::{
-    TypeDecl,
+    Annotation, TypeDecl,
     dynamic::{self, Part},
     parse_and_validate,
 };
@@ -38,6 +38,32 @@ fn parses_socket_example_and_normalizes_positional_enum_payloads() {
         dynamic::decode(&document, "Inspector", "show", Part::Arguments, &bytes).unwrap(),
         json
     );
+}
+
+#[test]
+fn annotation_literals_keep_unicode_and_escaped_quotes() {
+    let doc = parse_and_validate(
+        r#"package p; protocol P {
+        @deprecated("请改用 \"new\"。") @since(3) old();
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        doc.protocols[0].methods[0].annotations,
+        [
+            Annotation::Deprecated("请改用 \"new\"。".into()),
+            Annotation::Since(3)
+        ]
+    );
+    for malformed in [
+        r#"@deprecated("oops)"#,
+        r#"@deprecated("a\q")"#,
+        r#"@since("3")"#,
+    ] {
+        assert!(
+            parse_and_validate(&format!("package p; protocol P {{ {malformed} old(); }}")).is_err()
+        );
+    }
 }
 
 #[test]

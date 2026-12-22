@@ -1337,16 +1337,34 @@ fn parse_annotation_string(l: &mut Lexer<'_>) -> Result<String, ParseError> {
     skip_ws(l);
     consume(l, b'(')?;
     skip_ws(l);
-    let value = word(l, l.position())?.into();
+    let value = if peek(l) == Some(b'"') {
+        let (text, consumed) = dynamic::quoted(&l.source[l.offset..]).map_err(|_| ParseError {
+            position: l.position(),
+            kind: ErrorKind::UnexpectedToken,
+        })?;
+        l.offset += consumed;
+        l.column += consumed;
+        text
+    } else {
+        // Keep existing unquoted @deprecated(old) declarations valid.
+        word(l, l.position())?.into()
+    };
     skip_ws(l);
     consume(l, b')')?;
     Ok(value)
 }
 fn parse_annotation_u16(l: &mut Lexer<'_>) -> Result<u16, ParseError> {
-    parse_annotation_string(l)?.parse().map_err(|_| ParseError {
-        position: l.position(),
+    skip_ws(l);
+    consume(l, b'(')?;
+    skip_ws(l);
+    let position = l.position();
+    let value = word(l, position)?.parse().map_err(|_| ParseError {
+        position,
         kind: ErrorKind::UnexpectedToken,
-    })
+    })?;
+    skip_ws(l);
+    consume(l, b')')?;
+    Ok(value)
 }
 fn parse_named_u32(l: &mut Lexer<'_>, expected: &str) -> Result<u32, ParseError> {
     skip_ws(l);

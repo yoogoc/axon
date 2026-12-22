@@ -38,6 +38,16 @@ pub(super) fn parse(input: &str) -> Result<Json<'_>> {
     Ok(value)
 }
 
+/// Decode a single quoted literal prefix, leaving the IDL delimiter untouched.
+pub(crate) fn quoted(input: &str) -> Result<(String, usize)> {
+    let mut parser = Parser {
+        rest: input,
+        left: 1,
+    };
+    let value = parser.string()?;
+    Ok((value.into_owned(), input.len() - parser.rest.len()))
+}
+
 struct Parser<'a> {
     rest: &'a str,
     left: usize,
