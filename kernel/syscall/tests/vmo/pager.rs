@@ -11,6 +11,42 @@ fn port(f: &RwFixture, rights: Rights) -> Handle {
 }
 
 #[test]
+fn speculative_input_needs_write_and_a_complete_page_before_publication() {
+    let f = RwFixture::new();
+    let calls = f.calls();
+    let handle = port(&f, Rights::ALL);
+    let factory = calls.pager_create(&f.caller, handle).unwrap();
+    let h = calls
+        .create_paged(&f.caller, factory, 4096, f.source.clone())
+        .unwrap();
+    let ro = f
+        .table
+        .attenuate(&f.caller, h, grant(Rights::READ), Instant(1))
+        .unwrap();
+    let mut mem = MockMemory::new(8192, 4096);
+    mem.data.fill(81);
+    let before = f.caller.info();
+    assert_eq!(
+        calls.prefetch(ro, 0, 8193, &mut mem),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        calls.prefetch(h, 0, 8193, &mut mem),
+        Err(Status::INVALID_ADDRESS)
+    );
+    assert_eq!(f.caller.info(), before);
+    calls.prefetch(h, 0, 8192, &mut mem).unwrap();
+    mem.data.fill(0);
+    assert_eq!(
+        calls.prefetch(h, 0, 8192, &mut mem),
+        Err(Status::ALREADY_EXISTS)
+    );
+    calls.read(ro, 0, 8192, 4096, &mut mem).unwrap();
+    assert!(mem.data.iter().all(|b| *b == 81));
+    f.recovered();
+}
+
+#[test]
 fn factory_routes_by_pager_and_original_vmo_and_faults_end_on_port_close() {
     let f = RwFixture::new();
     let calls = f.calls();

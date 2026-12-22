@@ -442,6 +442,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn vmo_create_paged(&mut self, _: Handle, _: u64) -> Result<Handle, Status> {
         Err(Status::BAD_STATE)
     }
+    fn vmo_prefetch(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn vmo_fail(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }

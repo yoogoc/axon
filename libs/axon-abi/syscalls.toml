@@ -573,3 +573,12 @@ args = [{ name = "object", type = "handle" }]
 returns = [{ name = "koid", type = "u64" }]
 rights = [{ arg = "object", flags = ["INSPECT"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED"]
+
+# One initialized read-ahead page. Never supersedes a request, failure or data.
+[[syscall]]
+number = 64
+name = "vmo_prefetch"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "buffer", type = "u64" }]
+returns = []
+rights = [{ arg = "vmo", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "ALREADY_EXISTS", "PEER_CLOSED", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED"]

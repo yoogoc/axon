@@ -126,12 +126,34 @@ where
         buffer: u64,
         memory: &mut impl crate::UserMemory,
     ) -> Result<(), Status> {
+        self.fill_page(handle, offset, Some(request), buffer, memory)
+    }
+    pub fn prefetch(
+        &self,
+        handle: Handle,
+        offset: u64,
+        buffer: u64,
+        memory: &mut impl crate::UserMemory,
+    ) -> Result<(), Status> {
+        self.fill_page(handle, offset, None, buffer, memory)
+    }
+    fn fill_page(
+        &self,
+        handle: Handle,
+        offset: u64,
+        request: Option<u64>,
+        buffer: u64,
+        memory: &mut impl crate::UserMemory,
+    ) -> Result<(), Status> {
         let vmo = self
             .table
             .lookup_object::<Vmo<A, S>>(handle, self.now, Rights::WRITE)?;
         let mut tmp = [0u8; PAGE_SIZE];
         memory.read(buffer, &mut tmp)?;
-        vmo.supply_page(offset, request, &tmp)
+        match request {
+            Some(token) => vmo.supply_page(offset, token, &tmp),
+            None => vmo.prefetch_page(offset, &tmp),
+        }
     }
     /// Read bytes from a VMO into the caller's user buffer. The VMO handle
     /// must carry READ. Each page is committed on demand; paged VMOs may
