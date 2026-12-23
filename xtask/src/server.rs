@@ -233,6 +233,7 @@ pub fn test_plugins(release: bool) -> Result<()> {
     )?;
     term.check("slot ls", "example.Telemetry@1")?;
     term.check("slot describe telemetry", "increment(value: u64) -> u64")?;
+    term.check("realm counter on", "status: -10")?;
     term.exact(r#"call telemetry increment {"value":41}"#, "42")?;
     term.exact("call telemetry increment {}", "call: Status(-1)")?;
     term.exact("call telemetry unknown {}", "call: Status(-10)")?;

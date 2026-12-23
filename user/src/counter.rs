@@ -6,7 +6,6 @@ use axon_abi::{
     ipc::{MAX_FRAME, RegisterMessage},
     syscall::number,
 };
-use axon_boot::elf::Elf;
 use axon_realmd::{Instance, Lifecycle, LifecycleBackend, Realm, RealmPlan, Service};
 use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus};
 use axon_sys::OwnedHandle;
@@ -35,12 +34,12 @@ pub(crate) fn count(endpoint: Handle, protocol: u32) -> Result<u64, Status> {
 struct Backend {
     parent: Handle,
     fs: OwnedHandle,
-    image: Elf<'static>,
-    manifest: axon_realmd::manager::wire::Manifest,
+    package: Option<crate::plugin_process::Package<'static>>,
 }
 impl Backend {
     fn launch(&self) -> Result<Process, Status> {
-        let target = self
+        let package = self.package.as_ref().ok_or(Status::NOT_FOUND)?;
+        let target = package
             .manifest
             .intercepts
             .iter()
@@ -50,7 +49,12 @@ impl Backend {
         if target.protocol != "axon.fs.Filesystem@1" {
             return Err(Status::PROTOCOL_MISMATCH);
         }
-        let process = Process::launch(self.parent, &self.image, &self.manifest.name, protocol)?;
+        let process = Process::launch(
+            self.parent,
+            &package.image,
+            &package.manifest.name,
+            protocol,
+        )?;
         if count(process.endpoint(), process.protocol())? != 0 {
             return Err(Status::BAD_STATE);
         }
@@ -84,19 +88,24 @@ impl Counter {
     pub fn new(
         parent: Handle,
         fs: &OwnedHandle,
-        package: crate::plugin_process::Package<'static>,
+        bootfs: &axon_boot::BootFs<'static>,
     ) -> Result<Self, Status> {
-        let crate::plugin_process::Package { image, manifest } = package;
-        if manifest.name != NAME
-            || manifest.plugin != NAME
-            || !manifest.config.0.is_empty()
-            || manifest.provides.len() != 0
-            || manifest.injects.len() != 0
-            || manifest.intercepts.len() != 1
-            || manifest.restart != axon_realmd::manager::wire::RestartPolicy::OnFailure
-        {
-            return Err(Status::ACCESS_DENIED);
-        }
+        let package = if bootfs.get("demo-counter.manifest").is_some() {
+            let package = crate::plugin_process::Package::load(bootfs, NAME)?;
+            let manifest = &package.manifest;
+            if manifest.plugin != NAME
+                || !manifest.config.0.is_empty()
+                || !manifest.provides.is_empty()
+                || !manifest.injects.is_empty()
+                || manifest.intercepts.len() != 1
+                || manifest.restart != axon_realmd::manager::wire::RestartPolicy::OnFailure
+            {
+                return Err(Status::ACCESS_DENIED);
+            }
+            Some(package)
+        } else {
+            None
+        };
         let plan = RealmPlan::build(&[Service {
             name: NAME,
             dependencies: &[],
@@ -107,8 +116,7 @@ impl Counter {
             Backend {
                 parent,
                 fs: fs.try_clone()?,
-                image,
-                manifest,
+                package,
             },
         )
         .map(Self)

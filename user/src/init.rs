@@ -133,14 +133,13 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         alloc::format!("AXI profile planned {} services", plan.len()),
     )?;
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
-        let counter = plugin_process::Package::load(&fs, "demo-counter")?;
         let mut host = services::Services::start(
             scope,
             record.region,
             composition,
             early,
             &mut devices,
-            counter,
+            &fs,
             kernel_log,
         )?;
         host.replay_patches(startup)?;
