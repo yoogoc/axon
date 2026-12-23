@@ -15,13 +15,53 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "demo-kvd"
+path = "src/demo_kvd.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
+name = "demo-counter"
+path = "src/demo_counter.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
+name = "demo-instance"
+path = "src/demo_instance.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
+name = "mmap-client"
+path = "src/mmap_client.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "utest-runner"
 path = "src/utest.rs"
 test = false
 bench = false
 required-features = ["freestanding"]
 
+[build-dependencies]
+axon-axi = { path = "../libs/axon-axi" }
+
 [dependencies]
+axon-devmgr = { path = "../libs/axon-devmgr" }
+axon-plugin = { path = "../libs/axon-plugin" }
+axon-journald = { path = "../libs/axon-journald" }
+axon-logd = { path = "../libs/axon-logd" }
+axon-axi = { path = "../libs/axon-axi" }
+axon-netd = { path = "../libs/axon-netd" }
+axon-realmd = { path = "../libs/axon-realmd" }
+axon-virtio = { path = "../libs/axon-virtio" }
+axon-vfsd = { path = "../libs/axon-vfsd" }
 axon-boot = { path = "../libs/axon-boot" }
 axon-abi = { path = "../libs/axon-abi" }
 axon-sys = { path = "../libs/axon-sys" }

@@ -1,0 +1,264 @@
+//! Per-generation process host. Only a duplicate of the server endpoint
+//! crosses proc_start. The supervisor owns the exception Port and controller.
+use axon_abi::{Handle, Instant, Rights, Status};
+use axon_boot::elf::Elf;
+use axon_sys::OwnedHandle;
+
+pub fn deadline() -> Result<Instant, Status> {
+    // SAFETY: no pointer arguments.
+    Ok(Instant(
+        unsafe { axon_sys::clock_get()? }
+            .0
+            .saturating_add(2_000_000_000),
+    ))
+}
+
+enum Startup<'a> {
+    Provider,
+    Instance,
+    Client {
+        slot: OwnedHandle,
+        payload: &'a [u8],
+    },
+}
+
+pub struct PluginProcess {
+    pub endpoint: OwnedHandle,
+    pub exceptions: OwnedHandle,
+    scope: OwnedHandle,
+}
+
+impl PluginProcess {
+    pub fn launch(
+        parent: Handle,
+        image: &Elf<'_>,
+        name: &str,
+        protocol: u32,
+    ) -> Result<Self, Status> {
+        Self::start(parent, image, name, protocol.into(), Startup::Provider)
+    }
+
+    pub fn instance(parent: Handle, image: &Elf<'_>, name: &str) -> Result<Self, Status> {
+        Self::start(
+            parent,
+            image,
+            name,
+            axon_plugin::lifecycle::wire::PROTOCOL_ID,
+            Startup::Instance,
+        )
+    }
+
+    pub fn client(
+        parent: Handle,
+        image: &Elf<'_>,
+        name: &str,
+        protocol: u32,
+        slot: OwnedHandle,
+        payload: &[u8],
+    ) -> Result<Self, Status> {
+        if payload.len() > axon_abi::ipc::IPC_BUFFER_BYTES {
+            return Err(Status::NO_RESOURCES);
+        }
+        Self::start(
+            parent,
+            image,
+            name,
+            protocol.into(),
+            Startup::Client { slot, payload },
+        )
+    }
+
+    fn start(
+        parent: Handle,
+        image: &Elf<'_>,
+        name: &str,
+        protocol: u64,
+        startup: Startup<'_>,
+    ) -> Result<Self, Status> {
+        let needs_bootstrap = !matches!(startup, Startup::Provider);
+        let len = name.len() as u64;
+        let name = name.as_ptr() as u64;
+        // SAFETY: the child has a fresh address space. Adopt every new handle
+        // once; closing the controller on early return disposes partial loads.
+        unsafe {
+            let pages = match startup {
+                Startup::Provider => 128,
+                Startup::Instance => 256,
+                // Keep one page of the command's 256 in the Channel owner's
+                // Scope. The backing is charged there on first access by either end.
+                Startup::Client { .. } => 255,
+            };
+            let (process, region, scope) =
+                axon_sys::proc_create(parent, 4 << 20, 64, 32, pages, name, len)?;
+            let scope = OwnedHandle::from_raw(scope);
+            let process = OwnedHandle::from_raw(process);
+            let region = OwnedHandle::from_raw(region);
+            let (entry, sp) = axon_rt::loader::load(scope.as_handle(), region.as_handle(), image)?;
+            let thread =
+                OwnedHandle::from_raw(axon_sys::thread_create(process.as_handle(), name, len)?);
+            let create = || {
+                axon_sys::endpoint_create(scope.as_handle(), protocol as u32 as u64)
+                    .map(|h| OwnedHandle::from_raw(h))
+            };
+            // A client's terminal report must survive its automatic process teardown.
+            let endpoint = if matches!(startup, Startup::Client { .. }) {
+                OwnedHandle::from_raw(axon_sys::endpoint_create(parent, protocol)?)
+            } else {
+                create()?
+            };
+            let exceptions = OwnedHandle::from_raw(axon_sys::port_create(scope.as_handle(), 2)?);
+            axon_sys::proc_bind_exception_port(process.as_handle(), exceptions.as_handle())?;
+            let bootstrap = if needs_bootstrap {
+                Some(create()?)
+            } else {
+                None
+            };
+            let send = bootstrap.as_ref().unwrap_or(&endpoint).try_clone()?;
+            axon_sys::proc_start(
+                process.as_handle(),
+                thread.as_handle(),
+                entry,
+                sp,
+                protocol,
+                send.as_handle(),
+            )?;
+            let _ = send.into_raw();
+            if let Some(bootstrap) = bootstrap {
+                let budget = OwnedHandle::from_raw(axon_sys::scope_create(
+                    scope.as_handle(),
+                    1 << 20,
+                    16,
+                    12,
+                    80,
+                )?);
+                if let Startup::Client { slot, payload } = startup {
+                    let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];
+                    let header = axon_abi::MsgHeader {
+                        protocol: protocol as u32,
+                        method: 1,
+                        len: payload.len() as u32,
+                        ..Default::default()
+                    };
+                    let ack = axon_rt::ipc::call_with_handles(
+                        bootstrap.as_handle(),
+                        header,
+                        payload,
+                        [
+                            budget,
+                            region,
+                            slot,
+                            endpoint.restrict(Rights::WRITE | Rights::TRANSFER)?,
+                        ],
+                        &mut frame,
+                        deadline()?,
+                    )?;
+                    if ack.header != (axon_abi::MsgHeader { len: 0, ..header }) {
+                        return Err(Status::PROTOCOL_MISMATCH);
+                    }
+                } else {
+                    axon_plugin::process::bootstrap(
+                        &bootstrap,
+                        budget,
+                        region,
+                        endpoint.try_clone()?,
+                        deadline()?,
+                    )?;
+                }
+            }
+            Ok(Self {
+                endpoint,
+                exceptions,
+                scope,
+            })
+        }
+    }
+
+    /// This control route has the lifetime of one generation, unlike a
+    /// published service Slot. Charge it and its change notifier to the child.
+    pub fn instance_slot(&self) -> Result<OwnedHandle, Status> {
+        // SAFETY: the process controller and its endpoint are live throughout.
+        unsafe {
+            let slot = OwnedHandle::from_raw(axon_sys::slot_create(
+                self.scope.as_handle(),
+                80,
+                axon_plugin::lifecycle::wire::PROTOCOL_ID,
+            )?);
+            axon_sys::slot_rebind(slot.as_handle(), self.endpoint.as_handle())?;
+            Ok(slot)
+        }
+    }
+
+    /// Wait only after detaching/rebinding and releasing outstanding routes.
+    pub fn dispose_unbound(self) -> Result<(), Status> {
+        drop(self.endpoint);
+        drop(self.exceptions);
+        // SAFETY: this process generation owns the child Scope controller.
+        unsafe { axon_sys::scope_dispose(self.scope.as_handle(), Instant(0)) }
+    }
+}
+
+/// Own one process-generation interceptor binding. The stable target Slot stays
+/// with the parent Realm backend; this object owns only the child endpoint and
+/// the exact binding ID returned for this generation.
+pub(crate) struct ProcessInterceptor {
+    process: PluginProcess,
+    protocol: u32,
+    binding: core::cell::Cell<Option<u64>>,
+}
+
+impl ProcessInterceptor {
+    pub(crate) fn launch(
+        parent: Handle,
+        image: &Elf<'_>,
+        name: &str,
+        protocol: u32,
+    ) -> Result<Self, Status> {
+        Ok(Self {
+            process: PluginProcess::launch(parent, image, name, protocol)?,
+            protocol,
+            binding: core::cell::Cell::new(None),
+        })
+    }
+
+    pub(crate) fn endpoint(&self) -> Handle {
+        self.process.endpoint.as_handle()
+    }
+
+    pub(crate) fn exceptions(&self) -> Handle {
+        self.process.exceptions.as_handle()
+    }
+
+    pub(crate) fn protocol(&self) -> u32 {
+        self.protocol
+    }
+
+    pub(crate) fn binding(&self) -> Option<u64> {
+        self.binding.get()
+    }
+
+    pub(crate) fn attach(&self, slot: Handle, position: u64) -> Result<(), Status> {
+        if self.binding.get().is_some() {
+            return Err(Status::BAD_STATE);
+        }
+        // SAFETY: the caller owns the target Slot and this process endpoint is
+        // live for the generation's lifetime.
+        let binding = unsafe { axon_sys::slot_intercept(slot, self.endpoint(), position)? };
+        self.binding.set(Some(binding));
+        Ok(())
+    }
+
+    pub(crate) fn detach(&self, slot: Handle) -> Result<(), Status> {
+        let binding = self.binding.get().ok_or(Status::BAD_STATE)?;
+        // Clear only after the kernel has detached the exact route.
+        unsafe { axon_sys::slot_detach(slot, binding)? };
+        self.binding.set(None);
+        Ok(())
+    }
+
+    pub(crate) fn dispose(self, slot: Handle) -> Result<(), Status> {
+        if self.binding.get().is_some() {
+            self.detach(slot)?;
+        }
+        self.process.dispose_unbound()
+    }
+}

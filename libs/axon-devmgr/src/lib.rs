@@ -1,0 +1,196 @@
+#![no_std]
+extern crate alloc;
+
+use alloc::vec::Vec;
+
+mod drivers;
+pub mod entropy;
+pub mod manager;
+
+pub use drivers::MatchedTransport;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Device<'a> {
+    /// Unique device path, exposed verbatim by `axon.dev.Manager@1`.
+    pub name: &'a str,
+    pub compatible: &'static str,
+    pub irq: Option<u32>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Duplicate,
+    NotFound,
+    Capacity,
+    InvalidInstance,
+    BindingMismatch,
+}
+
+struct Entry {
+    path: alloc::string::String,
+    compatible: &'static str,
+    irq: Option<u32>,
+    driver_instance: Option<u64>,
+}
+
+pub struct DeviceTree {
+    capacity: usize,
+    devices: Vec<Entry>,
+}
+impl DeviceTree {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            devices: Vec::new(),
+        }
+    }
+    fn index(&self, path: &str) -> Result<usize, Error> {
+        self.devices
+            .iter()
+            .position(|entry| entry.path == path)
+            .ok_or(Error::NotFound)
+    }
+
+    pub fn enumerate(&mut self, device: Device) -> Result<(), Error> {
+        if self.index(device.name).is_ok() {
+            return Err(Error::Duplicate);
+        }
+        if self.devices.len() == self.capacity {
+            return Err(Error::Capacity);
+        }
+        self.devices.push(Entry {
+            path: device.name.into(),
+            compatible: device.compatible,
+            irq: device.irq,
+            driver_instance: None,
+        });
+        Ok(())
+    }
+
+    /// Record a successful driver start using the Realm instance ID, not the
+    /// transport's device ID. Each device and instance can be bound only once.
+    pub fn bind_driver(&mut self, path: &str, instance: u64) -> Result<(), Error> {
+        let index = self.index(path)?;
+        if instance == 0 {
+            return Err(Error::InvalidInstance);
+        }
+        if self.devices[index].driver_instance.is_some()
+            || self
+                .devices
+                .iter()
+                .any(|entry| entry.driver_instance == Some(instance))
+        {
+            return Err(Error::Duplicate);
+        }
+        self.devices[index].driver_instance = Some(instance);
+        Ok(())
+    }
+
+    /// A late teardown for a different instance must not clear a new binding.
+    pub fn unbind_driver(&mut self, path: &str, instance: u64) -> Result<(), Error> {
+        let index = self.index(path)?;
+        let binding = &mut self.devices[index].driver_instance;
+        if *binding != Some(instance) {
+            return Err(Error::BindingMismatch);
+        }
+        *binding = None;
+        Ok(())
+    }
+
+    pub fn find_compatible(&self, compatible: &str) -> Option<Device<'_>> {
+        let entry = self
+            .devices
+            .iter()
+            .find(|entry| entry.compatible == compatible)?;
+        Some(Device {
+            name: &entry.path,
+            compatible: entry.compatible,
+            irq: entry.irq,
+        })
+    }
+    pub fn len(&self) -> usize {
+        self.devices.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resource {
+    pub base: u64,
+    pub length: u64,
+}
+
+impl DeviceTree {
+    pub fn assign_resource(&self, name: &str, resource: Resource) -> Result<Resource, Error> {
+        self.index(name)?;
+        if resource.length == 0 {
+            return Err(Error::Capacity);
+        }
+        Ok(resource)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn enumerates_and_matches_devices() {
+        let mut tree = DeviceTree::new(2);
+        tree.enumerate(Device {
+            name: "virtio0",
+            compatible: "virtio,mmio",
+            irq: Some(5),
+        })
+        .unwrap();
+        assert_eq!(tree.find_compatible("virtio,mmio").unwrap().irq, Some(5));
+    }
+    #[test]
+    fn assigns_non_empty_resources_to_known_devices() {
+        let mut tree = DeviceTree::new(1);
+        tree.enumerate(Device {
+            name: "virtio0",
+            compatible: "virtio,mmio",
+            irq: None,
+        })
+        .unwrap();
+        let resource = tree
+            .assign_resource(
+                "virtio0",
+                Resource {
+                    base: 0x1000,
+                    length: 0x100,
+                },
+            )
+            .unwrap();
+        assert_eq!(resource.base, 0x1000);
+        assert_eq!(
+            tree.assign_resource("missing", resource),
+            Err(Error::NotFound)
+        );
+    }
+
+    #[test]
+    fn rejects_empty_resources() {
+        let mut tree = DeviceTree::new(1);
+        let device = Device {
+            name: "uart0",
+            compatible: "ns16550",
+            irq: None,
+        };
+        tree.enumerate(device).unwrap();
+        assert_eq!(tree.enumerate(device), Err(Error::Duplicate));
+        assert_eq!(
+            tree.assign_resource("uart0", Resource { base: 0, length: 0 }),
+            Err(Error::Capacity)
+        );
+        assert_eq!(
+            tree.enumerate(Device {
+                name: "uart1",
+                compatible: "ns16550",
+                irq: None
+            }),
+            Err(Error::Capacity)
+        );
+    }
+}

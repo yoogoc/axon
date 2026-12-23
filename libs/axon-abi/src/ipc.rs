@@ -15,6 +15,11 @@ pub const fn buffer_address(slot: u64) -> Option<u64> {
     Some(IPC_WINDOW_END - (slot + 1) * IPC_BUFFER_BYTES as u64)
 }
 pub const MAX_HANDLES: usize = 64;
+/// Bound both the thread's saved reply table and each Endpoint's pending replies.
+pub const MAX_DEFERRED_REPLIES: usize = 64;
+/// Badge followed by two MsgHeader words, then payload and u32 handle values.
+pub const FRAME_PREFIX: usize = 24;
+pub const MAX_FRAME: usize = FRAME_PREFIX + IPC_BUFFER_BYTES + MAX_HANDLES * 4;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

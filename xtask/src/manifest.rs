@@ -1,0 +1,300 @@
+//! Host-only compilation of process plugin.toml into an axon.realm.Manifest@1 body.
+//! Reject sections the wire type cannot express (e.g. resources) rather than
+//! silently dropping restrictions or synthesizing capabilities.
+
+use axon_axi::{Message, message::Bytes};
+use axon_realmd::manager::wire;
+use serde::Deserialize;
+use std::{collections::BTreeMap, fs, num::NonZeroU16};
+
+type Error = Box<dyn std::error::Error>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    plugin: Plugin,
+    // AXI uses vectors, so key order must not depend on TOML declaration order.
+    #[serde(default)]
+    inject: BTreeMap<String, Service>,
+    #[serde(default)]
+    provide: BTreeMap<String, Service>,
+    #[serde(default)]
+    intercept: BTreeMap<String, Service>,
+    lifecycle: Option<Lifecycle>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plugin {
+    name: String,
+    version: Option<String>,
+    form: String,
+    binary: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lifecycle {
+    restart: Restart,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Restart {
+    policy: String,
+}
+
+// Match #[plugin]'s two service spellings. Even optional = false is invalid
+// on an export; distinguish an absent flag from an explicit false.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Service {
+    Protocol(String),
+    Details {
+        protocol: String,
+        optional: Option<bool>,
+    },
+}
+
+fn valid_protocol(protocol: &str) -> bool {
+    let Some((name, version)) = protocol.split_once('@') else {
+        return false;
+    };
+    name.contains('.')
+        && name.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        && version.bytes().all(|b| b.is_ascii_digit())
+        && version.parse::<NonZeroU16>().is_ok()
+}
+
+impl Service {
+    fn check(self, section: &str, key: String) -> Result<wire::Dependency, Error> {
+        let (protocol, optional) = match self {
+            Self::Protocol(protocol) => (protocol, None),
+            Self::Details { protocol, optional } => (protocol, optional),
+        };
+        if key.is_empty()
+            || key.contains('?')
+            || key.contains(char::is_whitespace)
+            || key.contains(char::is_control)
+        {
+            return Err(format!("[{section}] {key:?}: invalid service key").into());
+        }
+        if matches!(section, "provide" | "intercept") && optional.is_some() {
+            return Err(
+                format!("[{section}] {key:?}: only injections may specify optional").into(),
+            );
+        }
+        if !valid_protocol(&protocol) {
+            return Err(format!("[{section}] {key:?}: invalid AXI protocol {protocol:?}").into());
+        }
+        Ok(wire::Dependency {
+            service: wire::Service { key, protocol },
+            optional: optional.unwrap_or(false),
+        })
+    }
+}
+
+fn valid_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
+    let data: Manifest = toml::from_str(source)?;
+    let Plugin {
+        name,
+        version,
+        form,
+        binary,
+    } = data.plugin;
+    if form != "process" {
+        return Err(format!("[plugin] unsupported form {form:?}; expected process").into());
+    }
+    if !valid_component(&name) {
+        return Err(format!("[plugin] invalid name {name:?}").into());
+    }
+    // The supported X.Y.Z release is package metadata, not AXI config.
+    if let Some(version) = version
+        && (version.split('.').count() != 3
+            || !version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return Err(format!("[plugin] invalid version {version:?}; expected X.Y.Z").into());
+    }
+    let plugin = binary.unwrap_or_else(|| name.clone());
+    if !plugin.split('/').all(valid_component) {
+        return Err(format!("[plugin] invalid relative binary path {plugin:?}").into());
+    }
+    let restart = match data.lifecycle.as_ref().map(|l| l.restart.policy.as_str()) {
+        None | Some("never") => wire::RestartPolicy::Never,
+        Some("on-failure") => wire::RestartPolicy::OnFailure,
+        Some("always") => wire::RestartPolicy::Always,
+        Some(policy) => return Err(format!("[lifecycle] invalid restart policy {policy:?}").into()),
+    };
+    let mut injects = Vec::new();
+    for (key, entry) in data.inject {
+        injects.push(entry.check("inject", key)?);
+    }
+    let mut provides = Vec::new();
+    for (key, entry) in data.provide {
+        provides.push(entry.check("provide", key)?.service);
+    }
+    let mut intercepts = Vec::new();
+    for (key, entry) in data.intercept {
+        intercepts.push(entry.check("intercept", key)?.service);
+    }
+    wire::Manifest {
+        name,
+        plugin,
+        provides,
+        injects,
+        restart,
+        config: Bytes(Vec::new()),
+        intercepts,
+    }
+    .encode_with_handles(0)
+    .map_err(|e| format!("cannot encode axon.realm.Manifest@1: {e:?}").into())
+}
+
+pub fn run(input: &str, output: &str) -> Result<(), Error> {
+    let source = fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
+    let bytes = compile(&source).map_err(|e| format!("{input}: {e}"))?;
+    fs::write(output, bytes).map_err(|e| format!("{output}: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEMO: &str = include_str!("../../user/demo-instance/plugin.toml");
+    const COUNTER: &str = include_str!("../../user/demo-counter/plugin.toml");
+    const NETD: &str = include_str!("../../libs/axon-plugin-macros/tests/netd/plugin.toml");
+
+    #[test]
+    fn demo_instance_is_a_canonical_body_without_implicit_services() {
+        let bytes = compile(DEMO).unwrap();
+        let manifest = wire::Manifest::decode_with_handles(&bytes, 0).unwrap();
+        assert_eq!(manifest.name, "demo-instance");
+        assert_eq!(manifest.plugin, "demo-instance");
+        assert!(manifest.provides.is_empty());
+        assert!(manifest.injects.is_empty());
+        assert_eq!(manifest.restart, wire::RestartPolicy::Never);
+        assert!(manifest.config.0.is_empty());
+        assert_eq!(manifest.encode().unwrap(), bytes);
+    }
+
+    #[test]
+    fn macro_service_forms_are_sorted_and_preserve_optional_flags() {
+        let (services, _) = NETD.split_once("[resources]").unwrap();
+        let bytes = compile(services).unwrap();
+        let manifest = wire::Manifest::decode(&bytes).unwrap();
+        assert_eq!(manifest.plugin, "netd");
+        assert_eq!(manifest.injects.len(), 2);
+        assert_eq!(manifest.injects[0].service.key, "dev.net");
+        assert_eq!(manifest.injects[0].service.protocol, "axon.dev.NetDevice@1");
+        assert!(!manifest.injects[0].optional);
+        assert_eq!(manifest.injects[1].service.key, "telemetry");
+        assert!(manifest.injects[1].optional);
+        assert_eq!(manifest.provides.len(), 1);
+        assert_eq!(manifest.provides[0].key, "net.socket");
+        assert_eq!(manifest.provides[0].protocol, "axon.net.Socket@1");
+        assert_eq!(manifest.intercepts.len(), 1);
+        assert_eq!(manifest.intercepts[0].key, "fs");
+        assert_eq!(manifest.intercepts[0].protocol, "axon.fs.Filesystem@1");
+        let reordered = r#"
+            [plugin]
+            name = 'netd'
+            form = 'process'
+            [provide]
+            'net.socket' = { protocol = 'axon.net.Socket@1' }
+            [inject]
+            'dev.net' = { protocol = 'axon.dev.NetDevice@1', optional = false }
+            telemetry = { optional = true, protocol = 'axon.telemetry.Sink@1' }
+            [intercept]
+            fs = 'axon.fs.Filesystem@1'
+        "#;
+        assert_eq!(compile(reordered).unwrap(), bytes);
+    }
+
+    #[test]
+    fn process_interceptor_manifest_declares_exact_target() {
+        let manifest = wire::Manifest::decode(&compile(COUNTER).unwrap()).unwrap();
+        assert_eq!(manifest.name, "demo-counter");
+        assert_eq!(manifest.plugin, "demo-counter");
+        assert!(manifest.provides.is_empty());
+        assert!(manifest.injects.is_empty());
+        assert_eq!(manifest.restart, wire::RestartPolicy::OnFailure);
+        assert_eq!(manifest.intercepts.len(), 1);
+        assert_eq!(manifest.intercepts[0].key, "fs");
+        assert_eq!(manifest.intercepts[0].protocol, "axon.fs.Filesystem@1");
+    }
+
+    #[test]
+    fn explicit_binary_and_restart_policy() {
+        for (policy, expected) in [
+            ("never", wire::RestartPolicy::Never),
+            ("on-failure", wire::RestartPolicy::OnFailure),
+            ("always", wire::RestartPolicy::Always),
+        ] {
+            let source = format!(
+                "[plugin]\nname='net'\nform='process'\nbinary='bin/netd'\n[lifecycle]\nrestart={{policy='{policy}'}}"
+            );
+            let manifest = wire::Manifest::decode(&compile(&source).unwrap()).unwrap();
+            assert_eq!(manifest.name, "net");
+            assert_eq!(manifest.plugin, "bin/netd");
+            assert_eq!(manifest.restart, expected);
+        }
+    }
+
+    #[test]
+    fn rejects_bodies_exceeding_the_axi_limit() {
+        let key = "x".repeat(axon_axi::dynamic::MAX_BYTES);
+        let error = compile(&format!("{DEMO}\n'{key}' = 'p.S@1'")).unwrap_err();
+        assert!(error.to_string().contains("LimitExceeded"), "{error}");
+    }
+
+    #[test]
+    fn unrepresentable_or_ambiguous_declarations_fail_closed() {
+        assert!(compile(NETD).unwrap_err().to_string().contains("resources"));
+        for suffix in [
+            "[permissions]\nadmin=true",
+            "[config]\nschema='axi/foo.axi#Config'",
+            "[lifecycle]\nrestart={policy='sometimes'}",
+            "[lifecycle]\nrestart={policy='never', backoff='exp'}",
+            "[provide]\nx={protocol='p.S@1',optional=false}",
+            "[intercept]\nfs={protocol='p.S@1',optional=true}",
+            "[inject]\nx={protocol='p.S@1',optionl=true}",
+            "[inject]\nx={protocol='p.S@1',optional='false'}",
+            "[inject]\nx='p.S@1'\nx='p.S@2'",
+            "[inject]\n'?x'='p.S@1'",
+            "[provide]\n'bad key'='p.S@1'",
+            "[inject]\nx='p.S'",
+            "[provide]\nx='p..S@1'",
+            "[inject]\nx='p.S@0'",
+            "[provide]\nx='p.S@65536'",
+        ] {
+            let source = format!("[plugin]\nname='p'\nform='process'\n{suffix}");
+            assert!(compile(&source).is_err(), "{suffix}");
+        }
+        for invalid in [
+            "name=''\nform='process'",
+            "name='p'\nform='wasm'",
+            "name='p'\nform='process'\nversion='broken'",
+            "name='p'\nform='process'\nversion='1..0'",
+            "name='p'\nform='process'\nbinary='../p'",
+            "name='p'\nform='process'\nbinary='/bin/p'",
+            "name='p'\nform='process'\nprovide=['admin']",
+        ] {
+            assert!(
+                compile(&format!("[plugin]\n{invalid}")).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+}

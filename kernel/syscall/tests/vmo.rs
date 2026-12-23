@@ -1,4 +1,8 @@
 #![feature(allocator_ext)]
+#[path = "vmo/dma.rs"]
+mod dma;
+#[path = "vmo/pager.rs"]
+mod pager;
 #[allow(dead_code)]
 #[path = "../../object/tests/support/mod.rs"]
 mod support;
@@ -139,6 +143,33 @@ impl Fixture {
             axon_kmem::slab::SlabStats::default()
         );
     }
+}
+
+#[test]
+fn cow_clones_preserve_attenuation_and_expiry_through_multiple_generations() {
+    let f = Fixture::new(quota());
+    let original = f.create(f.target, 8192).unwrap();
+    let restricted = Grant {
+        rights: Rights::READ | Rights::MAP | Rights::DUP,
+        badge: 23,
+        expiry: Some(Instant(9)),
+    };
+    let mut source = f
+        .table
+        .attenuate(&f.caller, original, restricted, Instant(1))
+        .unwrap();
+    for offset in [4096, 0] {
+        let child = f
+            .calls()
+            .clone(&f.caller, source, f.target, offset, 4096)
+            .unwrap();
+        f.table.close(source).unwrap();
+        let cap = f.table.lookup(child, Instant(8), Rights::MAP).unwrap();
+        assert_eq!(cap.grant(), restricted);
+        assert!(f.table.lookup(child, Instant(9), Rights::READ).is_err());
+        source = child;
+    }
+    f.recovered();
 }
 
 #[test]

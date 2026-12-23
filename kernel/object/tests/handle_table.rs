@@ -1,4 +1,6 @@
 #![feature(allocator_ext)]
+#[path = "handle_table/async_call.rs"]
+mod async_call;
 #[path = "handle_table/fresh_batch.rs"]
 mod fresh_batch;
 mod support;

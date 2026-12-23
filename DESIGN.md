@@ -198,7 +198,7 @@ pub struct MsgHeader {
 | 阶段 | syscall |
 |---|---|
 | M1 | `endpoint_create`（带协议标记）、`scope_dispose_ack`、`thread_read_state` / `thread_write_state` |
-| M2 | `ipc_call_async`、`vmo_create_contiguous`、`vmo_pin` / `vmo_unpin`、`pager_create`、`vmo_create_paged`、`vmo_fail` |
+| M2 | `ipc_call_async` / `ipc_take_reply`、`ipc_defer_reply` / `ipc_finish_reply`、`port_unbind`、`notify_take`、`slot_protocol`（INSPECT 查询 Slot 创建时的完整 64 位协议 ID，IPC 头仍使用低 32 位）、`vmo_create_contiguous`、`vmo_pin` / `vmo_unpin`、`pager_create`、`vmo_create_paged`、`vmo_fail` |
 | M4 | `irq_create_msi` |
 | M5 | `trace_enable` / `trace_disable` |
 | M6 | `thread_debug`、`iommu_domain_create` / `iommu_map`、`vcpu_create` / `vcpu_run` / `guest_map` |

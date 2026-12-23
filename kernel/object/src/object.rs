@@ -193,6 +193,32 @@ impl<A: BlockAllocator + Send + Sync + 'static> Scope<A> {
             registration: Some(registration),
         })
     }
+    /// Track an externally owned object until its last strong reference drops.
+    /// Unlike create_object_with, the journal does not keep it alive. The caller
+    /// must store the token in the object before publishing its first handle;
+    /// normal final release uses Drop, while Scope teardown still revokes it.
+    pub fn track_object_with<T: KernelObject, U>(
+        &self,
+        kind: ObjKind,
+        build: impl FnOnce(ObjectHeader<A>) -> Result<T, Status>,
+        publish: impl FnOnce(&ScopedArc<T, A>, EffectRegistration<A>) -> Result<U, Status>,
+    ) -> Result<U, Status> {
+        let object = self.prepare_object(kind, build)?;
+        let weak = alloc::sync::Arc::downgrade(&object);
+        let registration = self.register_effect(EffectEntry::TrackedObject(weak))?;
+        struct Pending<'a>(Option<&'a dyn KernelObject>);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                if let Some(object) = self.0 {
+                    dispose_in_scope(object);
+                }
+            }
+        }
+        let mut pending = Pending(Some(object.as_ref()));
+        let result = publish(&object, registration)?;
+        pending.0 = None;
+        Ok(result)
+    }
     pub(crate) fn prepare_object<T: KernelObject>(
         &self,
         kind: ObjKind,

@@ -39,7 +39,7 @@ pub fn init(irq: u32) {
     crate::irq::register(IrqNum(irq), tick).expect("timer IRQ already registered");
     TIMER_IRQ.store(irq, Ordering::Release);
     init_local();
-    log::info!("timer: frequency={frequency} Hz, tick={HZ} Hz, IRQ={irq}");
+    log::info!(target: "kernel.logd", "timer: frequency={frequency} Hz, tick={HZ} Hz, IRQ={irq}");
 }
 pub fn init_local() {
     let irq = TIMER_IRQ.load(Ordering::Acquire);

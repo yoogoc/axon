@@ -4,6 +4,77 @@ use axon_abi::{
 };
 use axon_syscall::{Handler, dispatch};
 
+#[test]
+fn dma_wire_preserves_wide_arguments_and_rejects_truncated_handles() {
+    let mut backend = Backend::default();
+    let resource = Handle::from_raw(0x8000_0001);
+    let vmo = Handle::from_raw(u32::MAX);
+    let (offset, len, output, capacity) = (1 << 48, 1 << 60, u64::MAX - 7, u64::MAX);
+    let create = request::vmo_create_contiguous(resource, len, offset);
+    let pin = request::vmo_pin(resource, vmo, offset, len, output, capacity);
+    let unpin = request::vmo_unpin(vmo);
+    assert_eq!(
+        response::vmo_create_contiguous(dispatch(&mut backend, create)),
+        Ok(vmo)
+    );
+    let reply = dispatch(&mut backend, pin);
+    assert_eq!(
+        reply,
+        Reply::success([u32::MAX as u64, capacity, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(response::vmo_pin(reply), Ok((vmo, capacity)));
+    assert_eq!(response::vmo_unpin(dispatch(&mut backend, unpin)), Ok(()));
+    assert_eq!(
+        backend.vmo_ios,
+        [
+            ("contiguous", resource, len, offset, 0),
+            ("pin", vmo, offset, len, output)
+        ]
+    );
+    assert_eq!(
+        backend.calls,
+        [("contiguous", resource), ("pin", resource), ("unpin", vmo)]
+    );
+    for (mut call, index) in [(create, 0), (pin, 0), (pin, 1), (unpin, 0)] {
+        call.args[index] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.calls.len(), 3);
+    backend.error = Some(Status::ACCESS_DENIED);
+    for call in [create, pin, unpin] {
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::ACCESS_DENIED)
+        );
+    }
+    assert!(response::vmo_pin(Reply::success([1 << 32, 1, 0, 0, 0, 0, 0])).is_err());
+}
+
+#[test]
+fn debuglog_snapshot_preserves_cursor_and_rejects_wide_handles() {
+    let mut backend = Backend::default();
+    let log = Handle::from_raw(0x8000_0001);
+    let mut call = request::debuglog_read(log, u64::MAX, 1 << 50, axon_abi::debuglog::SIZE as u64);
+    assert_eq!(
+        response::debuglog_read(dispatch(&mut backend, call)),
+        Ok(())
+    );
+    backend.error = Some(Status::SHOULD_WAIT);
+    assert_eq!(
+        dispatch(&mut backend, call),
+        Reply::error(Status::SHOULD_WAIT)
+    );
+    call.args[0] |= 1 << 32;
+    assert_eq!(
+        dispatch(&mut backend, call),
+        Reply::error(Status::INVALID_ARGS)
+    );
+    assert_eq!(backend.calls, [("debuglog_read", log); 2]);
+}
+
 #[derive(Default)]
 struct Backend {
     calls: Vec<(&'static str, Handle)>,
@@ -41,6 +112,12 @@ impl Handler for Backend {
     fn port_bind(&mut self, _: Handle, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
+    fn port_unbind(&mut self, _: Handle, _: Handle, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn notify_take(&mut self, _: Handle, _: u64) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
     fn futex_wait(&mut self, _: u64, _: u64, _: Instant) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
@@ -68,6 +145,26 @@ impl Handler for Backend {
     ) -> Result<(), Status> {
         self.operation("ipc_call", endpoint)
     }
+    fn ipc_call_async(
+        &mut self,
+        slot: Handle,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: Handle,
+        _: u64,
+    ) -> Result<(), Status> {
+        self.operation("ipc_call_async", slot)
+    }
+    fn ipc_take_reply(&mut self, port: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        self.operation("ipc_take_reply", port)
+    }
+    fn ipc_defer_reply(&mut self) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn ipc_finish_reply(&mut self, _: u64, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn ipc_reply_recv(
         &mut self,
         endpoint: Handle,
@@ -83,6 +180,12 @@ impl Handler for Backend {
         self.operation("ipc_send", endpoint)
     }
     fn slot_intercept(&mut self, _: Handle, _: Handle, _: u64) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn obj_koid(&mut self, object: Handle) -> Result<u64, Status> {
+        self.operation("obj_koid", object).map(|_| u64::MAX)
+    }
+    fn slot_protocol(&mut self, _: Handle) -> Result<u64, Status> {
         Err(Status::BAD_STATE)
     }
     fn slot_detach(&mut self, _: Handle, _: u64) -> Result<(), Status> {
@@ -111,6 +214,32 @@ impl Handler for Backend {
         self.operation("endpoint_create", scope)?;
         Ok(Handle::from_raw(42))
     }
+    fn vmo_create_contiguous(
+        &mut self,
+        resource: Handle,
+        size: u64,
+        align: u64,
+    ) -> Result<Handle, Status> {
+        self.vmo_ios.push(("contiguous", resource, size, align, 0));
+        self.operation("contiguous", resource)?;
+        Ok(Handle::from_raw(u32::MAX))
+    }
+    fn vmo_pin(
+        &mut self,
+        resource: Handle,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+        output: u64,
+        capacity: u64,
+    ) -> Result<(Handle, u64), Status> {
+        self.vmo_ios.push(("pin", vmo, offset, len, output));
+        self.operation("pin", resource)?;
+        Ok((Handle::from_raw(u32::MAX), capacity))
+    }
+    fn vmo_unpin(&mut self, pin: Handle) -> Result<(), Status> {
+        self.operation("unpin", pin)
+    }
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.push((scope, size));
         self.operation("vmo_create", scope)?;
@@ -126,6 +255,62 @@ impl Handler for Backend {
         self.vmo_clone_ios.push((vmo, scope, offset, len));
         self.operation("vmo_clone", vmo)
             .map(|_| Handle::from_raw(99))
+    }
+    fn pager_create(&mut self, port: Handle) -> Result<Handle, Status> {
+        self.operation("pager_create", port)
+            .map(|_| Handle::from_raw(98))
+    }
+    fn vmo_create_paged(&mut self, pager: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos.push((pager, size));
+        self.operation("vmo_create_paged", pager)
+            .map(|_| Handle::from_raw(99))
+    }
+    fn vmo_create_shared_paged(&mut self, pager: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos.push((pager, size));
+        self.operation("vmo_create_shared_paged", pager)
+            .map(|_| Handle::from_raw(101))
+    }
+    fn vmo_pager_write_view(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+    ) -> Result<Handle, Status> {
+        self.vmo_ios.push(("write_view", vmo, offset, len, 0));
+        self.operation("vmo_pager_write_view", vmo)
+            .map(|_| Handle::from_raw(102))
+    }
+    fn vmo_writeback_begin(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        generation: u64,
+    ) -> Result<u64, Status> {
+        self.vmo_ios.push(("begin", vmo, offset, generation, 0));
+        self.operation("vmo_writeback_begin", vmo).map(|_| u64::MAX)
+    }
+    fn vmo_writeback_end(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        attempt: u64,
+        success: u64,
+    ) -> Result<(), Status> {
+        self.vmo_ios.push(("end", vmo, offset, attempt, success));
+        self.operation("vmo_writeback_end", vmo)
+    }
+    fn vmo_pager_view(&mut self, vmo: Handle, offset: u64, len: u64) -> Result<Handle, Status> {
+        self.vmo_ios.push(("view", vmo, offset, len, 0));
+        self.operation("vmo_pager_view", vmo)
+            .map(|_| Handle::from_raw(100))
+    }
+    fn vmo_prefetch(&mut self, vmo: Handle, offset: u64, buffer: u64) -> Result<(), Status> {
+        self.vmo_ios.push(("prefetch", vmo, offset, buffer, 0));
+        self.operation("vmo_prefetch", vmo)
+    }
+    fn vmo_fail(&mut self, vmo: Handle, offset: u64, request: u64) -> Result<(), Status> {
+        self.vmo_ios.push(("fail", vmo, offset, request, 0));
+        self.operation("vmo_fail", vmo)
     }
     fn vmo_supply(
         &mut self,
@@ -311,6 +496,20 @@ impl Handler for Backend {
     fn ipc_buffer(&mut self) -> Result<u64, Status> {
         Ok(0x4000)
     }
+    fn debuglog_read(
+        &mut self,
+        log: Handle,
+        first: u64,
+        output: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        self.operation("debuglog_read", log)?;
+        assert_eq!(
+            (first, output, size),
+            (u64::MAX, 1 << 50, axon_abi::debuglog::SIZE as u64)
+        );
+        Ok(())
+    }
     fn debuglog_write(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
@@ -324,6 +523,10 @@ impl Handler for Backend {
     fn handle_dup(&mut self, handle: Handle) -> Result<Handle, Status> {
         self.operation("dup", handle)?;
         Ok(Handle::from_raw(u32::MAX))
+    }
+    fn handle_restrict(&mut self, handle: Handle, rights: u32) -> Result<Handle, Status> {
+        self.operation("restrict", handle)?;
+        Ok(Handle::from_raw(rights))
     }
     fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
         self.operation("revoke", handle)
@@ -369,9 +572,92 @@ fn generated_requests_and_results_roundtrip_through_kernel_dispatch() {
     }
 }
 #[test]
+fn restriction_rejects_truncation_of_either_argument_before_dispatch() {
+    let mut backend = Backend::default();
+    let handle = Handle::from_raw(0xfedc_ba98);
+    let rights = (Rights::WRITE | Rights::TRANSFER | Rights::INSPECT).bits();
+    let call = request::handle_restrict(handle, rights);
+    assert_eq!(
+        call.args,
+        [0xfedc_ba98, u64::from(rights), 0, 0, 0, 0, 0, 0]
+    );
+    for i in [0, 1] {
+        let mut bad = call;
+        bad.args[i] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    let reply = dispatch(&mut backend, call);
+    assert_eq!(
+        response::handle_restrict(reply),
+        Ok(Handle::from_raw(rights))
+    );
+    assert_eq!(reply.registers[2..], [0; 6]);
+    assert_eq!(backend.calls, [("restrict", handle)]);
+}
+
+#[test]
+fn asynchronous_ipc_keeps_full_width_keys_and_rejects_high_handle_bits() {
+    let mut backend = Backend::default();
+    let slot = Handle::from_raw(3);
+    let port = Handle::from_raw(5);
+    let submit = request::ipc_call_async(slot, 7, 1, 0x1000, port, u64::MAX);
+    let take = request::ipc_take_reply(port, u64::MAX, 0x2000, 77);
+    assert_eq!(submit.args, [3, 7, 1, 0x1000, 5, u64::MAX, 0, 0]);
+    assert_eq!(take.args, [5, u64::MAX, 0x2000, 77, 0, 0, 0, 0]);
+    for (mut bad, index) in [(submit, 0), (submit, 4), (take, 0)] {
+        bad.args[index] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert!(backend.calls.is_empty());
+    assert_eq!(
+        response::ipc_call_async(dispatch(&mut backend, submit)),
+        Ok(())
+    );
+    backend.error = Some(Status::NOT_FOUND);
+    assert_eq!(
+        response::ipc_take_reply(dispatch(&mut backend, take)),
+        Err(Status::NOT_FOUND)
+    );
+    assert_eq!(
+        backend.calls,
+        [("ipc_call_async", slot), ("ipc_take_reply", port)]
+    );
+}
+
+#[test]
+fn object_identity_is_a_full_word_and_never_truncates_the_handle() {
+    let mut backend = Backend::default();
+    let handle = Handle::from_raw(u32::MAX);
+    let mut call = request::obj_koid(handle);
+    assert_eq!(
+        response::obj_koid(dispatch(&mut backend, call)),
+        Ok(u64::MAX)
+    );
+    call.args[0] |= 1 << 32;
+    assert_eq!(
+        dispatch(&mut backend, call),
+        Reply::error(Status::INVALID_ARGS)
+    );
+    assert_eq!(backend.calls, [("obj_koid", handle)]);
+}
+
+#[test]
 fn hostile_numbers_and_high_handle_bits_never_reach_a_handler() {
     let mut backend = Backend::default();
-    for number in [50, 1000, 1 << 32, (1 << 32) | number::HANDLE_DUP, u64::MAX] {
+    let first_unknown = syscall::CALLS.len() as u64;
+    for number in [
+        first_unknown,
+        1000,
+        1 << 32,
+        (1 << 32) | number::HANDLE_DUP,
+        u64::MAX,
+    ] {
         let reply = dispatch(
             &mut backend,
             Call {
@@ -501,14 +787,77 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::CHAN_RING,
             number::CHAN_TAKE,
             number::DEBUGLOG_WRITE,
+            number::IPC_CALL_ASYNC,
+            number::IPC_TAKE_REPLY,
+            number::PORT_UNBIND,
+            number::NOTIFY_TAKE,
+            number::IPC_DEFER_REPLY,
+            number::IPC_FINISH_REPLY,
+            number::SLOT_PROTOCOL,
+            number::VMO_CREATE_CONTIGUOUS,
+            number::VMO_PIN,
+            number::VMO_UNPIN,
+            number::PAGER_CREATE,
+            number::VMO_CREATE_PAGED,
+            number::VMO_FAIL,
+            number::OBJ_KOID,
+            number::VMO_PREFETCH,
+            number::VMO_PAGER_VIEW,
+            number::HANDLE_RESTRICT,
+            number::VMO_CREATE_SHARED_PAGED,
+            number::VMO_PAGER_WRITE_VIEW,
+            number::VMO_WRITEBACK_BEGIN,
+            number::VMO_WRITEBACK_END,
+            number::DEBUGLOG_READ,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-            46, 47, 48, 49
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
+            68, 69, 70, 71
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 50);
+    assert_eq!(syscall::CALLS.len(), 72);
+    assert_eq!(syscall::CALLS[71].rights[0].rights, Rights::READ);
+    assert_eq!(syscall::CALLS[49].rights[0].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[67].rights[0].rights, Rights::MANAGE);
+    assert_eq!(
+        syscall::CALLS[68].rights[0].rights,
+        Rights::MANAGE | Rights::READ | Rights::WRITE | Rights::MAP
+    );
+    for n in [69, 70] {
+        assert_eq!(
+            syscall::CALLS[n].rights[0].rights,
+            Rights::MANAGE | Rights::WRITE
+        );
+    }
+    assert_eq!(syscall::CALLS[66].rights[0].rights, Rights::DUP);
+    assert_eq!(
+        syscall::CALLS[65].rights[0].rights,
+        Rights::MANAGE | Rights::READ | Rights::MAP
+    );
+    assert_eq!(syscall::CALLS[64].rights[0].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[63].rights[0].rights, Rights::INSPECT);
+    assert_eq!(syscall::CALLS[60].rights[0].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[61].rights[0].rights, Rights::MANAGE);
+    assert_eq!(syscall::CALLS[62].rights[0].rights, Rights::WRITE);
+    for number in 57..=59 {
+        assert_eq!(syscall::CALLS[number].rights[0].argument, 0);
+        assert_eq!(syscall::CALLS[number].rights[0].rights, Rights::MANAGE);
+    }
+    assert_eq!(syscall::CALLS[58].rights[1].argument, 1);
+    assert_eq!(
+        syscall::CALLS[58].rights[1].rights,
+        Rights::READ | Rights::WRITE
+    );
+    assert_eq!(syscall::CALLS[56].rights[0].rights, Rights::INSPECT);
+    assert_eq!(syscall::CALLS[52].rights[0].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[52].rights[1].rights, Rights::WAIT);
+    assert_eq!(syscall::CALLS[53].rights[0].rights, Rights::WAIT);
+    assert_eq!(syscall::CALLS[50].rights[0].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[50].rights[1].argument, 4);
+    assert_eq!(syscall::CALLS[50].rights[1].rights, Rights::WRITE);
+    assert_eq!(syscall::CALLS[51].rights[0].rights, Rights::WAIT);
     for metadata in syscall::CALLS {
         assert!(metadata.errors.contains(&Status::INVALID_ARGS));
         assert!(metadata.errors.contains(&Status::BAD_STATE));
@@ -540,7 +889,10 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
     assert_eq!(syscall::CALLS[22].rights[1].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[23].rights[0].rights, Rights::WRITE);
     assert_eq!(syscall::CALLS[24].rights[0].rights, Rights::MAP);
-    assert_eq!(syscall::CALLS[24].rights[1].rights, Rights::MAP);
+    assert_eq!(
+        syscall::CALLS[24].rights[1].rights,
+        Rights::MAP | Rights::READ
+    );
     assert_eq!(syscall::CALLS[25].rights[0].rights, Rights::MAP);
     assert_eq!(syscall::CALLS[26].rights[0].rights, Rights::MAP);
     for (requirement, (argument, rights)) in syscall::CALLS[11].rights.iter().zip([
@@ -695,6 +1047,93 @@ fn vmo_clone_preserves_handles_offset_len_and_validates_high_bits() {
     assert_eq!(
         response::vmo_clone(Reply::success([1 << 32, 0, 0, 0, 0, 0, 0])),
         Err(Status::BAD_STATE)
+    );
+}
+
+#[test]
+fn shared_pager_wire_preserves_offsets_generations_and_attempts() {
+    let mut backend = Backend::default();
+    let h = Handle::from_raw(101);
+    let offset = 1 << 54;
+    let generation = u64::MAX - 1;
+    let create = request::vmo_create_shared_paged(Handle::from_raw(98), u64::MAX);
+    let view = request::vmo_pager_write_view(h, offset, 4096);
+    let begin = request::vmo_writeback_begin(h, offset, generation);
+    let end = request::vmo_writeback_end(h, offset, u64::MAX, 1);
+    assert_eq!(
+        response::vmo_create_shared_paged(dispatch(&mut backend, create)),
+        Ok(h)
+    );
+    assert_eq!(
+        response::vmo_pager_write_view(dispatch(&mut backend, view)),
+        Ok(Handle::from_raw(102))
+    );
+    assert_eq!(
+        response::vmo_writeback_begin(dispatch(&mut backend, begin)),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        response::vmo_writeback_end(dispatch(&mut backend, end)),
+        Ok(())
+    );
+    assert_eq!(
+        backend.vmo_ios,
+        [
+            ("write_view", h, offset, 4096, 0),
+            ("begin", h, offset, generation, 0),
+            ("end", h, offset, u64::MAX, 1)
+        ]
+    );
+    for mut call in [create, view, begin, end] {
+        call.args[0] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.calls.len(), 4);
+}
+
+#[test]
+fn pager_wire_preserves_identity_size_and_failure_token() {
+    let mut backend = Backend::default();
+    let port = Handle::from_raw(u32::MAX);
+    let pager = Handle::from_raw(98);
+    let vmo = Handle::from_raw(99);
+    let create = request::pager_create(port);
+    let paged = request::vmo_create_paged(pager, u64::MAX);
+    let fail = request::vmo_fail(vmo, 1 << 54, u64::MAX);
+    assert_eq!(
+        response::pager_create(dispatch(&mut backend, create)),
+        Ok(pager)
+    );
+    assert_eq!(
+        response::vmo_create_paged(dispatch(&mut backend, paged)),
+        Ok(vmo)
+    );
+    assert_eq!(dispatch(&mut backend, fail), Reply::success([0; 7]));
+    assert_eq!(
+        backend.calls,
+        [
+            ("pager_create", port),
+            ("vmo_create_paged", pager),
+            ("vmo_fail", vmo)
+        ]
+    );
+    assert_eq!(backend.vmos, [(pager, u64::MAX)]);
+    assert_eq!(backend.vmo_ios, [("fail", vmo, 1 << 54, u64::MAX, 0)]);
+    for mut call in [create, paged, fail] {
+        call.args[0] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.calls.len(), 3);
+    backend.error = Some(Status::NOT_FOUND);
+    assert_eq!(
+        response::vmo_fail(dispatch(&mut backend, fail)),
+        Err(Status::NOT_FOUND)
     );
 }
 

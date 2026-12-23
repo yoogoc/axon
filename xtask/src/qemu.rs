@@ -1,5 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
+pub use axon_realmd::Profile;
+
 #[derive(Debug)]
 pub struct Options {
     pub accel: String,
@@ -8,6 +10,9 @@ pub struct Options {
     pub gdb: bool,
     pub release: bool,
     pub cmdline: String,
+    pub profile: Profile,
+    pub journal: Option<String>,
+    pub echo_port: Option<std::num::NonZeroU16>,
 }
 
 impl Options {
@@ -24,12 +29,22 @@ impl Options {
             gdb: false,
             release: false,
             cmdline: "log=debug".into(),
+            profile: Profile::Boot,
+            journal: None,
+            echo_port: None,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--gdb" => result.gdb = true,
                 "--release" => result.release = true,
+                "--echo-port" => {
+                    result.echo_port = Some(
+                        args.next()
+                            .ok_or("--echo-port requires a TCP port")?
+                            .parse()?,
+                    );
+                }
                 "--cmdline" => {
                     result.cmdline = args.next().ok_or("--cmdline requires a value")?.clone();
                     if result.cmdline.contains(['\n', '\r', '\0']) {
@@ -59,7 +74,68 @@ impl Options {
     }
 }
 
+fn add_devices(
+    command: &mut Command,
+    profile: Profile,
+    echo_port: Option<std::num::NonZeroU16>,
+    peer: Option<u16>,
+) {
+    // The PCI ESP is firmware-only. Guest drivers use modern MMIO transports.
+    command.args([
+        "-global",
+        "virtio-mmio.force-legacy=false",
+        "-device",
+        "virtio-rng-device",
+    ]);
+    if profile != Profile::Boot {
+        command.args([
+            "-drive",
+            "if=none,id=root,format=raw,readonly=on,file=target/axon-root.ext4",
+            "-device",
+            "virtio-blk-device,drive=root,serial=AXON-ROOT-01",
+            // Keep firmware/PL011 output, but give the last mux frontend (ash) input.
+            "-chardev",
+            "stdio,id=terminal,mux=on,signal=off",
+            "-serial",
+            "chardev:terminal",
+            "-device",
+            "virtio-serial-device,id=console",
+            "-device",
+            "virtconsole,bus=console.0,chardev=terminal",
+        ]);
+    }
+    if profile == Profile::Server {
+        let mut backend = match peer {
+            Some(port) => format!("socket,id=lan,listen=127.0.0.1:{port}"),
+            None => String::from("user,id=lan"),
+        };
+        if let Some(port) = echo_port {
+            backend.push_str(&format!(",hostfwd=tcp:127.0.0.1:{port}-:7"));
+        }
+        command.args([
+            "-netdev",
+            &backend,
+            "-device",
+            "virtio-net-device,netdev=lan",
+        ]);
+    } else {
+        command.args(["-nic", "none"]);
+    }
+}
+
 pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>> {
+    command_with_peer(options, None)
+}
+
+pub fn command_with_peer(
+    options: &Options,
+    peer: Option<u16>,
+) -> Result<Command, Box<dyn std::error::Error>> {
+    if peer.is_some()
+        && (options.profile != Profile::Server || options.echo_port.is_some() || peer == Some(0))
+    {
+        return Err("isolated Ethernet requires Server without forwarding".into());
+    }
     let firmware = env::var_os("AXON_EDK2")
         .map(PathBuf::from)
         .or_else(|| {
@@ -105,12 +181,25 @@ pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>>
             "-monitor",
             "none",
             "-no-reboot",
-            "-net",
-            "none",
             // edk2 otherwise waits five seconds before its default boot entry.
             "-boot",
             "menu=on,splash-time=0",
         ]);
+    if options.echo_port.is_some() && options.profile != Profile::Server {
+        return Err("--echo-port requires --profile server".into());
+    }
+    // QEMU virt assigns MMIO slots in descending order; the guest probes in
+    // ascending order. Require RO on the first disk and FLUSH on the second.
+    if options.profile != Profile::Boot {
+        let path = options.journal.as_ref().ok_or("missing journal image")?;
+        command.args([
+            "-drive",
+            &format!("if=none,id=journal,format=raw,file={path}"),
+            "-device",
+            "virtio-blk-device,drive=journal",
+        ]);
+    }
+    add_devices(&mut command, options.profile, options.echo_port, peer);
     if options.gdb {
         command.args(["-s", "-S"]);
     }
@@ -119,14 +208,68 @@ pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>>
 
 #[cfg(test)]
 mod tests {
-    use super::Options;
+    use super::{Options, Profile};
+
+    #[test]
+    fn parses_profiles() {
+        assert_eq!(axon_realmd::parse_profile("boot").unwrap(), Profile::Boot);
+        assert_eq!(
+            axon_realmd::parse_profile("minimal").unwrap(),
+            Profile::Minimal
+        );
+        assert_eq!(
+            axon_realmd::parse_profile("server").unwrap(),
+            Profile::Server
+        );
+        assert_eq!(Profile::Server.name(), "server");
+        assert!(axon_realmd::parse_profile("unknown").is_err());
+    }
     fn parse(args: &[&str]) -> Result<Options, Box<dyn std::error::Error>> {
         Options::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+    #[test]
+    fn profile_network_selection() {
+        for profile in [Profile::Boot, Profile::Minimal, Profile::Server] {
+            let mut command = std::process::Command::new("qemu-system-aarch64");
+            super::add_devices(&mut command, profile, None, None);
+            let has = |value: &str| command.get_args().any(|arg| arg == value);
+            assert!(has("virtio-mmio.force-legacy=false"));
+            assert!(has("virtio-rng-device"));
+            assert_eq!(
+                has("virtio-blk-device,drive=root,serial=AXON-ROOT-01"),
+                profile != Profile::Boot
+            );
+            assert_eq!(
+                has("virtconsole,bus=console.0,chardev=terminal"),
+                profile != Profile::Boot
+            );
+            assert_eq!(has("chardev:terminal"), profile != Profile::Boot);
+            assert_eq!(
+                has("virtio-net-device,netdev=lan"),
+                profile == Profile::Server
+            );
+            assert_eq!(has("user,id=lan"), profile == Profile::Server);
+            assert_eq!(has("none"), profile != Profile::Server);
+        }
     }
     #[test]
     fn gdb_always_uses_tcg_regardless_of_argument_order() {
         for args in [["--gdb", "--accel", "hvf"], ["--accel", "hvf", "--gdb"]] {
             assert_eq!(parse(&args).unwrap().accel, "tcg");
+        }
+    }
+    #[test]
+    fn forwards_echo_only_on_loopback() {
+        let port = parse(&["--echo-port", "17007"]).unwrap().echo_port;
+        let mut command = std::process::Command::new("qemu-system-aarch64");
+        super::add_devices(&mut command, Profile::Server, port, None);
+        assert!(
+            command
+                .get_args()
+                .any(|arg| arg == "user,id=lan,hostfwd=tcp:127.0.0.1:17007-:7")
+        );
+        for bad in ["0", "65536", "7,hostfwd=tcp::8-:8"] {
+            assert!(parse(&["--echo-port", bad]).is_err());
         }
     }
     #[test]

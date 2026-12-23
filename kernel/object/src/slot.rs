@@ -93,14 +93,14 @@ pub struct Slot<A: BlockAllocator> {
     header: ObjectHeader<A>,
     changes: ScopedArc<crate::notification::Notification<A>, A>,
     key: u64,
-    protocol: u32,
+    protocol: u64,
     state: SpinLock<State<A>>,
 }
 impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
     pub fn new_with<T>(
         owner: &Scope<A>,
         key: u64,
-        protocol: u32,
+        protocol: u64,
         publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<T, Status>,
     ) -> Result<T, Status> {
         owner.create_object_with(
@@ -138,8 +138,30 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
         }
         self.changes.bind(port, mask, key, once)
     }
+    pub fn unbind_port(
+        &self,
+        port: &ScopedArc<crate::port::Port<A>, A>,
+        key: u64,
+    ) -> Result<(), Status> {
+        self.changes.unbind(port, key)
+    }
+    pub fn take_changes(&self, mask: u64) -> Result<u64, Status> {
+        if mask & !(signals::PEER_CHANGED | signals::PEER_CLOSED) != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let _guard = self.state.lock();
+        let taken = self.changes.try_take(mask)?;
+        self.base()
+            .signal_state()
+            .update(taken & signals::PEER_CHANGED, 0);
+        Ok(taken)
+    }
     pub fn key(&self) -> u64 {
         self.key
+    }
+    /// AXI reflection uses the full ID; endpoints and frames carry its low word.
+    pub fn protocol_id(&self) -> u64 {
+        self.protocol
     }
     pub fn rebind(
         this: &ScopedArc<Self, A>,
@@ -162,7 +184,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
         endpoint: ScopedArc<Endpoint<A>, A>,
         position: Option<usize>,
     ) -> Result<u64, Status> {
-        if endpoint.protocol() != this.protocol {
+        if endpoint.protocol() != this.protocol as u32 {
             return Err(Status::PROTOCOL_MISMATCH);
         }
         let id = {
@@ -215,10 +237,10 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             state.provider.replace(binding)
         };
         state.generation = generation;
-        this.base().signal_state().update(0, signals::PEER_CHANGED);
+        this.mark_change();
         drop(state);
         drop(old);
-        let _ = this.changes.signal(signals::PEER_CHANGED);
+        this.changes.flush();
         Ok(if position.is_some() { id } else { generation })
     }
     pub fn detach(&self, id: u64) -> Result<(), Status> {
@@ -244,14 +266,20 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             return false;
         };
         state.generation = state.generation.saturating_add(1);
-        self.base().signal_state().update(0, signals::PEER_CHANGED);
+        self.mark_change();
         drop(state);
         drop(old);
-        let _ = self.changes.signal(signals::PEER_CHANGED);
+        self.changes.flush();
         true
     }
+    // Keep the public level and consumable bit in sync with take_changes.
+    // Wake callbacks only after the caller drops the Slot state lock.
+    fn mark_change(&self) {
+        self.base().signal_state().update(0, signals::PEER_CHANGED);
+        self.changes.mark(signals::PEER_CHANGED).expect("live slot");
+    }
     pub fn route(&self, protocol: u32) -> Result<Route<A>, Status> {
-        if protocol != self.protocol {
+        if protocol != self.protocol as u32 {
             return Err(Status::PROTOCOL_MISMATCH);
         }
         let state = self.state.lock();

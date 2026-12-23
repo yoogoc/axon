@@ -1,9 +1,14 @@
 use std::{env, path::Path, process::Command};
 
+mod axi;
 mod bootfs;
+mod bundles;
 mod check_arch;
 mod image;
+mod journal;
+mod manifest;
 mod qemu;
+mod server;
 mod symbolize;
 mod test;
 
@@ -27,15 +32,50 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             build(args.iter().any(|arg| arg == "--release"))?;
         }
         Some("run") => {
-            let options = qemu::Options::parse(&args[1..])?;
+            let mut run_args = args[1..].to_vec();
+            let profile = if let Some(index) = run_args.iter().position(|arg| arg == "--profile") {
+                if index + 1 >= run_args.len() {
+                    return Err("--profile requires boot|minimal|server".into());
+                }
+                let profile = axon_realmd::parse_profile(&run_args[index + 1])
+                    .map_err(|_| "unknown profile; expected boot|minimal|server")?;
+                run_args.drain(index..=index + 1);
+                profile
+            } else {
+                qemu::Profile::Boot
+            };
+            let patch = if let Some(index) = run_args.iter().position(|arg| arg == "--patch") {
+                let path = run_args.get(index + 1).filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or("--patch requires a YAML path")?.clone();
+                run_args.drain(index..=index + 1);
+                Some(path)
+            } else {
+                None
+            };
+            let mut options = qemu::Options::parse(&run_args)?;
+            options.profile = profile;
+            if profile != qemu::Profile::Boot && !run_args.iter().any(|arg| arg == "--cmdline") {
+                // Do not print the debug timer tick over the interactive prompt.
+                options.cmdline = "log=info".into();
+            }
             build(options.release)?;
-            image::prepare(options.release, &options.cmdline)?;
+            image::prepare_with_patch(options.release, &options.cmdline, profile, patch.as_deref().map(Path::new))?;
+            if profile != qemu::Profile::Boot {
+                let path = format!("target/axon-{}.journal", profile.name());
+                journal::provision(&path, false)?;
+                options.journal = Some(path);
+            }
             if !qemu::command(&options)?.status()?.success() {
                 return Err("QEMU failed".into());
             }
         }
         Some("test") => test::run(&args[1..])?,
+        Some("test-mounts") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_mounts(args.len() == 2)?,
+        Some("test-rollover") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_rollover(args.len() == 2)?,
+        Some("test-server") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::run(args.len() == 2)?,
         Some("check-arch") if args.len() == 1 => check_arch::run()?,
+        Some("axi-check") => axi::check(&args[1..])?,
+        Some("manifest") if args.len() == 3 => manifest::run(&args[1], &args[2])?,
         Some("clean") if args.len() == 1 => {
             for path in ["target/esp", "target/limine"] {
                 match std::fs::remove_dir_all(path) {
@@ -46,7 +86,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("symbolize") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => symbolize::run(args.len() == 2)?,
-        _ => return Err("usage: cargo xtask build [--release] | run [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | clean".into()),
+        _ => return Err("usage: cargo xtask build [--release] | run [--profile boot|minimal|server] [--patch file.yml] [--echo-port PORT] [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test-server [--release] | test-mounts [--release] | test-rollover [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | manifest <plugin.toml> <output> | clean".into()),
     }
     Ok(())
 }

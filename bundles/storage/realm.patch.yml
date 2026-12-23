@@ -1,0 +1,9 @@
+- add: { key: fs, plugin: "@axon/vfsd" }
+- add: { key: devmgr, plugin: "@axon/devmgr" }
+- add: { key: dev.blk.0, plugin: "@axon/virtio-blk" }
+- add: { key: dev.console.0, plugin: "@axon/virtio-console" }
+- add: { key: journal, plugin: "@axon/journald" }
+- add: { key: events, plugin: "@axon/events" }
+- add: { key: realm, plugin: "@axon/realmd" }
+- add: { key: sysgraph, plugin: "@axon/sysgraph" }
+- add: { key: log, plugin: "@axon/logd" }

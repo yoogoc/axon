@@ -195,7 +195,8 @@ errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "SHOULD
 # Clone a VMO with copy-on-write semantics within a target scope's quota.
 # The clone shares unmodified pages with the parent; writes to either side
 # trigger a private copy. `offset` and `len` select the byte window of the
-# source VMO that the clone covers (0 / 0 = full range).
+# source VMO that the clone covers (both page-aligned, zero length is empty).
+# The new handle inherits the source grant, including rights and expiry.
 [[syscall]]
 number = 22
 name = "vmo_clone"
@@ -214,19 +215,20 @@ name = "vmo_supply"
 args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "request", type = "u64" }, { name = "buffer", type = "u64" }]
 returns = []
 rights = [{ arg = "vmo", flags = ["WRITE"] }]
-errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "PEER_CLOSED"]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "PEER_CLOSED", "NOT_FOUND", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED"]
 
 # Map a range of a VMO into a VMAR. When bit 4 (FIXED) of `flags` is set,
-# `offset` is the absolute placement address; otherwise it is the minimum
+# `offset` is relative to the VMAR base; otherwise it is the minimum
 # alignment (0 = PAGE_SIZE) and the kernel chooses the address. Bits 0-1 set
-# writable/executable (W^X enforced); bits 2-3 select memory type. No data
-# page or PTE is installed: faults fill lazily.
+# writable/executable (require WRITE/EXEC respectively, W^X enforced); bits
+# 2-3 select memory type. The VMO grant also bounds subsequent vmar_protect
+# calls. No data page or PTE is installed: faults fill lazily.
 [[syscall]]
 number = 24
 name = "vmar_map"
 args = [{ name = "vmar", type = "handle" }, { name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "vmo_offset", type = "u64" }, { name = "len", type = "u64" }, { name = "flags", type = "u64" }]
 returns = [{ name = "address", type = "u64" }]
-rights = [{ arg = "vmar", flags = ["MAP"] }, { arg = "vmo", flags = ["MAP"] }]
+rights = [{ arg = "vmar", flags = ["MAP"] }, { arg = "vmo", flags = ["MAP", "READ"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "ALREADY_EXISTS"]
 
 # Unmap a page-aligned absolute range within a VMAR. Holes are accepted;
@@ -441,3 +443,210 @@ args = [{ name = "log", type = "handle" }, { name = "buffer", type = "u64" }, { 
 returns = []
 rights = [{ arg = "log", flags = ["WRITE"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY"]
+
+[[syscall]]
+number = 50
+name = "ipc_call_async"
+args = [{ name = "slot", type = "handle" }, { name = "header_lo", type = "u64" }, { name = "header_hi", type = "u64" }, { name = "payload", type = "u64" }, { name = "port", type = "handle" }, { name = "key", type = "u64" }]
+returns = []
+rights = [{ arg = "slot", flags = ["WRITE"] }, { arg = "port", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED", "SHOULD_WAIT", "PROTOCOL_MISMATCH", "ALREADY_EXISTS", "CANCELED"]
+
+# Consume one Reply packet's data[0] on the original Port entry. Copy the
+# synchronous reply frame only if it fits. (output, capacity) = (0, 0) discards.
+[[syscall]]
+number = 51
+name = "ipc_take_reply"
+args = [{ name = "port", type = "handle" }, { name = "token", type = "u64" }, { name = "output", type = "u64" }, { name = "capacity", type = "u64" }]
+returns = []
+rights = [{ arg = "port", flags = ["WAIT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED", "SHOULD_WAIT", "NOT_FOUND", "CANCELED"]
+
+# Stops future delivery; already queued packets retain their original key.
+[[syscall]]
+number = 52
+name = "port_unbind"
+args = [{ name = "port", type = "handle" }, { name = "source", type = "handle" }, { name = "key", type = "u64" }]
+returns = []
+rights = [{ arg = "port", flags = ["WRITE"] }, { arg = "source", flags = ["WAIT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PEER_CLOSED", "NOT_FOUND"]
+
+# Atomically consume selected Notification payload or Slot change bits.
+[[syscall]]
+number = 53
+name = "notify_take"
+args = [{ name = "source", type = "handle" }, { name = "mask", type = "u64" }]
+returns = [{ name = "bits", type = "u64" }]
+rights = [{ arg = "source", flags = ["WAIT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "SHOULD_WAIT", "PEER_CLOSED"]
+
+# Consume the current execution's implicit reply. Failure also releases the slot.
+[[syscall]]
+number = 54
+name = "ipc_defer_reply"
+args = []
+returns = [{ name = "token", type = "u64" }]
+rights = []
+errors = ["NO_MEMORY", "NO_RESOURCES", "CANCELED"]
+
+# Thread-local single-use token. All-zero header and null payload cancel it.
+# HAS_HANDLES transfers cleanup of Vmo, Channel, Slot and Notification entries
+# to the published reply. Discard/close releases unmoved entries. A CANCELED
+# send also consumes the attachments; validation failures leave the token live.
+[[syscall]]
+number = 55
+name = "ipc_finish_reply"
+args = [{ name = "token", type = "u64" }, { name = "header_lo", type = "u64" }, { name = "header_hi", type = "u64" }, { name = "payload", type = "u64" }]
+returns = []
+rights = []
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "CANCELED", "NOT_FOUND", "PEER_CLOSED"]
+
+# Full immutable AXI protocol identity, independent of binding and generation.
+[[syscall]]
+number = 56
+name = "slot_protocol"
+args = [{ name = "slot", type = "handle" }]
+returns = [{ name = "protocol_id", type = "u64" }]
+rights = [{ arg = "slot", flags = ["INSPECT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "PEER_CLOSED"]
+
+# DMA RAM in the calling Scope. Nonzero byte size rounded up to pages;
+# alignment is a power of two in bytes, at least one page.
+[[syscall]]
+number = 57
+name = "vmo_create_contiguous"
+args = [{ name = "resource", type = "handle" }, { name = "size", type = "u64" }, { name = "align", type = "u64" }]
+returns = [{ name = "vmo", type = "handle" }]
+rights = [{ arg = "resource", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES"]
+
+# Nonempty page-aligned byte range; capacity/count in little-endian u64
+# physical addresses. Ignore the entire output buffer on any error.
+[[syscall]]
+number = 58
+name = "vmo_pin"
+args = [{ name = "resource", type = "handle" }, { name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "len", type = "u64" }, { name = "output", type = "u64" }, { name = "capacity", type = "u64" }]
+returns = [{ name = "pin", type = "handle" }, { name = "count", type = "u64" }]
+rights = [{ arg = "resource", flags = ["MANAGE"] }, { arg = "vmo", flags = ["READ", "WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED", "PEER_CLOSED"]
+
+# Consume the pin after device quiescence, even if the issuer was revoked.
+[[syscall]]
+number = 59
+name = "vmo_unpin"
+args = [{ name = "pin", type = "handle" }]
+returns = []
+rights = [{ arg = "pin", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]
+
+# Local factory for PageRequest packets: key = pager KOID, data =
+# [original VMO KOID, byte offset, page size, one-shot request token].
+[[syscall]]
+number = 60
+name = "pager_create"
+args = [{ name = "port", type = "handle" }]
+returns = [{ name = "pager", type = "handle" }]
+rights = [{ arg = "port", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED"]
+
+[[syscall]]
+number = 61
+name = "vmo_create_paged"
+args = [{ name = "pager", type = "handle" }, { name = "size", type = "u64" }]
+returns = [{ name = "vmo", type = "handle" }]
+rights = [{ arg = "pager", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED"]
+
+# Complete one request with a permanent INVALID_ADDRESS fault. A stale
+# request cannot change the outcome of an earlier supply or failure.
+[[syscall]]
+number = 62
+name = "vmo_fail"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "request", type = "u64" }]
+returns = []
+rights = [{ arg = "vmo", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NOT_FOUND", "SHOULD_WAIT"]
+
+# Match Port packet identities against a live object, never a raw handle.
+[[syscall]]
+number = 63
+name = "obj_koid"
+args = [{ name = "object", type = "handle" }]
+returns = [{ name = "koid", type = "u64" }]
+rights = [{ arg = "object", flags = ["INSPECT"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED"]
+
+# One initialized read-ahead page. Never supersedes a request, failure or data.
+[[syscall]]
+number = 64
+name = "vmo_prefetch"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "buffer", type = "u64" }]
+returns = []
+rights = [{ arg = "vmo", flags = ["WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "ALREADY_EXISTS", "PEER_CLOSED", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED"]
+
+# Export a nonempty page-aligned slice of a local pager's immutable baseline.
+# The new client VMO has READ | MAP | TRANSFER only. The source stays local.
+[[syscall]]
+number = 65
+name = "vmo_pager_view"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "len", type = "u64" }]
+returns = [{ name = "view", type = "handle" }]
+rights = [{ arg = "vmo", flags = ["MANAGE", "READ", "MAP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED"]
+
+# Derive a new handle in the same revocation tree with a subset of rights.
+# Badge and expiry are inherited. The original handle is not consumed.
+[[syscall]]
+number = 66
+name = "handle_restrict"
+args = [{ name = "handle", type = "handle" }, { name = "rights", type = "u32" }]
+returns = [{ name = "restricted", type = "handle" }]
+rights = [{ arg = "handle", flags = ["DUP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+# Shared file sources cannot be derived from immutable CoW sources.
+[[syscall]]
+number = 67
+name = "vmo_create_shared_paged"
+args = [{ name = "pager", type = "handle" }, { name = "size", type = "u64" }]
+returns = [{ name = "vmo", type = "handle" }]
+rights = [{ arg = "pager", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "PEER_CLOSED"]
+
+# Only a local shared source may delegate a writable slice. No EXEC or MANAGE.
+[[syscall]]
+number = 68
+name = "vmo_pager_write_view"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "len", type = "u64" }]
+returns = [{ name = "view", type = "handle" }]
+rights = [{ arg = "vmo", flags = ["MANAGE", "READ", "WRITE", "MAP"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT", "CANCELED"]
+
+# Claim PageDirty.data[3] and revoke writable translations for this page.
+[[syscall]]
+number = 69
+name = "vmo_writeback_begin"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "generation", type = "u64" }]
+returns = [{ name = "attempt", type = "u64" }]
+rights = [{ arg = "vmo", flags = ["MANAGE", "WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NOT_FOUND", "NO_RESOURCES", "SHOULD_WAIT", "PEER_CLOSED"]
+
+# success = 0 retries the original generation unless superseded; 1 commits.
+[[syscall]]
+number = 70
+name = "vmo_writeback_end"
+args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { name = "attempt", type = "u64" }, { name = "success", type = "u64" }]
+returns = []
+rights = [{ arg = "vmo", flags = ["MANAGE", "WRITE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NOT_FOUND", "SHOULD_WAIT", "PEER_CLOSED"]
+
+# Non-consuming snapshot at or after first_seq. Exact debuglog::SIZE output;
+# advance the caller-owned cursor only after a successful copy.
+[[syscall]]
+number = 71
+name = "debuglog_read"
+args = [{ name = "log", type = "handle" }, { name = "first_seq", type = "u64" }, { name = "output", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "log", flags = ["READ"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT"]

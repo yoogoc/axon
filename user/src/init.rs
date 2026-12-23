@@ -1,6 +1,34 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+mod ash;
+mod call;
+mod console;
+mod counter;
+mod devices;
+mod disk;
+mod durable;
+mod editor;
+mod file_call;
+mod file_discovery;
+mod file_node;
+mod file_pager;
+mod file_stream;
+mod files;
+mod journal_tail;
+mod kv_wire;
+mod kvd;
+mod logging;
+mod mmap;
+mod net_socket;
+mod network;
+mod notifications;
+mod patches;
+mod plugin_process;
+mod resolver;
+mod runtime_test;
+mod services;
+mod tmp_pager;
 #[global_allocator]
 static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, Status, ipc::RegisterMessage, syscall::number};
@@ -13,14 +41,30 @@ pub extern "C" fn _start(raw: u64, completion: u64) -> ! {
     // SAFETY: entry registers come from the kernel. Init retains its log and heap.
     let result = unsafe { axon_rt::start_init(boot, Handle::from_raw(completion as u32), &HEAP) }
         .and_then(|record| launch(record, &mut stage));
+    if stage != axon_abi::bootstrap::Bootstrap::SERVICE_READY {
+        report(
+            Handle::from_raw(completion as u32),
+            stage,
+            result.err().unwrap_or(Status::OK),
+        );
+    } else if let Err(error) = result {
+        axon_rt::println!("service host failed: {error:?}");
+        fail();
+    }
+    unsafe {
+        let _ = axon_sys::thread_exit();
+    }
+    fail()
+}
+
+fn report(completion: Handle, stage: u64, status: Status) {
     // Consume the kernel's completion request only after all child IPC: each
     // thread has exactly one implicit reply slot.
-    let completion = Handle::from_raw(completion as u32);
     let empty = RegisterMessage::new(Default::default(), &[]).unwrap();
     if axon_sys::ipc_registers(number::IPC_REPLY_RECV, completion, empty, Instant(0)).is_err() {
         fail();
     }
-    let code = result.err().unwrap_or(Status::OK).as_raw();
+    let code = status.as_raw();
     let header = axon_abi::MsgHeader {
         len: 16,
         ..Default::default()
@@ -28,17 +72,13 @@ pub extern "C" fn _start(raw: u64, completion: u64) -> ! {
     let mut payload = [0; 16];
     payload[..8].copy_from_slice(&code.to_le_bytes());
     payload[8..].copy_from_slice(&stage.to_le_bytes());
-    if let Ok(report) = RegisterMessage::new(header, &payload) {
-        // Reply first, then poll the empty bootstrap endpoint.
-        if axon_sys::ipc_registers(number::IPC_REPLY_RECV, completion, report, Instant(0)).err()
-            == Some(Status::TIMED_OUT)
-        {
-            unsafe {
-                let _ = axon_sys::thread_exit();
-            }
-        }
+    let report = RegisterMessage::new(header, &payload).unwrap();
+    // Reply first, then poll the empty bootstrap endpoint.
+    if axon_sys::ipc_registers(number::IPC_REPLY_RECV, completion, report, Instant(0)).err()
+        != Some(Status::TIMED_OUT)
+    {
+        fail();
     }
-    fail()
 }
 fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(), Status> {
     let empty = RegisterMessage::new(Default::default(), &[])?;
@@ -61,6 +101,72 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, len as usize) };
     *stage = 1;
     let fs = BootFs::parse(bytes).map_err(|_| Status::INVALID_ARGS)?;
+    let mut early = files::EarlyRoot::new(fs.get("profile").ok_or(Status::BAD_STATE)?)
+        .map_err(|_| Status::NO_RESOURCES)?;
+    let manifest = early.read("/profile").map_err(|_| Status::BAD_STATE)?;
+    let profile = axon_realmd::Profile::from_manifest(manifest).ok_or(Status::INVALID_ARGS)?;
+    // SAFETY: the kernel grants this endpoint and its mappings only to init.
+    let (mut devices, reader) = unsafe { devices::Devices::receive(record.drivers)? };
+    let mut logs = logging::EarlyLog::new();
+    if profile == axon_realmd::Profile::Boot || seconds != 0 {
+        runtime_test::debuglog(&reader, record.log, record.bootfs)?;
+    }
+    let mut kernel_log = logging::KernelLog::new(reader);
+    logs.kernel(&mut kernel_log)?;
+    logs.info("vfsd", "loaded /profile from early tmpfs root".into())?;
+    axon_rt::println!("init: profile {}", profile.name());
+    let layer = fs.get("realm.patch").ok_or(Status::NOT_FOUND)?;
+    let composition = axon_realmd::builtin::compose(profile, layer).map_err(|e| {
+        axon_rt::println!("realmd: invalid profile layer: {e:?}");
+        Status::INVALID_ARGS
+    })?;
+    let plan = &composition.plan;
+    let startup = fs
+        .get("startup.patch")
+        .map(|bytes| axon_realmd::builtin::Overrides::startup(plan, bytes))
+        .transpose()
+        .map_err(|_| Status::INVALID_ARGS)?
+        .unwrap_or_default();
+    logs.info(
+        "realmd",
+        alloc::format!("AXI profile planned {} services", plan.len()),
+    )?;
+    if profile != axon_realmd::Profile::Boot && seconds == 0 {
+        let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
+        let counter_manifest = fs.get("demo-counter.manifest").ok_or(Status::NOT_FOUND)?;
+        let mut host = services::Services::start(
+            scope,
+            record.region,
+            composition,
+            early,
+            &mut devices,
+            counter,
+            counter_manifest,
+            kernel_log,
+        )?;
+        host.replay_patches(startup)?;
+        host.announce();
+        axon_rt::println!(
+            "journald: replayed {} records",
+            host.journal.borrow().count()
+        );
+        logs.install(&mut host)?;
+        host.console
+            .send(b"Axon ash v0. Type help for commands.\r\n")?;
+        *stage = axon_abi::bootstrap::Bootstrap::SERVICE_READY;
+        report(record.completion, *stage, Status::OK);
+        return ash::run(
+            host,
+            fs.get("demo-kvd").ok_or(Status::NOT_FOUND)?,
+            fs.get("mmap-client").ok_or(Status::NOT_FOUND)?,
+        );
+    }
+    // The self-test profile has no persistent driver host.
+    drop(kernel_log);
+    devices::Rng::open(&mut devices)?.seed()?;
+    runtime_test::run(scope)?;
+    runtime_test::process::run(scope, &fs)?;
+    axon_rt::println!("axon-rt: shared Port, timeout cancellation and join passed");
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)
         .map_err(|_| Status::INVALID_ARGS)?;
 
@@ -85,14 +191,25 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         let result = axon_sys::endpoint_create(scope, 0)?;
         let send = axon_sys::handle_dup(result)?;
         *stage = 6;
+        // Compare the entire init Scope before starting the runner: its first
+        // blocking receive on `result` also charges the Endpoint owner.
+        let pair = runtime_test::colocated::Pair::load(scope)?;
         axon_sys::proc_start(process, thread, entry, sp, 0, send)?;
         let deadline = Instant(axon_sys::clock_get()?.0.saturating_add(10_000_000_000));
         *stage = 7;
+        let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
+        runtime_test::handoff::serve(scope, child, region, result, deadline, pair, counter)?;
         let report = axon_sys::ipc_registers(number::IPC_REPLY_RECV, result, empty, deadline)?;
         *stage = 8;
         if report.header.len != 8 || report.words[0] != 1 {
             return Err(Status::BAD_STATE);
         }
+        axon_rt::println!(
+            "axon-events: five Bus modes, 9 cross-process callbacks and scoped unsubscribe passed"
+        );
+        axon_rt::println!(
+            "axon-axi: three EL0 processes, 16 typed and 1 JSON Instance handoffs with two VMOs passed"
+        );
         axon_rt::println!("utest-runner: handles, clock, IPC page, futex and SIMD passed");
         *stage = 9;
         axon_sys::scope_dispose(child, Instant(0))?;
@@ -172,7 +289,7 @@ fn fuzz(fs: &BootFs<'_>, scope: Handle, seconds: u64) -> Result<(), Status> {
                 return Err(Status::BAD_STATE);
             }
             batches += 1;
-            if batches % 10 == 0 {
+            if batches.is_multiple_of(10) {
                 axon_rt::println!("fuzz: {batches} checkpoints, stable quota");
             }
             if report.words[0] != 0 {

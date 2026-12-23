@@ -222,6 +222,46 @@ fn racing_scope_disposal_never_reopens_a_closed_notification_or_loses_other_bits
 }
 
 #[test]
+fn unbind_is_exact_reclaims_idle_reservations_and_preserves_committed_packets() {
+    use axon_object::port::Port;
+    let backend = TestAllocator::new();
+    let scope = owner(&backend);
+    let a = Port::new(&scope, 1).unwrap();
+    let b = Port::new(&scope, 1).unwrap();
+    let note = Notification::new(&scope).unwrap();
+    note.bind(&a, 1, 7, true).unwrap();
+    note.bind(&b, 1, 7, true).unwrap();
+    note.bind(&a, 1, 8, false).unwrap();
+    let baseline = scope.info().quota.used;
+    for _ in 0..1024 {
+        note.unbind(&a, 7).unwrap();
+        assert_eq!(note.unbind(&a, 7), Err(Status::NOT_FOUND));
+        note.bind(&a, 1, 7, true).unwrap();
+    }
+    assert_eq!(scope.info().quota.used, baseline);
+    note.unbind(&a, 7).unwrap();
+    a.try_send(axon_abi::PortPacket::user(0, [0; 4])).unwrap();
+    note.signal(1).unwrap();
+    note.unbind(&a, 8).unwrap();
+    assert_eq!(note.unbind(&b, 7), Err(Status::NOT_FOUND));
+    note.signal(1).unwrap();
+    assert_eq!(a.try_recv().unwrap().key, 0);
+    assert_eq!(a.try_recv().unwrap().key, 8);
+    assert_eq!(b.try_recv().unwrap().key, 7);
+    assert_eq!(a.try_recv(), Err(Status::SHOULD_WAIT));
+    assert_eq!(b.try_recv(), Err(Status::SHOULD_WAIT));
+    note.bind(&a, 2, 9, true).unwrap();
+    drop(ObjectHandle::new(note.clone(), &scope).unwrap());
+    let closed = a.try_recv().unwrap();
+    assert_eq!(
+        (closed.kind, closed.key),
+        (axon_abi::PacketKind::PeerClosed, 9)
+    );
+    drop((note, a, b));
+    finish(scope, &backend);
+}
+
+#[test]
 fn bindings_preserve_overflow_and_once_across_a_full_queue() {
     use axon_object::port::Port;
     let backend = TestAllocator::new();

@@ -139,8 +139,20 @@ fn user_vmo_create_scope_authority_lazy_pages_and_atomic_publication() {
     crate::user_test::vmo_create_test();
 }
 #[ktest]
+fn user_dma_contiguous_pin_copyout_retry_and_reclamation() {
+    crate::user_test::dma_test();
+}
+#[ktest]
+fn user_pager_request_routing_supply_retry_fail_and_port_close() {
+    crate::user_test::pager_test();
+}
+#[ktest]
 fn user_vmo_read_write_round_trip_rights_bounds_and_error_cases() {
     crate::user_test::vmo_read_write_test();
+}
+#[ktest]
+fn user_vmar_map_and_protect_enforce_vmo_grant_ceilings() {
+    crate::user_test::vmar_test();
 }
 #[ktest]
 fn fault_wait_supply_mapping_revoke_and_scope_reaping() {

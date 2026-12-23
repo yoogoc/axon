@@ -90,6 +90,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, T: Send + Sync + 'static> Channe
         }
         self.shared.bells[self.index].bind(port, mask, key, once)
     }
+    pub fn unbind(&self, port: &ScopedArc<Port<A>, A>, key: u64) -> Result<(), Status> {
+        self.shared.bells[self.index].unbind(port, key)
+    }
     pub fn take(&self) -> Result<u64, Status> {
         let bits = self.shared.bells[self.index].try_take(signals::READABLE | signals::PEER_CLOSED);
         if self.shared.closed[1 - self.index].load(Ordering::Acquire) {

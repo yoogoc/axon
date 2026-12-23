@@ -27,6 +27,8 @@ pub trait EffectTarget: Send + Sync {
 
 pub enum EffectEntry<A: BlockAllocator> {
     Object(ObjectRef<A>),
+    // External leases (including mappings) own the object, not the journal.
+    TrackedObject(ScopedWeak<dyn crate::KernelObject, A>),
     Capability(ScopedWeak<CapNode<A>, A>),
     Handle(ScopedArc<dyn RevocationTarget, A>),
     Mapping(ScopedArc<dyn EffectTarget, A>),
@@ -38,6 +40,7 @@ impl<A: BlockAllocator> Clone for EffectEntry<A> {
     fn clone(&self) -> Self {
         match self {
             Self::Object(target) => Self::Object(target.clone()),
+            Self::TrackedObject(target) => Self::TrackedObject(target.clone()),
             Self::Capability(target) => Self::Capability(target.clone()),
             Self::Handle(target) => Self::Handle(target.clone()),
             Self::Mapping(target) => Self::Mapping(target.clone()),
@@ -51,6 +54,11 @@ impl<A: BlockAllocator> EffectEntry<A> {
     fn undo(&self) {
         match self {
             Self::Object(object) => crate::object::dispose_in_scope(object.as_ref()),
+            Self::TrackedObject(target) => {
+                if let Some(object) = target.upgrade() {
+                    crate::object::dispose_in_scope(object.as_ref());
+                }
+            }
             Self::Capability(node) => {
                 if let Some(node) = node.upgrade() {
                     CapNode::dispose_in_scope(&node);

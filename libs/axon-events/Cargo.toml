@@ -1,0 +1,11 @@
+[package]
+name = "axon-events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axon-axi = { path = "../axon-axi" }
+
+[build-dependencies]
+axon-axi = { path = "../axon-axi" }

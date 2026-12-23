@@ -1,0 +1,421 @@
+//! Parse YAML only on the build host. The guest receives a checked AXI Patch.
+use axon_axi::Message;
+use axon_realmd::{
+    Profile, builtin, bundles_for,
+    manager::wire::{Operation, Patch},
+};
+use serde::Deserialize;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    bundles: Vec<String>,
+    #[serde(default)]
+    mount: serde_yaml_ng::Mapping,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    fs: String,
+    dev: Option<String>,
+    read_only: Option<bool>,
+}
+
+fn mount_config(entries: serde_yaml_ng::Mapping) -> Result<builtin::MountConfig> {
+    let mut mounts = Vec::new();
+    for (path, value) in entries {
+        let path = path.as_str().ok_or("expected a mount path")?;
+        let binding: Binding = serde_yaml_ng::from_value(value)?;
+        mounts.push(builtin::MountSpec {
+            path: path.into(),
+            fs: binding.fs,
+            dev: binding.dev,
+            read_only: binding.read_only.unwrap_or(true),
+        });
+    }
+    mounts.sort_by(|a, b| a.path.cmp(&b.path));
+    let config = builtin::MountConfig { mounts };
+    builtin::MountPlan::try_from(&config).map_err(|e| format!("invalid mount table: {e:?}"))?;
+    Ok(config)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Add {
+    key: String,
+    plugin: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    add: Add,
+}
+
+fn bundle(source: &str) -> Result<Vec<Operation>> {
+    let entries: Vec<Declaration> = serde_yaml_ng::from_str(source)?;
+    if entries.is_empty() {
+        return Err("empty builtin bundle".into());
+    }
+    entries
+        .into_iter()
+        .map(|Declaration { add }| {
+            let schema =
+                builtin::schema(&add.key).ok_or_else(|| format!("unknown service {}", add.key))?;
+            if schema.plugin != add.plugin {
+                return Err(format!("{} cannot provide {}", add.plugin, add.key).into());
+            }
+            Ok(Operation::Add {
+                manifest: schema.manifest(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Override {
+    Replace { replace: Add },
+    Intercept { intercept: Add },
+    Unintercept { unintercept: Add },
+}
+
+pub fn startup(profile: Profile, base: &[u8], source: &str) -> Result<Vec<u8>> {
+    use axon_realmd::{Realm, RealmId, builtin::FS_COUNTER};
+    let plan = builtin::load(profile, base).map_err(|e| format!("invalid base: {e:?}"))?;
+    let root = Realm::from_plan(&plan);
+    let mut operations = Vec::new();
+    for item in serde_yaml_ng::from_str::<Vec<Override>>(source)? {
+        let op = match item {
+            Override::Replace {
+                replace: Add { key, plugin },
+            } => {
+                let instance = root
+                    .declaration_id(RealmId::ROOT, &key)
+                    .ok_or_else(|| format!("missing {key}"))?;
+                let schema = builtin::schema(&key).ok_or("missing builtin")?;
+                if plugin != schema.plugin {
+                    return Err(format!("{plugin} cannot provide {key}").into());
+                }
+                Operation::Replace {
+                    instance,
+                    manifest: schema.manifest(),
+                }
+            }
+            Override::Intercept {
+                intercept: Add { key, plugin },
+            } if plugin == "@axon/demo-counter" => Operation::Intercept {
+                key,
+                instance: FS_COUNTER,
+            },
+            Override::Unintercept {
+                unintercept: Add { key, plugin },
+            } if plugin == "@axon/demo-counter" => Operation::Unintercept {
+                key,
+                instance: FS_COUNTER,
+            },
+            _ => return Err("unsupported interceptor".into()),
+        };
+        operations.push(op);
+    }
+    let bytes = Patch {
+        layer: "startup".into(),
+        operations,
+    }
+    .encode_with_handles(0)
+    .map_err(|e| format!("startup encoding: {e:?}"))?;
+    builtin::Overrides::startup(&plan, &bytes)
+        .map_err(|e| format!("invalid startup patch: {e:?}"))?;
+    Ok(bytes)
+}
+
+pub fn compile(profile: Profile) -> Result<Vec<u8>> {
+    let source = match profile {
+        Profile::Boot => include_str!("../../profiles/boot"),
+        Profile::Minimal => include_str!("../../profiles/minimal"),
+        Profile::Server => include_str!("../../profiles/server"),
+    };
+    compile_source(profile, source)
+}
+
+pub fn compile_source(profile: Profile, source: &str) -> Result<Vec<u8>> {
+    let selection: Selection = serde_yaml_ng::from_str(source)?;
+    if selection
+        .bundles
+        .iter()
+        .map(String::as_str)
+        .ne(bundles_for(profile).iter().map(|b| b.name))
+    {
+        return Err(format!(
+            "profiles/{}: bundle order does not match device profile",
+            profile.name()
+        )
+        .into());
+    }
+    let mut operations = Vec::new();
+    for key in selection.bundles {
+        let source = match key.as_str() {
+            "base" => include_str!("../../bundles/base/realm.patch.yml"),
+            "storage" => include_str!("../../bundles/storage/realm.patch.yml"),
+            "net" => include_str!("../../bundles/net/realm.patch.yml"),
+            _ => return Err(format!("unknown bundle {key}").into()),
+        };
+        operations
+            .extend(bundle(source).map_err(|e| format!("bundles/{key}/realm.patch.yml: {e}"))?);
+    }
+    if profile == Profile::Boot {
+        if !selection.mount.is_empty() {
+            return Err("boot profile has no disk filesystem".into());
+        }
+    } else {
+        let config = mount_config(selection.mount)?;
+        let fs = operations
+            .iter_mut()
+            .find_map(|op| match op {
+                Operation::Add { manifest } if manifest.name == "fs" => Some(manifest),
+                _ => None,
+            })
+            .ok_or("missing filesystem declaration")?;
+        fs.config.0 = config
+            .encode_with_handles(0)
+            .map_err(|e| format!("mount encoding: {e:?}"))?;
+    }
+    let patch = Patch {
+        layer: profile.name().into(),
+        operations,
+    };
+    let bytes = patch
+        .encode_with_handles(0)
+        .map_err(|e| format!("profile encoding: {e:?}"))?;
+    builtin::load(profile, &bytes).map_err(|e| format!("invalid composition: {e:?}"))?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ON: &str = "- intercept: {key: fs, plugin: '@axon/demo-counter'}";
+    const OFF: &str = "- unintercept: {key: fs, plugin: '@axon/demo-counter'}";
+    const NET: &str = "- replace: {key: net, plugin: '@axon/netd'}";
+
+    #[test]
+    fn startup_shadows_runtime_commits_and_reverts_without_owning_a_journal_id() {
+        use axon_realmd::{
+            builtin::{NetSource, Overrides},
+            patch::{Action::*, PatchLayers, encode_patch},
+        };
+        let p = Profile::Server;
+        let base = compile(p).unwrap();
+        let plan = builtin::load(p, &base).unwrap();
+        let bytes = startup(p, &base, &format!("{NET}\n{OFF}")).unwrap();
+        let top = Overrides::startup(&plan, &bytes).unwrap();
+        let mut layers = PatchLayers::default();
+        let shadow = top.resolve(layers.effective());
+        assert_eq!(shadow.net, Some(NetSource::Startup));
+        assert!(!shadow.fs_counter);
+        let record = encode_patch(u64::MAX, &[ReplaceNet, SetFsCounter(true)]).unwrap();
+        let change = layers.apply(&record).unwrap();
+        assert_eq!(top.resolve(change.next()), shadow);
+        change.commit();
+        let visible = Overrides::default().resolve(layers.effective());
+        assert!(visible.fs_counter);
+        assert_eq!(visible.net, Some(NetSource::Runtime(u64::MAX)));
+        let revert = layers.revert(u64::MAX).unwrap();
+        assert_eq!(top.resolve(revert.next()), shadow);
+        revert.commit();
+        assert_eq!(layers.ids().count(), 0);
+    }
+
+    #[test]
+    fn startup_rejects_unknown_authority_conflicts_and_forged_wire_targets() {
+        let p = Profile::Server;
+        let base = compile(p).unwrap();
+        let plan = builtin::load(p, &base).unwrap();
+        for bad in [
+            "[]",
+            "- replace: {key: net, plugin: '@axon/vfsd'}",
+            "- replace: {key: fs, plugin: '@axon/vfsd'}",
+            "- replace: {key: net, plugin: '@axon/netd', config: {}}",
+            "- intercept: {key: net, plugin: '@axon/demo-counter'}",
+            "- intercept: {key: fs, plugin: '../foo'}",
+            "- remove: {key: fs}",
+            "- intercept: {key: fs, plugin: '@axon/demo-counter'}\n  replace: {key: net, plugin: '@axon/netd'}",
+            &format!("{NET}\n{NET}"),
+            &format!("{ON}\n{OFF}"),
+        ] {
+            assert!(startup(p, &base, bad).is_err(), "{bad}");
+        }
+        let minimal = compile(Profile::Minimal).unwrap();
+        assert!(startup(Profile::Minimal, &minimal, ON).is_ok());
+        assert!(startup(Profile::Minimal, &minimal, NET).is_err());
+        assert!(startup(Profile::Boot, &compile(Profile::Boot).unwrap(), ON).is_err());
+        let bytes = startup(p, &base, &format!("{ON}\n{NET}")).unwrap();
+        let original = Patch::decode(&bytes).unwrap();
+        let reject = |patch: Patch| {
+            assert!(builtin::Overrides::startup(&plan, &patch.encode().unwrap()).is_err())
+        };
+        let mut patch = original.clone();
+        patch.layer = "runtime".into();
+        reject(patch);
+        let mut patch = original.clone();
+        patch.operations[0] = Operation::Intercept {
+            key: "fs".into(),
+            instance: 1,
+        };
+        reject(patch);
+        let mut patch = original.clone();
+        let Operation::Replace { instance, .. } = &mut patch.operations[1] else {
+            unreachable!()
+        };
+        *instance = 0;
+        reject(patch);
+        let mut patch = original;
+        let Operation::Replace { manifest, .. } = &mut patch.operations[1] else {
+            unreachable!()
+        };
+        manifest.injects.clear();
+        reject(patch);
+    }
+
+    #[test]
+    fn selected_bundles_pack_and_resolve_before_consumers() {
+        for (profile, count) in [
+            (Profile::Boot, 0),
+            (Profile::Minimal, 10),
+            (Profile::Server, 14),
+        ] {
+            let bytes = compile(profile).unwrap();
+            let archive = crate::bootfs::pack(&mut [("realm.patch", &bytes)]).unwrap();
+            let fs = axon_boot::BootFs::parse(&archive).unwrap();
+            let plan = builtin::load(profile, fs.get("realm.patch").unwrap()).unwrap();
+            let keys: Vec<_> = plan.iter().copied().collect();
+            assert_eq!(keys.len(), count);
+            assert_eq!(keys.contains(&"dev.rng.0"), profile != Profile::Boot);
+            assert_eq!(keys.contains(&"net.resolver"), profile == Profile::Server);
+            assert_eq!(keys.contains(&"net.socket"), profile == Profile::Server);
+            for (i, key) in keys.iter().enumerate() {
+                let schema = builtin::schema(key).unwrap();
+                let doc = axon_axi::parse_and_validate(schema.source).unwrap();
+                assert!(doc.protocols.iter().any(|p| p.id == schema.protocol_id()));
+                for dependency in schema.service.dependencies {
+                    assert!(keys[..i].contains(dependency));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_code_and_unrepresentable_yaml() {
+        for source in [
+            "[]",
+            "- add: {key: net, plugin: '@axon/vfsd'}",
+            "- add: {key: missing, plugin: '@axon/netd'}",
+            "- add: {key: net, plugin: '@axon/netd', permissions: all}",
+            "- remove: {key: fs}",
+            "- add: {key: net, key: fs, plugin: '@axon/netd'}",
+        ] {
+            assert!(bundle(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn profile_mounts_must_match_the_available_backends() {
+        let compile = |mount: &str| {
+            compile_source(
+                Profile::Minimal,
+                &format!("bundles: [base, storage]\nmount:\n{mount}"),
+            )
+        };
+        let root = "  /: {fs: ext4, dev: dev.blk.0}";
+        assert!(compile(root).is_ok());
+        assert_eq!(
+            compile(&format!("  /tmp: {{fs: tmpfs, read_only: false}}\n{root}")).unwrap(),
+            super::compile(Profile::Minimal).unwrap()
+        );
+        assert!(
+            compile_source(Profile::Boot, &format!("bundles: [base]\nmount:\n{root}")).is_err()
+        );
+        assert!(compile_source(Profile::Minimal, "bundles: [base, storage]").is_err());
+        for bad in [
+            "  /tmp: {fs: tmpfs}",
+            "  /: {fs: ext4, dev: dev.blk.1}",
+            "  /: {fs: ext4, dev: dev.blk.0, read_only: false}",
+            "  /: {fs: tmpfs, dev: dev.blk.0}",
+            "  /: {fs: ext4, dev: dev.blk.0, grants: all}",
+            "  /: {fs: ext4, dev: dev.blk.0, read_only: false, read_only: true}",
+            &format!("{root}\n{root}"),
+            &format!("{root}\n  /tmp: {{fs: tmpfs, dev: dev.blk.0}}"),
+            &format!("{root}\n  /tmp/..: {{fs: tmpfs}}"),
+            &format!("{root}\n  /etc: {{fs: tmpfs}}"),
+        ] {
+            assert!(compile(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn guest_revalidates_mount_wire_and_the_rest_of_the_manifest() {
+        let profile = Profile::Server;
+        let original = Patch::decode(&compile(profile).unwrap()).unwrap();
+        let reject = |key: &str, edit: fn(&mut axon_realmd::manager::wire::Manifest)| {
+            let mut patch = original.clone();
+            let manifest = patch
+                .operations
+                .iter_mut()
+                .find_map(|op| match op {
+                    Operation::Add { manifest } if manifest.name == key => Some(manifest),
+                    _ => None,
+                })
+                .unwrap();
+            edit(manifest);
+            assert!(builtin::compose(profile, &patch.encode().unwrap()).is_err());
+        };
+        reject("fs", |m| m.config.0.clear());
+        reject("fs", |m| m.config.0.push(0));
+        reject("fs", |m| m.injects.clear());
+        reject("fs", |m| m.plugin = "@axon/netd".into());
+        reject("fs", |m| m.provides.clear());
+        reject("net", |m| m.config.0.push(1));
+        fn change(
+            m: &mut axon_realmd::manager::wire::Manifest,
+            edit: fn(&mut Vec<builtin::MountSpec>),
+        ) {
+            let mut config = builtin::MountConfig::decode(&m.config.0).unwrap();
+            edit(&mut config.mounts);
+            m.config.0 = config.encode().unwrap();
+        }
+        reject("fs", |m| change(m, |v| v[0].read_only = false));
+        reject("fs", |m| change(m, |v| v[0].dev = Some("dev.blk.1".into())));
+        reject("fs", |m| change(m, |v| v[1].path = "/etc".into()));
+        reject("fs", |m| change(m, |v| v.push(v[1].clone())));
+        reject("fs", |m| change(m, |v| v.clear()));
+    }
+
+    #[test]
+    fn guest_revalidates_profile_and_full_authority_before_start() {
+        let bytes = compile(Profile::Server).unwrap();
+        assert!(builtin::load(Profile::Minimal, &bytes).is_err());
+        assert!(builtin::load(Profile::Server, &bytes[..bytes.len() - 1]).is_err());
+        let original = Patch::decode(&bytes).unwrap();
+        let reject =
+            |p: Patch| assert!(builtin::load(Profile::Server, &p.encode().unwrap()).is_err());
+        let mut p = original.clone();
+        p.operations.remove(0);
+        reject(p);
+        let mut p = original.clone();
+        p.operations.push(p.operations[1].clone());
+        reject(p);
+        let mut p = original.clone();
+        p.operations[1] = Operation::Remove { instance: 1 };
+        reject(p);
+        let mut p = original;
+        let Operation::Add { manifest } = &mut p.operations[1] else {
+            unreachable!()
+        };
+        manifest.injects.clear();
+        reject(p);
+    }
+}

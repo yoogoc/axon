@@ -8,7 +8,7 @@ use crate::{
     vmo_mapping::{MappingRegistration, MappingRevoke},
 };
 use alloc::{sync::Arc, vec::Vec};
-use axon_abi::{Koid, ObjKind, Status, signals};
+use axon_abi::{Koid, ObjKind, Rights, Status, signals};
 use axon_hal::{
     frame::{FrameSource, PAGE_SIZE},
     paging::{
@@ -62,6 +62,20 @@ pub struct MapRequest {
     pub len: u64,
     pub vmo_offset: u64,
     pub flags: MapFlags,
+}
+fn check_ceiling(ceiling: Rights, flags: MapFlags) -> Result<(), Status> {
+    // All user mappings are readable, including executable mappings.
+    let mut required = Rights::MAP | Rights::READ;
+    if flags.writable {
+        required |= Rights::WRITE;
+    }
+    if flags.executable {
+        required |= Rights::EXEC;
+    }
+    if !ceiling.contains(required) {
+        return Err(Status::ACCESS_DENIED);
+    }
+    Ok(())
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmarInfo {
@@ -145,6 +159,8 @@ struct Mapping<
     info: MappingInfo,
     segments: RegionMap<MappingInfo, A>,
     vmo: ScopedArc<Vmo<A, S>, A>,
+    // Shared by every fragment, independent of the original handle's lifetime.
+    ceiling: Rights,
     undo: ScopedArc<Undo<A, S, P>, A>,
     pins: Radix<FaultPage<A, S::Frame>, A>,
     budget: ScopeBudget<A>,
@@ -733,6 +749,17 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         request: MapRequest,
         entropy: impl FnMut() -> Result<u64, Status>,
     ) -> Result<MappingInfo, Status> {
+        self.map_with_rights(owner, vmo, Rights::ALL, request, entropy)
+    }
+    /// Use the grant that authorized this VMO lookup for both map and protect.
+    pub fn map_with_rights(
+        &self,
+        owner: &Scope<A>,
+        vmo: &ScopedArc<Vmo<A, S>, A>,
+        rights: Rights,
+        request: MapRequest,
+        entropy: impl FnMut() -> Result<u64, Status>,
+    ) -> Result<MappingInfo, Status> {
         request.flags.validate().map_err(map_error)?;
         if !request.flags.user
             || request.flags.memory != vmo.memory_type()
@@ -740,6 +767,12 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         {
             return Err(Status::INVALID_ARGS);
         }
+        let ceiling = if vmo.is_dma() || vmo.is_shared_pager() {
+            rights.without(Rights::EXEC)
+        } else {
+            rights
+        };
+        check_ceiling(ceiling, request.flags)?;
         if request.vmo_offset > vmo.size() || request.len > vmo.size() - request.vmo_offset {
             return Err(Status::INVALID_ADDRESS);
         }
@@ -778,6 +811,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             info: info.clone(),
             segments,
             vmo: vmo.clone(),
+            ceiling,
             undo: undo.clone(),
             pins: Radix::new(owner.allocator()),
             budget: owner.budget(),
@@ -876,9 +910,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         let table = table.as_mut().ok_or(Status::BAD_STATE)?;
         let index = (va - mapping.info.range.start) / PAGE_SIZE as u64;
         view.vmo
-            .with_fault_page(offset, &prepared, write, |page, private| {
+            .with_fault_page(offset, &prepared, write, |page, writable| {
                 let flags = MapFlags {
-                    writable: info.flags.writable && private,
+                    writable: info.flags.writable && writable,
                     ..info.flags
                 };
                 let result = FaultInfo {
@@ -991,7 +1025,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         check_access(view.info.flags, access)?;
         let offset =
             view.info.vmo_offset + (address & !(PAGE_SIZE as u64 - 1)) - view.info.range.start;
-        if view.vmo.fault_retryable(offset) {
+        let write = access == FaultAccess::Write;
+        if view.vmo.fault_retryable(offset, write) {
             return Ok(FaultArm::Ready);
         }
         drop(view);
@@ -1015,7 +1050,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             let registration = WaitQueue::subscribe(&mapping.waiters, &waiter)?;
             (mapping.vmo.clone(), offset, registration)
         };
-        match vmo.arm_fault(owner, offset, target)? {
+        match vmo.arm_access(owner, offset, write, target)? {
             VmoArm::Ready => Ok(FaultArm::Ready),
             VmoArm::Pending(vmo) => Ok(FaultArm::Pending(FaultWait {
                 mapping: mapping_wait,
@@ -1068,7 +1103,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         // Validate coverage and immutable memory attributes before allocating
         // anything, including when the range crosses several nested VMARs.
         let mut cursor = address;
-        while let Some((_, info)) = state.next_segment(self.id, cursor, end)? {
+        while let Some((group, info)) = state.next_segment(self.id, cursor, end)? {
             if let Some(flags) = flags {
                 if info.range.start > cursor {
                     return Err(Status::NOT_FOUND);
@@ -1076,6 +1111,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
                 if flags.memory != info.flags.memory {
                     return Err(Status::INVALID_ARGS);
                 }
+                check_ceiling(state.mapping(group)?.ceiling, flags)?;
             }
             cursor = info.range.end.min(end);
         }

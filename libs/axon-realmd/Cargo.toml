@@ -1,0 +1,18 @@
+[package]
+name = "axon-realmd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axon-abi = { path = "../axon-abi" }
+axon-axi = { path = "../axon-axi" }
+axon-events = { path = "../axon-events" }
+axon-journald = { path = "../axon-journald" }
+axon-logd = { path = "../axon-logd" }
+axon-rt = { path = "../axon-rt" }
+axon-sys = { path = "../axon-sys" }
+axon-vfsd = { path = "../axon-vfsd" }
+
+[build-dependencies]
+axon-axi = { path = "../axon-axi" }

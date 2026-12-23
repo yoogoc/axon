@@ -1,0 +1,16 @@
+[plugin]
+name = "netd"
+form = "process"
+
+[inject]
+telemetry = { protocol = "axon.telemetry.Sink@1", optional = true }
+"dev.net" = "axon.dev.NetDevice@1"
+
+[provide]
+"net.socket" = "axon.net.Socket@1"
+
+[intercept]
+fs = "axon.fs.Filesystem@1"
+
+[resources]
+handles = 4096

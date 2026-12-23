@@ -54,6 +54,21 @@ impl FrameBlock {
     pub fn size(&self) -> usize {
         block_size(self.order)
     }
+
+    /// Consume this allocation into independently releasable lower and upper
+    /// buddies, without touching the allocator. A single page is returned intact.
+    pub fn split(mut self) -> Result<(Self, Self), Self> {
+        if self.order == 0 {
+            return Err(self);
+        }
+        self.order -= 1;
+        let upper = Self {
+            address: self.address + self.size(),
+            mapped_address: self.mapped_address + self.size(),
+            ..self
+        };
+        Ok((self, upper))
+    }
 }
 
 #[derive(Clone, Copy, Default)]

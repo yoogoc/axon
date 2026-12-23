@@ -76,6 +76,95 @@ fn region(node: FdtNode<'_, '_>, index: usize) -> Result<Region, &'static str> {
     Ok(region)
 }
 
+/// Validated QEMU virt aperture. No arbitrary physical range can be substituted.
+#[derive(Clone, Copy, Debug)]
+pub struct VirtioWindow(Region);
+impl VirtioWindow {
+    pub const USER_BASE: u64 = 0x9000_0000;
+    pub fn region(self) -> Region {
+        self.0
+    }
+    pub fn allows(self, va: u64, pa: u64) -> bool {
+        va.checked_sub(Self::USER_BASE)
+            .is_some_and(|offset| offset < self.0.size as u64 && pa == self.0.base as u64 + offset)
+    }
+    pub fn overlaps(self, range: &core::ops::Range<u64>) -> bool {
+        !range.is_empty()
+            && range.start < Self::USER_BASE + self.0.size as u64
+            && range.end > Self::USER_BASE
+    }
+}
+
+/// QEMU virt packs eight 512-byte transports into each MMIO page. Grant a
+/// page only if the entire platform window is described by enabled nodes.
+pub fn virtio_window(fdt: &Fdt<'_>) -> Result<VirtioWindow, &'static str> {
+    virtio_layout(fdt).map(|(window, _)| window)
+}
+
+/// Only pass the verified transport layout to EL0, not the entire firmware DTB.
+pub fn virtio_layout(
+    fdt: &Fdt<'_>,
+) -> Result<(VirtioWindow, axon_abi::bootstrap::VirtioLayout), &'static str> {
+    use axon_abi::bootstrap::VirtioLayout;
+    const BASE: usize = 0x0a00_0000;
+    const STRIDE: usize = VirtioLayout::STRIDE as usize;
+    let mut irqs = [0u16; 32];
+    let mut slots = 0u32;
+    for node in fdt.all_nodes().filter(|node| {
+        node.compatible()
+            .is_some_and(|c| c.all().any(|s| s == "virtio,mmio"))
+    }) {
+        if node
+            .property("status")
+            .is_some_and(|s| !matches!(s.as_str(), Some("ok" | "okay")))
+        {
+            continue;
+        }
+        let reg = region(node, 0)?;
+        let offset = reg
+            .base
+            .checked_sub(BASE)
+            .ok_or("unexpected virtio address")?;
+        if reg.size != STRIDE || offset % STRIDE != 0 || offset / STRIDE >= 32 {
+            return Err("invalid virtio transport");
+        }
+        let slot = 1 << (offset / STRIDE);
+        if slots & slot != 0 {
+            return Err("duplicate virtio transport");
+        }
+        let interrupts = node
+            .property("interrupts")
+            .ok_or("missing virtio IRQ")?
+            .value;
+        // QEMU virt uses one edge-triggered GIC SPI per virtio-mmio node.
+        if interrupts.len() != 12
+            || interrupts[..4] != [0; 4]
+            || interrupts[8..] != 1u32.to_be_bytes()
+        {
+            return Err("invalid virtio SPI binding");
+        }
+        let spi = u32::from_be_bytes(interrupts[4..8].try_into().unwrap());
+        if spi >= 988 || irqs.contains(&(spi as u16 + 32)) {
+            return Err("invalid or shared virtio IRQ");
+        }
+        irqs[offset / STRIDE] = spi as u16 + 32;
+        slots |= slot;
+    }
+    if slots != u32::MAX {
+        return Err("incomplete virtio window");
+    }
+    Ok((
+        VirtioWindow(Region {
+            base: BASE,
+            size: 32 * STRIDE,
+        }),
+        VirtioLayout {
+            base: BASE as u64,
+            irqs,
+        },
+    ))
+}
+
 pub fn parse<'a>(fdt: &Fdt<'a>) -> Result<Devices<'a>, &'static str> {
     let gic = compatible(fdt, "arm,gic-v3")?;
     let timer = compatible(fdt, "arm,armv8-timer")?;

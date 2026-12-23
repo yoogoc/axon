@@ -1,0 +1,306 @@
+//! ash's working directory in the server's mount namespace.
+use alloc::string::String;
+use axon_vfsd::{
+    BlockDevice, Ext4Error, Ext4Fs, Namespace, NodeKind, ResolveError, ResolvedPath, Tmpfs,
+    mounts::MountPlan,
+};
+use core::{fmt::Write, ops::ControlFlow};
+
+pub(crate) use axon_vfsd::mounts::{ROOT_DEVICE, TMP_DEVICE};
+
+pub fn filesystem_type(device: &str) -> &'static str {
+    match device {
+        ROOT_DEVICE => "ext4",
+        TMP_DEVICE => "tmpfs",
+        _ => "unknown",
+    }
+}
+
+pub fn show_mounts(namespace: &Namespace, out: &mut impl Write) -> core::fmt::Result {
+    for mount in namespace.mounts() {
+        let mode = if mount.read_only { "ro" } else { "rw" };
+        let kind = filesystem_type(mount.filesystem);
+        write!(
+            out,
+            "{} on {} type {kind} ({mode})\r\n",
+            mount.filesystem, mount.path
+        )?;
+    }
+    Ok(())
+}
+
+pub fn offset_path(arg: &str) -> Option<(u64, &str)> {
+    let Some(args) = arg.strip_prefix("-o ") else {
+        return Some((0, arg));
+    };
+    let (offset, path) = args.split_once(' ')?;
+    (!path.is_empty()).then_some((offset.parse().ok()?, path))
+}
+
+/// Five hot blocks plus scratch use at most 24 KiB of payload on the 256 KiB heap.
+pub fn mount_root<D: BlockDevice>(device: D) -> Result<Ext4Fs<D>, Ext4Error> {
+    Ext4Fs::mount_cached(device, 5)
+}
+
+/// The reader only sees inodes resolved on this read-only root, never paths.
+pub trait FileReader<D: BlockDevice> {
+    fn read(
+        &mut self,
+        root: &mut Ext4Fs<D>,
+        number: u32,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Ext4Error>;
+}
+
+pub struct Direct;
+impl<D: BlockDevice> FileReader<D> for Direct {
+    fn read(
+        &mut self,
+        root: &mut Ext4Fs<D>,
+        number: u32,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Ext4Error> {
+        root.read_at(number, offset, out)
+    }
+}
+
+pub struct Files<D, R = Direct> {
+    pub root: Ext4Fs<D>,
+    pub tmp: Tmpfs,
+    pub namespace: alloc::sync::Arc<Namespace>,
+    pub reader: R,
+    cwd: String,
+}
+
+/// Init's private root before any block-device grant is received. It is not
+/// the public /tmp: bootstrap files must never appear in that writable view.
+pub struct EarlyRoot {
+    namespace: Namespace,
+    ram: Tmpfs,
+}
+
+impl EarlyRoot {
+    pub fn new(manifest: &[u8]) -> Result<Self, axon_vfsd::TmpfsError> {
+        let mut ram = Tmpfs::with_limits(1, 4096);
+        ram.insert("profile", 0o400, manifest)?;
+        Ok(Self {
+            namespace: Namespace::with_root(TMP_DEVICE, false),
+            ram,
+        })
+    }
+
+    pub fn read(&mut self, path: &str) -> Result<&[u8], ResolveError> {
+        let resolved = self
+            .namespace
+            .resolve_path(path, &mut [(TMP_DEVICE, &mut self.ram)])?;
+        self.ram
+            .file(resolved.id)
+            .map(|f| f.data.as_slice())
+            .map_err(|_| ResolveError::NotFound)
+    }
+
+    /// Consume the old view only after a disk filesystem has mounted.
+    pub fn switch<D: BlockDevice>(
+        self,
+        root: Ext4Fs<D>,
+        mounts: MountPlan,
+    ) -> Result<Files<D>, axon_vfsd::Error> {
+        let namespace = mounts.switch(self.namespace)?;
+        Ok(Files {
+            root,
+            // Leave room for the block cache, pager and IPC on init's 256 KiB heap.
+            tmp: Tmpfs::with_limits(16, 16 * 1024),
+            namespace: alloc::sync::Arc::new(namespace),
+            reader: Direct,
+            cwd: String::from("/"),
+        })
+    }
+}
+
+impl<D: BlockDevice> Files<D> {
+    pub fn with_reader<R: FileReader<D>>(self, reader: R) -> Files<D, R> {
+        Files {
+            root: self.root,
+            tmp: self.tmp,
+            namespace: self.namespace,
+            cwd: self.cwd,
+            reader,
+        }
+    }
+}
+
+impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
+    /// Only anchor the argument. Even `.` and trailing slashes require directory
+    /// checks, and `..` must be interpreted after following links and mounts.
+    pub fn path(&self, arg: &str) -> String {
+        if arg.starts_with('/') {
+            return String::from(arg);
+        }
+        let mut path = self.cwd.clone();
+        if path != "/" && !arg.is_empty() {
+            path.push('/');
+        }
+        path.push_str(arg);
+        path
+    }
+
+    fn resolve(&mut self, arg: &str) -> Result<ResolvedPath, ResolveError> {
+        self.resolve_in(&self.namespace.clone(), arg)
+    }
+
+    fn resolve_in(
+        &mut self,
+        namespace: &Namespace,
+        arg: &str,
+    ) -> Result<ResolvedPath, ResolveError> {
+        namespace.resolve_path(
+            self.path(arg),
+            &mut [(ROOT_DEVICE, &mut self.root), (TMP_DEVICE, &mut self.tmp)],
+        )
+    }
+
+    // A tmpfs ID may equal an ext4 inode, even through a read-only bind.
+    fn root_inode(resolved: &ResolvedPath) -> Result<u32, ResolveError> {
+        if resolved.mount.filesystem != ROOT_DEVICE || !resolved.mount.read_only {
+            return Err(ResolveError::InvalidPath);
+        }
+        u32::try_from(resolved.id).map_err(|_| Ext4Error::InvalidInode.into())
+    }
+
+    pub fn open_regular(
+        &mut self,
+        namespace: &Namespace,
+        arg: &str,
+    ) -> Result<axon_vfsd::Inode, ResolveError> {
+        let number = Self::root_inode(&self.resolve_in(namespace, arg)?)?;
+        let file = self.root.inode(number)?;
+        if !file.is_file() {
+            return Err(Ext4Error::NotFile.into());
+        }
+        Ok(file)
+    }
+
+    /// Boot verification and file-approved patches trust only the immutable disk.
+    pub fn read_root_file(
+        &mut self,
+        arg: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ResolveError> {
+        let path = self.resolve(arg)?;
+        self.read_disk(&path, offset, out)
+    }
+
+    fn read_disk(
+        &mut self,
+        path: &ResolvedPath,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ResolveError> {
+        let number = Self::root_inode(path)?;
+        Ok(self.reader.read(&mut self.root, number, offset, out)?)
+    }
+
+    pub fn read_file(
+        &mut self,
+        arg: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ResolveError> {
+        let path = self.resolve(arg)?;
+        if path.mount.filesystem == TMP_DEVICE {
+            if path.kind != NodeKind::File
+                || !self
+                    .tmp
+                    .file(path.id)
+                    .is_ok_and(|file| file.mode & 0o400 != 0)
+            {
+                return Err(ResolveError::InvalidPath);
+            }
+            return self
+                .tmp
+                .read_at(path.id, offset, out)
+                .map_err(|_| ResolveError::NotFound);
+        }
+        self.read_disk(&path, offset, out)
+    }
+
+    fn cd(&mut self, arg: &str) -> Result<(), ResolveError> {
+        let dir = self.resolve(if arg.is_empty() { "/" } else { arg })?;
+        if dir.kind != NodeKind::Directory {
+            return Err(ResolveError::NotDirectory);
+        }
+        self.cwd =
+            String::from_utf8(dir.into_absolute_path()).map_err(|_| ResolveError::InvalidPath)?;
+        Ok(())
+    }
+
+    pub fn command(&mut self, cmd: &str, arg: &str, out: &mut impl Write) -> core::fmt::Result {
+        let result = match cmd {
+            "pwd" if arg.is_empty() => return write!(out, "{}\r\n", self.cwd.escape_debug()),
+            "mount" if arg.is_empty() => return show_mounts(&self.namespace, out),
+            "cd" => self.cd(arg),
+            "ls" => {
+                let mut output = Ok(());
+                let result = self.resolve(arg).and_then(|path| {
+                    if path.mount.filesystem == TMP_DEVICE {
+                        if path.kind != NodeKind::Directory {
+                            return Err(ResolveError::NotDirectory);
+                        }
+                        for file in self.tmp.entries() {
+                            output =
+                                write!(out, "{:>8}  {}\r\n", file.id, file.name.escape_debug());
+                            if output.is_err() {
+                                break;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    self.root.read_dir(Self::root_inode(&path)?, |entry| {
+                        if !matches!(entry.name, b"." | b"..") {
+                            let name = String::from_utf8_lossy(entry.name);
+                            output = write!(out, "{:>8}  {}\r\n", entry.inode, name.escape_debug());
+                            if output.is_err() {
+                                return ControlFlow::Break(());
+                            }
+                        }
+                        ControlFlow::Continue(())
+                    })?;
+                    Ok(())
+                });
+                output?;
+                result
+            }
+            "cat" if !arg.is_empty() => {
+                let Some((offset, path)) = offset_path(arg) else {
+                    return out.write_str("cat: invalid arguments\r\n");
+                };
+                // Bound output and allocations so a large file cannot monopolize the NIC loop.
+                let mut data = alloc::vec![0; 8193];
+                match self.read_file(path, offset, &mut data) {
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&data[..n.min(8192)]);
+                        for line in text.lines() {
+                            write!(out, "{line}\r\n")?;
+                        }
+                        if n > 8192 {
+                            out.write_str("[truncated at 8192 bytes]\r\n")?;
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            _ => return write!(out, "{cmd}: invalid arguments\r\n"),
+        };
+        if let Err(error) = result {
+            match error {
+                ResolveError::Ext4(e) => write!(out, "{cmd}: {arg}: {e:?}\r\n")?,
+                _ => write!(out, "{cmd}: {arg}: {error:?}\r\n")?,
+            }
+        }
+        Ok(())
+    }
+}

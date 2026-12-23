@@ -4,7 +4,44 @@ use std::{fs, path::Path, process::Command};
 const VERSION: &str = "12.9.4";
 const SHA256: &str = "847334bc4bc142de996fbd132806b89ed73ac9ab34dbc1e90cfebf1fcc68c2b1";
 
-pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn prepare(
+    release: bool,
+    cmdline: &str,
+    profile: super::qemu::Profile,
+) -> Result<(), Box<dyn std::error::Error>> {
+    prepare_with_patch(release, cmdline, profile, None)
+}
+
+pub fn prepare_with_patch(
+    release: bool,
+    cmdline: &str,
+    profile: super::qemu::Profile,
+    patch: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    prepare_composition(
+        release,
+        cmdline,
+        profile,
+        crate::bundles::compile(profile)?,
+        patch,
+    )
+}
+
+pub fn prepare_composition(
+    release: bool,
+    cmdline: &str,
+    profile: super::qemu::Profile,
+    realm_patch: Vec<u8>,
+    patch: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let startup = patch
+        .map(|path| {
+            let source =
+                fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            crate::bundles::startup(profile, &realm_patch, &source)
+                .map_err(|e| format!("{}: {e}", path.display()))
+        })
+        .transpose()?;
     // Keep user linker flags and build products separate from the kernel.
     let status = Command::new("rustup")
         .args([
@@ -34,12 +71,47 @@ pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::E
     let init = fs::read(bin.join("init"))?;
     let fuzz = fs::read(bin.join("fuzz"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
-    for (name, bytes) in [("init", &init), ("utest-runner", &runner), ("fuzz", &fuzz)] {
+    let mmap_client = fs::read(bin.join("mmap-client"))?;
+    let instance = fs::read(bin.join("demo-instance"))?;
+    let counter = fs::read(bin.join("demo-counter"))?;
+    let kvd = fs::read(bin.join("demo-kvd"))?;
+    let counter_manifest =
+        crate::manifest::compile(include_str!("../../user/demo-counter/plugin.toml"))?;
+    for (name, bytes) in [
+        ("init", &init),
+        ("utest-runner", &runner),
+        ("mmap-client", &mmap_client),
+        ("fuzz", &fuzz),
+        ("demo-instance", &instance),
+        ("demo-counter", &counter),
+        ("demo-kvd", &kvd),
+    ] {
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
     }
-    let archive_bytes =
-        crate::bootfs::pack(&mut [("init", &init), ("utest-runner", &runner), ("fuzz", &fuzz)])?;
+    if profile != super::qemu::Profile::Boot {
+        prepare_root()?;
+    }
+    let profile_manifest = profile.manifest();
+    let instance_manifest =
+        crate::manifest::compile(include_str!("../../user/demo-instance/plugin.toml"))?;
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        ("init", &init),
+        ("utest-runner", &runner),
+        ("mmap-client", &mmap_client),
+        ("fuzz", &fuzz),
+        ("demo-instance", &instance),
+        ("demo-counter", &counter),
+        ("demo-kvd", &kvd),
+        ("profile", &profile_manifest),
+        ("realm.patch", &realm_patch),
+        ("demo-instance.manifest", &instance_manifest),
+        ("demo-counter.manifest", &counter_manifest),
+    ];
+    if let Some(bytes) = startup.as_deref() {
+        entries.push(("startup.patch", bytes));
+    }
+    let archive_bytes = crate::bootfs::pack(&mut entries)?;
     let cache = Path::new("target/limine");
     fs::create_dir_all(cache)?;
     let archive = cache.join(format!("limine-{VERSION}.tar.gz"));
@@ -104,6 +176,70 @@ pub fn prepare(release: bool, cmdline: &str) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+fn prepare_root() -> Result<(), Box<dyn std::error::Error>> {
+    let root = Path::new("target/axon-root");
+    fs::create_dir_all(root.join("etc"))?;
+    fs::create_dir_all(root.join("tmp"))?;
+    use axon_realmd::patch::{Action::*, encode_patch};
+    for (name, id, ops) in [
+        ("counter.ap1", 1, &[SetFsCounter(true)][..]),
+        ("net.ap1", 2, &[ReplaceNet, SetFsCounter(false)][..]),
+    ] {
+        fs::write(
+            root.join("etc").join(name),
+            encode_patch(id, ops).map_err(|_| "invalid sample patch")?,
+        )?;
+    }
+    let greeting = b"Welcome to Axon\n";
+    fs::write(root.join("etc/motd"), greeting)?;
+    // Four distinct pages and a short final page across the pager window.
+    let mut pages = Vec::new();
+    for byte in b'A'..=b'D' {
+        pages.extend(std::iter::repeat_n(byte, 4096));
+    }
+    pages.extend_from_slice(b"tail\n");
+    fs::write(root.join("pages.txt"), pages)?;
+    fs::write(
+        root.join("SHA256SUMS"),
+        format!("{:x}  etc/motd\n", Sha256::digest(greeting)),
+    )?;
+    let mut mkfs = if let Some(tool) = std::env::var_os("AXON_MKE2FS") {
+        Command::new(tool)
+    } else if cfg!(windows) {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args(["--exec", "/usr/sbin/mke2fs"]);
+        cmd
+    } else if Path::new("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs").is_file() {
+        Command::new("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs")
+    } else {
+        Command::new("mke2fs")
+    };
+    // Only format a newly created staging file, never a supplied disk path.
+    let staging = format!("target/axon-root-{}.tmp", std::process::id());
+    fs::File::create_new(&staging)?.set_len(32 << 20)?;
+    let status = mkfs
+        .args([
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            "4096",
+            "-d",
+            "target/axon-root",
+            &staging,
+        ])
+        .status();
+    if !status.as_ref().is_ok_and(|s| s.success()) {
+        fs::remove_file(&staging)?;
+        return Err(
+            format!("mke2fs failed ({status:?}); install e2fsprogs or set AXON_MKE2FS").into(),
+        );
+    }
+    fs::rename(staging, "target/axon-root.ext4")?;
+    Ok(())
+}
+
 fn verify(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     let actual = format!("{:x}", Sha256::digest(bytes));
     if actual != SHA256 {
@@ -114,6 +250,33 @@ fn verify(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manifests_selected_profile() {
+        use axon_realmd::Profile;
+        for (profile, expected) in [
+            (Profile::Boot, "profile=boot\nbundles=base\n"),
+            (Profile::Minimal, "profile=minimal\nbundles=base,storage\n"),
+            (
+                Profile::Server,
+                "profile=server\nbundles=base,storage,net\n",
+            ),
+        ] {
+            let bytes = crate::bootfs::pack(&mut [("profile", &profile.manifest())]).unwrap();
+            let fs = axon_boot::BootFs::parse(&bytes).unwrap();
+            let manifest = fs.get("profile").unwrap();
+            assert_eq!(manifest, expected.as_bytes());
+            assert_eq!(Profile::from_manifest(manifest), Some(profile));
+        }
+        for invalid in [
+            "profile=boot\nbundles=base\n\n",
+            "profile=boot\nbundles=base\nextra=net\n",
+            "profile=server\nbundles=base\n",
+            "profile=unknown\nbundles=base\n",
+        ] {
+            assert_eq!(Profile::from_manifest(invalid.as_bytes()), None);
+        }
+    }
+
     #[test]
     fn rejects_corrupted_bootloader() {
         assert!(super::verify(b"corrupt download").is_err());

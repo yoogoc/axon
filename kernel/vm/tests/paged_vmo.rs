@@ -123,12 +123,107 @@ fn byte(vmo: &Memory, offset: u64) -> u8 {
         .unwrap();
     data[0]
 }
+#[test]
+fn exported_views_share_only_supplied_pages_and_never_own_the_request_stream() {
+    let (backend, scope, source) = fixture();
+    let port = Port::new(&scope, 1).unwrap();
+    let root = Vmo::paged(&scope, 4 * 4096, source.clone(), port.clone(), 11).unwrap();
+    let export = |start, len| root.pager_view_with(&scope, start, len, |v| Ok(v.clone()));
+    for (offset, len) in [
+        (0, 0),
+        (1, 4096),
+        (0, 4095),
+        (12288, 8192),
+        (u64::MAX - 4095, 4096),
+    ] {
+        assert_eq!(export(offset, len).err(), Some(Status::INVALID_ARGS));
+    }
+    let other = owner(&backend);
+    assert_eq!(
+        root.pager_view_with(&other, 0, 4096, |_| Ok(())),
+        Err(Status::ACCESS_DENIED)
+    );
+    drop(other);
+    root.prefetch_page(4096, &[42; PAGE_SIZE]).unwrap();
+    root.write_page(4096, &[7]).unwrap();
+    assert_eq!(byte(&root, 4096), 7);
+    let view = export(4096, 8192).unwrap();
+    let handle = ObjectHandle::new(view.clone(), &scope).unwrap();
+    assert_eq!(byte(&view, 0), 42);
+    assert_eq!(view.commit_page(8192).err(), Some(Status::INVALID_ADDRESS));
+    assert_eq!(view.commit_page(4096).err(), Some(Status::SHOULD_WAIT));
+    let packet = port.try_recv().unwrap();
+    assert_eq!(packet.data[1], 8192);
+    assert_eq!(
+        view.fail_page(4096, packet.data[3]),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        view.pager_view_with(&scope, 0, 4096, |_| Ok(())),
+        Err(Status::ACCESS_DENIED)
+    );
+    drop(handle);
+    supply(&root, packet, 13);
+    assert_eq!(byte(&view, 4096), 13);
+    assert_eq!(
+        view.commit_page(4096).unwrap().address(),
+        root.commit_page(8192).unwrap().address()
+    );
+    drop((root, view, port));
+    recovered(backend, scope, source);
+}
+
 fn supply(vmo: &Memory, packet: PortPacket, fill: u8) {
     assert_eq!(packet.kind, PacketKind::PageRequest);
     assert_eq!(packet.data[0], vmo.koid().as_raw());
     assert_eq!(packet.data[2], 4096);
     vmo.supply_page(packet.data[1], packet.data[3], &[fill; PAGE_SIZE])
         .unwrap();
+}
+
+#[test]
+fn read_ahead_only_fills_untouched_holes_and_never_steals_demand_tokens() {
+    let (backend, scope, source) = fixture();
+    let port = Port::new(&scope, 1).unwrap();
+    let root = Vmo::paged(&scope, 12288, source.clone(), port.clone(), 19).unwrap();
+    let slice = root.clone_cow(&scope, 4096, 8192).unwrap();
+    let bytes = &[0x3c; PAGE_SIZE];
+    assert_eq!(slice.prefetch_page(0, bytes), Err(Status::ACCESS_DENIED));
+    assert_eq!(root.prefetch_page(1, bytes), Err(Status::INVALID_ARGS));
+    assert_eq!(
+        root.prefetch_page(12288, bytes),
+        Err(Status::INVALID_ADDRESS)
+    );
+    assert_eq!(root.commit_page(0).err(), Some(Status::SHOULD_WAIT));
+    // A full Port prevents a second request, but does not reserve its hole.
+    assert_eq!(slice.commit_page(0).err(), Some(Status::SHOULD_WAIT));
+    let before = scope.info();
+    backend.fail(true);
+    assert_eq!(root.prefetch_page(4096, bytes), Err(Status::NO_MEMORY));
+    assert_eq!(scope.info(), before);
+    backend.fail(false);
+    root.prefetch_page(4096, bytes).unwrap();
+    assert_eq!(byte(&slice, 0), 0x3c);
+    let packet = port.try_recv().unwrap();
+    assert_eq!(packet.data[1], 0);
+    assert_eq!(root.prefetch_page(0, bytes), Err(Status::ALREADY_EXISTS));
+    root.fail_page(0, packet.data[3]).unwrap();
+    assert_eq!(root.prefetch_page(0, bytes), Err(Status::ALREADY_EXISTS));
+    assert_eq!(root.commit_page(0).err(), Some(Status::INVALID_ADDRESS));
+    assert_eq!(
+        root.prefetch_page(4096, &[9; PAGE_SIZE]),
+        Err(Status::ALREADY_EXISTS)
+    );
+    assert_eq!(root.supply_page(4096, 0, bytes), Err(Status::NOT_FOUND));
+    assert_eq!(byte(&root, 4096), 0x3c);
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    assert_eq!(slice.commit_page(4096).err(), Some(Status::SHOULD_WAIT));
+    let packet = port.try_recv().unwrap();
+    assert_eq!(root.prefetch_page(8192, bytes), Err(Status::ALREADY_EXISTS));
+    supply(&root, packet, 7);
+    assert_eq!(byte(&slice, 4096), 7);
+    drop((slice, root, port));
+    recovered(backend, scope, source);
 }
 
 #[test]
@@ -198,6 +293,48 @@ fn holes_request_once_and_only_matching_supply_can_publish_immutable_data() {
     supply(&vmo, port.try_recv().unwrap(), 0xee);
     assert_eq!(byte(&vmo, 8191), 0xee);
     drop((baseline, vmo, port));
+    recovered(backend, scope, source);
+}
+
+#[test]
+fn failed_hole_wakes_root_and_slice_without_allocating_or_poisoning_neighbors() {
+    let (backend, scope, source) = fixture();
+    let port = Port::new(&scope, 4).unwrap();
+    let root = Vmo::paged(&scope, 8192, source.clone(), port.clone(), 13).unwrap();
+    let child = root.clone_cow(&scope, 4096, 4096).unwrap();
+    let target = scope.allocate_arc(Counter::default()).unwrap();
+    assert_eq!(child.commit_page(0).err(), Some(Status::SHOULD_WAIT));
+    let token = port.try_recv().unwrap().data[3];
+    let first = pending(root.arm_paged(&scope, 4096, target.clone()).unwrap());
+    let second = pending(child.arm_paged(&scope, 0, target.clone()).unwrap());
+    backend.fail(true);
+    assert_eq!(child.fail_page(0, token), Err(Status::ACCESS_DENIED));
+    assert_eq!(root.fail_page(1, token), Err(Status::INVALID_ARGS));
+    assert_eq!(root.fail_page(8192, token), Err(Status::INVALID_ADDRESS));
+    assert_eq!(root.fail_page(0, token), Err(Status::NOT_FOUND));
+    assert_eq!(root.fail_page(4096, token + 1), Err(Status::NOT_FOUND));
+    assert!(!first.notified() && !second.notified());
+    root.fail_page(4096, token).unwrap();
+    assert!(first.notified() && second.notified());
+    assert_eq!(target.0.load(Ordering::Relaxed), 2);
+    assert_eq!(root.fail_page(4096, token), Err(Status::NOT_FOUND));
+    assert_eq!(
+        root.supply_page(4096, token, &[42; PAGE_SIZE]),
+        Err(Status::NOT_FOUND)
+    );
+    assert_eq!(root.commit_page(4096).err(), Some(Status::INVALID_ADDRESS));
+    assert_eq!(child.write_page(0, &[1]), Err(Status::INVALID_ADDRESS));
+    assert!(matches!(
+        child.arm_paged(&scope, 0, target.clone()).unwrap(),
+        PagedArm::Ready
+    ));
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    assert_eq!(root.vmo_info().committed_pages, 0);
+    backend.fail(false);
+    assert_eq!(root.commit_page(0).err(), Some(Status::SHOULD_WAIT));
+    supply(&root, port.try_recv().unwrap(), 42);
+    assert_eq!(byte(&root, 0), 42);
+    drop((first, second, target, child, root, port));
     recovered(backend, scope, source);
 }
 

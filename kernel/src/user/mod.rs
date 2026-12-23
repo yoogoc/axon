@@ -126,6 +126,9 @@ fn run(
 fn execute(runner: &mut Runner) -> Result<(), Status> {
     let mut state = runner.resume()?;
     let mut reply_slot = None;
+    let mut deferred = runner
+        .process()
+        .with_live_scope(|owner| Ok(axon_object::endpoint::DeferredReplies::new(owner)))?;
     loop {
         if runner.stopping() {
             return Err(Status::CANCELED);
@@ -168,7 +171,14 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
                         return Err(Status::CANCELED);
                     }
                     let outcome = runner.process().with_live_scope(|owner| {
-                        dispatch::call(owner, &resources.handles, &resources.root_vmar, call)
+                        dispatch::call(
+                            owner,
+                            &resources.handles,
+                            &resources.root_vmar,
+                            call,
+                            &mut reply_slot,
+                            &mut deferred,
+                        )
                     })?;
                     match outcome {
                         dispatch::Outcome::Complete { reply, exit } => {
@@ -273,6 +283,7 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
                 };
                 if let Err(error) = result {
                     if runner.stopping() || runner.process().exception_binding()?.is_none() {
+                        log::debug!("unhandled EL0 fault: {address:#x} {access:?}: {error:?}");
                         return Err(error);
                     }
                     let info = state.exception_info(trap).ok_or(Status::BAD_STATE)?;
@@ -285,6 +296,7 @@ fn execute(runner: &mut Runner) -> Result<(), Status> {
             }
             UserEvent::Exception => {
                 if runner.process().exception_binding()?.is_none() {
+                    log::debug!("unhandled EL0 exception: {trap:?}");
                     return Err(Status::BAD_STATE);
                 }
                 let info = state.exception_info(trap).ok_or(Status::BAD_STATE)?;

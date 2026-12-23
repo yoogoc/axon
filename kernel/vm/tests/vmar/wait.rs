@@ -39,6 +39,178 @@ fn pending(arm: FaultArm<TestAllocator>) -> FaultWait<TestAllocator> {
 }
 
 #[test]
+fn shared_writeback_invalidates_sliced_aliases_and_preserves_new_dirty_generations() {
+    let (backend, owner, source) = fixture();
+    let port = Port::new(&owner, 1).unwrap();
+    let file = Vmo::shared_paged_with(&owner, 8192, source.clone(), port.clone(), 17, |v| {
+        Ok(v.clone())
+    })
+    .unwrap();
+    let view = file
+        .pager_view_with(&owner, 4096, 4096, |v| Ok(v.clone()))
+        .unwrap();
+    assert_eq!(
+        view.clone_cow(&owner, 0, 4096).err(),
+        Some(Status::NOT_SUPPORTED)
+    );
+    let space = root(&owner, &source);
+    let remote = root(&owner, &source);
+    let a = space
+        .map(&owner, &file, request(0, 8192), no_entropy)
+        .unwrap()
+        .range
+        .start;
+    let b = remote
+        .map(&owner, &view, request(0, 4096), no_entropy)
+        .unwrap()
+        .range
+        .start;
+    file.prefetch_page(0, &[0; 4096]).unwrap();
+    assert_eq!(
+        remote.fault(b, FaultAccess::Write),
+        Err(Status::SHOULD_WAIT)
+    );
+    let req = port.try_recv().unwrap();
+    assert_eq!(req.kind, axon_abi::PacketKind::PageRequest);
+    assert_eq!(req.data[1], 4096);
+    file.supply_page(4096, req.data[3], &[0; 4096]).unwrap();
+    let clean = space.fault(a + 4096, FaultAccess::Read).unwrap();
+    assert!(!clean.flags.writable);
+    let dirty = remote.fault(b, FaultAccess::Write).unwrap();
+    assert_eq!(clean.frame, dirty.frame);
+    assert!(dirty.flags.writable);
+    assert!(
+        space
+            .fault(a + 4096, FaultAccess::Write)
+            .unwrap()
+            .flags
+            .writable
+    );
+    view.write_page(7, b"A").unwrap();
+    assert_eq!(file.vmo_info().cow_copies, 0);
+    let mut bytes = [0];
+    file.commit_page(4096).unwrap().read(7, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"A");
+    // A full Port cannot silently admit writes to a second page.
+    assert_eq!(space.fault(a, FaultAccess::Write), Err(Status::SHOULD_WAIT));
+    assert_eq!(file.write_page(0, b"B"), Err(Status::SHOULD_WAIT));
+    file.commit_page(0).unwrap().read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0]);
+    let wait = pending(
+        space
+            .arm_fault(&owner, a, FaultAccess::Write, target(&owner, &space))
+            .unwrap(),
+    );
+    let packet = port.try_recv().unwrap();
+    assert!(wait.notified());
+    drop(wait);
+    let generation = packet.data[3];
+    assert_eq!(packet.kind, axon_abi::PacketKind::PageDirty);
+    assert_eq!(packet.key, 17);
+    assert_eq!(packet.data, [file.koid().as_raw(), 4096, 4096, generation]);
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    assert!(space.fault(a, FaultAccess::Write).unwrap().flags.writable);
+    let other = port.try_recv().unwrap();
+    assert_eq!(other.data[1], 0);
+    assert_eq!(file.writeback_begin(0, generation), Err(Status::NOT_FOUND));
+    assert_eq!(
+        view.writeback_begin(0, generation),
+        Err(Status::ACCESS_DENIED)
+    );
+    let attempt = file.writeback_begin(4096, generation).unwrap();
+    assert_eq!(space.translate(a + 4096).unwrap(), None);
+    assert_eq!(remote.translate(b).unwrap(), None);
+    assert!(space.translate(a).unwrap().unwrap().1.writable);
+    assert!(!remote.fault(b, FaultAccess::Read).unwrap().flags.writable);
+    assert_eq!(
+        file.writeback_end(4096, generation, true),
+        Err(Status::NOT_FOUND)
+    );
+    file.writeback_end(4096, attempt, false).unwrap();
+    let retry = file.writeback_begin(4096, generation).unwrap();
+    assert_ne!(retry, attempt);
+    assert_eq!(
+        file.writeback_end(4096, attempt, true),
+        Err(Status::NOT_FOUND)
+    );
+    view.write_page(7, b"C").unwrap();
+    let newer = port.try_recv().unwrap().data[3];
+    assert_ne!(newer, generation);
+    assert_eq!(file.writeback_begin(4096, newer), Err(Status::SHOULD_WAIT));
+    file.writeback_end(4096, retry, true).unwrap();
+    let last = file.writeback_begin(4096, newer).unwrap();
+    file.commit_page(4096).unwrap().read(7, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"C");
+    file.writeback_end(4096, last, true).unwrap();
+    assert_eq!(file.writeback_begin(4096, newer), Err(Status::NOT_FOUND));
+    assert!(!remote.fault(b, FaultAccess::Read).unwrap().flags.writable);
+    assert!(remote.fault(b, FaultAccess::Write).unwrap().flags.writable);
+    assert_ne!(port.try_recv().unwrap().data[3], newer);
+    drop((file, view, port, remote, space));
+    recovered(backend, owner, source);
+}
+
+#[test]
+fn shared_writers_wait_for_the_tlb_barrier_without_holding_the_pager_lock() {
+    let (backend, owner, source) = fixture();
+    let port = Port::new(&owner, 1).unwrap();
+    let file = Vmo::shared_paged_with(&owner, 4096, source.clone(), port.clone(), 7, |v| {
+        Ok(v.clone())
+    })
+    .unwrap();
+    let view = file
+        .pager_view_with(&owner, 0, 4096, |v| Ok(v.clone()))
+        .unwrap();
+    let space = root(&owner, &source);
+    let remote = root(&owner, &source);
+    let a = space
+        .map(&owner, &view, request(0, 4096), no_entropy)
+        .unwrap()
+        .range
+        .start;
+    let b = remote
+        .map(&owner, &file, request(0, 4096), no_entropy)
+        .unwrap()
+        .range
+        .start;
+    file.prefetch_page(0, &[0; 4096]).unwrap();
+    backend.fail(true);
+    assert_eq!(view.write_page(0, b"x"), Err(Status::NO_MEMORY));
+    backend.fail(false);
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    space.fault(a, FaultAccess::Write).unwrap();
+    let generation = port.try_recv().unwrap().data[3];
+    let pause = Pause::new();
+    *source.0.unmap_pause.lock().unwrap() = Some(pause.clone());
+    std::thread::scope(|threads| {
+        let flush = threads.spawn(|| file.writeback_begin(0, generation).unwrap());
+        pause.entered.wait();
+        assert_eq!(view.write_page(0, b"y"), Err(Status::SHOULD_WAIT));
+        assert_eq!(
+            remote.fault(b, FaultAccess::Write),
+            Err(Status::SHOULD_WAIT)
+        );
+        let wait = pending(
+            remote
+                .arm_fault(&owner, b, FaultAccess::Write, target(&owner, &remote))
+                .unwrap(),
+        );
+        assert!(!wait.notified());
+        pause.resume.wait();
+        let attempt = flush.join().unwrap();
+        assert!(wait.notified());
+        assert!(remote.fault(b, FaultAccess::Write).unwrap().flags.writable);
+        let next = port.try_recv().unwrap().data[3];
+        file.writeback_end(0, attempt, false).unwrap();
+        assert_eq!(file.writeback_begin(0, generation), Err(Status::NOT_FOUND));
+        let attempt = file.writeback_begin(0, next).unwrap();
+        file.writeback_end(0, attempt, true).unwrap();
+    });
+    drop((file, view, port, remote, space));
+    recovered(backend, owner, source);
+}
+
+#[test]
 fn supply_and_port_space_wake_mapping_faults_with_correct_page_offsets() {
     let (backend, owner, source) = fixture();
     let port = Port::new(&owner, 1).unwrap();

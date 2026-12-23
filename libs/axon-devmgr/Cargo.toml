@@ -1,0 +1,20 @@
+[package]
+name = "axon-devmgr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axon-abi = { path = "../axon-abi" }
+axon-axi = { path = "../axon-axi" }
+axon-virtio = { path = "../axon-virtio" }
+
+[build-dependencies]
+axon-axi = { path = "../axon-axi" }
+axon-virtio = { path = "../axon-virtio" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"

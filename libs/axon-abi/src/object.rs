@@ -29,6 +29,8 @@ pub enum ObjKind {
     Resource = 12,
     SchedContext = 13,
     DebugLog = 14,
+    DmaPin = 15,
+    Pager = 16,
 }
 impl ObjKind {
     /// Validate a wire integer before constructing an enum value.
@@ -48,6 +50,8 @@ impl ObjKind {
             12 => Self::Resource,
             13 => Self::SchedContext,
             14 => Self::DebugLog,
+            15 => Self::DmaPin,
+            16 => Self::Pager,
             _ => return None,
         })
     }

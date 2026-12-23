@@ -1,3 +1,5 @@
+mod dma;
+mod pager;
 use axon_abi::{Handle, Instant, Rights, Status};
 use axon_hal::frame::{FrameSource, PAGE_SIZE};
 use axon_kmem::accounted::BlockAllocator;
@@ -26,6 +28,24 @@ where
             now,
             source: PhantomData,
         }
+    }
+    fn publish_local(
+        &self,
+        owner: &Scope<A>,
+        object: axon_object::ObjectRef<A>,
+        rights: Rights,
+    ) -> Result<Handle, Status> {
+        let cap = CapTree::new(
+            owner,
+            object,
+            Grant {
+                rights,
+                badge: 0,
+                expiry: None,
+            },
+            self.now,
+        )?;
+        self.table.insert_cap(owner, cap.root(), self.now)
     }
     pub fn create(
         &self,
@@ -73,31 +93,23 @@ where
         if caller.id() != self.table.info().scope {
             return Err(Status::INVALID_ARGS);
         }
-        let source = self
+        let (source, grant) = self
             .table
-            .lookup_object::<Vmo<A, S>>(vmo, self.now, Rights::DUP)?;
+            .lookup_granted::<Vmo<A, S>>(vmo, self.now, Rights::DUP)?;
         let scope = self
             .table
             .lookup_object::<ScopeObject<A>>(scope, self.now, Rights::MANAGE)?;
         scope.with_scope(|owner| {
             let child = source.clone_cow(owner, offset, len)?;
-            let cap = CapTree::new(
-                owner,
-                child,
-                Grant {
-                    rights: Rights::ALL,
-                    badge: 0,
-                    expiry: None,
-                },
-                self.now,
-            )?;
+            // An independent CoW object does not imply broader authority.
+            let cap = CapTree::new(owner, child, grant, self.now)?;
             self.table.insert_cap(caller, cap.root(), self.now)
         })
     }
     /// Supply exactly one page to a pager VMO. The caller provides PAGE_SIZE
     /// bytes from the user buffer at `buffer`. The `request` token matches the
-    /// outstanding page-in request; stale or duplicate tokens are silently
-    /// ignored. Only the original pager VMO (not a clone) accepts supply.
+    /// outstanding page-in request; stale or duplicate tokens return NOT_FOUND.
+    /// Only the original pager VMO (not a clone) accepts supply.
     pub fn supply(
         &self,
         handle: Handle,
@@ -106,12 +118,34 @@ where
         buffer: u64,
         memory: &mut impl crate::UserMemory,
     ) -> Result<(), Status> {
+        self.fill_page(handle, offset, Some(request), buffer, memory)
+    }
+    pub fn prefetch(
+        &self,
+        handle: Handle,
+        offset: u64,
+        buffer: u64,
+        memory: &mut impl crate::UserMemory,
+    ) -> Result<(), Status> {
+        self.fill_page(handle, offset, None, buffer, memory)
+    }
+    fn fill_page(
+        &self,
+        handle: Handle,
+        offset: u64,
+        request: Option<u64>,
+        buffer: u64,
+        memory: &mut impl crate::UserMemory,
+    ) -> Result<(), Status> {
         let vmo = self
             .table
             .lookup_object::<Vmo<A, S>>(handle, self.now, Rights::WRITE)?;
         let mut tmp = [0u8; PAGE_SIZE];
         memory.read(buffer, &mut tmp)?;
-        vmo.supply_page(offset, request, &tmp)
+        match request {
+            Some(token) => vmo.supply_page(offset, token, &tmp),
+            None => vmo.prefetch_page(offset, &tmp),
+        }
     }
     /// Read bytes from a VMO into the caller's user buffer. The VMO handle
     /// must carry READ. Each page is committed on demand; paged VMOs may

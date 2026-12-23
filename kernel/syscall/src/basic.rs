@@ -115,10 +115,47 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             cap.object().clone();
         match object.downcast::<axon_object::notification::Notification<A>>() {
             Ok(source) => source.bind(&dest, mask, key, once),
-            Err(other) => other
-                .downcast::<axon_object::slot::Slot<A>>()
-                .map_err(|_| Status::BAD_HANDLE)?
-                .bind_port(&dest, mask, key, once),
+            Err(other) => match other.downcast::<axon_object::slot::Slot<A>>() {
+                Ok(slot) => slot.bind_port(&dest, mask, key, once),
+                Err(other) => other
+                    .downcast::<axon_object::endpoint::Endpoint<A>>()
+                    .map_err(|_| Status::BAD_HANDLE)?
+                    .bind_port(&dest, mask, key, once),
+            },
+        }
+    }
+    fn port_unbind(&mut self, port: Handle, source: Handle, key: u64) -> Result<(), Status> {
+        let now = (self.clock)();
+        let dest = self.table.lookup_object::<axon_object::port::Port<A>>(
+            port,
+            now,
+            axon_abi::Rights::WRITE,
+        )?;
+        let cap = self.table.lookup(source, now, axon_abi::Rights::WAIT)?;
+        let object = cap.object().as_ref() as &dyn core::any::Any;
+        if let Some(note) = object.downcast_ref::<axon_object::notification::Notification<A>>() {
+            note.unbind(&dest, key)
+        } else if let Some(slot) = object.downcast_ref::<axon_object::slot::Slot<A>>() {
+            slot.unbind_port(&dest, key)
+        } else {
+            object
+                .downcast_ref::<axon_object::endpoint::Endpoint<A>>()
+                .ok_or(Status::BAD_HANDLE)?
+                .unbind_port(&dest, key)
+        }
+    }
+    fn notify_take(&mut self, source: Handle, mask: u64) -> Result<u64, Status> {
+        let cap = self
+            .table
+            .lookup(source, (self.clock)(), axon_abi::Rights::WAIT)?;
+        let object = cap.object().as_ref() as &dyn core::any::Any;
+        if let Some(note) = object.downcast_ref::<axon_object::notification::Notification<A>>() {
+            note.try_take(mask)
+        } else {
+            object
+                .downcast_ref::<axon_object::slot::Slot<A>>()
+                .ok_or(Status::BAD_HANDLE)?
+                .take_changes(mask)
         }
     }
     fn futex_wait(&mut self, _: u64, _: u64, _: Instant) -> Result<(), Status> {
@@ -132,20 +169,100 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     }
     fn port_wait(
         &mut self,
-        _: Handle,
+        port: Handle,
         _: Instant,
     ) -> Result<(u64, u64, u64, u64, u64, u64, u64), Status> {
-        Err(Status::BAD_STATE)
+        let now = (self.clock)();
+        let port = self.table.lookup_object::<axon_object::port::Port<A>>(
+            port,
+            now,
+            axon_abi::Rights::WAIT,
+        )?;
+        let packet = port.try_recv()?;
+        Ok((
+            packet.key,
+            packet.kind as u64,
+            packet.signals,
+            packet.data[0],
+            packet.data[1],
+            packet.data[2],
+            packet.data[3],
+        ))
     }
     fn ipc_call(
         &mut self,
-        _: Handle,
+        endpoint: Handle,
+        header_lo: u64,
+        header_hi: u64,
         _: u64,
         _: u64,
-        _: u64,
-        _: u64,
-        _: Instant,
+        deadline: Instant,
     ) -> Result<(), Status> {
+        let now = (self.clock)();
+        let endpoint = self
+            .table
+            .lookup_object::<axon_object::endpoint::Endpoint<A>>(
+                endpoint,
+                now,
+                axon_abi::Rights::WRITE,
+            )?;
+        let header = axon_abi::MsgHeader::from_words([header_lo, header_hi])?;
+        if deadline <= now {
+            return Err(Status::TIMED_OUT);
+        }
+        if header.flags & axon_abi::MsgHeader::ONEWAY != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        if header.handles != 0 || header.len != 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        if header.protocol != endpoint.protocol() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        // A synchronous call requires a scheduler-owned continuation to retain
+        // the Call across syscall return. Basic does not own that continuation.
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn ipc_call_async(
+        &mut self,
+        slot: Handle,
+        lo: u64,
+        hi: u64,
+        _: u64,
+        port: Handle,
+        key: u64,
+    ) -> Result<(), Status> {
+        let header = axon_abi::MsgHeader::from_words([lo, hi])?;
+        if header.flags & axon_abi::MsgHeader::ONEWAY != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        // Basic has no user address space. Native dispatch snapshots payloads.
+        if header.len != 0 || header.handles != 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let message = axon_object::endpoint::Message::new(header, &[])?;
+        self.table
+            .ipc_call_async(self.owner, slot, message, port, key, (self.clock)())
+    }
+    fn ipc_take_reply(
+        &mut self,
+        port: Handle,
+        token: u64,
+        output: u64,
+        capacity: u64,
+    ) -> Result<(), Status> {
+        self.table.ipc_take_reply(port, token, (self.clock)(), |_| {
+            if (output, capacity) == (0, 0) {
+                Ok(())
+            } else {
+                Err(Status::NOT_SUPPORTED)
+            }
+        })
+    }
+    fn ipc_defer_reply(&mut self) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn ipc_finish_reply(&mut self, _: u64, _: u64, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
     fn ipc_reply_recv(
@@ -159,8 +276,33 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     ) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
-    fn ipc_send(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
-        Err(Status::BAD_STATE)
+    fn ipc_send(
+        &mut self,
+        endpoint: Handle,
+        header_lo: u64,
+        header_hi: u64,
+        payload: u64,
+    ) -> Result<(), Status> {
+        let now = (self.clock)();
+        let (endpoint, badge) = self
+            .table
+            .lookup_badged::<axon_object::endpoint::Endpoint<A>>(
+                endpoint,
+                now,
+                axon_abi::Rights::WRITE,
+            )?;
+        let header = axon_abi::MsgHeader::from_words([header_lo, header_hi])?;
+        if header.flags & axon_abi::MsgHeader::ONEWAY == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        if header.handles != 0 || header.len != 0 || payload != 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        if header.protocol != endpoint.protocol() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let message = axon_object::endpoint::Message::new(header, &[])?;
+        axon_object::endpoint::Endpoint::submit(&endpoint, badge, message).map(|_| ())
     }
     fn slot_intercept(
         &mut self,
@@ -187,6 +329,20 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             ep,
             usize::try_from(position).map_err(|_| Status::INVALID_ARGS)?,
         )
+    }
+    fn obj_koid(&mut self, object: Handle) -> Result<u64, Status> {
+        let info =
+            self.table
+                .obj_info(object, axon_abi::ObjInfoTopic::Basic as u32, (self.clock)())?;
+        Ok(info.koid.as_raw())
+    }
+    fn slot_protocol(&mut self, slot: Handle) -> Result<u64, Status> {
+        let slot = self.table.lookup_object::<axon_object::slot::Slot<A>>(
+            slot,
+            (self.clock)(),
+            axon_abi::Rights::INSPECT,
+        )?;
+        Ok(slot.protocol_id())
     }
     fn slot_detach(&mut self, slot: Handle, id: u64) -> Result<(), Status> {
         self.table
@@ -218,9 +374,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
                 now,
                 axon_abi::Rights::MANAGE,
             )?;
-        let protocol = u32::try_from(protocol_id).map_err(|_| Status::INVALID_ARGS)?;
         controller.with_scope(|owner| {
-            axon_object::slot::Slot::new_with(owner, key, protocol, |s| {
+            axon_object::slot::Slot::new_with(owner, key, protocol_id, |s| {
                 self.publish(owner, s.clone(), now)
             })
         })
@@ -261,7 +416,51 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         // The native adapter supplies its owned-RAM frame source.
         Err(Status::BAD_STATE)
     }
+    fn vmo_create_contiguous(&mut self, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_pin(
+        &mut self,
+        _: Handle,
+        _: Handle,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> Result<(Handle, u64), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_unpin(&mut self, _: Handle) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn vmo_clone(&mut self, _: Handle, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn pager_create(&mut self, _: Handle) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_create_paged(&mut self, _: Handle, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_create_shared_paged(&mut self, _: Handle, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_pager_write_view(&mut self, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_writeback_begin(&mut self, _: Handle, _: u64, _: u64) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_writeback_end(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_pager_view(&mut self, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_prefetch(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_fail(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
     fn vmo_supply(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
@@ -377,6 +576,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn ipc_buffer(&mut self) -> Result<u64, Status> {
         Err(Status::BAD_STATE)
     }
+    fn debuglog_read(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn debuglog_write(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
@@ -390,6 +592,19 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     }
     fn handle_dup(&mut self, handle: Handle) -> Result<Handle, Status> {
         self.table.duplicate(self.owner, handle, (self.clock)())
+    }
+    fn handle_restrict(&mut self, handle: Handle, rights: u32) -> Result<Handle, Status> {
+        use axon_abi::Rights;
+        use axon_object::capability::{CapNode, Grant};
+        let rights = Rights::from_bits(rights).ok_or(Status::INVALID_ARGS)?;
+        let now = (self.clock)();
+        let parent = self.table.lookup(handle, now, Rights::DUP)?;
+        let grant = Grant {
+            rights,
+            ..parent.grant()
+        };
+        let child = CapNode::derive(&parent, self.owner, grant, now)?;
+        self.table.insert_cap(self.owner, &child, now)
     }
     fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
         self.table.revoke(handle, (self.clock)()).map(|_| ())

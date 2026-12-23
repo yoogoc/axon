@@ -232,17 +232,22 @@ fn kernel_main() -> ! {
         .find_map(|arg| arg.strip_prefix("fuzz-seconds="))
         .map_or(0, |s| s.parse::<u32>().expect("fuzz duration"))
         .min(3600);
-    init::run(
+    let serving = init::run(
         &image,
         fuzz_seconds,
         archive,
-        (ap_count + 1) as u64,
+        axon_hal::devices::virtio_layout(&boot.device_tree()).ok(),
+        (ap_count + 1) as u32,
         devices
             .memory_bytes
             .map_or(boot.usable_bytes(), |n| n as u64),
     )
-    .expect("init launch and utest report");
-    kprintln!("UTEST PASS: init launched utest-runner and received success");
+    .expect("init launch and startup report");
+    if serving {
+        kprintln!("Service host stopped");
+    } else {
+        kprintln!("UTEST PASS: init launched utest-runner and received success");
+    }
     axon_hal::system_off(devices.psci)
 }
 

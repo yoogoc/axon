@@ -1,0 +1,102 @@
+//! The console and network queues share one cooperative service loop.
+use crate::{console::INPUT, devices::now_ms, editor::Editor, services::Services};
+use axon_abi::Status;
+
+pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
+    let mut editor = Editor::new();
+    let mut input = [0; INPUT];
+    host.console.send(b"ash> ")?;
+    loop {
+        poll_services(&mut host)?;
+        let count = host.console.read(&mut input)?;
+        if count == 0 {
+            // Poll device queues at most one timer tick apart until IRQ binding.
+            host.runtime
+                .block_on(host.runtime.reactor().sleep(1_000_000))??;
+            continue;
+        }
+        for &byte in &input[..count] {
+            let Some(line) = editor
+                .input(byte, &mut host.console)
+                .map_err(|_| Status::BAD_STATE)?
+            else {
+                continue;
+            };
+            let line = line.trim();
+            let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
+            match cmd {
+                "" => {}
+                "help" => {
+                    host.console.send(b"help  ls [path]  cat [-o offset] path  mmap [-o offset] path  cd [path]  pwd  mount  pager  dentries  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\nrealm mounts <path>  realm remount-ro <child> <mount>  call --realm <path> fs mount <json>\r\ncall <key> <method> <json>\r\nafter net.socket connect or accept: stream {\"Send\":{\"data\":[65]}}  stream {\"Receive\":{\"limit\":448}}  stream close\r\ncall fs mount <json> [| lookup <json> | read <json>]  (attachments close at end)\r\ncall fs mount {\"device\":\"tmpfs\",\"read_only\":false} | create {\"name\":\"note\",\"kind\":\"File\",\"mode\":384} | write {\"offset\":0,\"data\":[65]}\r\nafter lookup: | open_stream {\"mode\":\"ReadWrite\"} | write <json> | read <json>  (FIFO, max 4 ops, 448 bytes each)\r\nafter lookup: | mmap {\"offset\":0,\"length\":4096,\"writable\":true} | write <json> | read <json>  (view-relative, same limits)\r\ncall --approve realm apply_patch|revert_patch|dispose_realm <json>\r\nrealm egress deny <port>|redirect <port> <new-port>|off  (temporary TCP rule)\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\ncall journal tail {\"follow\":true}  journal range {\"first_seq\":0,\"limit\":16}  journal next  journal close\r\n")?
+                }
+                "mmap" => crate::mmap::command(&mut host, mmap, arg.trim()).map_err(|_| Status::BAD_STATE)?,
+                "dentries" if arg.is_empty() => {
+                    use core::fmt::Write;
+                    let stats = host.files.root.dentry_stats();
+                    write!(host.console, "hits={} negative={} evictions={}\r\n", stats.hits, stats.negative_hits, stats.evictions).map_err(|_| Status::BAD_STATE)?;
+                }
+                "pager" if arg.is_empty() => {
+                    use core::fmt::Write;
+                    let pager = &host.files.reader;
+                    write!(host.console, "ext4 supplied={} prefetched={} hits={}\r\n", pager.supplied, pager.prefetched, pager.hits).map_err(|_| Status::BAD_STATE)?;
+                }
+                "realm" if arg == "kvd stress" => crate::kvd::command(&mut host, kvd).map_err(|_| Status::BAD_STATE)?,
+                "patch" => host.patch(arg.trim()).map_err(|_| Status::BAD_STATE)?,
+                "journal" if arg.starts_with("range ") || matches!(arg, "next" | "close") => {
+                    use core::fmt::Write;
+                    match host.journal_stream(arg) {
+                        Ok(result) => write!(host.console, "{result}\r\n"),
+                        Err(error) => write!(host.console, "journal: {error:?}\r\n"),
+                    }.map_err(|_| Status::BAD_STATE)?;
+                }
+                "journal" => host.show_journal(arg.trim()).map_err(|_| Status::BAD_STATE)?,
+                "call" => host.call(arg.trim(), mmap).map_err(|_| Status::BAD_STATE)?,
+                "stream" => {
+                    use core::fmt::Write;
+                    match host.stream(arg.trim()) {
+                        Ok(done) => write!(host.console, "{done}\r\n"),
+                        Err(error) => write!(host.console, "stream: {error:?}\r\n"),
+                    }.map_err(|_| Status::BAD_STATE)?;
+                }
+                "realm" if arg.starts_with("egress ") => {
+                    use core::fmt::Write;
+                    match host.egress(arg[7..].trim()) {
+                        Ok(()) => host.console.write_str("egress: ok\r\n"),
+                        Err(error) => write!(host.console, "egress: {error:?}\r\n"),
+                    }.map_err(|_| Status::BAD_STATE)?;
+                }
+                "realm" if arg.starts_with("counter ") => {
+                    let before = host.counter.instance();
+                    let result = host.counter.command(arg[8..].trim(), &mut host.console);
+                    host.counter_changed(before);
+                    result.map_err(|_| Status::BAD_STATE)?;
+                }
+                "realm" | "slot" => host.inspect(cmd, arg.trim()).map_err(|_| Status::BAD_STATE)?,
+                "ls" | "cat" | "cd" | "pwd" | "mount" => host.files
+                    .command(cmd, arg.trim(), &mut host.console)
+                    .map_err(|_| Status::BAD_STATE)?,
+                "events" => host.show_events(arg.trim()).map_err(|_| Status::BAD_STATE)?,
+                "exit" if arg.is_empty() => return host.shutdown(),
+                _ => host.console.send(b"ash: unknown command\r\n")?,
+            }
+            host.console.send(b"ash> ")?;
+        }
+    }
+}
+
+pub fn poll_services(host: &mut Services) -> Result<(), Status> {
+    let before = host.counter.instance();
+    host.counter.poll()?;
+    host.counter_changed(before);
+    host.poll_logs()?;
+    if let Some(subscription) = &mut host.subscription {
+        subscription.poll();
+    }
+    host.observe_link();
+    if let Some(net) = &mut host.network {
+        let ms = now_ms()?;
+        net.poll(ms);
+        host.socket.poll(net, ms);
+    }
+    Ok(())
+}

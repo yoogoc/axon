@@ -1,0 +1,10 @@
+[plugin]
+name = "demo-instance"
+version = "0.1.0"
+form = "process"
+binary = "demo-instance"
+
+# The process host supplies a private lifecycle endpoint, not a realm service.
+[inject]
+
+[provide]

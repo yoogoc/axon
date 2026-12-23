@@ -1,0 +1,14 @@
+[package]
+name = "axon-vfsd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+axon-axi = { path = "../axon-axi" }
+
+[build-dependencies]
+axon-axi = { path = "../axon-axi" }

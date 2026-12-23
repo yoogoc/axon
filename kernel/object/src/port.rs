@@ -49,6 +49,7 @@ pub enum ArmResult<A: BlockAllocator> {
 struct Deferred {
     id: axon_abi::Koid,
     packet: Option<PortPacket>,
+    reply_key: Option<u64>,
     detached: bool,
 }
 struct State<A: BlockAllocator> {
@@ -123,11 +124,27 @@ impl<A: BlockAllocator + Send + Sync + 'static> Port<A> {
     }
 }
 impl<A: BlockAllocator> Port<A> {
-    // Reserve overflow storage at bind time. Signal publication cannot allocate.
+    // Reserve overflow storage before publication. One-shot replies have their
+    // own slots and cannot coalesce; limit outstanding replies to Port capacity.
     pub(crate) fn reserve_signal(&self) -> Result<axon_abi::Koid, Status> {
+        self.reserve_packet(None)
+    }
+    pub(crate) fn reserve_packet(&self, reply_key: Option<u64>) -> Result<axon_abi::Koid, Status> {
         let mut state = self.state.lock();
-        if state.closed {
+        if state.closed || self.header.base().scope_closed() {
             return Err(Status::PEER_CLOSED);
+        }
+        if let Some(key) = reply_key {
+            let mut count = 0;
+            for used in state.deferred.iter().filter_map(|d| d.reply_key) {
+                if used == key {
+                    return Err(Status::ALREADY_EXISTS);
+                }
+                count += 1;
+            }
+            if count >= self.capacity {
+                return Err(Status::SHOULD_WAIT);
+            }
         }
         let id = crate::identity::next()?;
         state
@@ -137,11 +154,12 @@ impl<A: BlockAllocator> Port<A> {
         state.deferred.push(Deferred {
             id,
             packet: None,
+            reply_key,
             detached: false,
         });
         Ok(id)
     }
-    pub(crate) fn release_signal(&self, id: axon_abi::Koid) {
+    pub(crate) fn release_packet(&self, id: axon_abi::Koid) {
         let mut state = self.state.lock();
         if let Some(index) = state.deferred.iter().position(|d| d.id == id) {
             if state.deferred[index].packet.is_none() {
@@ -151,7 +169,7 @@ impl<A: BlockAllocator> Port<A> {
             }
         }
     }
-    pub(crate) fn enqueue_signal(
+    pub(crate) fn enqueue_reserved(
         &self,
         id: axon_abi::Koid,
         packet: PortPacket,
@@ -265,7 +283,11 @@ impl<A: BlockAllocator> Port<A> {
                 }
             }
             let readable = if state.len != 0 { signals::READABLE } else { 0 };
-            let writable = if !state.closed { signals::WRITABLE } else { 0 };
+            let writable = if !state.closed && state.len < self.capacity {
+                signals::WRITABLE
+            } else {
+                0
+            };
             self.header
                 .signals()
                 .update(signals::READABLE | signals::WRITABLE, readable | writable);

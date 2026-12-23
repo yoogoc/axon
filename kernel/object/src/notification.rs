@@ -22,7 +22,7 @@ struct Binding<A: BlockAllocator> {
 impl<A: BlockAllocator> Drop for Binding<A> {
     fn drop(&mut self) {
         if let Some(port) = self.port.upgrade() {
-            port.release_signal(self.id);
+            port.release_packet(self.id);
         }
     }
 }
@@ -33,9 +33,25 @@ struct State<A: BlockAllocator> {
 /// Payload publication is serialized with binding and terminal close.
 pub struct Notification<A: BlockAllocator> {
     header: ObjectHeader<A>,
-    source: Koid,
     bits: SignalState,
+    ports: Subscriptions<A>,
+}
+/// Embedded in the object providing the readiness level. No extra object
+/// quota or binding allocations until the first Port observer is registered.
+pub(crate) struct Subscriptions<A: BlockAllocator> {
+    source: Koid,
     state: SpinLock<State<A>>,
+}
+impl<A: BlockAllocator> Subscriptions<A> {
+    pub(crate) fn new(owner: &Scope<A>, source: Koid) -> Self {
+        Self {
+            source,
+            state: SpinLock::new(State {
+                closed: false,
+                bindings: Vec::new_in(owner.allocator()),
+            }),
+        }
+    }
 }
 impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
     // Private companion: lifetime and closure are controlled by the parent,
@@ -43,13 +59,9 @@ impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
     pub(crate) fn companion(owner: &Scope<A>, source: Koid) -> Result<ScopedArc<Self, A>, Status> {
         owner.prepare_object(ObjKind::Notification, |header| {
             Ok(Self {
-                source,
+                ports: Subscriptions::new(owner, source),
                 header,
                 bits: SignalState::new(0),
-                state: SpinLock::new(State {
-                    closed: false,
-                    bindings: Vec::new_in(owner.allocator()),
-                }),
             })
         })
     }
@@ -64,13 +76,9 @@ impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
             ObjKind::Notification,
             |header| {
                 Ok(Self {
-                    source: header.base().info().koid,
+                    ports: Subscriptions::new(owner, header.base().info().koid),
                     header,
                     bits: SignalState::new(0),
-                    state: SpinLock::new(State {
-                        closed: false,
-                        bindings: Vec::new_in(owner.allocator()),
-                    }),
                 })
             },
             publish,
@@ -79,7 +87,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Notification<A> {
 }
 impl<A: BlockAllocator> Notification<A> {
     pub(crate) fn id(&self) -> Koid {
-        self.source
+        self.ports.source
     }
     fn readiness(&self) -> &SignalState {
         self.header.base().signal_state()
@@ -93,6 +101,21 @@ impl<A: BlockAllocator> Notification<A> {
         key: u64,
         once: bool,
     ) -> Result<(), Status> {
+        self.ports.bind(port, mask, key, once, &self.bits)
+    }
+    pub fn unbind(&self, port: &ScopedArc<Port<A>, A>, key: u64) -> Result<(), Status> {
+        self.ports.unbind(port, key)
+    }
+}
+impl<A: BlockAllocator> Subscriptions<A> {
+    pub(crate) fn bind(
+        &self,
+        port: &ScopedArc<Port<A>, A>,
+        mask: u64,
+        key: u64,
+        once: bool,
+        level: &SignalState,
+    ) -> Result<(), Status> {
         if mask == 0 {
             return Err(Status::INVALID_ARGS);
         }
@@ -101,6 +124,7 @@ impl<A: BlockAllocator> Notification<A> {
             return Err(Status::PEER_CLOSED);
         }
         let weak = Arc::downgrade(port);
+        state.bindings.retain(|b| b.port.strong_count() != 0);
         if state
             .bindings
             .iter()
@@ -118,74 +142,96 @@ impl<A: BlockAllocator> Notification<A> {
             mask,
             key,
             once,
-            pending: self.bits.load() & mask,
+            pending: level.load() & mask,
         });
         drop(state);
         self.flush();
         Ok(())
     }
-    pub fn signal(&self, bits: u64) -> Result<(), Status> {
+    /// Stop future delivery. A packet already committed to the Port (including
+    /// its overflow reservation) remains readable under the original key.
+    pub fn unbind(&self, port: &ScopedArc<Port<A>, A>, key: u64) -> Result<(), Status> {
+        let weak = Arc::downgrade(port);
+        let mut state = self.state.lock();
+        let index = state
+            .bindings
+            .iter()
+            .position(|b| b.key == key && b.port.ptr_eq(&weak))
+            .ok_or(Status::NOT_FOUND)?;
+        let binding = state.bindings.swap_remove(index);
+        drop(state);
+        drop(binding);
+        Ok(())
+    }
+    /// Mark under the producer lock, then flush after releasing that lock.
+    pub(crate) fn mark(&self, bits: u64, publish: impl FnOnce()) -> Result<(), Status> {
         let mut state = self.state.lock();
         if state.closed {
             return Err(Status::PEER_CLOSED);
         }
-        if self.bits.update(0, bits) != 0 {
-            self.readiness().update(0, signals::READABLE);
-        }
+        publish();
         for binding in &mut state.bindings {
             binding.pending |= bits & binding.mask;
         }
-        drop(state);
-        self.flush();
         Ok(())
     }
     /// Never invoke a waiter under the notification lock.
-    fn flush(&self) {
+    pub(crate) fn flush(&self) {
         let mut index = 0;
         loop {
             let mut state = self.state.lock();
-            let Some(binding) = state.bindings.get_mut(index) else {
+            // A callback may unbind and swap a pending entry behind our cursor.
+            let Some(i) = state
+                .bindings
+                .iter()
+                .enumerate()
+                .skip(index)
+                .chain(state.bindings.iter().enumerate().take(index))
+                .find_map(|(i, b)| (b.pending != 0).then_some(i))
+            else {
                 break;
             };
+            let binding = &mut state.bindings[i];
             let Some(port) = binding.port.upgrade() else {
-                state.bindings.swap_remove(index);
+                state.bindings.swap_remove(i);
                 continue;
             };
-            let queued = if binding.pending != 0 {
-                let packet = PortPacket {
-                    key: binding.key,
-                    kind: PacketKind::Signal,
-                    signals: binding.pending,
-                    data: [self.id().as_raw(), 0, 0, 0],
-                };
-                match port.enqueue_signal(binding.id, packet) {
-                    Ok(sent) => {
-                        binding.pending = 0;
-                        if binding.once {
-                            state.bindings.swap_remove(index);
-                        } else {
-                            index += 1;
-                        }
-                        Some(sent)
-                    }
-                    Err(Status::PEER_CLOSED) => {
-                        state.bindings.swap_remove(index);
-                        None
-                    }
-                    Err(_) => {
-                        index += 1;
-                        None
-                    }
-                }
-            } else {
-                index += 1;
-                None
+            let packet = PortPacket {
+                key: binding.key,
+                kind: PacketKind::Signal,
+                signals: binding.pending,
+                data: [self.source.as_raw(), 0, 0, 0],
             };
+            let queued = port.enqueue_reserved(binding.id, packet);
+            if binding.once || queued.is_err() {
+                state.bindings.swap_remove(i);
+                index = i;
+            } else {
+                binding.pending = 0;
+                index = i + 1;
+            }
             drop(state);
-            if let Some(queued) = queued {
+            if let Ok(queued) = queued {
                 queued.notify();
             }
         }
+    }
+}
+impl<A: BlockAllocator> Notification<A> {
+    pub fn signal(&self, bits: u64) -> Result<(), Status> {
+        self.mark(bits)?;
+        self.flush();
+        Ok(())
+    }
+    pub(crate) fn mark(&self, bits: u64) -> Result<(), Status> {
+        self.ports.mark(bits, || {
+            if self.bits.update(0, bits) != 0 {
+                self.readiness().update(0, signals::READABLE);
+            }
+        })
+    }
+    pub(crate) fn flush(&self) {
+        self.ports.flush();
     }
     /// Consume currently pending bits from mask, preserving all other bits.
     /// Buffered signals remain readable after close; once matching bits are
@@ -195,7 +241,7 @@ impl<A: BlockAllocator> Notification<A> {
         if mask == 0 {
             return Err(Status::INVALID_ARGS);
         }
-        let state = self.state.lock();
+        let state = self.ports.state.lock();
         let taken = self.bits.take(mask);
         if self.bits.load() == 0 {
             self.readiness().update(signals::READABLE, 0);
@@ -212,15 +258,43 @@ impl<A: BlockAllocator> Notification<A> {
         self.bits.load()
     }
     pub fn is_closed(&self) -> bool {
-        self.state.lock().closed
+        self.ports.state.lock().closed
     }
     pub(crate) fn close(&self) {
+        self.ports.close(self.readiness());
+    }
+}
+impl<A: BlockAllocator> Subscriptions<A> {
+    pub(crate) fn close(&self, readiness: &SignalState) {
         let mut state = self.state.lock();
+        if state.closed {
+            return;
+        }
         state.closed = true;
-        state.bindings.clear();
-        // Pending bits and READABLE survive closure until consumed. Object
-        // DISPOSING/DISPOSED and other readiness bits are preserved as well.
-        self.readiness().update(0, signals::PEER_CLOSED);
+        // Pending bits and READABLE survive closure until consumed.
+        readiness.update(0, signals::PEER_CLOSED);
+        // Move the subscriptions out before waking anyone. A terminal packet
+        // must not alias any of the 64 valid Notification payload bits.
+        let empty = Vec::new_in(state.bindings.allocator().clone());
+        let bindings = core::mem::replace(&mut state.bindings, empty);
+        drop(state);
+        for binding in bindings {
+            if let Some(port) = binding.port.upgrade() {
+                let packet = PortPacket {
+                    key: binding.key,
+                    kind: if binding.pending == 0 {
+                        PacketKind::PeerClosed
+                    } else {
+                        PacketKind::Signal
+                    },
+                    signals: binding.pending,
+                    data: [self.source.as_raw(), 0, 0, 0],
+                };
+                if let Ok(queued) = port.enqueue_reserved(binding.id, packet) {
+                    queued.notify();
+                }
+            }
+        }
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for Notification<A> {

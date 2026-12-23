@@ -127,7 +127,19 @@ impl<M: TableMemory> ArmPageTable<M> {
         if self.kind != TableKind::User {
             return Err(UserRunError::Table(MapError::InvalidFlags));
         }
-        self.validate_user_level(self.root, 0, 0, &mut retained)
+        self.validate_user_level(self.root, 0, 0, &mut retained, &|_, _| false)
+    }
+    /// Device leaves require a separate, exact VA-to-PA platform grant. They
+    /// cannot be authorized by a RAM owner or grant executable access.
+    pub fn validate_driver_pages(
+        &self,
+        mut retained: impl FnMut(VAddr, PAddr) -> bool,
+        device: impl Fn(VAddr, PAddr) -> bool,
+    ) -> Result<(), UserRunError> {
+        if self.kind != TableKind::User {
+            return Err(UserRunError::Table(MapError::InvalidFlags));
+        }
+        self.validate_user_level(self.root, 0, 0, &mut retained, &device)
     }
     fn validate_user_level(
         &self,
@@ -135,6 +147,7 @@ impl<M: TableMemory> ArmPageTable<M> {
         base: VAddr,
         level: usize,
         retained: &mut impl FnMut(VAddr, PAddr) -> bool,
+        device: &impl Fn(VAddr, PAddr) -> bool,
     ) -> Result<(), UserRunError> {
         let corrupt = UserRunError::Table(MapError::CorruptTable);
         if !self.memory.contains_table(table) {
@@ -151,20 +164,22 @@ impl<M: TableMemory> ArmPageTable<M> {
                 if descriptor != pa | TABLE {
                     return Err(corrupt);
                 }
-                self.validate_user_level(pa, va, level + 1, retained)?;
+                self.validate_user_level(pa, va, level + 1, retained, device)?;
             } else {
                 let flags = flags(descriptor);
                 if level != 3
                     || !contains(TableKind::User, va)
                     || !flags.user
-                    || flags.memory != MemoryType::Normal
                     || flags.validate().is_err()
                     || descriptor != pa | attributes(flags) | TABLE
                 {
                     return Err(corrupt);
                 }
-                if !retained(va, pa) {
-                    return Err(UserRunError::InvalidBacking);
+                match flags.memory {
+                    MemoryType::Normal if retained(va, pa) => {}
+                    MemoryType::Normal => return Err(UserRunError::InvalidBacking),
+                    MemoryType::Device if !flags.executable && device(va, pa) => {}
+                    _ => return Err(corrupt),
                 }
             }
         }

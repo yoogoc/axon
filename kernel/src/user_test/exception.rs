@@ -113,7 +113,13 @@ fn case(parent: &Scope<SlabAllocator>, mode: u8) -> Result {
             .start(State::new(
                 CODE,
                 DATA + 4096,
-                FAULT + u64::from(matches!(mode, 7 | 13)),
+                // Isolate PC alignment from instruction translation. TCG may
+                // fetch the target page before translating the unaligned PC.
+                if mode == 13 {
+                    CODE + 1
+                } else {
+                    FAULT + u64::from(mode == 7)
+                },
                 DATA,
             ))
             .map_err(|_| "exception start")?;
@@ -256,7 +262,7 @@ fn case(parent: &Scope<SlabAllocator>, mode: u8) -> Result {
                 };
                 let expected_pc = match mode {
                     8 => FAULT,
-                    13 => FAULT + 1,
+                    13 => CODE + 1,
                     _ => CODE + 4,
                 };
                 let expected_address = if mode == 13 {

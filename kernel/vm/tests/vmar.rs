@@ -1,6 +1,8 @@
 #![feature(allocator_ext)]
 #[path = "vmar/copy.rs"]
 mod copy;
+#[path = "vmar/dma.rs"]
+mod dma;
 #[path = "vmar/execution.rs"]
 mod execution;
 #[path = "vmar/ranges.rs"]

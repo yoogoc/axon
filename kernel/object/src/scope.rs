@@ -613,6 +613,13 @@ impl<A: BlockAllocator> Scope<A> {
         {
             return Err(Status::INVALID_ARGS);
         }
+        if let EffectEntry::TrackedObject(object) = &entry
+            && object
+                .upgrade()
+                .is_none_or(|object| object.info().scope != self.id())
+        {
+            return Err(Status::INVALID_ARGS);
+        }
         if let EffectEntry::Capability(node) = &entry
             && node.upgrade().is_none_or(|node| node.scope() != self.id())
         {

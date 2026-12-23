@@ -1,0 +1,16 @@
+[package]
+name = "axon-logd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+axon-abi = { path = "../axon-abi" }
+axon-axi = { path = "../axon-axi" }
+axon-journald = { path = "../axon-journald" }
+
+[build-dependencies]
+axon-axi = { path = "../axon-axi" }

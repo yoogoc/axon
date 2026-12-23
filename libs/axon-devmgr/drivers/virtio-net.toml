@@ -1,0 +1,3 @@
+[match]
+compatible = ["virtio,mmio"]
+virtio_device_id = [1]

@@ -58,9 +58,11 @@ pub(super) fn map(
     let end = table.lookup_object::<End>(handle, crate::time::now(), Rights::MAP)?;
     let backing = end.backing();
     let layout = end.layout();
-    let info = root.map(
+    // Channel MAP grants shared data access, never execution of peer-written bytes.
+    let info = root.map_with_rights(
         caller,
         backing,
+        Rights::MAP | Rights::READ | Rights::WRITE,
         MapRequest {
             placement: Placement::Anywhere {
                 alignment: PAGE_SIZE as u64,

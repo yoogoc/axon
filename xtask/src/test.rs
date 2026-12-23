@@ -55,7 +55,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     .into();
     crate::build(options.release)?;
-    crate::image::prepare(options.release, &options.cmdline)?;
+    crate::image::prepare(options.release, &options.cmdline, options.profile)?;
     let log = format!(
         "target/ktest-{}-{}{}{}.log",
         options.accel,
@@ -80,8 +80,8 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         println!("TCG correctness clock: fixed instruction counting (8 ns/instruction)");
     }
     let status = run_child(command, Path::new(&log), Duration::from_secs(180));
-    let output = fs::read_to_string(&log)?;
-    for line in output.lines().filter(|line| line.starts_with("KTEST ")) {
+    let output = protocol(&fs::read(&log)?)?;
+    for line in output.lines() {
         println!("{line}");
     }
     println!("QEMU serial log: {log}");
@@ -94,7 +94,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
-struct ChildGuard(Child);
+pub(crate) struct ChildGuard(pub(crate) Child);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
@@ -125,6 +125,19 @@ fn run_child(
         thread::sleep(Duration::from_millis(10));
     }
 }
+// Firmware and launcher stderr (notably WSL's UTF-16 diagnostics) share
+// the serial log. Decode only protocol records, without lossy substitution.
+fn protocol(bytes: &[u8]) -> Result<String, std::str::Utf8Error> {
+    let mut records = String::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.starts_with(b"KTEST ") {
+            records.push_str(std::str::from_utf8(line)?);
+            records.push('\n');
+        }
+    }
+    Ok(records)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Summary {
     passed: usize,
@@ -187,6 +200,12 @@ fn parse(log: &str) -> Result<Summary, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn binary_noise_does_not_hide_failures_or_corrupt_records() {
+        let log = b"\xff\xfew\0s\0l\0\nKTEST BEGIN a\r\nKTEST FAIL a: boom\r\nKTEST SUMMARY passed=0 failed=1\n";
+        assert_eq!(parse(&protocol(log).unwrap()).unwrap().failed, 1);
+        assert!(protocol(b"KTEST PASS \xff\n").is_err());
+    }
     #[test]
     fn rejects_false_success_from_incomplete_or_inconsistent_logs() {
         let good = "firmware noise\nKTEST BEGIN a\nKTEST PASS a\nKTEST SUMMARY passed=1 failed=0\n";

@@ -1,0 +1,205 @@
+//! Trusted, colocated boot drivers. Only this process gets the driver record.
+use axon_abi::{
+    Handle, Instant, Status,
+    bootstrap::{DriverMemory, VirtioLayout},
+    ipc::MAX_FRAME,
+};
+use axon_devmgr::MatchedTransport;
+use axon_virtio::{
+    Error, Transport,
+    dma::{Mmio, Queue},
+    drivers::RNG_DEVICE_ID,
+    rng::{self, ReadError},
+};
+
+pub struct Devices {
+    memory: DriverMemory,
+    layout: VirtioLayout,
+    available: [Option<MatchedTransport<Mmio>>; 32],
+    inventory: axon_devmgr::DeviceTree,
+    pending: Option<alloc::string::String>,
+    pages: u8,
+}
+pub struct Device(pub Transport<Mmio>);
+impl Drop for Device {
+    fn drop(&mut self) {
+        // Do not reclaim the driver's DMA pages while its queues are live.
+        self.0.reset().expect("virtio reset");
+    }
+}
+
+fn driver_error(error: Error) -> Status {
+    axon_rt::println!("virtio: {error:?}");
+    Status::BAD_STATE
+}
+impl Devices {
+    /// # Safety
+    /// Called once with the initial process's kernel-only bootstrap endpoint.
+    /// Its VMAR mappings must be retained while any driver is live.
+    pub unsafe fn receive(endpoint: Handle) -> Result<(Self, axon_sys::OwnedHandle), Status> {
+        let mut buf = alloc::vec![0; MAX_FRAME];
+        let record = axon_sys::ipc::reply_recv(endpoint, None, &mut buf, Instant(0))?;
+        let (memory, layout, reader) = VirtioLayout::unpack(record.header, record.payload)?;
+        // SAFETY: a distinct entry installed by the kernel for this one-shot receiver.
+        let reader = unsafe { axon_sys::OwnedHandle::from_raw(reader) };
+        let align = DriverMemory::DMA_SIZE.next_power_of_two();
+        if !memory.physical[0].is_multiple_of(align)
+            || memory
+                .physical
+                .windows(2)
+                .any(|pair| pair[0] + DriverMemory::PAGE != pair[1])
+        {
+            return Err(Status::INVALID_ADDRESS);
+        }
+        axon_rt::println!(
+            "devmgr: {} contiguous DMA pages, alignment {align}",
+            DriverMemory::PAGES
+        );
+        let mut inventory = axon_devmgr::DeviceTree::new(layout.irqs.len());
+        let mut available = core::array::from_fn(|_| None);
+        for (i, slot) in available.iter_mut().enumerate() {
+            let offset = i as u64 * VirtioLayout::STRIDE;
+            // SAFETY: the kernel validated the complete aperture. Construct each
+            // exclusive register view once; probing only reads identification.
+            let regs = unsafe { Mmio::new((memory.mmio + offset) as usize) };
+            match Transport::new(regs) {
+                Ok(transport) => {
+                    let path = alloc::format!("/virtio_mmio@{:x}", layout.base + offset);
+                    let device = axon_devmgr::Device {
+                        name: &path,
+                        compatible: "virtio,mmio",
+                        irq: Some(layout.irqs[i].into()),
+                    };
+                    *slot = inventory
+                        .preprobe(device, transport)
+                        .map_err(|_| Status::BAD_STATE)?;
+                }
+                Err(Error::NoDevice) => (),
+                Err(error) => return Err(driver_error(error)),
+            }
+        }
+        Ok((
+            Self {
+                memory,
+                layout,
+                available,
+                inventory,
+                pending: None,
+                pages: 0,
+            },
+            reader,
+        ))
+    }
+    pub fn bind_pending(&mut self, instance: u64) -> Result<(), Status> {
+        if let Some(path) = self.pending.take() {
+            self.inventory
+                .bind_driver(&path, instance)
+                .map_err(|_| Status::BAD_STATE)?;
+        }
+        Ok(())
+    }
+    pub fn finish_inventory(&mut self) -> axon_devmgr::DeviceTree {
+        core::mem::replace(&mut self.inventory, axon_devmgr::DeviceTree::new(0))
+    }
+    pub fn take(&mut self, id: u32, required: u64, optional: u64) -> Result<Device, Status> {
+        if self.pending.is_some() {
+            return Err(Status::BAD_STATE);
+        }
+        let (i, mut transport) =
+            MatchedTransport::take(&mut self.available, id).map_err(|e| match e {
+                axon_devmgr::Error::NotFound => Status::NOT_FOUND,
+                _ => Status::BAD_STATE,
+            })?;
+        transport
+            .initialize(required, optional)
+            .map_err(driver_error)?;
+        let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
+        self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
+        axon_rt::println!(
+            "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
+            self.layout.irqs[i]
+        );
+        Ok(Device(transport))
+    }
+    pub fn queue(&mut self, device: &mut Device, index: u32) -> Result<Queue, Status> {
+        self.queue_window(device, index, 1)
+    }
+    pub fn queue_window(
+        &mut self,
+        device: &mut Device,
+        index: u32,
+        pages: usize,
+    ) -> Result<Queue, Status> {
+        let i = self.pages as usize;
+        let end = i.checked_add(pages).ok_or(Status::NO_RESOURCES)?;
+        let physical = *self
+            .memory
+            .physical
+            .get(i..end)
+            .and_then(|p| p.first())
+            .ok_or(Status::NO_RESOURCES)?;
+        self.pages = end as u8;
+        let page = self.memory.dma + i as u64 * DriverMemory::PAGE;
+        // SAFETY: each zeroed root-owned frame is granted once and remains
+        // pinned across all calls until the boot driver host terminates.
+        // The receive path checked physical adjacency for the entire window.
+        unsafe { Queue::attach_window(&mut device.0, index, page as usize, physical, pages) }
+            .map_err(driver_error)
+    }
+}
+
+pub struct Rng {
+    device: Device,
+    queue: Queue,
+}
+
+impl Rng {
+    pub fn open(devices: &mut Devices) -> Result<Self, Status> {
+        let mut device = devices.take(RNG_DEVICE_ID, 0, 0)?;
+        let queue = devices.queue(&mut device, 0)?;
+        device.0.driver_ready().map_err(driver_error)?;
+        Ok(Self { device, queue })
+    }
+
+    pub fn seed(&mut self) -> Result<u64, Status> {
+        let mut bytes = [0; 16];
+        self.fill(&mut bytes)?;
+        axon_rt::println!("devmgr: dev.rng.0 returned {} bytes", bytes.len());
+        Ok(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+    }
+
+    pub fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Status> {
+        // Leave time for the IPC reply before the two-second client deadline.
+        let deadline = now_ms()? + 1000;
+        rng::fill(
+            &mut self.device.0,
+            &mut self.queue,
+            bytes,
+            || !matches!(now_ms(), Ok(now) if now < deadline),
+        )
+        .map_err(|error| match error {
+            ReadError::Timeout => Status::TIMED_OUT,
+            ReadError::Device(Error::QueueUnavailable) => Status::SHOULD_WAIT,
+            ReadError::Device(error) => driver_error(error),
+        })
+    }
+}
+
+pub fn now_ms() -> Result<i64, Status> {
+    // SAFETY: clock_get has no pointer or handle arguments.
+    Ok((unsafe { axon_sys::clock_get()? }.0 / 1_000_000) as i64)
+}
+pub fn wait(queue: &mut Queue) -> Result<usize, Status> {
+    let deadline = now_ms()? + 2000;
+    loop {
+        for _ in 0..128 {
+            if let Some(n) = queue.poll().map_err(driver_error)? {
+                return Ok(n);
+            }
+            core::hint::spin_loop();
+        }
+        if now_ms()? >= deadline {
+            return Err(Status::TIMED_OUT);
+        }
+    }
+}

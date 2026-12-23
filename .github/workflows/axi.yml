@@ -1,0 +1,49 @@
+name: AXI compatibility
+on:
+  pull_request:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check AXI schemas against the event baseline
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Checkout is the proposed merge, so compare to its exact base.
+            baseline="${PR_BASE:?missing PR base SHA}"
+          elif [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            # New branches have no previous tip. Only an initial default-branch
+            # push has no independent baseline at all.
+            if [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+              cargo xtask axi-check --validate-only
+              exit 0
+            fi
+            baseline=$(git merge-base HEAD "refs/remotes/origin/$DEFAULT_BRANCH")
+          else
+            baseline="${BEFORE:?missing previous push SHA}"
+          fi
+          # A forced push can leave the previous tip outside all fetched refs.
+          if ! git cat-file -e "$baseline^{commit}"; then
+            git fetch --no-tags origin "$baseline"
+          fi
+          cargo xtask axi-check --baseline "$baseline"
+      - name: Test AXI compatibility rules and Git fixtures
+        run: |
+          cargo test --locked -p axon-axi
+          cargo test --locked -p xtask axi::

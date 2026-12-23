@@ -54,6 +54,8 @@ struct Running<'a, H> {
     futex: Option<(super::futex::Ticket, Instant)>,
     port_wait: Option<(PortRef, Instant)>,
     ipc: Option<super::ipc::Request>,
+    reply_slot: &'a mut Option<axon_object::endpoint::Reply<SlabAllocator>>,
+    deferred: &'a mut axon_object::endpoint::DeferredReplies<SlabAllocator>,
     disposal: Option<DisposalWait<SlabAllocator>>,
 }
 impl<H: Handler> Handler for Running<'_, H> {
@@ -99,6 +101,26 @@ impl<H: Handler> Handler for Running<'_, H> {
             );
         }
         self.basic.port_bind(port, notification, mask, key, mode)
+    }
+    fn port_unbind(&mut self, port: Handle, source: Handle, key: u64) -> Result<(), Status> {
+        let now = crate::time::now();
+        if let Ok(end) =
+            self.table
+                .lookup_object::<super::channel::End>(source, now, axon_abi::Rights::WAIT)
+        {
+            let dest = self
+                .table
+                .lookup_object::<axon_object::port::Port<SlabAllocator>>(
+                    port,
+                    now,
+                    axon_abi::Rights::WRITE,
+                )?;
+            return end.unbind(&dest, key);
+        }
+        self.basic.port_unbind(port, source, key)
+    }
+    fn notify_take(&mut self, source: Handle, mask: u64) -> Result<u64, Status> {
+        self.basic.notify_take(source, mask)
     }
     fn futex_wait(&mut self, address: u64, expected: u64, deadline: Instant) -> Result<(), Status> {
         self.futex = Some((
@@ -161,6 +183,76 @@ impl<H: Handler> Handler for Running<'_, H> {
         )?);
         Ok(())
     }
+    fn ipc_call_async(
+        &mut self,
+        slot: Handle,
+        lo: u64,
+        hi: u64,
+        payload: u64,
+        port: Handle,
+        key: u64,
+    ) -> Result<(), Status> {
+        let header = axon_abi::MsgHeader::from_words([lo, hi])?;
+        if header.flags & axon_abi::MsgHeader::ONEWAY != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let message = super::ipc::snapshot(
+            self.owner,
+            self.table,
+            &mut self.scope_memory,
+            header,
+            payload,
+        )?;
+        self.table
+            .ipc_call_async(self.owner, slot, message, port, key, crate::time::now())
+    }
+    fn ipc_take_reply(
+        &mut self,
+        port: Handle,
+        token: u64,
+        output: u64,
+        capacity: u64,
+    ) -> Result<(), Status> {
+        axon_syscall::ipc::take_reply(
+            self.owner,
+            self.table,
+            &mut self.scope_memory,
+            port,
+            token,
+            (output, capacity),
+            crate::time::now,
+        )
+    }
+    fn ipc_defer_reply(&mut self) -> Result<u64, Status> {
+        self.deferred
+            .save(self.reply_slot.take().ok_or(Status::BAD_STATE)?)
+    }
+    fn ipc_finish_reply(
+        &mut self,
+        token: u64,
+        lo: u64,
+        hi: u64,
+        payload: u64,
+    ) -> Result<(), Status> {
+        if (lo, hi, payload) == (0, 0, 0) {
+            drop(self.deferred.take(token)?);
+            return Ok(());
+        }
+        let header = axon_abi::MsgHeader::from_words([lo, hi])?;
+        if header.flags & axon_abi::MsgHeader::ONEWAY != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        // A user page fault can restart dispatch. Consume nothing until the
+        // entire snapshot is ready, exactly as for an implicit reply.
+        let message = super::ipc::snapshot(
+            self.owner,
+            self.table,
+            &mut self.scope_memory,
+            header,
+            payload,
+        )?;
+        self.deferred.finish(token, message, crate::time::now())
+    }
     fn ipc_reply_recv(
         &mut self,
         endpoint: Handle,
@@ -208,6 +300,12 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn slot_intercept(&mut self, slot: Handle, ep: Handle, pos: u64) -> Result<u64, Status> {
         self.basic.slot_intercept(slot, ep, pos)
     }
+    fn obj_koid(&mut self, object: Handle) -> Result<u64, Status> {
+        self.basic.obj_koid(object)
+    }
+    fn slot_protocol(&mut self, slot: Handle) -> Result<u64, Status> {
+        self.basic.slot_protocol(slot)
+    }
     fn slot_detach(&mut self, slot: Handle, id: u64) -> Result<(), Status> {
         self.basic.slot_detach(slot, id)
     }
@@ -252,6 +350,38 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.create(self.owner, scope, size, RamFrames)
     }
+    fn vmo_create_contiguous(
+        &mut self,
+        resource: Handle,
+        size: u64,
+        align: u64,
+    ) -> Result<Handle, Status> {
+        self.vmos
+            .create_contiguous(self.owner, resource, size, align, RamFrames)
+    }
+    fn vmo_pin(
+        &mut self,
+        resource: Handle,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+        output: u64,
+        capacity: u64,
+    ) -> Result<(Handle, u64), Status> {
+        self.vmos.pin(
+            self.owner,
+            resource,
+            vmo,
+            offset,
+            len,
+            output,
+            capacity,
+            &mut self.scope_memory,
+        )
+    }
+    fn vmo_unpin(&mut self, pin: Handle) -> Result<(), Status> {
+        self.vmos.unpin(pin)
+    }
     fn vmo_clone(
         &mut self,
         vmo: Handle,
@@ -260,6 +390,51 @@ impl<H: Handler> Handler for Running<'_, H> {
         len: u64,
     ) -> Result<Handle, Status> {
         self.vmos.clone(self.owner, vmo, scope, offset, len)
+    }
+    fn pager_create(&mut self, port: Handle) -> Result<Handle, Status> {
+        self.vmos.pager_create(self.owner, port)
+    }
+    fn vmo_create_paged(&mut self, pager: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos.create_paged(self.owner, pager, size, RamFrames)
+    }
+    fn vmo_create_shared_paged(&mut self, pager: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos
+            .create_shared_paged(self.owner, pager, size, RamFrames)
+    }
+    fn vmo_pager_write_view(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+    ) -> Result<Handle, Status> {
+        self.vmos.pager_write_view(self.owner, vmo, offset, len)
+    }
+    fn vmo_writeback_begin(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        generation: u64,
+    ) -> Result<u64, Status> {
+        self.vmos.writeback_begin(vmo, offset, generation)
+    }
+    fn vmo_writeback_end(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        attempt: u64,
+        success: u64,
+    ) -> Result<(), Status> {
+        self.vmos.writeback_end(vmo, offset, attempt, success)
+    }
+    fn vmo_pager_view(&mut self, vmo: Handle, offset: u64, len: u64) -> Result<Handle, Status> {
+        self.vmos.pager_view(self.owner, vmo, offset, len)
+    }
+    fn vmo_prefetch(&mut self, vmo: Handle, offset: u64, buffer: u64) -> Result<(), Status> {
+        self.vmos
+            .prefetch(vmo, offset, buffer, &mut self.scope_memory)
+    }
+    fn vmo_fail(&mut self, vmo: Handle, offset: u64, request: u64) -> Result<(), Status> {
+        self.vmos.fail(vmo, offset, request)
     }
     fn vmo_supply(
         &mut self,
@@ -478,6 +653,26 @@ impl<H: Handler> Handler for Running<'_, H> {
         axon_abi::ipc::buffer_address(crate::sched::slot_index(crate::sched::current().0))
             .ok_or(Status::BAD_STATE)
     }
+    fn debuglog_read(
+        &mut self,
+        log: Handle,
+        first_seq: u64,
+        output: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        use axon_syscall::UserMemory;
+        self.table.lookup_object::<crate::init::DebugLog>(
+            log,
+            crate::time::now(),
+            axon_abi::Rights::READ,
+        )?;
+        if size != axon_abi::debuglog::SIZE as u64 {
+            return Err(Status::INVALID_ARGS);
+        }
+        // Never hold the IRQ-safe ring lock across a faultable user copy.
+        let bytes = crate::console::snapshot(first_seq)?;
+        self.scope_memory.write(output, &bytes)
+    }
     fn debuglog_write(&mut self, log: Handle, buffer: u64, size: u64) -> Result<(), Status> {
         use axon_syscall::UserMemory;
         self.table.lookup_object::<crate::init::DebugLog>(
@@ -506,6 +701,9 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn handle_dup(&mut self, handle: Handle) -> Result<Handle, Status> {
         self.basic.handle_dup(handle)
     }
+    fn handle_restrict(&mut self, handle: Handle, rights: u32) -> Result<Handle, Status> {
+        self.basic.handle_restrict(handle, rights)
+    }
     fn handle_revoke(&mut self, handle: Handle) -> Result<(), Status> {
         self.basic.handle_revoke(handle)
     }
@@ -519,6 +717,8 @@ pub(super) fn call(
     table: &super::ScopedArc<HandleTable<SlabAllocator>, SlabAllocator>,
     root: &Region,
     call: Call,
+    reply_slot: &mut Option<axon_object::endpoint::Reply<SlabAllocator>>,
+    deferred: &mut axon_object::endpoint::DeferredReplies<SlabAllocator>,
 ) -> Result<Outcome, Status> {
     let now = crate::time::now();
     let mut handler = Running {
@@ -535,6 +735,8 @@ pub(super) fn call(
         port_wait: None,
         futex: None,
         ipc: None,
+        reply_slot,
+        deferred,
         disposal: None,
     };
     let reply = dispatch(&mut handler, call);

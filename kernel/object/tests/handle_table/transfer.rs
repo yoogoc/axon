@@ -100,6 +100,56 @@ fn transfer_preserves_authority_and_moves_accounting_only_on_commit() {
 }
 
 #[test]
+fn colocated_ipc_moves_to_fresh_entries_without_dup_or_partial_publication() {
+    let backend = TestAllocator::new();
+    let owner = scope(&backend, 8);
+    let events = Arc::new(Events::default());
+    let tree = tree(
+        &owner,
+        grant(Rights::READ | Rights::TRANSFER, Some(20), 0xface),
+        &events,
+    );
+    let table = Table::new(&owner, 1).unwrap();
+    let a = table.insert_cap(&owner, tree.root(), NOW).unwrap();
+    let b = table.insert_cap(&owner, tree.root(), NOW).unwrap();
+    assert_eq!(
+        table.prepare_batch(&[a, a], &table, &owner, NOW).err(),
+        Some(Status::INVALID_ARGS)
+    );
+    {
+        let mut batch = table.prepare_batch(&[a, b], &table, &owner, NOW).unwrap();
+        for incoming in batch.handles() {
+            assert!(![a, b].contains(&incoming));
+            assert_eq!(table.close(incoming), Err(Status::BAD_HANDLE));
+        }
+        assert_eq!(batch.commit(Instant(20)), Err(Status::BAD_HANDLE));
+    }
+    assert_eq!(owner.info().quota.used.handles, 2);
+    let mut batch = table.prepare_batch(&[a, b], &table, &owner, NOW).unwrap();
+    let incoming: Vec<_> = batch.handles().collect();
+    backend.fail(true);
+    batch.commit(NOW).unwrap();
+    backend.fail(false);
+    drop(batch);
+    assert_eq!(owner.info().quota.used.handles, 2);
+    assert_eq!(table.close(a), Err(Status::BAD_HANDLE));
+    assert_eq!(table.close(b), Err(Status::BAD_HANDLE));
+    for handle in incoming {
+        assert_eq!(
+            table.lookup(handle, NOW, Rights::READ).unwrap().grant(),
+            tree.root().grant()
+        );
+        assert_eq!(
+            table.duplicate(&owner, handle, NOW),
+            Err(Status::ACCESS_DENIED)
+        );
+        table.close(handle).unwrap();
+    }
+    drop((table, tree));
+    reclaimed(&backend, owner);
+}
+
+#[test]
 fn transfer_allocation_failure_and_repeated_abort_keep_source_and_generations() {
     let mut success = false;
     for failure in 0..16 {

@@ -55,6 +55,15 @@ pub struct UserContext {
     history: UserHistory,
     binding: crate::asid::Context,
     managed_root: Option<PAddr>,
+    virtio: Option<crate::devices::VirtioWindow>,
+}
+impl UserContext {
+    pub fn driver(window: crate::devices::VirtioWindow) -> Self {
+        Self {
+            virtio: Some(window),
+            ..Self::default()
+        }
+    }
 }
 impl TableContext for UserContext {
     fn invalidate(&self, range: VRange, _: CpuSet) {
@@ -167,10 +176,10 @@ where
         if info.active_root.is_some() {
             return Err(UserRunError::Busy);
         }
-        self.validate_user_pages(|va, pa| resolve(va).is_some_and(|frame| frame.address() == pa))?;
+        self.validate_backing(&mut resolve)?;
         // The source is sealed: table words reside in real exclusive HAL RAM.
-        // Every leaf was matched to a sealed RAM frame whose borrow spans this
-        // call; no user mapping can alias Rust references or device storage.
+        // Every leaf matches a sealed RAM frame or the driver's fixed Device/XN
+        // aperture; no device grant can alias ordinary RAM.
         // IRQ masking and the synchronous trap return retain both owners until
         // the stop guard has removed this root, before any core callback runs.
         unsafe { self.activate_managed() }.map_err(|_| UserRunError::Unavailable)?;
@@ -212,10 +221,18 @@ where
     where
         F: 'a,
     {
-        source
+        let span = source
             .slice(destination.len())
             .byte_range(Self::user_range())
             .map_err(|_| UserCopyError::InvalidAddress)?;
+        if self
+            .memory()
+            .context()
+            .virtio
+            .is_some_and(|w| w.overlaps(&span))
+        {
+            return Err(UserCopyError::InvalidAddress);
+        }
         self.copy_owned(resolve, || {
             // SAFETY: copy_owned retains a validated owned root, pins the CPU,
             // and excludes kernel aliases for the entire synchronous transfer.
@@ -231,10 +248,18 @@ where
     where
         F: 'a,
     {
-        destination
+        let span = destination
             .slice(source.len())
             .byte_range(Self::user_range())
             .map_err(|_| UserCopyError::InvalidAddress)?;
+        if self
+            .memory()
+            .context()
+            .virtio
+            .is_some_and(|w| w.overlaps(&span))
+        {
+            return Err(UserCopyError::InvalidAddress);
+        }
         self.copy_owned(resolve, || {
             // SAFETY: same ownership/CPU pin as copy_from_owned. User RAM cannot
             // alias the kernel source; STTR applies the leaf's user permissions.
@@ -248,6 +273,16 @@ where
     P::Page: ResidentTablePage,
     A: Allocator + Clone,
 {
+    fn validate_backing<'a, F: crate::frame::UserFrame + 'a>(
+        &self,
+        resolve: &mut impl FnMut(VAddr) -> Option<&'a F>,
+    ) -> Result<(), UserRunError> {
+        let window = self.memory().context().virtio;
+        self.validate_driver_pages(
+            |va, pa| resolve(va).is_some_and(|frame| frame.address() == pa),
+            |va, pa| window.is_some_and(|w| w.allows(va, pa)),
+        )
+    }
     fn copy_owned<'a, F: crate::frame::UserFrame + 'a>(
         &mut self,
         mut resolve: impl FnMut(VAddr) -> Option<&'a F>,
@@ -264,10 +299,9 @@ where
         if info.active_root.is_some() {
             return Err(context(UserRunError::Busy));
         }
-        self.validate_user_pages(|va, pa| resolve(va).is_some_and(|frame| frame.address() == pa))
-            .map_err(context)?;
-        // SAFETY: sealed table/RAM sources, all leaves matched to retained user
-        // frames, IRQs masked. Only bounded internal byte transfers run below.
+        self.validate_backing(&mut resolve).map_err(context)?;
+        // SAFETY: all RAM leaves are retained; transfers exclude the entire
+        // driver window. IRQs remain masked across validation and transfer.
         unsafe { self.activate_managed() }.map_err(|_| context(UserRunError::Unavailable))?;
         struct Stop;
         impl Drop for Stop {

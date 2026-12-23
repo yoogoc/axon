@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+axon-axi = { path = "../axon-axi" }
 axon-abi = { path = "../axon-abi" }
 axon-boot = { path = "../axon-boot" }
 axon-sys = { path = "../axon-sys" }
