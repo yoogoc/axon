@@ -11,7 +11,9 @@ pub(super) struct BindingChange {
 pub(super) struct Interceptor<'boot> {
     id: u64,
     parent: Handle,
-    package: Package<'boot>,
+    package: alloc::rc::Rc<Package<'boot>>,
+    target: usize,
+    label: String,
     slot: OwnedHandle,
     protocol: u32,
     active: Option<ProcessInterceptor>,
@@ -23,15 +25,10 @@ pub(super) struct Interceptor<'boot> {
 
 impl Interceptor<'_> {
     pub(super) fn identity(&self) -> (u64, &str, u64, Vec<String>) {
-        (
-            self.id,
-            self.package.manifest.name.as_str(),
-            self.generation,
-            Vec::new(),
-        )
+        (self.id, self.label.as_str(), self.generation, Vec::new())
     }
     fn key(&self) -> &str {
-        &self.package.manifest.intercepts[0].key
+        &self.package.manifest.intercepts[self.target].key
     }
 
     pub(super) fn state(&self) -> (&str, &'static str, u64, u64) {
@@ -42,19 +39,14 @@ impl Interceptor<'_> {
         } else {
             "failed"
         };
-        (
-            &self.package.manifest.name,
-            state,
-            self.generation,
-            self.restarts,
-        )
+        (&self.label, state, self.generation, self.restarts)
     }
 
     pub(super) fn report(&self, events: &mut Vec<Notification>) {
         events.push(Notification::StateChanged(StateChanged {
             instance: Instance {
                 id: self.id,
-                name: self.package.manifest.name.clone(),
+                name: self.label.clone(),
                 state: if self.active.is_some() {
                     InstanceState::Active
                 } else if self.enabled {
@@ -188,10 +180,16 @@ impl<'boot> Group<'boot> {
     pub(super) fn register_interceptor(
         &mut self,
         parent: Handle,
-        package: Package<'boot>,
+        package: alloc::rc::Rc<Package<'boot>>,
+        index: usize,
         layers: &axon_realmd::patch::PatchLayers,
     ) -> Result<(), Status> {
-        let target = &package.manifest.intercepts[0];
+        let target = &package.manifest.intercepts[index];
+        let label = if package.manifest.intercepts.len() == 1 {
+            package.manifest.name.clone()
+        } else {
+            alloc::format!("{}:{}", package.manifest.name, target.key)
+        };
         let slot = self
             .instances
             .iter()
@@ -208,6 +206,8 @@ impl<'boot> Group<'boot> {
             .filter(|item| item.key() == target.key && item.active.is_some())
             .count() as u64;
         let mut interceptor = Interceptor {
+            target: index,
+            label,
             id: (3u64 << 62) | self.interceptors.len() as u64,
             parent,
             package,
@@ -238,9 +238,7 @@ impl<'boot> Group<'boot> {
         let child = self
             .interceptors
             .iter()
-            .find(|item| {
-                item.package.manifest.name == name && item.package.manifest.plugin == "demo-counter"
-            })
+            .find(|item| item.label == name && item.package.manifest.plugin == "demo-counter")
             .and_then(|item| item.active.as_ref())
             .ok_or(Status::NOT_FOUND)?;
         Ok((child.endpoint(), child.protocol()))

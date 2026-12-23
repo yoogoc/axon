@@ -117,10 +117,10 @@ call hello greet {"name":"Axon"}
 
 把针对不同包的 `Set`、`Remove`、`Add`、`Replace`、`Intercept`、`Unintercept` 放入同一个 `operations` 数组即可申请进程批量补丁。
 整批只审批一次，写入一条 AP4 记录（含头和校验最多 468 字节），返回一个 ID，按该 ID 整批撤销。
-同一包重复出现、混入内建操作、目标不受支持或记录过大时整批拒绝。先准备候选进程，再按依赖逆序暂停服务；
+除同一拦截器包操作不同服务键外，同一包重复出现、混入内建操作、目标不受支持或记录过大时整批拒绝。先准备候选进程，再按依赖逆序暂停服务；
 写盘失败会恢复原配置并丢弃候选进程。写盘成功后按已提交状态恢复运行，依赖未就绪的消费者进入 `pending`。
 事务保证日志整批重放，不保证插件在 `apply` 中自行触发的外部副作用可撤销。
-`examples/process-profile.yml` 还声明了 `hello-counter`。拦截进程需要独占一条 `[intercept]` 声明，
+`examples/process-profile.yml` 还声明了 `hello-counter`。拦截器包可在 `[intercept]` 中声明一个或多个目标，
 不能同时声明依赖、服务导出、硬件资源或配置。目标必须是同组的进程 Slot，协议必须一致。
 启动时默认不挂载。用 `events instance/state` 查找 `hello-counter` 的 ID，替换以下示例中的数字：
 
@@ -137,6 +137,11 @@ call --approve realm apply_patch {"realm":0,"patch":{"layer":"runtime","operatio
 位置按目标服务分别从 0 开始，0 最先收到请求；未指定位置的拦截器按声明顺序填补空位。每条链最多 8 项，
 重复、超出链长度或在普通服务上指定位置会导致打包失败。挂载先后不改变顺序，重启时重新分配绑定 ID。
 `realm ls` 显示状态和重启次数；`realm count` 只适用于 `demo-counter` 二进制。
+多目标示例见 `user/hello-audit/plugin.toml`。每个目标独立启动进程、分配实例 ID、监督和计数。
+用 `events instance/state` 查找 `hello-audit:hello` 和 `hello-audit:telemetry.stats`，补丁中的 `instance`
+必须与 `key` 配对；`realm count hello-audit:hello` 只查看第一条路由。多目标包用
+`{package: hello-audit, intercept_positions: {hello: 0, telemetry.stats: 0}}` 分别设置位置，不能同时使用 `intercept_position`。
+打包器将排序结果写入启动清单的配置字节，每个目标一字节；这些字节由 realmd 校验，不传给拦截进程。
 `cargo xtask test-plugins --release` 用同一日志盘启动八次，验证交互、跨包替换、配置和成员重放、批量撤销、拦截器混合事务及正常退出。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在

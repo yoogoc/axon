@@ -8,3 +8,4 @@ restart = { policy = "on-failure" }
 
 [intercept]
 hello = "example.Hello@1"
+"telemetry.stats" = "example.Statistics@1"
