@@ -33,6 +33,9 @@ impl Selection {
         crate::manifest::check_packages(&self.packages)?;
         let mut selected = std::collections::BTreeSet::new();
         for item in &self.launch {
+            if !item.config.len().is_multiple_of(8) {
+                return Err(format!("{}: expected aligned AXI config", item.package).into());
+            }
             if !self.packages.contains(&item.package) || !selected.insert(&item.package) {
                 return Err(format!("missing or duplicate launch package {}", item.package).into());
             }
@@ -258,7 +261,9 @@ mod tests {
     #[test]
     fn launch_requires_a_unique_packaged_process() {
         let base = "bundles: [base]\npackages: [worker]\nlaunch:\n";
-        let item = "  - {package: worker, config: [5, 0]}\n";
+        let item = "  - {package: worker, config: [5, 0, 0, 0, 0, 0, 0, 0]}\n";
+        let short = "  - {package: worker, config: [5]}\n";
+        assert!(compile_source(Profile::Boot, &format!("{base}{short}")).is_err());
         assert!(compile_source(Profile::Boot, &format!("{base}{item}")).is_ok());
         assert!(compile_source(Profile::Boot, &format!("{base}{item}{item}")).is_err());
         assert!(compile_source(Profile::Boot, &format!("{base}  - {{package: absent}}")).is_err());
