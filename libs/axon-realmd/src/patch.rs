@@ -1,4 +1,4 @@
-//! Durable root layers: AP1 built-ins and AP2 process configuration.
+//! Durable root layers: AP1 built-ins, AP2 configuration and AP3 membership.
 use alloc::{string::String, vec::Vec};
 
 /// AP1: magic (3), target flags (1), nonzero id (8), CRC-32 (4), little endian.
@@ -126,6 +126,11 @@ pub const REVERT: u16 = 1;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Layer {
     Builtin(PatchFile),
+    Membership {
+        id: u64,
+        name: String,
+        present: bool,
+    },
     Process {
         id: u64,
         name: String,
@@ -137,11 +142,11 @@ impl Layer {
     fn id(&self) -> u64 {
         match self {
             Self::Builtin(file) => file.id,
-            Self::Process { id, .. } => *id,
+            Self::Process { id, .. } | Self::Membership { id, .. } => *id,
         }
     }
 
-    fn process(id: u64, name: &str, config: &[u8]) -> Result<Self, Error> {
+    fn validate_package(id: u64, name: &str) -> Result<(), Error> {
         if id == 0 {
             return Err(Error::InvalidId);
         }
@@ -150,7 +155,24 @@ impl Layer {
             || !name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-            || !config.len().is_multiple_of(8)
+        {
+            return Err(Error::InvalidData);
+        }
+        Ok(())
+    }
+
+    fn membership(id: u64, name: &str, present: bool) -> Result<Self, Error> {
+        Self::validate_package(id, name)?;
+        Ok(Self::Membership {
+            id,
+            name: name.into(),
+            present,
+        })
+    }
+
+    fn process(id: u64, name: &str, config: &[u8]) -> Result<Self, Error> {
+        Self::validate_package(id, name)?;
+        if !config.len().is_multiple_of(8)
             || config.len() > axon_journald::volume::MAX_PAYLOAD - PATCH_LEN - name.len()
         {
             return Err(Error::InvalidData);
@@ -163,37 +185,44 @@ impl Layer {
     }
 
     fn encode(&self) -> Vec<u8> {
-        match self {
-            Self::Builtin(file) => file.encode().expect("validated patch").to_vec(),
-            Self::Process { id, name, config } => {
-                let mut bytes = Vec::with_capacity(PATCH_LEN + name.len() + config.len());
-                bytes.extend_from_slice(b"AP2");
-                bytes.push(name.len() as u8);
-                bytes.extend_from_slice(&id.to_le_bytes());
-                bytes.extend_from_slice(name.as_bytes());
-                bytes.extend_from_slice(config);
-                bytes.extend_from_slice(&crc32(&bytes).to_le_bytes());
-                bytes
+        let (magic, name, payload) = match self {
+            Self::Builtin(file) => return file.encode().expect("validated patch").to_vec(),
+            Self::Process { name, config, .. } => (b"AP2", name, config.as_slice()),
+            Self::Membership { name, present, .. } => {
+                (b"AP3", name, if *present { &[1][..] } else { &[0][..] })
             }
-        }
+        };
+        let mut bytes = Vec::with_capacity(PATCH_LEN + name.len() + payload.len());
+        bytes.extend_from_slice(magic);
+        bytes.push(name.len() as u8);
+        bytes.extend_from_slice(&self.id().to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&crc32(&bytes).to_le_bytes());
+        bytes
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if !bytes.starts_with(b"AP2") {
+        if bytes.starts_with(b"AP1") {
             return PatchFile::decode(bytes).map(Self::Builtin);
         }
         if !(PATCH_LEN..=axon_journald::volume::MAX_PAYLOAD).contains(&bytes.len()) {
             return Err(Error::InvalidData);
         }
-        let (id, len) = decode_header(bytes, b"AP2", bytes.len())?;
+        let membership = bytes.starts_with(b"AP3");
+        let (id, len) =
+            decode_header(bytes, if membership { b"AP3" } else { b"AP2" }, bytes.len())?;
         let (name, config) = bytes[12..bytes.len() - 4]
             .split_at_checked(len as usize)
             .ok_or(Error::InvalidData)?;
-        Self::process(
-            id,
-            core::str::from_utf8(name).map_err(|_| Error::InvalidData)?,
-            config,
-        )
+        let name = core::str::from_utf8(name).map_err(|_| Error::InvalidData)?;
+        if membership {
+            return match config {
+                [present @ 0..=1] => Self::membership(id, name, *present == 1),
+                _ => Err(Error::InvalidData),
+            };
+        }
+        Self::process(id, name, config)
     }
 }
 
@@ -239,6 +268,21 @@ impl PatchLayers {
             _ => None,
         })
     }
+    pub fn process_present(&self, package: &str) -> bool {
+        self.present_except(package, None)
+    }
+    fn present_except(&self, package: &str, skip: Option<u64>) -> bool {
+        self.active
+            .iter()
+            .rev()
+            .find_map(|layer| match layer {
+                Layer::Membership { id, name, present } if Some(*id) != skip && name == package => {
+                    Some(*present)
+                }
+                _ => None,
+            })
+            .unwrap_or(true)
+    }
     fn resolve<'a>(layers: impl Iterator<Item = &'a Layer>) -> Effective {
         let mut view = Effective::default();
         for layer in layers {
@@ -259,6 +303,9 @@ impl PatchLayers {
     }
     pub fn set_process(&mut self, name: &str, config: &[u8]) -> Result<Change<'_>, Error> {
         self.stage(Layer::process(self.next_id()?, name, config)?)
+    }
+    pub fn set_membership(&mut self, name: &str, present: bool) -> Result<Change<'_>, Error> {
+        self.stage(Layer::membership(self.next_id()?, name, present)?)
     }
     fn stage(&mut self, patch: Layer) -> Result<Change<'_>, Error> {
         if self.ids().any(|id| id == patch.id()) {
@@ -306,6 +353,19 @@ impl Change<'_> {
     pub fn id(&self) -> u64 {
         self.patch.id()
     }
+    pub fn membership_target(&self) -> Option<(&str, bool)> {
+        let Layer::Membership { id, name, present } = &self.patch else {
+            return None;
+        };
+        Some((
+            name,
+            if self.remove.is_some() {
+                self.layers.present_except(name, Some(*id))
+            } else {
+                *present
+            },
+        ))
+    }
     pub fn process_target(&self) -> Option<(&str, Option<&[u8]>)> {
         let Layer::Process { name, config, .. } = &self.patch else {
             return None;
@@ -347,6 +407,58 @@ impl Change<'_> {
 mod tests {
     use super::Action::*;
     use super::*;
+
+    #[test]
+    fn membership_replay_is_independent_of_config_and_revert_order() {
+        let mut live = PatchLayers::default();
+        let mut replay = PatchLayers::default();
+        for step in 0..5 {
+            let change = match step {
+                0 => live.set_membership("worker", false),
+                1 => live.set_process("worker", &[]),
+                2 => live.set_membership("worker", true),
+                3 => live.revert(1),
+                _ => live.revert(3),
+            }
+            .unwrap();
+            let (kind, bytes) = change.record();
+            assert_eq!(record_id(&bytes), Ok(change.id()));
+            assert_eq!(
+                change.membership_target(),
+                (step != 1).then_some(("worker", step >= 2))
+            );
+            change.commit();
+            replay.replay(kind, &bytes).unwrap();
+            assert_eq!(live, replay);
+            assert_eq!(live.process_present("worker"), step >= 2);
+            assert!(live.process_present("other"));
+            if step == 2 {
+                assert_eq!(
+                    live.revert(3).unwrap().membership_target(),
+                    Some(("worker", false))
+                );
+            }
+        }
+        assert_eq!(live.process_config("worker"), Some(&[][..]));
+        assert_eq!(live.next_id(), Ok(4));
+    }
+
+    #[test]
+    fn membership_rejects_malformed_or_mismatched_records() {
+        let mut layers = PatchLayers::default();
+        assert!(layers.set_membership("..", false).is_err());
+        let mut bytes = layers.set_membership("worker", false).unwrap().record().1;
+        layers.replay(APPLY, &bytes).unwrap();
+        let wrong = Layer::membership(1, "worker", true).unwrap().encode();
+        assert_eq!(layers.replay(REVERT, &wrong), Err(Error::InvalidData));
+        let end = bytes.len() - 4;
+        bytes[end - 1] = 2;
+        assert_eq!(record_id(&bytes), Err(Error::InvalidData));
+        let checksum = crc32(&bytes[..end]);
+        bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(record_id(&bytes), Err(Error::InvalidData));
+        assert!(!layers.process_present("worker"));
+    }
 
     #[test]
     fn process_layers_mix_with_ap1_and_revert_by_exact_record() {
