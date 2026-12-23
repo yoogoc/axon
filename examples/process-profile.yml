@@ -2,7 +2,7 @@ bundles: [base, storage]
 process_bundles: [probe]
 packages: [hello-service]
 launch:
-  - {package: hello-service}
+  - {package: hello-service, config: [0, 0, 0, 0, 0, 0, 0, 0]}
 mount:
   /: {fs: ext4, dev: dev.blk.0, read_only: true}
   /tmp: {fs: tmpfs, read_only: false}

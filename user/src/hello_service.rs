@@ -16,24 +16,31 @@ mod wire {
 )]
 struct Hello;
 
-impl wire::HelloServer for Hello {
+struct Greeting(&'static str);
+
+impl wire::HelloServer for Greeting {
     async fn greet(&self, request: wire::GreetRequest) -> wire::Greeting {
         wire::Greeting {
-            message: alloc::format!("Hello, {}!", request.name),
+            message: alloc::format!("{}, {}!", self.0, request.name),
         }
     }
 }
 
 impl Plugin for Hello {
-    type Config = ();
+    type Config = u64;
 
-    async fn apply(ctx: &Ctx, _: ()) -> Result<(), Error> {
-        ctx.provide_remote("hello", |request| async move {
+    async fn apply(ctx: &Ctx, config: u64) -> Result<(), Error> {
+        let greeting = match config {
+            0 => "Hello",
+            1 => "Welcome",
+            _ => return Err(Error::InvalidConfig),
+        };
+        ctx.provide_remote("hello", move |request| async move {
             if !request.handles.is_empty() {
                 return Err(Status::PROTOCOL_MISMATCH);
             }
             wire::dispatch(
-                &Hello,
+                &Greeting(greeting),
                 request.header.protocol,
                 request.header.method,
                 &request.payload,

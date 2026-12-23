@@ -25,6 +25,7 @@ pub struct Services {
     pub observer: crate::notifications::Observer<crate::durable::Durable>,
     pub carrier: Option<bool>,
     pub committed: Option<(Option<u64>, bool)>,
+    pub process_events: alloc::vec::Vec<axon_realmd::events::system::Notification>,
     pub patches: axon_realmd::patch::PatchLayers,
     pub startup: axon_realmd::builtin::Overrides,
     pub inventory: axon_devmgr::DeviceTree,
@@ -303,6 +304,7 @@ impl Services {
         Ok(Self {
             observer,
             committed: None,
+            process_events: Default::default(),
             carrier: None,
             logger: axon_logd::Logger::new(16),
             kernel_log,

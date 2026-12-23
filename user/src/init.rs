@@ -143,12 +143,18 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             kernel_log,
         )?;
         host.replay_patches(startup)?;
-        host.processes =
-            process_group::Group::start(scope, &fs, profile, &mut host.runtime, |key| {
+        host.processes = process_group::Group::start(
+            scope,
+            &fs,
+            profile,
+            &host.patches,
+            &mut host.runtime,
+            |key| {
                 host.realm
                     .slot(key)
                     .or_else(|| devices.resource_authority(key))
-            })?;
+            },
+        )?;
         host.announce();
         axon_rt::println!(
             "journald: replayed {} records",
@@ -171,8 +177,15 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     runtime_test::run(scope)?;
     {
         let mut runtime = axon_rt::executor::Runtime::new(scope)?;
-        process_group::Group::start(scope, &fs, profile, &mut runtime, |_| None)?
-            .stop(&mut runtime)?;
+        process_group::Group::start(
+            scope,
+            &fs,
+            profile,
+            &Default::default(),
+            &mut runtime,
+            |_| None,
+        )?
+        .stop(&mut runtime)?;
     }
     runtime_test::process::run(scope, &fs)?;
     axon_rt::println!("axon-rt: shared Port, timeout cancellation and join passed");

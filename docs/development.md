@@ -71,7 +71,18 @@ exit
 导入和健康检查成功后再发布。用 `call telemetry calls {}` 比较替换前后的计数。暂停期间新调用返回
 `SHOULD_WAIT`；无附件的 AXI 调用可在超时保护下用 `wait_for_admission()` 等待，不重发已提交请求。
 若排空超时或迁移失败，`slot_quiesce(slot, 0)` 恢复原绑定，不改变代数。该操作需要 Slot 的 `MANAGE` 权限。
-`cargo xtask test-plugins --release` 自动验证交互、热替换、错误参数和退出时的服务移除。
+`events instance/state` 显示进程实例 ID。使用该 ID 提交单个 `Set` 操作，配置是 8 字节对齐的 AXI 字节串。例如：
+
+```text
+call --approve realm apply_patch {"realm":0,"patch":{"layer":"runtime","operations":[{"Set":{"instance":9223372036854775808,"config":[1,0,0,0,0,0,0,0]}}]}}
+call hello greet {"name":"Axon"}
+patch ls
+patch revert 1
+```
+
+示例假设 `hello-service` 的 ID 如上、补丁返回 ID 1；实际以本次启动和提交结果为准。配置 1 将 `Hello` 改为 `Welcome`。
+AP2 日志按包名保存配置，撤销恢复上一层或 profile 默认值。重启只应用最终配置，不重放历史进程启动。
+`cargo xtask test-plugins --release` 用同一日志盘启动三次，验证交互、热替换、配置重放、撤销和正常退出。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
 `user/Cargo.toml` 中注册二进制，使用 `#[axon_plugin::plugin]`、`axon_plugin::main!` 和

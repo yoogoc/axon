@@ -267,6 +267,9 @@ impl Services {
 
     pub fn finish_commit(&mut self, counter_before: axon_realmd::Instance) {
         if let Some((applied, rebound)) = self.committed.take() {
+            for event in core::mem::take(&mut self.process_events) {
+                self.notify(event);
+            }
             self.counter_changed(counter_before);
             if rebound {
                 self.rebound();
