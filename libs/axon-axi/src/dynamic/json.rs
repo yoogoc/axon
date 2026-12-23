@@ -23,6 +23,21 @@ impl Json<'_> {
 }
 
 pub(super) fn parse(input: &str) -> Result<Json<'_>> {
+    let (value, rest) = prefix(input)?;
+    if !rest.is_empty() {
+        return Err(Error::InvalidJson);
+    }
+    Ok(value)
+}
+
+/// Split a command at the end of one JSON value without interpreting quoted
+/// delimiters. The returned suffix starts at the first non-whitespace byte.
+pub fn split_json(input: &str) -> Result<(&str, &str)> {
+    let (_, rest) = prefix(input)?;
+    Ok((&input[..input.len() - rest.len()], rest))
+}
+
+fn prefix(input: &str) -> Result<(Json<'_>, &str)> {
     if input.len() > MAX_BYTES {
         return Err(Error::LimitExceeded);
     }
@@ -32,10 +47,7 @@ pub(super) fn parse(input: &str) -> Result<Json<'_>> {
     };
     let value = parser.value(0)?;
     parser.space();
-    if !parser.rest.is_empty() {
-        return Err(Error::InvalidJson);
-    }
-    Ok(value)
+    Ok((value, parser.rest))
 }
 
 /// Decode a single quoted literal prefix, leaving the IDL delimiter untouched.

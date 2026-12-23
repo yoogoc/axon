@@ -44,6 +44,7 @@ mod layout;
 mod schema;
 mod wire;
 pub(crate) use json::quoted;
+pub use json::split_json;
 
 use crate::{Document, message::Handles};
 use alloc::{string::String, vec::Vec};

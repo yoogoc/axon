@@ -19,6 +19,20 @@ fn schema(source: &str) -> Document {
 }
 
 #[test]
+fn command_prefix_preserves_quoted_delimiters_without_weakening_body_validation() {
+    use axon_axi::dynamic::split_json;
+    let doc = schema("package p; protocol P { lookup(name: string); }");
+    let codec = Codec::new(&doc, &[], "P", "lookup", Arguments).unwrap();
+    let json = r#"{"name":"a\"} | read {}"} "#;
+    let line = format!("{json}| getattr {{}}");
+    assert_eq!(split_json(&line), Ok((json, "| getattr {}")));
+    assert_eq!(split_json(json), Ok((json, "")));
+    assert!(codec.encode(json).is_ok());
+    assert_eq!(codec.encode(&line), Err(Error::InvalidJson));
+    assert!(split_json(r#"{"name":"unfinished} | read {}"#).is_err());
+}
+
+#[test]
 fn all_checked_in_method_signatures_resolve_in_both_directions() {
     let realm = schema(include_str!("../../../axi/axon.realm.axi"));
     for source in [
