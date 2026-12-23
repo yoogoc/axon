@@ -25,15 +25,38 @@ impl<'boot> Package<'boot> {
         Ok(Self { manifest, image })
     }
 
-    pub fn launch_instance(&self, parent: Handle) -> Result<PluginProcess, Status> {
+    pub fn launch_instance<'slot>(
+        &self,
+        parent: Handle,
+        resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
+    ) -> Result<PluginProcess, Status> {
         let manifest = &self.manifest;
-        if !manifest.injects.is_empty()
-            || !manifest.provides.is_empty()
-            || !manifest.intercepts.is_empty()
-        {
+        if !manifest.provides.is_empty() || !manifest.intercepts.is_empty() {
             return Err(Status::ACCESS_DENIED);
         }
-        PluginProcess::instance(parent, &self.image, &manifest.name)
+        let mut imports = alloc::vec::Vec::new();
+        for dependency in &manifest.injects {
+            let key = &dependency.service.key;
+            let Some(slot) = resolve(key) else {
+                if dependency.optional {
+                    continue;
+                }
+                return Err(Status::NOT_FOUND);
+            };
+            let protocol = axon_plugin::process::protocol_id(&dependency.service.protocol)?;
+            if axon_rt::axi::protocol_id(slot)? != protocol {
+                return Err(Status::PROTOCOL_MISMATCH);
+            }
+            let grant = slot.restrict(Rights::WRITE | Rights::INSPECT | Rights::TRANSFER)?;
+            imports.push((key.clone(), grant));
+        }
+        PluginProcess::start(
+            parent,
+            &self.image,
+            &manifest.name,
+            axon_plugin::lifecycle::wire::PROTOCOL_ID,
+            Startup::Instance(imports),
+        )
     }
 }
 
@@ -69,16 +92,6 @@ impl PluginProcess {
         protocol: u32,
     ) -> Result<Self, Status> {
         Self::start(parent, image, name, protocol.into(), Startup::Provider)
-    }
-
-    pub fn instance(parent: Handle, image: &Elf<'_>, name: &str) -> Result<Self, Status> {
-        Self::start(
-            parent,
-            image,
-            name,
-            axon_plugin::lifecycle::wire::PROTOCOL_ID,
-            Startup::Instance(alloc::vec::Vec::new()),
-        )
     }
 
     pub fn client(

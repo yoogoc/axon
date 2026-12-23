@@ -11,7 +11,7 @@ fn generation(
     runtime: &mut Runtime,
     generation: u64,
 ) -> Result<(), Status> {
-    let process = package.launch_instance(parent)?;
+    let process = package.launch_instance(parent, |_| None)?;
     let reactor = runtime.reactor();
     let slot = process.instance_slot()?;
     let client = InstanceClient {
@@ -59,6 +59,7 @@ pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Stat
     axon_rt::println!("realmd: loaded AXI Manifest for {}", manifest.name);
     let mut runtime = Runtime::new(parent)?;
     if fs.get("lifecycle-probe.manifest").is_some() {
+        injection(parent, fs)?;
         rollback(parent, fs, &mut runtime)?;
     }
     generation(parent, &package, &mut runtime, 1)?;
@@ -85,6 +86,48 @@ pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Stat
     Ok(())
 }
 
+fn injection(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
+    use axon_realmd::manager::wire::Operation;
+    use axon_rt::executor::Endpoint;
+    use axon_sys::OwnedHandle;
+    let mut runtime = Runtime::new(parent)?;
+    let protocol = axon_axi::protocol_id("example", "Telemetry", 1);
+    let (slot, endpoint) = unsafe {
+        let slot = OwnedHandle::from_raw(axon_sys::slot_create(parent, 81, protocol)?);
+        let endpoint =
+            OwnedHandle::from_raw(axon_sys::endpoint_create(parent, protocol as u32 as u64)?);
+        axon_sys::slot_rebind(slot.as_handle(), endpoint.as_handle())?;
+        (slot, endpoint)
+    };
+    let reactor = runtime.reactor();
+    let _server = runtime.spawn_local(async move {
+        Endpoint::new(&reactor, &endpoint, 1)?
+            .serve(|request| async move {
+                if request.header.protocol != protocol as u32
+                    || request.header.method != 1
+                    || !request.handles.is_empty()
+                {
+                    return Err(Status::PROTOCOL_MISMATCH);
+                }
+                let value = u64::decode(&request.payload).map_err(|_| Status::INVALID_ARGS)?;
+                (value + 1).encode().map_err(|_| Status::BAD_STATE)
+            })
+            .await
+    })?;
+    let mut manifest = Package::load(fs, "lifecycle-probe")?.manifest;
+    manifest.config = Bytes(43u8.encode().map_err(|_| Status::INVALID_ARGS)?);
+    let mut group = crate::process_group::Group::apply(
+        parent,
+        fs,
+        alloc::vec![Operation::Add { manifest }],
+        &mut runtime,
+        |key| (key == "telemetry").then_some(&slot),
+    )?;
+    group.stop(&mut runtime)?;
+    axon_rt::println!("realmd: restricted process import called telemetry, undeclared fs absent");
+    Ok(())
+}
+
 fn rollback(
     parent: Handle,
     fs: &axon_boot::BootFs<'_>,
@@ -101,7 +144,8 @@ fn rollback(
     ];
     for _ in 0..3 {
         let before = super::scope_info(parent)?;
-        let result = crate::process_group::Group::apply(parent, fs, operations.clone(), runtime);
+        let result =
+            crate::process_group::Group::apply(parent, fs, operations.clone(), runtime, |_| None);
         if !matches!(result, Err(Status::BAD_STATE)) || super::scope_info(parent)? != before {
             return Err(Status::BAD_STATE);
         }

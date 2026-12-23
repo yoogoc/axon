@@ -17,25 +17,27 @@ struct Running {
 pub struct Group(Vec<Running>);
 
 impl Group {
-    pub fn start(
+    pub fn start<'slot>(
         parent: Handle,
         fs: &BootFs<'_>,
         profile: axon_realmd::Profile,
         runtime: &mut Runtime,
+        resolve: impl Fn(&str) -> Option<&'slot axon_sys::OwnedHandle>,
     ) -> Result<Self, Status> {
         let bytes = fs.get("process.patch").ok_or(Status::NOT_FOUND)?;
         let patch = Patch::decode_with_handles(bytes, 0).map_err(|_| Status::INVALID_ARGS)?;
         if patch.layer != profile.name() {
             return Err(Status::INVALID_ARGS);
         }
-        Self::apply(parent, fs, patch.operations, runtime)
+        Self::apply(parent, fs, patch.operations, runtime, resolve)
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn apply<'slot>(
         parent: Handle,
         fs: &BootFs<'_>,
         operations: Vec<Operation>,
         runtime: &mut Runtime,
+        resolve: impl Fn(&str) -> Option<&'slot axon_sys::OwnedHandle>,
     ) -> Result<Self, Status> {
         let mut packages = Vec::new();
         let mut names = alloc::collections::BTreeSet::new();
@@ -56,7 +58,7 @@ impl Group {
         let mut group = Self::default();
         for (package, config) in packages {
             let result = (|| {
-                let process = package.launch_instance(parent)?;
+                let process = package.launch_instance(parent, &resolve)?;
                 let reactor = runtime.reactor();
                 let client = InstanceClient {
                     slot: Slot::new(reactor.clone(), process.instance_slot()?),
