@@ -20,6 +20,8 @@ pub(super) fn handle(
         UserExceptionKind::Other => ExceptionKind::Other,
     };
     runner.raise_exception(*state, kind, info.syndrome, info.address, info.pc)?;
+    // The exception Port alone receives the syndrome, address and registers.
+    log::warn!(target: "kernel.logd", "supervised EL0 exception: {kind:?}");
     loop {
         let binding = runner
             .process()
