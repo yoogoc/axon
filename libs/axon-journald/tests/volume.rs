@@ -271,7 +271,7 @@ fn logical_retention_moves_the_visible_floor_without_rewriting_storage() {
             })
             .unwrap();
     }
-    volume.set_retention(Some(2));
+    volume.set_retention(Some(2)).unwrap();
     assert_eq!(volume.retention(), Some(2));
     assert_eq!(volume.first_visible(), 3);
     let mut seen = Vec::new();
@@ -282,7 +282,7 @@ fn logical_retention_moves_the_visible_floor_without_rewriting_storage() {
         })
         .unwrap();
     assert_eq!(seen, [3, 4]);
-    volume.set_retention(None);
+    volume.set_retention(None).unwrap();
     assert_eq!(volume.first_visible(), 0);
     let mut all = Vec::new();
     volume
@@ -297,9 +297,21 @@ fn logical_retention_moves_the_visible_floor_without_rewriting_storage() {
 #[test]
 fn retention_is_bounded_by_storage_capacity() {
     let mut volume = Volume::open_or_create(Disk::blank()).unwrap();
-    volume.set_retention(Some(u64::MAX));
+    volume.set_retention(Some(u64::MAX)).unwrap();
     assert_eq!(volume.retention(), Some(SECTORS - 1));
     assert_eq!(volume.first_visible(), 0);
+}
+
+#[test]
+fn retention_metadata_survives_reopen() {
+    let mut volume = Volume::open_or_create(Disk::blank()).unwrap();
+    for _ in 0..3 {
+        volume.append(ENTRY).unwrap();
+    }
+    volume.set_retention(Some(2)).unwrap();
+    let reopened = Volume::open(volume.into_device()).unwrap();
+    assert_eq!(reopened.retention(), Some(2));
+    assert_eq!(reopened.first_visible(), 1);
 }
 
 #[test]
@@ -313,7 +325,7 @@ fn retention_does_not_expose_buffered_records_before_commit() {
             })
             .unwrap();
     }
-    volume.set_retention(Some(1));
+    volume.set_retention(Some(1)).unwrap();
     volume
         .enqueue(FLUSH_NS + 1, Record { time: 3, ..ENTRY })
         .unwrap();

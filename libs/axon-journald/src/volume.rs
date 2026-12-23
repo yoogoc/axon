@@ -94,11 +94,12 @@ fn seal(bytes: &mut Sector) {
     let checksum = crc(&bytes[..CHECKSUM]);
     bytes[CHECKSUM..].copy_from_slice(&checksum.to_le_bytes());
 }
-fn header(count: u64) -> Sector {
+fn header(count: u64, retention: Option<u64>) -> Sector {
     let mut sector = [0; 512];
     sector[..8].copy_from_slice(b"AXJNL001");
     sector[8..16].copy_from_slice(&count.to_le_bytes());
     sector[16..24].copy_from_slice(&SECTORS.to_le_bytes());
+    sector[24..32].copy_from_slice(&retention.unwrap_or(0).to_le_bytes());
     seal(&mut sector);
     sector
 }
@@ -139,7 +140,7 @@ impl<D: Device> Volume<D> {
                     return Err(Error::Corrupt);
                 }
             }
-            device.write(0, &header(0))?;
+            device.write(0, &header(0, None))?;
             device.flush()?;
         }
         Self::open(device)
@@ -162,11 +163,11 @@ impl<D: Device> Volume<D> {
         mut state: T,
         mut fold: impl FnMut(&mut T, Record<'_>) -> Result<(), Error>,
     ) -> Result<(Self, T), Error> {
-        let (device, count) = Storage::open(device, |row| fold(&mut state, row))?;
+        let (device, count, retention) = Storage::open(device, |row| fold(&mut state, row))?;
         let volume = Self {
             device,
             count,
-            retention: None,
+            retention,
             uncertain: false,
             pending: alloc::vec::Vec::new(),
             deadline: 0,
@@ -181,10 +182,11 @@ impl<D: Device> Volume<D> {
     /// Limit the visible history to the newest `records` committed entries.
     /// This is a logical retention boundary; physical segment reclamation is
     /// deliberately separate so readers never observe partially rewritten data.
-    pub fn set_retention(&mut self, records: Option<u64>) {
+    pub fn set_retention(&mut self, records: Option<u64>) -> Result<(), Error> {
         self.retention = records
             .filter(|&records| records != 0)
             .map(|records| records.min(self.device.capacity()));
+        self.device.set_retention(self.retention)
     }
 
     pub fn retention(&self) -> Option<u64> {
@@ -278,7 +280,7 @@ impl<D: Device> Volume<D> {
         for (seq, record) in (first..end).zip(records) {
             self.device.write(seq, &Self::encode(seq, record))?;
         }
-        self.device.publish(end)?;
+        self.device.publish(end, self.retention)?;
         self.count = end;
         self.pending.clear();
         self.uncertain = false;
