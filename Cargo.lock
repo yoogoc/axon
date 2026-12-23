@@ -1120,6 +1120,7 @@ dependencies = [
  "serde",
  "serde_yaml_ng",
  "sha2",
+ "smoltcp",
  "toml",
 ]
 

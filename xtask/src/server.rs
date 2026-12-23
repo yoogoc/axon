@@ -1,4 +1,5 @@
 //! End-to-end checks: drive the same virtconsole and TCP backend as `run`.
+mod dns;
 use crate::{qemu, test::ChildGuard};
 use std::{
     error::Error,
@@ -116,6 +117,7 @@ pub fn run(release: bool) -> Result<()> {
     let path = format!("target/test-server-{}.journal", std::process::id());
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
+    dns::check(&options)?;
     for records in [0, 3, 4, 6, 7, 8] {
         if records == 3 {
             startup_override(&options)?;
@@ -125,7 +127,7 @@ pub fn run(release: bool) -> Result<()> {
     }
     std::fs::remove_file(path)?;
     println!(
-        "\nSERVER PASS: ext4, DHCP, AXI, replacement, demo-kvd handoff, interception, crash recovery and patch replay across seven server boots"
+        "\nSERVER PASS: ext4, DHCP, DNS, AXI, replacement, demo-kvd handoff, interception, crash recovery and patch replay across eight server boots"
     );
     Ok(())
 }
@@ -195,14 +197,15 @@ fn minimal(release: bool) -> Result<()> {
 }
 
 fn launch(options: &qemu::Options) -> Result<(Terminal, ChildGuard, String)> {
-    launch_with_monitor(options, false)
+    launch_network(options, false, None)
 }
 
-fn launch_with_monitor(
+fn launch_network(
     options: &qemu::Options,
     monitor: bool,
+    peer: Option<u16>,
 ) -> Result<(Terminal, ChildGuard, String)> {
-    let mut command = qemu::command(options)?;
+    let mut command = qemu::command_with_peer(options, peer)?;
     if monitor {
         // Test-only HMP on the private stdio mux, never a listening network socket.
         command.args(["-mon", "chardev=terminal,mode=readline"]);
@@ -312,7 +315,7 @@ fn check_carrier(term: &mut Terminal) -> Result<()> {
 fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
     options.echo_port = std::num::NonZeroU16::new(addr.port());
-    let (mut term, child, boot) = launch_with_monitor(options, records == 8)?;
+    let (mut term, child, boot) = launch_network(options, records == 8, None)?;
     if records == 8 {
         check_carrier(&mut term)?;
     }

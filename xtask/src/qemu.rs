@@ -74,7 +74,12 @@ impl Options {
     }
 }
 
-fn add_devices(command: &mut Command, profile: Profile, echo_port: Option<std::num::NonZeroU16>) {
+fn add_devices(
+    command: &mut Command,
+    profile: Profile,
+    echo_port: Option<std::num::NonZeroU16>,
+    peer: Option<u16>,
+) {
     // The PCI ESP is firmware-only. Guest drivers use modern MMIO transports.
     command.args([
         "-global",
@@ -100,7 +105,10 @@ fn add_devices(command: &mut Command, profile: Profile, echo_port: Option<std::n
         ]);
     }
     if profile == Profile::Server {
-        let mut backend = String::from("user,id=lan");
+        let mut backend = match peer {
+            Some(port) => format!("socket,id=lan,listen=127.0.0.1:{port}"),
+            None => String::from("user,id=lan"),
+        };
         if let Some(port) = echo_port {
             backend.push_str(&format!(",hostfwd=tcp:127.0.0.1:{port}-:7"));
         }
@@ -116,6 +124,18 @@ fn add_devices(command: &mut Command, profile: Profile, echo_port: Option<std::n
 }
 
 pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>> {
+    command_with_peer(options, None)
+}
+
+pub fn command_with_peer(
+    options: &Options,
+    peer: Option<u16>,
+) -> Result<Command, Box<dyn std::error::Error>> {
+    if peer.is_some()
+        && (options.profile != Profile::Server || options.echo_port.is_some() || peer == Some(0))
+    {
+        return Err("isolated Ethernet requires Server without forwarding".into());
+    }
     let firmware = env::var_os("AXON_EDK2")
         .map(PathBuf::from)
         .or_else(|| {
@@ -179,7 +199,7 @@ pub fn command(options: &Options) -> Result<Command, Box<dyn std::error::Error>>
             "virtio-blk-device,drive=journal",
         ]);
     }
-    add_devices(&mut command, options.profile, options.echo_port);
+    add_devices(&mut command, options.profile, options.echo_port, peer);
     if options.gdb {
         command.args(["-s", "-S"]);
     }
@@ -211,7 +231,7 @@ mod tests {
     fn profile_network_selection() {
         for profile in [Profile::Boot, Profile::Minimal, Profile::Server] {
             let mut command = std::process::Command::new("qemu-system-aarch64");
-            super::add_devices(&mut command, profile, None);
+            super::add_devices(&mut command, profile, None, None);
             let has = |value: &str| command.get_args().any(|arg| arg == value);
             assert!(has("virtio-mmio.force-legacy=false"));
             assert!(has("virtio-rng-device"));
@@ -242,7 +262,7 @@ mod tests {
     fn forwards_echo_only_on_loopback() {
         let port = parse(&["--echo-port", "17007"]).unwrap().echo_port;
         let mut command = std::process::Command::new("qemu-system-aarch64");
-        super::add_devices(&mut command, Profile::Server, port);
+        super::add_devices(&mut command, Profile::Server, port, None);
         assert!(
             command
                 .get_args()
