@@ -185,10 +185,18 @@ impl Running<'_> {
             false
         };
         if crashed || unhealthy {
-            self.unbind()?;
-            if let Some(active) = self.active.take() {
-                active.stop(runtime)?;
+            let unbind = self.unbind();
+            let stop = self
+                .active
+                .take()
+                .map(|active| active.stop(runtime))
+                .unwrap_or(Ok(()));
+            if let Err(error) = unbind {
+                if stop.is_ok() {
+                    return Err(error);
+                }
             }
+            stop?;
             self.supervisor
                 .report_exit(true, crate::devices::now_ms()? as u64, limits);
         }
