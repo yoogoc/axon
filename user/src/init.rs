@@ -7,6 +7,7 @@ mod console;
 mod counter;
 mod devices;
 mod disk;
+mod durable;
 mod editor;
 mod file_call;
 mod file_discovery;

@@ -20,7 +20,7 @@ use axon_netd::{
     Endpoint, Ipv4,
     stack::{DatagramError, Stack, StreamError, StreamId, TcpOptions},
 };
-use axon_realmd::events::{Broker, Session, durable::VolumeJournal};
+use axon_realmd::events::{Broker, Session};
 use axon_rt::executor::Reactor;
 use axon_sys::OwnedHandle;
 use core::cell::Cell;
@@ -31,7 +31,7 @@ mod wire {
 }
 use wire::*;
 
-type Journal = VolumeJournal<crate::disk::JournalDisk>;
+type Journal = crate::durable::Durable;
 
 fn error(error: DatagramError) -> NetError {
     match error {

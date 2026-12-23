@@ -23,9 +23,9 @@ pub struct Services {
     pub runtime: axon_rt::executor::Runtime,
     pub files: Files<Disk, crate::file_pager::FilePager>,
     pub journal: Rc<RefCell<axon_journald::volume::Volume<crate::disk::JournalDisk>>>,
-    pub events: Session<axon_rt::executor::Reactor, VolumeJournal<crate::disk::JournalDisk>>,
-    pub broker: Rc<Broker<axon_rt::executor::Reactor, VolumeJournal<crate::disk::JournalDisk>>>,
-    pub observer: crate::notifications::Observer<VolumeJournal<crate::disk::JournalDisk>>,
+    pub events: Session<axon_rt::executor::Reactor, crate::durable::Durable>,
+    pub broker: Rc<Broker<axon_rt::executor::Reactor, crate::durable::Durable>>,
+    pub observer: crate::notifications::Observer<crate::durable::Durable>,
     pub carrier: Option<bool>,
     pub committed: Option<(Option<u64>, bool)>,
     pub patches: axon_realmd::patch::PatchLayers,
@@ -242,7 +242,8 @@ impl Services {
                             .map(|t| t.0)
                             .map_err(|_| BusError::Disconnected)
                     });
-                    let broker = Broker::new(runtime.reactor(), sink);
+                    let writer = crate::durable::Durable::new(scope, runtime.reactor(), sink)?;
+                    let broker = Broker::new(runtime.reactor(), writer);
                     let session = broker
                         .session(axon_realmd::RealmId::ROOT)
                         .map_err(|_| Status::BAD_STATE)?;
