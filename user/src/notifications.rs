@@ -131,6 +131,13 @@ impl Services {
         let result = self
             .processes
             .poll(self.scope, &mut self.runtime, &mut events);
+        for instance in self.processes.unavailable_instance_ids() {
+            if let Ok(removed) = self.inventory.unbind_instance(instance)
+                && removed != 0
+            {
+                axon_rt::println!("devmgr: unbound {removed} device(s) from instance {instance}");
+            }
+        }
         for event in events {
             self.notify(event);
         }
