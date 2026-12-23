@@ -231,7 +231,15 @@ pub fn test_plugins(release: bool) -> Result<()> {
         "events instance/state",
         "instance/state telemetry-provider id=",
     )?;
-    term.check("slot ls", "example.Telemetry@1")?;
+    term.check(
+        "realm ls",
+        "/telemetry-provider healthy generation=1 restarts=0",
+    )?;
+    term.check(
+        "realm ls",
+        "/lifecycle-probe  healthy generation=1 restarts=0",
+    )?;
+    term.check("slot ls", "example.Telemetry@1 state=healthy")?;
     term.check("slot ls", "example.Hello@1")?;
     term.check("slot describe hello", "greet(name: string) -> Greeting")?;
     term.exact(

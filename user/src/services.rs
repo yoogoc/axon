@@ -445,6 +445,15 @@ impl Services {
                         instance.restarts
                     )?;
                 }
+                if id == axon_realmd::RealmId::ROOT {
+                    for (name, state, generation) in self.processes.process_states() {
+                        write!(
+                            out,
+                            "/{name:<16} {state} generation={generation} restarts={}\r\n",
+                            generation - 1
+                        )?;
+                    }
+                }
             }
             ("slot", "ls") => {
                 for instance in self.realm.instances() {
@@ -453,16 +462,7 @@ impl Services {
                     write!(out, "{key:<16} {}.{}@1\r\n", s.package, s.protocol)?;
                 }
                 for (key, slot) in self.processes.slots() {
-                    let state = if !self.processes.available(key) {
-                        "unavailable"
-                    } else {
-                        match self.processes.supervision(key) {
-                            Some(axon_realmd::RestartStatus::Idle) => "healthy",
-                            Some(axon_realmd::RestartStatus::Waiting { .. }) => "waiting",
-                            Some(axon_realmd::RestartStatus::CircuitOpen) => "circuit-open",
-                            None => "unknown",
-                        }
-                    };
+                    let state = self.processes.slot_state(key);
                     match crate::process_group::schema(slot) {
                         Ok(entry) => write!(
                             out,
@@ -476,16 +476,7 @@ impl Services {
             ("slot", args) if args.starts_with("describe ") => {
                 let key = args[9..].trim();
                 if let Some(slot) = self.processes.slot(key) {
-                    let state = if !self.processes.available(key) {
-                        "unavailable"
-                    } else {
-                        match self.processes.supervision(key) {
-                            Some(axon_realmd::RestartStatus::Idle) => "healthy",
-                            Some(axon_realmd::RestartStatus::Waiting { .. }) => "waiting",
-                            Some(axon_realmd::RestartStatus::CircuitOpen) => "circuit-open",
-                            None => "unknown",
-                        }
-                    };
+                    let state = self.processes.slot_state(key);
                     let entry = match crate::process_group::schema(slot) {
                         Ok(entry) => entry,
                         Err(error) => return write!(out, "slot: {error:?}\r\n"),
