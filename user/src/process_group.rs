@@ -561,6 +561,12 @@ impl<'boot> Group<'boot> {
             if package.manifest != manifest {
                 return Err(Status::ACCESS_DENIED);
             }
+            let target = layers.process_package(&manifest.name);
+            let package = if target == manifest.name {
+                package
+            } else {
+                package.replacement(fs, target)?
+            };
             packages.push((package, axon_axi::message::Bytes(config)));
         }
         let mut provided = BTreeMap::new();

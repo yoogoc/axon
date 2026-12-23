@@ -125,6 +125,7 @@ pub const REVERT: u16 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessEdit {
+    Replace(String, String, Option<Vec<u8>>),
     Config(String, Option<Vec<u8>>),
     Membership(String, bool),
 }
@@ -132,7 +133,7 @@ pub enum ProcessEdit {
 impl ProcessEdit {
     pub fn name(&self) -> &str {
         match self {
-            Self::Config(name, _) | Self::Membership(name, _) => name,
+            Self::Config(name, _) | Self::Membership(name, _) | Self::Replace(name, ..) => name,
         }
     }
 }
@@ -203,7 +204,9 @@ impl Layer {
     }
 
     fn batch(id: u64, edits: Vec<ProcessEdit>) -> Result<Self, Error> {
-        if !(2..=u8::MAX as usize).contains(&edits.len()) {
+        if !(2..=u8::MAX as usize).contains(&edits.len())
+            && !matches!(edits.as_slice(), [ProcessEdit::Replace(..)])
+        {
             return Err(Error::InvalidOps);
         }
         let mut size = PATCH_LEN;
@@ -214,6 +217,10 @@ impl Layer {
             }
             size += 4 + edit.name().len();
             match edit {
+                ProcessEdit::Replace(_, package, Some(bytes)) if bytes.len().is_multiple_of(8) => {
+                    Self::validate_package(id, package)?;
+                    size += 1 + package.len() + bytes.len();
+                }
                 ProcessEdit::Config(_, Some(bytes)) if bytes.len().is_multiple_of(8) => {
                     size += bytes.len()
                 }
@@ -234,10 +241,19 @@ impl Layer {
                 bytes.push(edits.len() as u8);
                 bytes.extend_from_slice(&id.to_le_bytes());
                 for edit in edits {
+                    let mut replacement = Vec::new();
                     let (tag, config): (u8, &[u8]) = match edit {
+                        ProcessEdit::Replace(_, package, Some(config)) => {
+                            replacement.push(package.len() as u8);
+                            replacement.extend_from_slice(package.as_bytes());
+                            replacement.extend_from_slice(config);
+                            (3, &replacement)
+                        }
                         ProcessEdit::Membership(_, present) => (u8::from(*present), &[]),
                         ProcessEdit::Config(_, Some(config)) => (2, config),
-                        ProcessEdit::Config(_, None) => unreachable!(),
+                        ProcessEdit::Config(_, None) | ProcessEdit::Replace(_, _, None) => {
+                            unreachable!()
+                        }
                     };
                     bytes.extend_from_slice(&[tag, edit.name().len() as u8]);
                     bytes.extend_from_slice(&(config.len() as u16).to_le_bytes());
@@ -287,6 +303,15 @@ impl Layer {
                 edits.push(match header[0] {
                     tag @ 0..=1 if len == 0 => ProcessEdit::Membership(name, tag == 1),
                     2 => ProcessEdit::Config(name, Some(config.to_vec())),
+                    3 => {
+                        let (&size, body) = config.split_first().ok_or(Error::InvalidData)?;
+                        let (package, bytes) = body
+                            .split_at_checked(size as usize)
+                            .ok_or(Error::InvalidData)?;
+                        let package =
+                            core::str::from_utf8(package).map_err(|_| Error::InvalidData)?;
+                        ProcessEdit::Replace(name, package.into(), Some(bytes.to_vec()))
+                    }
                     _ => return Err(Error::InvalidData),
                 });
                 rest = tail;
@@ -360,11 +385,32 @@ impl PatchLayers {
             .find_map(|layer| match layer {
                 Layer::Process { name, config, .. } if name == package => Some(config.as_slice()),
                 Layer::Batch { edits, .. } => edits.iter().find_map(|edit| match edit {
-                    ProcessEdit::Config(name, config) if name == package => config.as_deref(),
+                    ProcessEdit::Config(name, config) | ProcessEdit::Replace(name, _, config)
+                        if name == package =>
+                    {
+                        config.as_deref()
+                    }
                     _ => None,
                 }),
                 _ => None,
             })
+    }
+    pub fn process_package<'a>(&'a self, name: &'a str) -> &'a str {
+        self.replacement(name, None)
+            .map_or(name, |(_, package)| package)
+    }
+    fn replacement(&self, name: &str, skip: Option<u64>) -> Option<(u64, &str)> {
+        self.active.iter().rev().find_map(|layer| match layer {
+            Layer::Batch { id, edits } if Some(*id) != skip => {
+                edits.iter().find_map(|edit| match edit {
+                    ProcessEdit::Replace(target, package, _) if target == name => {
+                        Some((*id, package.as_str()))
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
     }
     pub fn process_present(&self, package: &str) -> bool {
         self.present_except(package, None)
@@ -466,8 +512,26 @@ impl Change<'_> {
         };
         let mut targets = edits.clone();
         if self.remove.is_some() {
+            targets.retain(|edit| match edit {
+                ProcessEdit::Replace(name, ..) => self
+                    .layers
+                    .replacement(name, None)
+                    .is_some_and(|(current, _)| current == *id),
+                _ => true,
+            });
             for edit in &mut targets {
                 match edit {
+                    ProcessEdit::Replace(name, package, config) => {
+                        *package = self
+                            .layers
+                            .replacement(name, Some(*id))
+                            .map_or(name.as_str(), |(_, previous)| previous)
+                            .into();
+                        *config = self
+                            .layers
+                            .config_except(name, Some(*id))
+                            .map(<[u8]>::to_vec);
+                    }
                     ProcessEdit::Config(name, config) => {
                         *config = self
                             .layers
@@ -523,6 +587,50 @@ impl Change<'_> {
 mod tests {
     use super::Action::*;
     use super::*;
+
+    #[test]
+    fn replacement_replay_and_revert_preserve_independent_overrides() {
+        use ProcessEdit::*;
+        let mut layers = PatchLayers::default();
+        let mut replay = PatchLayers::default();
+        for target in ["second", "third"] {
+            let change = layers
+                .batch(alloc::vec![Replace(
+                    "worker".into(),
+                    target.into(),
+                    Some(Vec::new())
+                )])
+                .unwrap();
+            let (kind, bytes) = change.record();
+            change.commit();
+            replay.replay(kind, &bytes).unwrap();
+            assert_eq!(replay, layers);
+            assert_eq!(replay.process_package("worker"), target);
+        }
+        layers.set_process("worker", &[1; 8]).unwrap().commit();
+        assert_eq!(layers.revert(1).unwrap().batch_targets(), Some(Vec::new()));
+        let revert = layers.revert(2).unwrap();
+        assert_eq!(
+            revert.batch_targets(),
+            Some(alloc::vec![Replace(
+                "worker".into(),
+                "second".into(),
+                Some(alloc::vec![1;8])
+            )])
+        );
+        revert.commit();
+        assert_eq!(layers.process_package("worker"), "second");
+        assert_eq!(layers.process_config("worker"), Some(&[1; 8][..]));
+        assert!(
+            layers
+                .batch(alloc::vec![Replace(
+                    "worker".into(),
+                    "../bad".into(),
+                    Some(Vec::new())
+                )])
+                .is_err()
+        );
+    }
 
     #[test]
     fn batch_replays_as_one_layer_and_resolves_overlapping_reverts() {
