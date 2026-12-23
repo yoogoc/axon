@@ -16,17 +16,7 @@ use crate::plugin_process::deadline;
 
 const NAME: &str = "demo-counter";
 
-struct Process {
-    process: crate::plugin_process::PluginProcess,
-    protocol: u32,
-    binding: core::cell::Cell<Option<u64>>,
-}
-
-impl Process {
-    fn count(&self) -> Result<u64, Status> {
-        count(self.process.endpoint.as_handle(), self.protocol)
-    }
-}
+type Process = crate::plugin_process::ProcessInterceptor;
 
 pub(crate) fn count(endpoint: Handle, protocol: u32) -> Result<u64, Status> {
     let header = MsgHeader {
@@ -50,17 +40,8 @@ struct Backend {
 impl Backend {
     fn launch(&self) -> Result<Process, Status> {
         let protocol = schema("fs").ok_or(Status::NOT_FOUND)?.id();
-        let process = Process {
-            process: crate::plugin_process::PluginProcess::launch(
-                self.parent,
-                &self.image,
-                NAME,
-                protocol,
-            )?,
-            protocol,
-            binding: Default::default(),
-        };
-        if process.count()? != 0 {
+        let process = Process::launch(self.parent, &self.image, NAME, protocol)?;
+        if count(process.endpoint(), process.protocol())? != 0 {
             return Err(Status::BAD_STATE);
         }
         Ok(process)
@@ -79,23 +60,12 @@ impl LifecycleBackend for Backend {
         self.launch().map_err(Status::as_raw)
     }
     fn slot_rebind(&mut self, _: &(), child: &Process) -> Result<(), i64> {
-        // SAFETY: both handles are owned by this backend and its candidate.
-        let id = unsafe {
-            axon_sys::slot_intercept(self.fs.as_handle(), child.process.endpoint.as_handle(), 0)
-        }
-        .map_err(Status::as_raw)?;
-        child.binding.set(Some(id));
-        Ok(())
+        child.attach(self.fs.as_handle(), 0).map_err(Status::as_raw)
     }
     fn dispose(&mut self, child: Process) {
-        // SAFETY: detach this specific generation before waiting for the
-        // process scope, so the route cannot retain its endpoint lease.
-        unsafe {
-            if let Some(id) = child.binding.get() {
-                axon_sys::slot_detach(self.fs.as_handle(), id).expect("detach fs counter");
-            }
-        }
-        child.process.dispose_unbound().expect("dispose fs counter");
+        child
+            .dispose(self.fs.as_handle())
+            .expect("dispose fs counter");
     }
 }
 
@@ -122,8 +92,7 @@ impl Counter {
     pub fn binding(&self) -> Option<u64> {
         self.0
             .provider_in(axon_realmd::RealmId::ROOT, NAME)?
-            .binding
-            .get()
+            .binding()
     }
     pub fn instance(&self) -> Instance {
         self.0.get(NAME).unwrap()
@@ -151,7 +120,7 @@ impl Counter {
             return Ok(None);
         };
         // SAFETY: the Port is live until we retire this provider below.
-        let packet = unsafe { axon_sys::port_wait(child.process.exceptions.as_handle(), until) };
+        let packet = unsafe { axon_sys::port_wait(child.exceptions(), until) };
         let (key, kind, signals, a, b, c, d) = match packet {
             Err(Status::TIMED_OUT) => return Ok(None),
             result => result?,
@@ -203,14 +172,14 @@ impl Counter {
     fn inject_fault(&mut self) -> Result<ExceptionReport, Status> {
         let child = self.0.provider_mut(NAME).ok_or(Status::BAD_STATE)?;
         let header = MsgHeader {
-            protocol: child.protocol,
+            protocol: child.protocol(),
             method: u16::MAX,
             flags: MsgHeader::ONEWAY,
             ..Default::default()
         };
         axon_sys::ipc_registers(
             number::IPC_SEND,
-            child.process.endpoint.as_handle(),
+            child.endpoint(),
             RegisterMessage::new(header, &[])?,
             Instant(0),
         )?;
@@ -241,7 +210,7 @@ impl Counter {
         let instance = self.0.get(NAME).unwrap();
         match self.0.provider_mut(NAME) {
             None => out.write_str("fs counter off\r\n"),
-            Some(child) => match child.count() {
+            Some(child) => match count(child.endpoint(), child.protocol()) {
                 Ok(count) => write!(
                     out,
                     "fs counter on calls={count} generation={} restarts={}\r\n",

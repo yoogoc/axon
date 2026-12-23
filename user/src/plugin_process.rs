@@ -196,3 +196,69 @@ impl PluginProcess {
         unsafe { axon_sys::scope_dispose(self.scope.as_handle(), Instant(0)) }
     }
 }
+
+/// Own one process-generation interceptor binding. The stable target Slot stays
+/// with the parent Realm backend; this object owns only the child endpoint and
+/// the exact binding ID returned for this generation.
+pub(crate) struct ProcessInterceptor {
+    process: PluginProcess,
+    protocol: u32,
+    binding: core::cell::Cell<Option<u64>>,
+}
+
+impl ProcessInterceptor {
+    pub(crate) fn launch(
+        parent: Handle,
+        image: &Elf<'_>,
+        name: &str,
+        protocol: u32,
+    ) -> Result<Self, Status> {
+        Ok(Self {
+            process: PluginProcess::launch(parent, image, name, protocol)?,
+            protocol,
+            binding: core::cell::Cell::new(None),
+        })
+    }
+
+    pub(crate) fn endpoint(&self) -> Handle {
+        self.process.endpoint.as_handle()
+    }
+
+    pub(crate) fn exceptions(&self) -> Handle {
+        self.process.exceptions.as_handle()
+    }
+
+    pub(crate) fn protocol(&self) -> u32 {
+        self.protocol
+    }
+
+    pub(crate) fn binding(&self) -> Option<u64> {
+        self.binding.get()
+    }
+
+    pub(crate) fn attach(&self, slot: Handle, position: u64) -> Result<(), Status> {
+        if self.binding.get().is_some() {
+            return Err(Status::BAD_STATE);
+        }
+        // SAFETY: the caller owns the target Slot and this process endpoint is
+        // live for the generation's lifetime.
+        let binding = unsafe { axon_sys::slot_intercept(slot, self.endpoint(), position)? };
+        self.binding.set(Some(binding));
+        Ok(())
+    }
+
+    pub(crate) fn detach(&self, slot: Handle) -> Result<(), Status> {
+        let binding = self.binding.get().ok_or(Status::BAD_STATE)?;
+        // Clear only after the kernel has detached the exact route.
+        unsafe { axon_sys::slot_detach(slot, binding)? };
+        self.binding.set(None);
+        Ok(())
+    }
+
+    pub(crate) fn dispose(self, slot: Handle) -> Result<(), Status> {
+        if self.binding.get().is_some() {
+            self.detach(slot)?;
+        }
+        self.process.dispose_unbound()
+    }
+}
