@@ -60,6 +60,9 @@ pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Stat
     let mut runtime = Runtime::new(parent)?;
     if fs.get("lifecycle-probe.manifest").is_some() {
         injection(parent, fs)?;
+        if fs.get("telemetry-provider.manifest").is_some() {
+            publication(parent, fs, &mut runtime)?;
+        }
         rollback(parent, fs, &mut runtime)?;
     }
     generation(parent, &package, &mut runtime, 1)?;
@@ -125,6 +128,36 @@ fn injection(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
     )?;
     group.stop(&mut runtime)?;
     axon_rt::println!("realmd: restricted process import called telemetry, undeclared fs absent");
+    Ok(())
+}
+
+fn publication(
+    parent: Handle,
+    fs: &axon_boot::BootFs<'_>,
+    runtime: &mut Runtime,
+) -> Result<(), Status> {
+    use axon_realmd::manager::wire::Operation;
+    let provider = Package::load(fs, "telemetry-provider")?.manifest;
+    let mut client = Package::load(fs, "lifecycle-probe")?.manifest;
+    client.config = Bytes(43u8.encode().map_err(|_| Status::INVALID_ARGS)?);
+    let operations = alloc::vec![
+        Operation::Add { manifest: provider },
+        Operation::Add { manifest: client },
+    ];
+    for _ in 0..3 {
+        let before = super::scope_info(parent)?;
+        let mut group =
+            crate::process_group::Group::apply(parent, fs, operations.clone(), runtime, |_| None)?;
+        let slot = group.slot("telemetry").ok_or(Status::NOT_FOUND)?;
+        if axon_rt::axi::protocol_id(slot)? != axon_axi::protocol_id("example", "Telemetry", 1) {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        group.stop(runtime)?;
+        if group.slot("telemetry").is_some() || super::scope_info(parent)? != before {
+            return Err(Status::BAD_STATE);
+        }
+    }
+    axon_rt::println!("realmd: 3 process-to-process RPC generations unpublished, Scope unchanged");
     Ok(())
 }
 

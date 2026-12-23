@@ -29,6 +29,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "telemetry-provider"
+path = "src/telemetry_provider.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "process-probe"
 path = "src/process_probe.rs"
 test = false
