@@ -571,7 +571,7 @@ pub fn test_builtin_interceptors(release: bool) -> Result<()> {
     )?;
     term.check(
         "call sysgraph describe_slot {\"realm\":0,\"key\":\"fs\"}",
-        "interceptors=[]",
+        "\"interceptors\":[]",
     )?;
     shutdown(term, child)?;
     println!("BUILTIN INTERCEPTOR PASS");
