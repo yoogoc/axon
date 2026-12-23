@@ -77,6 +77,10 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
     };
     let query = lookup("axon.test");
     term.check(&query, &record(1, 1))?;
+    term.check(
+        &lookup("v6.test"),
+        r#"{"Ok":[{"address":{"V6":{"octets":[32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1]}},"ttl_seconds":30}]}"#,
+    )?;
     let hit = term.command(&lookup("AXON.TEST."))?;
     if hit != record(1, 0) && hit != record(1, 1) {
         return Err(format!("expected cached answer, got {hit}").into());
@@ -133,6 +137,7 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
         "UDP PASS: AXI bind, buffer limits, queued binary reply across DNS queries, half-close and rebind"
     );
     if counts.positive != 2
+        || counts.aaaa != 1
         || counts.zero != 2
         || counts.negative != 1
         || counts.silent != 4
@@ -151,6 +156,7 @@ struct Counts {
     ipv6: ipv6::Probe,
     application: u8,
     positive: u8,
+    aaaa: u8,
     rebound: u8,
     zero: u8,
     negative: u8,
@@ -338,34 +344,52 @@ fn respond(
 }
 
 fn dns_reply(query: &[u8], counts: &mut Counts) -> wire::Result<Option<Vec<u8>>> {
-    if query.len() < 22
-        || query.get(2..12) != Some(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0])
-        || !query.ends_with(b"\x04test\0\0\x01\0\x01")
-    {
+    if query.len() < 22 || query.get(2..12) != Some(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]) {
         return Err(wire::Error);
     }
+    let query_type = &query[query.len() - 4..];
+    if query_type != b"\0\x01\0\x01" && query_type != b"\0\x1c\0\x01" {
+        return Err(wire::Error);
+    }
+    let question_end = query.len() - 4;
     let mut reply = query.to_vec();
     reply[2] = 0x81;
     reply[3] = 0x80;
-    let (last, ttl) = match &query[12..query.len() - 10] {
-        b"\x04axon" => {
+    let name = &query[12..question_end - 6];
+    if (query_type == b"\0\x1c\0\x01" && name != b"\x02v6")
+        || (query_type == b"\0\x01\0\x01" && name == b"\x02v6")
+    {
+        reply[3] |= 3;
+        return Ok(Some(reply));
+    }
+    let (last, ttl) = match name {
+        b"\x04axon" if query_type == b"\0\x01\0\x01" => {
             counts.positive += 1;
             (counts.positive, 1)
         }
-        b"\x07rebound" => {
+        b"\x02v6" if query_type == b"\0\x1c\0\x01" => {
+            counts.aaaa += 1;
+            reply[7] = 1;
+            reply.extend_from_slice(&[
+                0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 30, 0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 1,
+            ]);
+            return Ok(Some(reply));
+        }
+        b"\x07rebound" if query_type == b"\0\x01\0\x01" => {
             counts.rebound += 1;
             (53, 30)
         }
-        b"\x04zero" => {
+        b"\x04zero" if query_type == b"\0\x01\0\x01" => {
             counts.zero += 1;
             (counts.zero + 2, 0)
         }
-        b"\x07missing" => {
+        b"\x07missing" if query_type == b"\0\x01\0\x01" => {
             counts.negative += 1;
             reply[3] |= 3;
             return Ok(Some(reply));
         }
-        b"\x06silent" => {
+        b"\x06silent" if query_type == b"\0\x01\0\x01" => {
             counts.silent += 1;
             return Ok(None);
         }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::dns::IpAddress;
 use alloc::collections::VecDeque;
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
@@ -414,7 +415,7 @@ fn dns_uses_dhcp_udp_and_discards_unrelated_replies_before_caching() {
     assert_eq!(
         exchange(&mut stack, 10, 0x12345678),
         Answer {
-            addresses: vec![[192, 0, 2, 1]],
+            addresses: vec![IpAddress::V4([192, 0, 2, 1])],
             ttl_seconds: 3
         }
     );
@@ -422,20 +423,20 @@ fn dns_uses_dhcp_udp_and_discards_unrelated_replies_before_caching() {
     assert_eq!(
         exchange(&mut stack, 1200, 0x8888),
         Answer {
-            addresses: vec![[192, 0, 2, 1]],
+            addresses: vec![IpAddress::V4([192, 0, 2, 1])],
             ttl_seconds: 1
         }
     );
     assert_eq!(
         exchange(&mut stack, 3200, 0x9999).addresses,
-        [[192, 0, 2, 2]]
+        [IpAddress::V4([192, 0, 2, 2])]
     );
     stack.adapter.device.carrier = Some(false);
     stack.poll(3300);
     stack.adapter.device.carrier = Some(true);
     assert_eq!(
         exchange(&mut stack, 3400, 0xaaaa).addresses,
-        [[192, 0, 2, 3]]
+        [IpAddress::V4([192, 0, 2, 3])]
     );
     assert_eq!(queries, 3);
 }

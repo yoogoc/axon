@@ -1,7 +1,7 @@
 //! Single-flight DNS for the polled NIC. A lookup exclusively borrows the
 //! stack and continues driving DHCP and TCP until completion or cancellation.
 use super::{Ethernet, SocketHandle, SocketSet, Stack};
-use crate::dns::{Answer, Cache, LookupError, Name};
+use crate::dns::{Answer, Cache, LookupError, Name, QueryType};
 use alloc::{vec, vec::Vec};
 use smoltcp::{
     socket::udp,
@@ -55,6 +55,7 @@ impl Dns {
 pub struct Lookup<'a, D> {
     pub(super) stack: &'a mut Stack<D>,
     name: Name,
+    query_type: QueryType,
     id: u16,
     cached: Option<Answer>,
     server: usize,
@@ -71,6 +72,16 @@ impl<D: Ethernet> Stack<D> {
         now_ms: i64,
         random: u32,
     ) -> Result<Lookup<'_, D>, LookupError> {
+        self.lookup_type(name, QueryType::A, now_ms, random)
+    }
+
+    pub fn lookup_type(
+        &mut self,
+        name: &str,
+        query_type: QueryType,
+        now_ms: i64,
+        random: u32,
+    ) -> Result<Lookup<'_, D>, LookupError> {
         let name = Name::parse(name)?;
         self.poll(now_ms);
         let local = self
@@ -78,10 +89,11 @@ impl<D: Ethernet> Stack<D> {
             .ipv4_addr()
             .filter(|_| self.adapter.io_enabled && !self.dns.servers.is_empty())
             .ok_or(LookupError::Unreachable)?;
-        let cached = self.dns.cache.lookup(&name, now_ms);
+        let cached = self.dns.cache.lookup(&name, query_type, now_ms);
         let mut lookup = Lookup {
             stack: self,
             name,
+            query_type,
             id: random as u16,
             cached,
             server: 0,
@@ -117,7 +129,7 @@ impl<D> Lookup<'_, D> {
     }
 
     fn send(&mut self) -> Result<(), LookupError> {
-        let bytes = self.name.query(self.id);
+        let bytes = self.name.query(self.id, self.query_type);
         let peer = self.peer();
         self.socket()
             .send_slice(&bytes, peer)
@@ -148,13 +160,13 @@ impl<D: Ethernet> Lookup<'_, D> {
         while let Ok((bytes, meta)) = socket.recv() {
             if meta.endpoint == peer
                 && meta.local_address == local
-                && let Some(result) = self.name.response(self.id, bytes)
+                && let Some(result) = self.name.response(self.id, self.query_type, bytes)
             {
                 if let Ok(answer) = &result {
                     self.stack
                         .dns
                         .cache
-                        .insert(self.name.clone(), answer, now_ms);
+                        .insert(self.name.clone(), self.query_type, answer, now_ms);
                 }
                 return Some(result);
             }

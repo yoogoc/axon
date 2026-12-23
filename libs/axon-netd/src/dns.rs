@@ -2,12 +2,24 @@ mod wire;
 use super::Ipv4;
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 
-/// A positive IN A RRset. The TTL is the minimum across all records and
-/// aliases used to resolve the question; never cache a partial RRset.
+/// A positive IN A or AAAA RRset. The TTL is the minimum across all records
+/// and aliases used to resolve the question; never cache a partial RRset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
-    pub addresses: Vec<[u8; 4]>,
+    pub addresses: Vec<IpAddress>,
     pub ttl_seconds: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryType {
+    A,
+    Aaaa,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpAddress {
+    V4([u8; 4]),
+    V6([u8; 16]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +58,7 @@ const MAX_ADDRESSES: usize = 16;
 
 struct Entry {
     name: Name,
+    query_type: QueryType,
     answer: Answer,
     expires_ms: i64,
 }
@@ -59,8 +72,9 @@ impl Cache {
         self.0.clear();
     }
 
-    pub fn insert(&mut self, name: Name, answer: &Answer, now_ms: i64) {
-        self.0.retain(|e| e.name != name && e.expires_ms > now_ms);
+    pub fn insert(&mut self, name: Name, query_type: QueryType, answer: &Answer, now_ms: i64) {
+        self.0
+            .retain(|e| !(e.name == name && e.query_type == query_type) && e.expires_ms > now_ms);
         if !(1..=MAX_ADDRESSES).contains(&answer.addresses.len())
             || !(1..=0x7fff_ffff).contains(&answer.ttl_seconds)
         {
@@ -71,14 +85,18 @@ impl Cache {
         }
         self.0.push_back(Entry {
             name,
+            query_type,
             answer: answer.clone(),
             expires_ms: now_ms.saturating_add(i64::from(answer.ttl_seconds) * 1000),
         });
     }
 
-    pub fn lookup(&mut self, name: &Name, now_ms: i64) -> Option<Answer> {
+    pub fn lookup(&mut self, name: &Name, query_type: QueryType, now_ms: i64) -> Option<Answer> {
         self.0.retain(|e| e.expires_ms > now_ms);
-        let index = self.0.iter().position(|e| &e.name == name)?;
+        let index = self
+            .0
+            .iter()
+            .position(|e| &e.name == name && e.query_type == query_type)?;
         let entry = self.0.remove(index)?;
         let mut answer = entry.answer.clone();
         let remaining = entry.expires_ms.saturating_sub(now_ms) / 1000;
@@ -125,6 +143,7 @@ impl Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     #[test]
     fn names_and_cache_are_bounded_and_age_whole_rrsets() {
         use alloc::{format, vec};
@@ -146,30 +165,58 @@ mod tests {
         let mut cache = Cache::default();
         let name = Name::parse("Example.TEST.").unwrap();
         let mut answer = Answer {
-            addresses: vec![[192, 0, 2, 1], [192, 0, 2, 2]],
+            addresses: vec![IpAddress::V4([192, 0, 2, 1]), IpAddress::V4([192, 0, 2, 2])],
             ttl_seconds: 2,
         };
-        cache.insert(name.clone(), &answer, 100);
+        cache.insert(name.clone(), QueryType::A, &answer, 100);
         assert_eq!(
-            cache.lookup(&Name::parse("example.test").unwrap(), 100),
+            cache.lookup(&Name::parse("example.test").unwrap(), QueryType::A, 100),
             Some(answer.clone())
         );
-        assert_eq!(cache.lookup(&name, 1100).unwrap().ttl_seconds, 1);
-        assert_eq!(cache.lookup(&name, 2099).unwrap().ttl_seconds, 0);
-        assert_eq!(cache.lookup(&name, 2100), None);
+        assert_eq!(
+            cache.lookup(&name, QueryType::A, 1100).unwrap().ttl_seconds,
+            1
+        );
+        assert_eq!(
+            cache.lookup(&name, QueryType::A, 2099).unwrap().ttl_seconds,
+            0
+        );
+        assert_eq!(cache.lookup(&name, QueryType::A, 2100), None);
         let key = |i| Name::parse(&format!("host-{i}.test")).unwrap();
         for i in 0..CAPACITY {
-            cache.insert(key(i), &answer, 3000);
+            cache.insert(key(i), QueryType::A, &answer, 3000);
         }
-        assert!(cache.lookup(&key(0), 3000).is_some());
-        cache.insert(name.clone(), &answer, 3000);
-        assert!(cache.lookup(&key(1), 3000).is_none());
-        assert!(cache.lookup(&key(0), 3000).is_some());
+        assert!(cache.lookup(&key(0), QueryType::A, 3000).is_some());
+        cache.insert(name.clone(), QueryType::A, &answer, 3000);
+        assert!(cache.lookup(&key(1), QueryType::A, 3000).is_none());
+        assert!(cache.lookup(&key(0), QueryType::A, 3000).is_some());
         answer.ttl_seconds = 0;
-        cache.insert(name.clone(), &answer, 3001);
-        assert!(cache.lookup(&name, 3001).is_none());
+        cache.insert(name.clone(), QueryType::A, &answer, 3001);
+        assert!(cache.lookup(&name, QueryType::A, 3001).is_none());
         cache.clear();
-        assert!(cache.lookup(&key(0), 3001).is_none());
+        assert!(cache.lookup(&key(0), QueryType::A, 3001).is_none());
+    }
+
+    #[test]
+    fn keeps_a_and_aaaa_cache_entries_independent() {
+        let name = Name::parse("example.test").unwrap();
+        let v4 = Answer {
+            addresses: vec![IpAddress::V4([192, 0, 2, 1])],
+            ttl_seconds: 30,
+        };
+        let v6 = Answer {
+            addresses: vec![IpAddress::V6([
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ])],
+            ttl_seconds: 60,
+        };
+        let mut cache = Cache::default();
+        cache.insert(name.clone(), QueryType::A, &v4, 100);
+        cache.insert(name.clone(), QueryType::Aaaa, &v6, 100);
+        assert_eq!(cache.lookup(&name, QueryType::A, 100), Some(v4.clone()));
+        assert_eq!(cache.lookup(&name, QueryType::Aaaa, 100), Some(v6.clone()));
+        assert_eq!(cache.lookup(&name, QueryType::A, 100), Some(v4));
+        assert_eq!(cache.lookup(&name, QueryType::Aaaa, 100), Some(v6));
     }
 
     #[test]

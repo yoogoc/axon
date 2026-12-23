@@ -1,6 +1,6 @@
 //! Use smoltcp's wire types rather than its address-only DNS socket so the
 //! resolver can retain the response TTL and bind answers to the question.
-use super::{Answer, LookupError, MAX_ADDRESSES, Name, valid_label};
+use super::{Answer, IpAddress, LookupError, MAX_ADDRESSES, Name, QueryType, valid_label};
 use alloc::{string::String, vec, vec::Vec};
 use smoltcp::wire::{
     DnsFlags, DnsOpcode, DnsPacket, DnsQueryType, DnsQuestion, DnsRcode, DnsRecord, DnsRecordData,
@@ -24,7 +24,7 @@ fn expand(packet: &DnsPacket<&[u8]>, bytes: &[u8]) -> Option<Name> {
 }
 
 impl Name {
-    pub fn query(&self, id: u16) -> Vec<u8> {
+    pub fn query(&self, id: u16, query_type: QueryType) -> Vec<u8> {
         let mut name = Vec::with_capacity(self.0.len() + 2);
         for label in self.0.split('.') {
             name.push(label.len() as u8);
@@ -37,7 +37,10 @@ impl Name {
             flags: DnsFlags::RECURSION_DESIRED,
             question: DnsQuestion {
                 name: &name,
-                type_: DnsQueryType::A,
+                type_: match query_type {
+                    QueryType::A => DnsQueryType::A,
+                    QueryType::Aaaa => DnsQueryType::Aaaa,
+                },
             },
         };
         let mut bytes = vec![0; repr.buffer_len()];
@@ -47,7 +50,12 @@ impl Name {
 
     /// `None` means ignore a malformed or unrelated datagram, not NXDOMAIN.
     /// The caller separately checks both UDP endpoints.
-    pub fn response(&self, id: u16, bytes: &[u8]) -> Option<Result<Answer, LookupError>> {
+    pub fn response(
+        &self,
+        id: u16,
+        query_type: QueryType,
+        bytes: &[u8],
+    ) -> Option<Result<Answer, LookupError>> {
         let packet = DnsPacket::new_checked(bytes).ok()?;
         if bytes.len() > 512
             || packet.transaction_id() != id
@@ -58,7 +66,11 @@ impl Name {
             return None;
         }
         let (answers, question) = DnsQuestion::parse(packet.payload()).ok()?;
-        if question.type_ != DnsQueryType::A || expand(&packet, question.name)? != *self {
+        let expected_type = match query_type {
+            QueryType::A => DnsQueryType::A,
+            QueryType::Aaaa => DnsQueryType::Aaaa,
+        };
+        if question.type_ != expected_type || expand(&packet, question.name)? != *self {
             return None;
         }
         if packet.flags().contains(DnsFlags::TRUNCATED) {
@@ -85,12 +97,22 @@ impl Name {
                     continue;
                 }
                 match record.data {
-                    DnsRecordData::A(ip) => {
-                        if !addresses.contains(&ip.octets()) {
+                    DnsRecordData::A(ip) if query_type == QueryType::A => {
+                        let address = IpAddress::V4(ip.octets());
+                        if !addresses.contains(&address) {
                             if addresses.len() == MAX_ADDRESSES {
                                 return Some(Err(LookupError::Unreachable));
                             }
-                            addresses.push(ip.octets());
+                            addresses.push(address);
+                        }
+                    }
+                    DnsRecordData::Aaaa(ip) if query_type == QueryType::Aaaa => {
+                        let address = IpAddress::V6(ip.octets());
+                        if !addresses.contains(&address) {
+                            if addresses.len() == MAX_ADDRESSES {
+                                return Some(Err(LookupError::Unreachable));
+                            }
+                            addresses.push(address);
                         }
                     }
                     DnsRecordData::Cname(data) if next.is_none() => {
@@ -128,39 +150,100 @@ impl Name {
 mod tests {
     use super::*;
     const A: &[u8] = &[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1];
+    const AAAA: &[u8] = &[
+        0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1,
+    ];
 
     #[test]
     fn checks_identity_and_rejects_partial_or_cyclic_answers() {
         let name = Name::parse("AX.Test.").unwrap();
-        let mut msg = name.query(123);
+        let mut msg = name.query(123, QueryType::A);
         assert_eq!(&msg[12..], b"\x02ax\x04test\0\0\x01\0\x01");
         msg[2] = 0x81;
         msg[7] = 1;
         msg.extend_from_slice(A);
         for n in 0..msg.len() {
-            assert_eq!(name.response(123, &msg[..n]), None);
+            assert_eq!(name.response(123, QueryType::A, &msg[..n]), None);
         }
-        assert_eq!(name.response(122, &msg), None);
-        assert_eq!(Name::parse("ay.test").unwrap().response(123, &msg), None);
-        assert_eq!(name.response(123, &msg).unwrap().unwrap().ttl_seconds, 60);
+        assert_eq!(name.response(122, QueryType::A, &msg), None);
+        assert_eq!(
+            Name::parse("ay.test")
+                .unwrap()
+                .response(123, QueryType::A, &msg),
+            None
+        );
+        assert_eq!(
+            name.response(123, QueryType::A, &msg)
+                .unwrap()
+                .unwrap()
+                .ttl_seconds,
+            60
+        );
         msg[3] = 3;
-        assert_eq!(name.response(123, &msg), Some(Err(LookupError::NotFound)));
+        assert_eq!(
+            name.response(123, QueryType::A, &msg),
+            Some(Err(LookupError::NotFound))
+        );
         msg[3] = 0;
         msg[2] |= 2;
         assert_eq!(
-            name.response(123, &msg),
+            name.response(123, QueryType::A, &msg),
             Some(Err(LookupError::Unreachable))
         );
         msg[2] = 0x81;
         let start = msg.len() - A.len();
         msg[start + 1] = start as u8;
-        assert_eq!(name.response(123, &msg), None);
+        assert_eq!(name.response(123, QueryType::A, &msg), None);
+    }
+
+    #[test]
+    fn parses_aaaa_and_keeps_record_types_separate() {
+        let name = Name::parse("v6.test").unwrap();
+        let mut msg = name.query(9, QueryType::Aaaa);
+        msg[2] = 0x81;
+        msg[7] = 1;
+        msg.extend_from_slice(AAAA);
+        assert_eq!(
+            name.response(9, QueryType::Aaaa, &msg),
+            Some(Ok(Answer {
+                addresses: vec![IpAddress::V6([
+                    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ])],
+                ttl_seconds: 60,
+            }))
+        );
+        assert_eq!(name.response(9, QueryType::A, &msg), None);
+    }
+
+    #[test]
+    fn follows_aaaa_aliases_and_uses_shortest_ttl() {
+        let name = Name::parse("ax.test").unwrap();
+        let mut msg = name.query(2, QueryType::Aaaa);
+        msg[2] = 0x81;
+        msg[7] = 2;
+        msg.extend_from_slice(&[
+            0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 9, 0, 9, 2, b'o', b'k', 4, b't', b'e', b's', b't', 0,
+        ]);
+        msg.extend_from_slice(&[
+            2, b'o', b'k', 4, b't', b'e', b's', b't', 0, 0, 28, 0, 1, 0, 0, 0, 4, 0, 16, 0x20,
+            0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        assert_eq!(
+            name.response(2, QueryType::Aaaa, &msg),
+            Some(Ok(Answer {
+                addresses: vec![IpAddress::V6([
+                    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ])],
+                ttl_seconds: 4,
+            }))
+        );
     }
 
     #[test]
     fn follows_only_matching_aliases_and_uses_shortest_ttl() {
         let name = Name::parse("ax.test").unwrap();
-        let mut msg = name.query(1);
+        let mut msg = name.query(1, QueryType::A);
         msg[2] = 0x81;
         msg[7] = 4;
         msg.extend_from_slice(b"\x02no\xc0\x0f");
@@ -174,9 +257,9 @@ mod tests {
             0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 9, 0, 5, 2, b'o', b'k', 0xc0, 15,
         ]);
         assert_eq!(
-            name.response(1, &msg),
+            name.response(1, QueryType::A, &msg),
             Some(Ok(Answer {
-                addresses: vec![[192, 0, 2, 2], [192, 0, 2, 3]],
+                addresses: vec![IpAddress::V4([192, 0, 2, 2]), IpAddress::V4([192, 0, 2, 3])],
                 ttl_seconds: 9,
             }))
         );

@@ -7,7 +7,10 @@ use crate::{
 };
 use alloc::vec::Vec;
 use axon_abi::{MsgHeader, Status};
-use axon_netd::{dns::LookupError, stack::Stack};
+use axon_netd::{
+    dns::{IpAddress, LookupError, QueryType},
+    stack::Stack,
+};
 use axon_rt::executor::Reactor;
 use core::cell::RefCell;
 
@@ -42,24 +45,52 @@ impl ResolverServer for Provider<'_> {
             .map_err(|_| NetError::Unreachable)?;
         let now = || now_ms().map_err(|_| NetError::Unreachable);
         let stack = self.stack.take().ok_or(NetError::Closed)?;
-        let mut lookup = stack
-            .lookup(&request.name, now()?, u32::from_le_bytes(random))
-            .map_err(net_error)?;
-        let result = loop {
-            if let Some(result) = lookup.poll(now()?) {
-                break result.map_err(net_error)?;
+        let mut answers = Vec::new();
+        let mut ttl_seconds = u32::MAX;
+        let mut first_error = None;
+        for (index, query_type) in [QueryType::A, QueryType::Aaaa].into_iter().enumerate() {
+            let mut lookup = match stack.lookup_type(
+                &request.name,
+                query_type,
+                now()?,
+                u32::from_le_bytes(random) ^ index as u32,
+            ) {
+                Ok(lookup) => lookup,
+                Err(error) => {
+                    first_error.get_or_insert(net_error(error));
+                    continue;
+                }
+            };
+            let result = loop {
+                if let Some(result) = lookup.poll(now()?) {
+                    break result;
+                }
+                self.reactor
+                    .sleep(500_000)
+                    .await
+                    .map_err(|_| NetError::Unreachable)?;
+            };
+            match result {
+                Ok(result) => {
+                    ttl_seconds = ttl_seconds.min(result.ttl_seconds);
+                    answers.extend(result.addresses);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(net_error(error));
+                }
             }
-            self.reactor
-                .sleep(500_000)
-                .await
-                .map_err(|_| NetError::Unreachable)?;
-        };
-        Ok(result
-            .addresses
+        }
+        if answers.is_empty() {
+            return Err(first_error.unwrap_or(NetError::NotFound));
+        }
+        Ok(answers
             .into_iter()
-            .map(|octets| DnsRecord {
-                address: IpAddr::V4 { octets },
-                ttl_seconds: result.ttl_seconds,
+            .map(|address| DnsRecord {
+                address: match address {
+                    IpAddress::V4(octets) => IpAddr::V4 { octets },
+                    IpAddress::V6(octets) => IpAddr::V6 { octets },
+                },
+                ttl_seconds,
             })
             .collect())
     }
