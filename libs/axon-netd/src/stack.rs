@@ -14,7 +14,29 @@ use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, S
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{dhcpv4, tcp};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{ETHERNET_HEADER_LEN, EthernetAddress, IpCidr};
+use smoltcp::wire::{ETHERNET_HEADER_LEN, EthernetAddress, IpCidr, Ipv6Address, Ipv6Cidr};
+
+fn link_local([a, b, c, d, e, f]: [u8; 6]) -> IpCidr {
+    let bytes = [
+        0xfe,
+        0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        a ^ 2,
+        b,
+        c,
+        0xff,
+        0xfe,
+        d,
+        e,
+        f,
+    ];
+    IpCidr::Ipv6(Ipv6Cidr::new(Ipv6Address::from(bytes), 64))
+}
 
 const FRAME_LEN: usize = ETHERNET_HEADER_LEN + 1500;
 const RX_BUDGET: usize = 32;
@@ -160,7 +182,12 @@ impl<D: Ethernet> Stack<D> {
         let mut config = Config::new(EthernetAddress(device.mac()).into());
         config.random_seed = seed;
         let mut adapter = Adapter::new(device);
-        let iface = Interface::new(config, &mut adapter, Instant::from_millis(now_ms));
+        let mut iface = Interface::new(config, &mut adapter, Instant::from_millis(now_ms));
+        iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(link_local(adapter.device.mac()))
+                .expect("link-local slot")
+        });
         let mut sockets = SocketSet::new(Vec::with_capacity(4));
         let dhcp = sockets.add(dhcpv4::Socket::new());
         let echo = sockets.add(echo_socket());
@@ -275,13 +302,19 @@ impl<D: Ethernet> Stack<D> {
                 Some(dhcpv4::Event::Deconfigured) => (None, None, Default::default()),
                 None => return,
             };
-        let changed = self.iface.ip_addrs().first().copied() != address.map(IpCidr::Ipv4)
+        let changed = self
+            .iface
+            .ip_addrs()
+            .iter()
+            .find(|a| matches!(a, IpCidr::Ipv4(_)))
+            .copied()
+            != address.map(IpCidr::Ipv4)
             || self.gateway != router.map(|ip| ip.octets());
         self.dns.configure(&mut self.sockets, &servers, changed);
         self.iface.update_ip_addrs(|addrs| {
-            addrs.clear();
+            addrs.retain(|a| matches!(a, IpCidr::Ipv6(_)));
             if let Some(cidr) = address {
-                addrs.push(IpCidr::Ipv4(cidr)).expect("one address slot");
+                addrs.push(IpCidr::Ipv4(cidr)).expect("DHCP address slot");
             }
         });
         let routes = self.iface.routes_mut();
@@ -308,12 +341,24 @@ impl<D: Ethernet> Stack<D> {
 
     /// The active DHCP routes, or `None` while there is no lease.
     pub fn routes(&self) -> Option<Ipv4Routes> {
-        let cidr = self.iface.ip_addrs().first()?;
+        let cidr = self
+            .iface
+            .ip_addrs()
+            .iter()
+            .find(|a| matches!(a, IpCidr::Ipv4(_)))?;
         Some(Ipv4Routes {
             address: self.ipv4()?,
             prefix_len: cidr.prefix_len(),
             gateway: self.gateway,
         })
+    }
+
+    /// Interface-local /64, independent of the IPv4 lease.
+    pub fn ipv6_link_local(&self) -> [u8; 16] {
+        self.iface
+            .ipv6_addr()
+            .expect("permanent link-local address")
+            .octets()
     }
 
     /// The leased address, or `None` before DHCP ACK and after loss of lease.

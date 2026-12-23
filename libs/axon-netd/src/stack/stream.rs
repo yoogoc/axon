@@ -258,7 +258,7 @@ impl<D: Ethernet> Stack<D> {
                 .iface
                 .ip_addrs()
                 .iter()
-                .any(|IpCidr::Ipv4(cidr)| cidr.broadcast() == Some(target))
+                .any(|c| matches!(c, IpCidr::Ipv4(cidr) if cidr.broadcast() == Some(target)))
         {
             return Err(StreamError::InvalidOption);
         }

@@ -12,6 +12,7 @@ smoltcp = { version = "=0.12.0", default-features = false, features = [
     "alloc",
     "medium-ethernet",
     "proto-ipv4",
+    "proto-ipv6",
     "proto-dns",
     "socket-udp",
     "socket-dhcpv4",

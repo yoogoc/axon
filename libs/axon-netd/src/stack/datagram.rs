@@ -156,7 +156,9 @@ impl<D: Ethernet> Stack<D> {
             return Err(DatagramError::InvalidOption);
         }
         let (data, meta) = socket.recv().map_err(|_| DatagramError::TimedOut)?;
-        let IpAddress::Ipv4(ip) = meta.endpoint.addr;
+        let IpAddress::Ipv4(ip) = meta.endpoint.addr else {
+            return Err(DatagramError::Unreachable);
+        };
         Ok((
             Endpoint {
                 address: Ipv4 {

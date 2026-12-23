@@ -185,7 +185,10 @@ fn dhcp_installs_address_and_route_then_restarts_after_expiry() {
     let mut stack = acquire_lease();
     assert_eq!(
         stack.iface.ip_addrs(),
-        &[IpCidr::Ipv4(Ipv4Cidr::new(CLIENT, 24))]
+        &[
+            link_local(CLIENT_MAC.0),
+            IpCidr::Ipv4(Ipv4Cidr::new(CLIENT, 24))
+        ]
     );
     stack.iface.routes_mut().update(|routes| {
         assert_eq!(routes.len(), 1);
@@ -210,6 +213,89 @@ fn dhcp_installs_address_and_route_then_restarts_after_expiry() {
         .update(|routes| assert!(routes.is_empty()));
     stack.poll(60_004);
     take_dhcp(&mut stack.adapter.device, DhcpMessageType::Discover);
+}
+
+#[test]
+fn link_local_neighbor_discovery_and_echo_after_dhcp_expiry() {
+    use smoltcp::wire::{
+        Icmpv6Packet, Icmpv6Repr, Ipv6Packet, Ipv6Repr, NdiscRepr, RawHardwareAddress,
+    };
+    let mut stack = acquire_lease();
+    let local = Ipv6Address::new(0xfe80, 0, 0, 0, 0x5054, 0xff, 0xfe12, 0x3456);
+    let peer = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    assert_eq!(stack.ipv6_link_local(), local.octets());
+    stack.poll(60_003);
+    assert_eq!(stack.ipv4(), None);
+    assert_eq!(stack.ipv6_link_local(), local.octets());
+    let sums = ChecksumCapabilities::default();
+    let mut exchange = |ms, request: Icmpv6Repr<'_>| {
+        let eth = EthernetRepr {
+            src_addr: SERVER_MAC,
+            dst_addr: CLIENT_MAC,
+            ethertype: EthernetProtocol::Ipv6,
+        };
+        let ip = Ipv6Repr {
+            src_addr: peer,
+            dst_addr: local,
+            next_header: IpProtocol::Icmpv6,
+            payload_len: request.buffer_len(),
+            hop_limit: 255,
+        };
+        let mut bytes = vec![0; eth.buffer_len() + ip.buffer_len() + ip.payload_len];
+        let mut frame = EthernetFrame::new_unchecked(&mut bytes[..]);
+        eth.emit(&mut frame);
+        let mut packet = Ipv6Packet::new_unchecked(frame.payload_mut());
+        ip.emit(&mut packet);
+        request.emit(
+            &peer,
+            &local,
+            &mut Icmpv6Packet::new_unchecked(packet.payload_mut()),
+            &sums,
+        );
+        stack.adapter.device.rx.push_back(bytes);
+        stack.poll(ms);
+        let bytes = stack
+            .adapter
+            .device
+            .tx
+            .iter()
+            .find(|frame| {
+                EthernetFrame::new_unchecked(&frame[..]).ethertype() == EthernetProtocol::Ipv6
+            })
+            .unwrap();
+        let frame = EthernetFrame::new_checked(&bytes[..]).unwrap();
+        assert_eq!(frame.dst_addr(), SERVER_MAC);
+        let packet = Ipv6Packet::new_checked(frame.payload()).unwrap();
+        assert_eq!((packet.src_addr(), packet.dst_addr()), (local, peer));
+        let icmp = Icmpv6Packet::new_checked(packet.payload()).unwrap();
+        match Icmpv6Repr::parse(&local, &peer, &icmp, &sums).unwrap() {
+            Icmpv6Repr::Ndisc(NdiscRepr::NeighborAdvert { target_addr, .. }) if ms == 60_004 => {
+                assert_eq!(target_addr, local)
+            }
+            Icmpv6Repr::EchoReply {
+                ident: 1,
+                seq_no: 2,
+                data,
+            } if ms == 60_005 => assert_eq!(data, b"axon"),
+            other => panic!("unexpected IPv6 reply: {other:?}"),
+        }
+        stack.adapter.device.tx.clear();
+    };
+    exchange(
+        60_004,
+        Icmpv6Repr::Ndisc(NdiscRepr::NeighborSolicit {
+            target_addr: local,
+            lladdr: Some(RawHardwareAddress::from_bytes(&SERVER_MAC.0)),
+        }),
+    );
+    exchange(
+        60_005,
+        Icmpv6Repr::EchoRequest {
+            ident: 1,
+            seq_no: 2,
+            data: b"axon",
+        },
+    );
 }
 
 fn ethernet_peer() -> (Adapter<Nic>, Interface) {
