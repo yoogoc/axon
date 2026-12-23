@@ -18,7 +18,22 @@ pub fn prepare_with_patch(
     profile: super::qemu::Profile,
     patch: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let realm_patch = crate::bundles::compile(profile)?;
+    prepare_composition(
+        release,
+        cmdline,
+        profile,
+        crate::bundles::compile(profile)?,
+        patch,
+    )
+}
+
+pub fn prepare_composition(
+    release: bool,
+    cmdline: &str,
+    profile: super::qemu::Profile,
+    realm_patch: Vec<u8>,
+    patch: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let startup = patch
         .map(|path| {
             let source =

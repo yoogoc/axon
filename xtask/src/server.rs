@@ -115,6 +115,7 @@ pub fn run(release: bool) -> Result<()> {
     options.release = release;
     options.cmdline = "log=info".into();
     crate::build(release)?;
+    mount_profiles(release)?;
     minimal(release)?;
     crate::image::prepare(release, &options.cmdline, options.profile)?;
     let path = format!("target/test-server-{}.journal", std::process::id());
@@ -190,11 +191,101 @@ fn startup_override(options: &qemu::Options) -> Result<()> {
     Ok(())
 }
 
-fn prepare_minimal(release: bool) -> Result<qemu::Options> {
+fn minimal_options(release: bool) -> Result<qemu::Options> {
     let mut options = qemu::Options::parse(&[])?;
     options.profile = qemu::Profile::Minimal;
     options.release = release;
     options.cmdline = "log=info".into();
+    Ok(options)
+}
+
+pub fn test_mounts(release: bool) -> Result<()> {
+    crate::build(release)?;
+    mount_profiles(release)
+}
+
+fn mount_profiles(release: bool) -> Result<()> {
+    let mut options = minimal_options(release)?;
+    let path = format!("target/test-mounts-{}.journal", std::process::id());
+    crate::journal::legacy_test_disk(&path)?;
+    options.journal = Some(path.clone());
+    let base = "bundles: [base, storage]\nmount:\n  /: {fs: ext4, dev: dev.blk.0}\n";
+    let ro = r#"call fs mount {"device":"tmpfs","read_only":true}"#;
+    let rw = r#"call fs mount {"device":"tmpfs","read_only":false}"#;
+    let create = r#"create {"name":"note","kind":"File","mode":384}"#;
+    for (extra, tmp) in [("  /tmp: {fs: tmpfs}\n", Some(true)), ("", None)] {
+        let patch = crate::bundles::compile_source(options.profile, &format!("{base}{extra}"))?;
+        crate::image::prepare_composition(release, &options.cmdline, options.profile, patch, None)?;
+        let (mut term, child, _) = launch_with_mounts(&options, false, None, false, tmp)?;
+        let cold = term.command("realm scope")?;
+        // The first restricted client can allocate reusable registry capacity
+        // on the long-lived fs Slot. No child, effect, object or page may survive.
+        term.check(ROOT_CALL, r#"{"result":{"Ok":0},"closed":1}"#)?;
+        let before = term.command("realm scope")?;
+        let mut first_client = cold.clone();
+        for (field, increment) in [("pending=", 1), ("kernel_bytes: ", 256)] {
+            let value: u64 = cold
+                .split_once(field)
+                .ok_or("missing Scope field")?
+                .1
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .ok_or("missing count")?
+                .parse()?;
+            first_client = first_client.replacen(
+                &format!("{field}{value}"),
+                &format!("{field}{}", value + increment),
+                1,
+            );
+        }
+        if before != cold && before != first_client {
+            return Err(format!("unexpected first fs export cost: {cold} -> {before}").into());
+        }
+        term.check("cat /etc/motd", "Welcome to Axon")?;
+        term.check("cat /profile", "NotFound")?;
+        term.check("cat /tmp/profile", "NotFound")?;
+        let denied = r#"{"Err":"PermissionDenied"}"#;
+        let missing = r#"{"Err":"NotFound"}"#;
+        let access = if tmp.is_some() { denied } else { missing };
+        let listing = if tmp.is_some() {
+            r#"{"Ok":[]}"#
+        } else {
+            missing
+        };
+        for _ in 0..3 {
+            for (cmd, expected) in [
+                (ROOT_CALL.to_owned(), r#"{"result":{"Ok":0},"closed":1}"#),
+                (format!("{ROOT_CALL} | {create}"), denied),
+                (rw.to_owned(), access),
+                (format!("{rw} | {create}"), access),
+                (format!("{ro} | {create}"), access),
+                (
+                    format!(r#"{ro} | readdir {{"cookie":0,"limit":1}}"#),
+                    listing,
+                ),
+                ("ls /tmp".to_owned(), ""),
+            ] {
+                let actual = term.command(&cmd)?;
+                if actual != expected {
+                    return Err(format!("{cmd}: expected {expected:?}, got {actual:?}").into());
+                }
+                let after = term.command("realm scope")?;
+                if after != before {
+                    return Err(format!("Scope drift after {cmd}: {before} -> {after}").into());
+                }
+            }
+        }
+        shutdown(term, child)?;
+    }
+    std::fs::remove_file(path)?;
+    println!(
+        "MOUNT PROFILE PASS: read-only and absent tmpfs, AXI access, mount events and private bootstrap root"
+    );
+    Ok(())
+}
+
+fn prepare_minimal(release: bool) -> Result<qemu::Options> {
+    let options = minimal_options(release)?;
     crate::image::prepare(release, &options.cmdline, options.profile)?;
     Ok(options)
 }
@@ -321,6 +412,16 @@ fn launch_network(
     peer: Option<u16>,
     counter: bool,
 ) -> Result<(Terminal, ChildGuard, String)> {
+    launch_with_mounts(options, monitor, peer, counter, Some(false))
+}
+
+fn launch_with_mounts(
+    options: &qemu::Options,
+    monitor: bool,
+    peer: Option<u16>,
+    counter: bool,
+    tmp_read_only: Option<bool>,
+) -> Result<(Terminal, ChildGuard, String)> {
     let mut command = qemu::command_with_peer(options, peer)?;
     if monitor {
         // Test-only HMP on the private stdio mux, never a listening network socket.
@@ -363,11 +464,21 @@ fn launch_network(
     if counter && lines.pop() != Some(counter_event(1, "Active").as_str()) {
         return Err(format!("missing restored interceptor: {events}").into());
     }
-    if lines.len() != expected * 2 + 2 + usize::from(network)
-        || lines[expected * 2] != "fs/mounted / dev.blk.0 ext4 read_only=true"
-        || lines[expected * 2 + 1] != "fs/mounted /tmp tmpfs tmpfs read_only=false"
-        || (network && lines.last() != Some(&"net/link-up eth0"))
-    {
+    let mut table = vec!["dev.blk.0 on / type ext4 (ro)".to_owned()];
+    let mut announcements = vec!["fs/mounted / dev.blk.0 ext4 read_only=true".to_owned()];
+    if let Some(read_only) = tmp_read_only {
+        let mode = if read_only { "ro" } else { "rw" };
+        table.push(format!("tmpfs on /tmp type tmpfs ({mode})"));
+        announcements.push(format!("fs/mounted /tmp tmpfs tmpfs read_only={read_only}"));
+    }
+    if network {
+        announcements.push("net/link-up eth0".into());
+    }
+    let mounts = term.command("mount")?;
+    if mounts.lines().ne(table.iter().map(String::as_str)) {
+        return Err(format!("wrong mount table: {mounts}").into());
+    }
+    if lines.len() != expected * 2 + announcements.len() || lines[expected * 2..] != announcements {
         return Err(format!("missing or replayed startup notifications: {events}").into());
     }
     let mut seen = std::collections::BTreeSet::new();

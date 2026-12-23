@@ -70,6 +70,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("test") => test::run(&args[1..])?,
+        Some("test-mounts") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_mounts(args.len() == 2)?,
         Some("test-rollover") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_rollover(args.len() == 2)?,
         Some("test-server") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::run(args.len() == 2)?,
         Some("check-arch") if args.len() == 1 => check_arch::run()?,
@@ -85,7 +86,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("symbolize") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => symbolize::run(args.len() == 2)?,
-        _ => return Err("usage: cargo xtask build [--release] | run [--profile boot|minimal|server] [--patch file.yml] [--echo-port PORT] [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test-server [--release] | test-rollover [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | manifest <plugin.toml> <output> | clean".into()),
+        _ => return Err("usage: cargo xtask build [--release] | run [--profile boot|minimal|server] [--patch file.yml] [--echo-port PORT] [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test-server [--release] | test-mounts [--release] | test-rollover [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | manifest <plugin.toml> <output> | clean".into()),
     }
     Ok(())
 }
