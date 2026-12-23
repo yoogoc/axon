@@ -96,6 +96,7 @@ mod tests {
                 restart: RestartPolicy::Never,
                 config: Bytes(Vec::new()),
                 intercepts: Vec::new(),
+                resources: Vec::new(),
             },
         }
     }

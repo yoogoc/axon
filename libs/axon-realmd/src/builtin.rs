@@ -44,6 +44,7 @@ impl Schema {
             restart: wire::RestartPolicy::Never,
             config: Bytes(Vec::new()),
             intercepts: Vec::new(),
+            resources: Vec::new(),
         }
     }
 }
