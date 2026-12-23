@@ -140,9 +140,9 @@ impl Running<'_> {
             unsafe { axon_sys::slot_rebind(slot.as_handle(), endpoint.as_handle()) }
         });
         if let Err(error) = publish {
-            self.unbind()?;
-            candidate.stop(runtime)?;
-            return Err(error);
+            let unbind = self.unbind();
+            let stop = candidate.stop(runtime);
+            return Err::<(), Status>(error).and(unbind).and(stop);
         }
         self.active = Some(candidate);
         axon_rt::println!("realmd: process {} healthy", self.package.manifest.name);
