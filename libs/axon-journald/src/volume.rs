@@ -182,7 +182,9 @@ impl<D: Device> Volume<D> {
     /// This is a logical retention boundary; physical segment reclamation is
     /// deliberately separate so readers never observe partially rewritten data.
     pub fn set_retention(&mut self, records: Option<u64>) {
-        self.retention = records.filter(|&records| records != 0);
+        self.retention = records
+            .filter(|&records| records != 0)
+            .map(|records| records.min(self.device.capacity()));
     }
 
     pub fn retention(&self) -> Option<u64> {
