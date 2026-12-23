@@ -1,0 +1,10 @@
+[plugin]
+name = "logd"
+form = "process"
+
+[provide]
+log = "axon.log.Sink@1"
+
+[inject]
+journal = "axon.journal.Journal@1"
+"dev.console.0" = "axon.dev.Console@1"

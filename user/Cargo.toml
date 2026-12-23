@@ -43,6 +43,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "logd"
+path = "src/logd.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "process-probe"
 path = "src/process_probe.rs"
 test = false

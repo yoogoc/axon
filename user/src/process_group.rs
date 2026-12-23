@@ -241,11 +241,10 @@ impl<'boot> Group<'boot> {
             resolve(key).map(axon_rt::axi::protocol_id).transpose()
         })?;
         for mut manifest in ordered {
-            if manifest
-                .provides
-                .iter()
-                .any(|service| axon_realmd::builtin::schema(&service.key).is_some())
-            {
+            if manifest.provides.iter().any(|service| {
+                axon_realmd::builtin::schema(&service.key).is_some()
+                    && !(manifest.name == "logd" && service.key == "log")
+            }) {
                 return Err(Status::ACCESS_DENIED);
             }
             let package = Package::load(fs, &manifest.name)?;

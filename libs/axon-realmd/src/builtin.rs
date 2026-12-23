@@ -286,6 +286,9 @@ pub fn compose(profile: Profile, bytes: &[u8]) -> Result<Composition, Error> {
             "dev.net.0" | "net" | "net.resolver" | "net.socket" if profile != Profile::Server => {
                 return Err(Error::WrongProfile);
             }
+            // logd is launched through the process supervisor so its Sink
+            // endpoint has an independent process/Realm lifetime.
+            "log" => {}
             _ => services.push(item.service),
         }
     }
