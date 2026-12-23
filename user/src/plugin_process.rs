@@ -48,7 +48,7 @@ pub fn deadline() -> Result<Instant, Status> {
 
 enum Startup<'a> {
     Provider,
-    Instance,
+    Instance(alloc::vec::Vec<(alloc::string::String, OwnedHandle)>),
     Client {
         slot: OwnedHandle,
         payload: &'a [u8],
@@ -77,7 +77,7 @@ impl PluginProcess {
             image,
             name,
             axon_plugin::lifecycle::wire::PROTOCOL_ID,
-            Startup::Instance,
+            Startup::Instance(alloc::vec::Vec::new()),
         )
     }
 
@@ -116,7 +116,7 @@ impl PluginProcess {
         unsafe {
             let pages = match startup {
                 Startup::Provider => 128,
-                Startup::Instance => 256,
+                Startup::Instance(_) => 256,
                 // Keep one page of the command's 256 in the Channel owner's
                 // Scope. The backing is charged there on first access by either end.
                 Startup::Client { .. } => 255,
@@ -188,12 +188,13 @@ impl PluginProcess {
                     if ack.header != (axon_abi::MsgHeader { len: 0, ..header }) {
                         return Err(Status::PROTOCOL_MISMATCH);
                     }
-                } else {
+                } else if let Startup::Instance(imports) = startup {
                     axon_plugin::process::bootstrap(
                         &bootstrap,
                         budget,
                         region,
                         endpoint.try_clone()?,
+                        imports,
                         deadline()?,
                     )?;
                 }
