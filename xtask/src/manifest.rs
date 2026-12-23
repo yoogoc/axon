@@ -168,6 +168,52 @@ pub fn run(input: &str, output: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub fn check_packages(names: &[String]) -> Result<(), Error> {
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if !valid_component(name) || !seen.insert(name) {
+            return Err(format!("invalid or duplicate plugin package {name:?}").into());
+        }
+    }
+    Ok(())
+}
+
+fn package_manifest(name: &str, source: &str) -> Result<(String, Vec<u8>), Error> {
+    let body = compile(source)?;
+    let manifest = wire::Manifest::decode_with_handles(&body, 0)
+        .map_err(|err| format!("invalid manifest for {name}: {err:?}"))?;
+    if manifest.name != name || !valid_component(&manifest.plugin) {
+        return Err(format!("{name}: expected matching name and a flat bootfs binary").into());
+    }
+    Ok((manifest.plugin, body))
+}
+
+pub fn package_files(
+    names: &[String],
+    bin: &std::path::Path,
+) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+    check_packages(names)?;
+    let mut files = BTreeMap::new();
+    let mut binaries = std::collections::BTreeSet::new();
+    for name in names {
+        let path = format!("user/{name}/plugin.toml");
+        let source = fs::read_to_string(&path).map_err(|err| format!("{path}: {err}"))?;
+        let (binary, body) = package_manifest(name, &source)?;
+        files.insert(format!("{name}.manifest"), body);
+        binaries.insert(binary);
+    }
+    for binary in binaries {
+        let path = bin.join(&binary);
+        let image = fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        axon_boot::elf::Elf::parse(&image, 183, 0x6000_0000)
+            .map_err(|err| format!("invalid {binary}: {err:?}"))?;
+        if files.insert(binary.clone(), image).is_some() {
+            return Err(format!("plugin binary collides with manifest: {binary}").into());
+        }
+    }
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +221,20 @@ mod tests {
     const DEMO: &str = include_str!("../../user/demo-instance/plugin.toml");
     const COUNTER: &str = include_str!("../../user/demo-counter/plugin.toml");
     const NETD: &str = include_str!("../../libs/axon-plugin-macros/tests/netd/plugin.toml");
+
+    #[test]
+    fn package_identity_and_bootfs_paths_are_checked() {
+        assert!(check_packages(&["../bad".into()]).is_err());
+        assert!(check_packages(&["same".into(), "same".into()]).is_err());
+        assert!(package_manifest("other", DEMO).is_err());
+        let nested = DEMO.replace("binary = \"demo-instance\"", "binary = \"bin/tool\"");
+        assert!(package_manifest("demo-instance", &nested).is_err());
+        let alias = DEMO.replace("name = \"demo-instance\"", "name = \"second\"");
+        assert_eq!(
+            package_manifest("second", &alias).unwrap().0,
+            "demo-instance"
+        );
+    }
 
     #[test]
     fn demo_instance_is_a_canonical_body_without_implicit_services() {

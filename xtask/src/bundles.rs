@@ -13,6 +13,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Selection {
     bundles: Vec<String>,
     #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default)]
     mount: serde_yaml_ng::Mapping,
 }
 
@@ -132,17 +134,25 @@ pub fn startup(profile: Profile, base: &[u8], source: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn compile(profile: Profile) -> Result<Vec<u8>> {
-    let source = match profile {
+fn profile_source(profile: Profile) -> &'static str {
+    match profile {
         Profile::Boot => include_str!("../../profiles/boot"),
         Profile::Minimal => include_str!("../../profiles/minimal"),
         Profile::Server => include_str!("../../profiles/server"),
-    };
-    compile_source(profile, source)
+    }
+}
+
+pub fn packages(profile: Profile) -> Result<Vec<String>> {
+    Ok(serde_yaml_ng::from_str::<Selection>(profile_source(profile))?.packages)
+}
+
+pub fn compile(profile: Profile) -> Result<Vec<u8>> {
+    compile_source(profile, profile_source(profile))
 }
 
 pub fn compile_source(profile: Profile, source: &str) -> Result<Vec<u8>> {
     let selection: Selection = serde_yaml_ng::from_str(source)?;
+    crate::manifest::check_packages(&selection.packages)?;
     if selection
         .bundles
         .iter()

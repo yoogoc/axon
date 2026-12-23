@@ -1,4 +1,5 @@
 bundles: [base, storage]
+packages: [demo-instance, demo-counter]
 mount:
   /: { fs: ext4, dev: dev.blk.0, read_only: true }
   /tmp: { fs: tmpfs, read_only: false }

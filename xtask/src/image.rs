@@ -72,18 +72,13 @@ pub fn prepare_composition(
     let fuzz = fs::read(bin.join("fuzz"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
     let mmap_client = fs::read(bin.join("mmap-client"))?;
-    let instance = fs::read(bin.join("demo-instance"))?;
-    let counter = fs::read(bin.join("demo-counter"))?;
+    let packages = crate::manifest::package_files(&crate::bundles::packages(profile)?, &bin)?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
-    let counter_manifest =
-        crate::manifest::compile(include_str!("../../user/demo-counter/plugin.toml"))?;
     for (name, bytes) in [
         ("init", &init),
         ("utest-runner", &runner),
         ("mmap-client", &mmap_client),
         ("fuzz", &fuzz),
-        ("demo-instance", &instance),
-        ("demo-counter", &counter),
         ("demo-kvd", &kvd),
     ] {
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
@@ -93,21 +88,20 @@ pub fn prepare_composition(
         prepare_root()?;
     }
     let profile_manifest = profile.manifest();
-    let instance_manifest =
-        crate::manifest::compile(include_str!("../../user/demo-instance/plugin.toml"))?;
     let mut entries: Vec<(&str, &[u8])> = vec![
         ("init", &init),
         ("utest-runner", &runner),
         ("mmap-client", &mmap_client),
         ("fuzz", &fuzz),
-        ("demo-instance", &instance),
-        ("demo-counter", &counter),
         ("demo-kvd", &kvd),
         ("profile", &profile_manifest),
         ("realm.patch", &realm_patch),
-        ("demo-instance.manifest", &instance_manifest),
-        ("demo-counter.manifest", &counter_manifest),
     ];
+    entries.extend(
+        packages
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice())),
+    );
     if let Some(bytes) = startup.as_deref() {
         entries.push(("startup.patch", bytes));
     }

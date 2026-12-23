@@ -1,1 +1,2 @@
 bundles: [base]
+packages: [demo-instance, demo-counter]
