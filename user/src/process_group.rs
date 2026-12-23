@@ -166,14 +166,23 @@ impl Running<'_> {
             initial_delay: 10,
             max_delay: 1000,
         };
-        if self
+        let crashed = self
             .active
             .as_ref()
             .map(|active| active.process.exception(axon_abi::Instant(0)))
             .transpose()?
             .flatten()
-            .is_some()
-        {
+            .is_some();
+        let unhealthy = if let Some(active) = self.active.as_ref() {
+            let work = active.client.health(HealthRequest {});
+            match runtime.block_on(runtime.reactor().timeout(work, deadline()?)) {
+                Ok(Ok(Ok(Health::Healthy | Health::Starting))) => false,
+                Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => true,
+            }
+        } else {
+            false
+        };
+        if crashed || unhealthy {
             self.unbind()?;
             if let Some(active) = self.active.take() {
                 active.stop(runtime)?;
