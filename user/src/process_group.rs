@@ -436,17 +436,13 @@ impl<'boot> Group<'boot> {
     pub fn stop(&mut self, runtime: &mut Runtime) -> Result<(), Status> {
         let mut result = Ok(());
         while let Some(running) = self.instances.pop() {
-            if let Err(error) = running.unbind() {
-                result = result.or(Err(error));
-            }
+            result = result.and(running.unbind());
             if let Some(active) = running.active {
                 let dispose = active.stop(runtime);
                 if dispose.is_ok() {
                     axon_rt::println!("realmd: process {} disposed", running.package.manifest.name);
                 }
-                if let Err(error) = dispose {
-                    result = result.or(Err(error));
-                }
+                result = result.and(dispose);
             }
             drop(running.slots);
             if let Some(scope) = running.slot_scope {
@@ -456,9 +452,7 @@ impl<'boot> Group<'boot> {
                         deadline().unwrap_or(axon_abi::Instant(0)),
                     )
                 };
-                if let Err(error) = dispose {
-                    result = result.or(Err(error));
-                }
+                result = result.and(dispose);
             }
         }
         if let Some(scope) = self.owner.take() {
@@ -468,14 +462,13 @@ impl<'boot> Group<'boot> {
                     deadline().unwrap_or(axon_abi::Instant(0)),
                 )
             };
-            if let Err(error) = dispose {
-                result = result.or(Err(error));
-            }
+            result = result.and(dispose);
         }
         result
     }
 
     pub fn poll(&mut self, parent: Handle, runtime: &mut Runtime) -> Result<(), Status> {
+        let parent = self.owner.as_ref().map_or(parent, OwnedHandle::as_handle);
         for index in 0..self.instances.len() {
             let (before, after) = self.instances.split_at_mut(index);
             let running = &mut after[0];
