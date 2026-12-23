@@ -160,13 +160,42 @@ pub enum RestartStatus {
 }
 
 #[derive(Default)]
-struct Supervisor {
+pub struct Supervisor {
     attempts: u32,
     status: RestartStatus,
     limits: Option<RestartLimits>,
 }
 
 impl Supervisor {
+    pub fn status(&self) -> RestartStatus {
+        self.status
+    }
+
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    pub fn report_exit(&mut self, failure: bool, now: u64, limits: RestartLimits) -> RestartStatus {
+        if limits.policy.allows(failure) {
+            self.schedule(now, limits)
+        } else {
+            *self = Self::default();
+            RestartStatus::Idle
+        }
+    }
+
+    pub fn take_due(&mut self, now: u64) -> Option<RestartLimits> {
+        let (RestartStatus::Waiting { deadline }, Some(limits)) = (self.status, self.limits) else {
+            return None;
+        };
+        if now < deadline {
+            return None;
+        }
+        self.status = RestartStatus::Idle;
+        self.attempts += 1;
+        Some(limits)
+    }
+
     fn schedule(&mut self, now: u64, limits: RestartLimits) -> RestartStatus {
         self.limits = Some(limits);
         self.status = if self.attempts >= limits.max_retries {
@@ -948,12 +977,7 @@ impl<B: LifecycleBackend> Realm<B> {
         }
         self.record_exit(index, failure);
         let supervisor = &mut self.entries[index].supervisor;
-        if limits.policy.allows(failure) {
-            Ok(supervisor.schedule(now, limits))
-        } else {
-            *supervisor = Supervisor::default();
-            Ok(RestartStatus::Idle)
-        }
+        Ok(supervisor.report_exit(failure, now, limits))
     }
 
     pub fn restart_status(&self, service: &str) -> Result<RestartStatus, Error> {
@@ -977,18 +1001,12 @@ impl<B: LifecycleBackend> Realm<B> {
         now: u64,
     ) -> Result<bool, Error> {
         let index = self.local(realm, service)?;
-        let supervisor = &self.entries[index].supervisor;
-        let (RestartStatus::Waiting { deadline }, Some(limits)) =
-            (supervisor.status, supervisor.limits)
-        else {
-            return Ok(false);
-        };
-        if now < deadline || !self.ready(index) {
+        if !self.ready(index) {
             return Ok(false);
         }
-        let supervisor = &mut self.entries[index].supervisor;
-        supervisor.status = RestartStatus::Idle;
-        supervisor.attempts += 1; // schedule checked attempts < max_retries
+        let Some(limits) = self.entries[index].supervisor.take_due(now) else {
+            return Ok(false);
+        };
         if let Err(error) = self.publish(index, true) {
             self.entries[index].supervisor.schedule(now, limits);
             return Err(error);
