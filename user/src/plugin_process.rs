@@ -4,6 +4,10 @@ use axon_abi::{ExceptionReport, Handle, Instant, PacketKind, PortPacket, Rights,
 use axon_boot::elf::Elf;
 use axon_sys::OwnedHandle;
 
+pub(crate) fn valid_resource_key(key: &str) -> bool {
+    matches!(key, "resource.dma" | "resource.irq")
+}
+
 pub struct Package<'boot> {
     pub handoff: bool,
     pub hot_config: bool,
@@ -88,7 +92,7 @@ impl<'boot> Package<'boot> {
             }
         }
         for key in &manifest.resources {
-            if key.is_empty() {
+            if !valid_resource_key(key) {
                 return Err(Status::INVALID_ARGS);
             }
             if !declared.insert(key.clone()) {

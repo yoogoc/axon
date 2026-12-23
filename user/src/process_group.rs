@@ -1,4 +1,4 @@
-use crate::plugin_process::{Package, PluginProcess, deadline};
+use crate::plugin_process::{Package, PluginProcess, deadline, valid_resource_key};
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use axon_abi::{Handle, Rights, Status};
 use axon_axi::Message;
@@ -716,6 +716,9 @@ impl<'boot> Group<'boot> {
                         }
                     }
                     for key in &package.manifest.resources {
+                        if !valid_resource_key(key) {
+                            return Err(Status::INVALID_ARGS);
+                        }
                         let authority = resolve(key).ok_or(Status::NOT_FOUND)?;
                         let rights = Rights::MANAGE | Rights::TRANSFER | Rights::DUP;
                         external.insert(key.clone(), authority.restrict(rights)?);
