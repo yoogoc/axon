@@ -85,6 +85,14 @@ impl Terminal {
         Ok(body.trim_end().to_owned())
     }
 
+    fn exact(&mut self, command: &str, expected: &str) -> Result<()> {
+        let body = self.command(command)?;
+        if body != expected {
+            return Err(format!("{command}: expected {expected:?}, received {body:?}").into());
+        }
+        Ok(())
+    }
+
     fn check(&mut self, command: &str, expected: &str) -> Result<()> {
         let body = self.command(command)?;
         if !body.contains(expected) {
@@ -265,10 +273,7 @@ fn mount_profiles(release: bool) -> Result<()> {
                 ),
                 ("ls /tmp".to_owned(), ""),
             ] {
-                let actual = term.command(&cmd)?;
-                if actual != expected {
-                    return Err(format!("{cmd}: expected {expected:?}, got {actual:?}").into());
-                }
+                term.exact(&cmd, expected)?;
                 let after = term.command("realm scope")?;
                 if after != before {
                     return Err(format!("Scope drift after {cmd}: {before} -> {after}").into());
@@ -277,9 +282,203 @@ fn mount_profiles(release: bool) -> Result<()> {
         }
         shutdown(term, child)?;
     }
+    crate::image::prepare(release, &options.cmdline, options.profile)?;
+    let (mut term, child, _) = launch(&options)?;
+    check_mount_realms(&mut term)?;
+    shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!(
         "MOUNT PROFILE PASS: read-only and absent tmpfs, AXI access, mount events and private bootstrap root"
+    );
+    Ok(())
+}
+
+fn settled_scope(term: &mut Terminal) -> Result<String> {
+    let mut previous = term.command("realm scope")?;
+    for _ in 0..16 {
+        let current = term.command("realm scope")?;
+        if current == previous {
+            return Ok(current);
+        }
+        previous = current;
+    }
+    Err("Scope did not settle after Realm disposal".into())
+}
+
+fn scope_number(scope: &str, marker: &str) -> Result<u64> {
+    scope
+        .split_once(marker)
+        .ok_or_else(|| format!("missing Scope field {marker:?}"))?
+        .1
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .ok_or_else(|| format!("missing Scope value {marker:?}"))?
+        .parse()
+        .map_err(|_| format!("invalid Scope value {marker:?}").into())
+}
+
+fn assert_realm_high_water(before: &str, after: &str) -> Result<()> {
+    for marker in [
+        "children=",
+        "accounts=",
+        "effects=",
+        "objects: ",
+        "handles: ",
+    ] {
+        if scope_number(before, marker)? != scope_number(after, marker)? {
+            return Err(format!("unexpected Realm Scope high-water change in {marker}").into());
+        }
+    }
+    for (marker, increment) in [
+        ("pending=", 2),
+        ("kernel_bytes: ", 256),
+        ("phys_pages: ", 1),
+    ] {
+        let expected = scope_number(before, marker)? + increment;
+        if scope_number(after, marker)? != expected {
+            return Err(format!("unexpected Realm Scope high-water change in {marker}").into());
+        }
+    }
+    Ok(())
+}
+
+fn check_mount_realms(term: &mut Terminal) -> Result<()> {
+    let rw = r#"fs mount {"device":"tmpfs","read_only":false}"#;
+    let ro = r#"fs mount {"device":"tmpfs","read_only":true}"#;
+    let note = r#"lookup {"name":"note"}"#;
+    let denied = r#"{"Err":"PermissionDenied"}"#;
+    let create = |term: &mut Terminal, parent: u64, name: &str, id: u64| {
+        term.exact(
+            &format!(r#"call realm create_child_realm {{"parent":{parent},"name":"{name}"}}"#),
+            &format!(r#"{{"Ok":{id}}}"#),
+        )
+    };
+    let dispose = |term: &mut Terminal, realm: u64| {
+        term.exact(
+            &format!(r#"call --approve realm dispose_realm {{"realm":{realm}}}"#),
+            r#"{"Ok":null}"#,
+        )
+    };
+    let mount = term.command("mount")?;
+    let narrowed = mount.replace("(rw)", "(ro)");
+    term.exact("realm remount-ro / /tmp", "realm: child required")?;
+    term.exact(ROOT_CALL, r#"{"result":{"Ok":0},"closed":1}"#)?;
+    let empty = r#"call realm list {"parent":0}"#;
+    term.exact(empty, r#"{"Ok":[]}"#)?;
+    term.exact(
+        &format!(
+            r#"call {rw} | create {{"name":"note","kind":"File","mode":384}} | write {{"offset":0,"data":[64]}}"#
+        ),
+        r#"{"Ok":1}"#,
+    )?;
+    let baseline = term.command("realm scope")?;
+    let mut stable_child = None;
+    let mut stable_after_dispose = None;
+    for team in [1, 5, 9] {
+        create(term, 0, "team", team)?;
+        create(term, team, "early", team + 1)?;
+        create(term, 0, "other", team + 2)?;
+        for path in ["/tmp/file", "/tmp/../tmp", "/tmp/"] {
+            term.exact(
+                &format!("realm remount-ro /team {path}"),
+                "realm: mount not found",
+            )?;
+        }
+        term.exact("realm mounts /team", &mount)?;
+        let open = note;
+        term.exact(
+            &format!(r#"call --realm /team {rw} | {open} | write {{"offset":0,"data":[65]}}"#),
+            r#"{"Ok":1}"#,
+        )?;
+        term.exact("realm remount-ro /team /tmp", "realm: read-only")?;
+        term.exact("realm mounts /team/early", &mount)?;
+        term.exact(
+            &format!(
+                r#"call --realm /team/early {rw} | {note} | write {{"offset":0,"data":[66]}}"#
+            ),
+            r#"{"Ok":1}"#,
+        )?;
+        // Return the grandchild's delegated budget before creating its successor.
+        dispose(term, team + 1)?;
+        create(term, team, "late", team + 3)?;
+        let charged = term.command("realm scope")?;
+        if stable_child.is_none() {
+            stable_child = Some(charged.clone());
+        } else if stable_child.as_deref() != Some(charged.as_str()) {
+            return Err(
+                format!("unstable child Realm Scope: {stable_child:?} -> {charged}").into(),
+            );
+        }
+        let target = format!(r#"realm dispose_realm {{"realm":{team}}}"#);
+        term.exact(
+            &format!("call --realm /team --approve {target}"),
+            "call: --realm requires fs mount",
+        )?;
+        term.exact(
+            &format!("call --realm /team/../other {rw}"),
+            "realm: not found",
+        )?;
+        term.exact(&format!("call {target}"), denied)?;
+        for path in ["/team", "/team/late"] {
+            let prefix = format!("call --realm {path}");
+            term.exact(&format!("realm mounts {path}"), &narrowed)?;
+            term.exact(&format!("{prefix} {rw}"), denied)?;
+            term.exact(
+                &format!(r#"{prefix} {ro} | create {{"name":"bad","kind":"File","mode":384}}"#),
+                denied,
+            )?;
+            let file = format!("{prefix} {ro} | {note}");
+            for op in [
+                r#"write {"offset":0,"data":[90]}"#,
+                r#"setattr {"update":{"size":0,"mode":384,"modified_ns":1}}"#,
+                r#"open_stream {"mode":"ReadWrite"}"#,
+                r#"mmap {"offset":0,"length":1,"writable":true}"#,
+            ] {
+                term.exact(&format!("{file} | {op}"), denied)?;
+            }
+            term.exact(
+                &format!(r#"{file} | read {{"offset":0,"len":1}}"#),
+                r#"{"Ok":[66]}"#,
+            )?;
+        }
+        for (path, byte) in [("/", 67), ("/other", 68)] {
+            term.exact(&format!("realm mounts {path}"), &mount)?;
+            term.exact(
+                &format!(
+                    r#"call --realm {path} {rw} | {note} | write {{"offset":0,"data":[{byte}]}}"#
+                ),
+                r#"{"Ok":1}"#,
+            )?;
+            term.exact(
+                &format!(r#"call --realm /team {ro} | {note} | read {{"offset":0,"len":1}}"#),
+                &format!(r#"{{"Ok":[{byte}]}}"#),
+            )?;
+        }
+        dispose(term, team)?;
+        for path in ["/team", "/team/early", "/team/late"] {
+            term.exact(&format!("realm mounts {path}"), "realm: not found")?;
+            term.exact(&format!("call --realm {path} {ro}"), "realm: not found")?;
+        }
+        term.exact("realm mounts /other", &mount)?;
+        dispose(term, team + 2)?;
+        term.exact(empty, r#"{"Ok":[]}"#)?;
+        let settled = settled_scope(term)?;
+        if let Some(previous) = &stable_after_dispose {
+            if previous != &settled {
+                return Err(
+                    format!("unstable disposed Realm Scope: {previous} -> {settled}").into(),
+                );
+            }
+        } else {
+            stable_after_dispose = Some(settled);
+        }
+        if team == 9 {
+            let high_water = term.command("realm scope")?;
+            assert_realm_high_water(&baseline, &high_water)?;
+        }
+    }
+    println!(
+        "REALM MOUNT PASS: snapshots, read-only AXI calls, shared file, recursive disposal and stable Scope"
     );
     Ok(())
 }
