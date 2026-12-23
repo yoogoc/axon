@@ -60,16 +60,35 @@ pub struct Volume<D> {
     deadline: u64,
 }
 
+// Precompute the eight reflected CRC-32 steps for each possible low byte.
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut value = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            value = (value >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(value & 1));
+            bit += 1;
+        }
+        table[i] = value;
+        i += 1;
+    }
+    table
+};
+
 fn crc(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
-        }
+        crc = (crc >> 8) ^ CRC_TABLE[(crc as u8 ^ byte) as usize];
     }
     !crc
 }
+#[test]
+fn crc_matches_ieee_check_value() {
+    assert_eq!(crc(b"123456789"), 0xcbf4_3926);
+}
+
 fn seal(bytes: &mut Sector) {
     let checksum = crc(&bytes[..CHECKSUM]);
     bytes[CHECKSUM..].copy_from_slice(&checksum.to_le_bytes());
