@@ -363,17 +363,17 @@ impl Services {
     }
 
     pub fn poll_logs(&mut self) -> Result<(), Status> {
-        if let Some(outputs) = self.processes.log_outputs.as_mut() {
-            outputs.poll(
-                &self.runtime.reactor(),
-                &self.journal,
-                self.log_scope,
-                &mut self.console,
-            )?;
-        }
         let time = now()?;
         if time >= self.kernel_log.next_poll {
             self.kernel_log.next_poll = time.saturating_add(10_000_000);
+            if let Some(outputs) = self.processes.log_outputs.as_mut() {
+                outputs.poll(
+                    &self.runtime.reactor(),
+                    &self.journal,
+                    self.log_scope,
+                    &mut self.console,
+                )?;
+            }
             self.pull_kernel_logs(4)?;
         }
         self.journal.borrow_mut().flush_due(time).map_err(|error| {

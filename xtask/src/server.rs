@@ -850,6 +850,7 @@ pub fn test_devices(release: bool) -> Result<()> {
         check_devices(&mut term, &boot, profile == qemu::Profile::Server)?;
         term.check("mmap /etc", "NotFile")?;
         term.check("mmap /etc/motd", "readonly=ok eof=ok stream=ok")?;
+        term.exact("mmap /pages.txt", "mmap offset=0 bytes=16389 faults=5 fnv1a=245069af06b47aab readonly=ok eof=ok stream=ok")?;
         if profile == qemu::Profile::Server {
             check_log_write(&mut term, BOOT)?;
             check_kvd(&mut term, || Ok(()))?;
