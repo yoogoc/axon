@@ -4,7 +4,8 @@ use axon_abi::{Handle, Status};
 use axon_axi::Message;
 use axon_boot::BootFs;
 use axon_plugin::lifecycle::wire::*;
-use axon_realmd::manager::wire::{Operation, Patch, RestartPolicy};
+use axon_realmd::manager::wire::{Operation, Patch};
+use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus, Supervisor};
 use axon_rt::{axi::Slot, executor::Runtime};
 use axon_sys::OwnedHandle;
 
@@ -63,6 +64,8 @@ struct Running<'boot> {
     slots: BTreeMap<String, OwnedHandle>,
     slot_scope: Option<OwnedHandle>,
     active: Option<Generation>,
+    generation: u64,
+    supervisor: Supervisor,
 }
 
 impl Running<'_> {
@@ -138,6 +141,49 @@ impl Running<'_> {
         axon_rt::println!("realmd: process {} healthy", self.package.manifest.name);
         Ok(())
     }
+
+    fn poll<'slot>(
+        &mut self,
+        parent: Handle,
+        runtime: &mut Runtime,
+        resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
+    ) -> Result<(), Status> {
+        let policy = match self.package.manifest.restart {
+            axon_realmd::manager::wire::RestartPolicy::Always => RestartPolicy::Always,
+            axon_realmd::manager::wire::RestartPolicy::OnFailure => RestartPolicy::OnFailure,
+            axon_realmd::manager::wire::RestartPolicy::Never => RestartPolicy::Never,
+        };
+        let limits = RestartLimits {
+            policy,
+            max_retries: 3,
+            initial_delay: 10,
+            max_delay: 1000,
+        };
+        if self
+            .active
+            .as_ref()
+            .map(|active| active.process.exception(axon_abi::Instant(0)))
+            .transpose()?
+            .flatten()
+            .is_some()
+        {
+            self.unbind()?;
+            if let Some(active) = self.active.take() {
+                let _ = active.stop(runtime);
+            }
+            self.supervisor
+                .report_exit(true, crate::devices::now_ms()? as u64, limits);
+        }
+        if self
+            .supervisor
+            .take_due(crate::devices::now_ms()? as u64)
+            .is_some()
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.launch(parent, runtime, resolve)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -201,9 +247,6 @@ impl<'boot> Group<'boot> {
                 .any(|service| axon_realmd::builtin::schema(&service.key).is_some())
             {
                 return Err(Status::ACCESS_DENIED);
-            }
-            if manifest.restart != RestartPolicy::Never {
-                return Err(Status::INVALID_ARGS);
             }
             let package = Package::load(fs, &manifest.name)?;
             let config = core::mem::take(&mut manifest.config.0);
@@ -272,6 +315,8 @@ impl<'boot> Group<'boot> {
                     slots,
                     slot_scope,
                     active: None,
+                    generation: 1,
+                    supervisor: Supervisor::default(),
                 };
                 let launch = running.launch(parent, runtime, |key| {
                     group.slot(key).or_else(|| resolve(key))
@@ -333,5 +378,16 @@ impl<'boot> Group<'boot> {
             });
         }
         result
+    }
+
+    pub fn poll(&mut self, parent: Handle, runtime: &mut Runtime) -> Result<(), Status> {
+        for index in 0..self.instances.len() {
+            let (before, after) = self.instances.split_at_mut(index);
+            let running = &mut after[0];
+            running.poll(parent, runtime, |key| {
+                before.iter().find_map(|item| item.slots.get(key))
+            })?;
+        }
+        Ok(())
     }
 }

@@ -85,6 +85,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
 }
 
 pub fn poll_services(host: &mut Services) -> Result<(), Status> {
+    host.processes.poll(host.scope, &mut host.runtime)?;
     let before = host.counter.instance();
     host.counter.poll()?;
     host.counter_changed(before);
