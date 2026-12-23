@@ -173,7 +173,9 @@ impl Running<'_> {
             .transpose()?
             .flatten()
             .is_some();
-        let unhealthy = if let Some(active) = self.active.as_ref() {
+        let unhealthy = if crashed {
+            false
+        } else if let Some(active) = self.active.as_ref() {
             let work = active.client.health(HealthRequest {});
             match runtime.block_on(runtime.reactor().timeout(work, deadline()?)) {
                 Ok(Ok(Ok(Health::Healthy | Health::Starting))) => false,
