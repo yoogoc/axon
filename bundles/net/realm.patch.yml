@@ -1,3 +1,4 @@
 - add: { key: net, plugin: "@axon/netd" }
 - add: { key: dev.net.0, plugin: "@axon/virtio-net" }
 - add: { key: net.resolver, plugin: "@axon/netd" }
+- add: { key: net.socket, plugin: "@axon/netd" }

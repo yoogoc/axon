@@ -103,6 +103,7 @@ pub const CATALOG: &[Schema] = &[
         "axon.net",
         "Interface"
     ),
+    schema!("net.socket", "netd", &["net"], "axon.net", "Socket"),
     schema!(
         "net.resolver",
         "netd",
@@ -246,7 +247,7 @@ pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {
                 }
             }
             _ if profile == Profile::Boot => return Err(Error::WrongProfile),
-            "dev.net.0" | "net" | "net.resolver" if profile != Profile::Server => {
+            "dev.net.0" | "net" | "net.resolver" | "net.socket" if profile != Profile::Server => {
                 return Err(Error::WrongProfile);
             }
             _ => services.push(item.service),
@@ -259,7 +260,10 @@ pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {
             && ["fs", "dev.console.0", "events", "realm"]
                 .iter()
                 .any(|&key| !has(key)))
-        || (profile == Profile::Server && (!has("net") || !has("net.resolver")))
+        || (profile == Profile::Server
+            && ["net", "net.resolver", "net.socket"]
+                .iter()
+                .any(|&key| !has(key)))
     {
         return Err(Error::Missing);
     }

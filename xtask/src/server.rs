@@ -187,6 +187,7 @@ fn minimal(release: bool) -> Result<()> {
     check_devices(&mut term, &boot, false)?;
     term.check("slot describe net", "slot: not found")?;
     term.check("slot describe net.resolver", "slot: not found")?;
+    term.check("slot describe net.socket", "slot: not found")?;
     term.check("slot describe dev.net.0", "slot: not found")?;
     term.check("call net addresses {}", "call: Status(-10)")?;
     term.check(r#"call realm list {"parent":0}"#, r#"{"Ok":[]}"#)?;
@@ -241,7 +242,7 @@ fn launch_network(
         return Err("invalid root switch or nonempty public tmpfs".into());
     }
     let network = options.profile == qemu::Profile::Server;
-    let expected = if network { 13 } else { 10 };
+    let expected = if network { 14 } else { 10 };
     let events = term.command("events")?;
     let lines: Vec<_> = events.lines().collect();
     if lines.len() != expected * 2 + 2 + usize::from(network)
@@ -264,6 +265,7 @@ fn launch_network(
     }
     if seen.contains("net") != network
         || seen.contains("net.resolver") != network
+        || seen.contains("net.socket") != network
         || !seen.contains("fs")
         || !seen.contains("dev.rng.0")
         || !boot.contains("(ext4, ro), /etc/motd verified via PageRequest")
@@ -321,7 +323,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     }
     for marker in [
         "init: profile server",
-        "realmd: AXI profile planned 13 services",
+        "realmd: AXI profile planned 14 services",
         "(ext4, ro), /etc/motd verified",
         "netd: DHCPv4 lease ",
     ] {
@@ -709,7 +711,15 @@ fn check_realms(term: &mut Terminal) -> Result<()> {
     term.check("slot describe realm", "axon.realm.Manager@1")?;
     let describe = r#"call realm describe {"realm":0}"#;
     let root = term.command(describe)?;
-    for key in ["fs", "journal", "events", "realm", "net", "net.resolver"] {
+    for key in [
+        "fs",
+        "journal",
+        "events",
+        "realm",
+        "net",
+        "net.resolver",
+        "net.socket",
+    ] {
         if !root.contains(&format!(r#""name":"{key}","state":"Active""#)) {
             return Err(format!("missing active {key}: {root}").into());
         }

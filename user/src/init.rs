@@ -18,6 +18,7 @@ mod kv_wire;
 mod kvd;
 mod logging;
 mod mmap;
+mod net_socket;
 mod network;
 mod notifications;
 mod patches;
