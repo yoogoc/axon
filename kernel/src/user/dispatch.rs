@@ -347,6 +347,30 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn slot_unbind(&mut self, slot: Handle) -> Result<(), Status> {
         self.basic.slot_unbind(slot)
     }
+    fn slot_rebind_batch(&mut self, pairs: u64, count: u64) -> Result<(), Status> {
+        use axon_abi::{Rights, ipc::MAX_HANDLES};
+        use axon_object::slot::Slot;
+        use axon_syscall::UserMemory;
+        if !(1..=MAX_HANDLES as u64).contains(&count) {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut bytes = [0u8; MAX_HANDLES * 8];
+        let input = &mut bytes[..count as usize * 8];
+        self.scope_memory.read(pairs, input)?;
+        let now = crate::time::now();
+        Slot::rebind_batch(
+            self.owner,
+            input.chunks_exact(8).map(|pair| {
+                let slot = Handle::from_raw(u32::from_le_bytes(pair[..4].try_into().unwrap()));
+                let provider = Handle::from_raw(u32::from_le_bytes(pair[4..].try_into().unwrap()));
+                Ok((
+                    self.table.lookup_object(slot, now, Rights::MANAGE)?,
+                    self.table
+                        .lookup_object(provider, now, Rights::WRITE | Rights::DUP)?,
+                ))
+            }),
+        )
+    }
     fn slot_rebind(&mut self, slot: Handle, provider: Handle) -> Result<(), Status> {
         self.basic.slot_rebind(slot, provider)
     }

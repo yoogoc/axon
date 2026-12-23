@@ -401,6 +401,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             })
         })
     }
+    fn slot_rebind_batch(&mut self, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn slot_rebind(&mut self, slot: Handle, provider: Handle) -> Result<(), Status> {
         use axon_abi::Rights;
         let now = (self.clock)();

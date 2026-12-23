@@ -9,7 +9,7 @@ use crate::{
     effect::{EffectEntry, EffectRegistration, EffectTarget},
     scope::ScopedWeak,
 };
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use axon_abi::{ObjKind, Status, signals};
 use axon_hal::sync::SpinLock;
 use axon_kmem::accounted::BlockAllocator;
@@ -26,6 +26,24 @@ struct Binding<A: BlockAllocator> {
     hop: Hop<A>,
     _effect: EffectRegistration<A>,
 }
+struct Staged<A: BlockAllocator> {
+    binding: Option<Binding<A>>,
+    removal: ScopedArc<Removal<A>, A>,
+}
+
+impl<A: BlockAllocator> Staged<A> {
+    fn validate(&self, state: &State<A>) -> Result<u64, Status> {
+        if state.closed {
+            return Err(Status::PEER_CLOSED);
+        }
+        if self.removal.removed.load(Ordering::Acquire) {
+            return Err(Status::CANCELED);
+        }
+        state.generation.checked_add(1).ok_or(Status::NO_RESOURCES)
+    }
+}
+
+pub type SlotProvider<A> = (ScopedArc<Slot<A>, A>, ScopedArc<Endpoint<A>, A>);
 struct Removal<A: BlockAllocator> {
     slot: ScopedWeak<Slot<A>, A>,
     id: u64,
@@ -184,12 +202,73 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
     ) -> Result<u64, Status> {
         Self::bind(this, owner, endpoint, Some(position))
     }
-    fn bind(
+    pub fn rebind_batch(
+        owner: &Scope<A>,
+        entries: impl ExactSizeIterator<Item = Result<SlotProvider<A>, Status>>,
+    ) -> Result<(), Status> {
+        let count = entries.len();
+        if !(1..=axon_abi::ipc::MAX_HANDLES).contains(&count) {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut slots = Vec::new_in(owner.allocator());
+        let mut staged = Vec::new_in(owner.allocator());
+        let mut guards = Vec::new_in(owner.allocator());
+        slots
+            .try_reserve_exact(count)
+            .map_err(|_| Status::NO_MEMORY)?;
+        staged
+            .try_reserve_exact(count)
+            .map_err(|_| Status::NO_MEMORY)?;
+        guards
+            .try_reserve_exact(count)
+            .map_err(|_| Status::NO_MEMORY)?;
+        for entry in entries {
+            if slots.len() == count {
+                return Err(Status::INVALID_ARGS);
+            }
+            slots.push(entry?);
+        }
+        slots.sort_unstable_by_key(|(slot, _)| slot.base().info().koid.as_raw());
+        if slots.len() != count
+            || slots
+                .windows(2)
+                .any(|pair| Arc::ptr_eq(&pair[0].0, &pair[1].0))
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        for (slot, endpoint) in &slots {
+            staged.push(Self::stage(slot, owner, endpoint.clone(), false)?);
+        }
+        for (slot, _) in &slots {
+            guards.push(slot.state.lock());
+        }
+        let result = staged
+            .iter()
+            .zip(&guards)
+            .try_for_each(|(item, state)| item.validate(state).map(|_| ()));
+        if result.is_ok() {
+            for (((slot, _), state), item) in slots.iter().zip(&mut guards).zip(&mut staged) {
+                core::mem::swap(&mut state.provider, &mut item.binding);
+                state.generation += 1;
+                state.paused = false;
+                slot.mark_change();
+            }
+        }
+        while guards.pop().is_some() {}
+        result?;
+        drop(staged);
+        for (slot, _) in &slots {
+            slot.changes.flush();
+        }
+        Ok(())
+    }
+
+    fn stage(
         this: &ScopedArc<Self, A>,
         owner: &Scope<A>,
         endpoint: ScopedArc<Endpoint<A>, A>,
-        position: Option<usize>,
-    ) -> Result<u64, Status> {
+        intercept: bool,
+    ) -> Result<Staged<A>, Status> {
         if endpoint.protocol() != this.protocol as u32 {
             return Err(Status::PROTOCOL_MISMATCH);
         }
@@ -203,7 +282,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             id,
             removed: AtomicBool::new(false),
         })?;
-        let effect = owner.register_effect(if position.is_some() {
+        let effect = owner.register_effect(if intercept {
             EffectEntry::Intercept(removal.clone())
         } else {
             EffectEntry::SlotPublish(removal.clone())
@@ -217,17 +296,22 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             hop,
             _effect: effect,
         };
+        Ok(Staged {
+            binding: Some(binding),
+            removal,
+        })
+    }
+    fn bind(
+        this: &ScopedArc<Self, A>,
+        owner: &Scope<A>,
+        endpoint: ScopedArc<Endpoint<A>, A>,
+        position: Option<usize>,
+    ) -> Result<u64, Status> {
+        let staged = Self::stage(this, owner, endpoint, position.is_some())?;
         let mut state = this.state.lock();
-        if state.closed {
-            return Err(Status::PEER_CLOSED);
-        }
-        if removal.removed.load(Ordering::Acquire) {
-            return Err(Status::CANCELED);
-        }
-        let generation = state
-            .generation
-            .checked_add(1)
-            .ok_or(Status::NO_RESOURCES)?;
+        let generation = staged.validate(&state)?;
+        let binding = staged.binding.unwrap();
+        let id = binding.id;
         let old = if let Some(pos) = position {
             let len = state.chain.iter().flatten().count();
             if pos > len {

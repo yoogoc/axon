@@ -773,6 +773,30 @@ fn slot_case(
     let wrong = make(1)?;
     let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     client.invoke(call, Status::SHOULD_WAIT)?;
+    let pending = client.start(calls::slot_create(target, 43, protocol))?;
+    let second = response::slot_create(client.reply(pending, Status::OK)?)
+        .map_err(|_| "second slot creation")?;
+    let batch = calls::slot_rebind_batch(REPORT + 3800, 2);
+    client.invoke(calls::slot_rebind_batch(0, 0), Status::INVALID_ARGS)?;
+    client.invoke(calls::slot_rebind_batch(0, 65), Status::INVALID_ARGS)?;
+    for (index, handle) in [slot, a, second, wrong].into_iter().enumerate() {
+        write(
+            client.report,
+            3800 + index as u64 * 4,
+            &handle.as_raw().to_le_bytes(),
+        )?;
+    }
+    client.invoke(batch, Status::PROTOCOL_MISMATCH)?;
+    client.invoke(call, Status::SHOULD_WAIT)?;
+    write(client.report, 3812, &b.as_raw().to_le_bytes())?;
+    client.invoke(batch, Status::OK)?;
+    client.invoke(calls::slot_unbind(second), Status::OK)?;
+    client.invoke(calls::handle_close(second), Status::OK)?;
+    client.invoke(calls::slot_unbind(slot), Status::OK)?;
+    client.invoke(
+        calls::notify_take(slot, axon_abi::signals::PEER_CHANGED),
+        Status::OK,
+    )?;
     let p = client.start(calls::port_create(target, 1))?;
     let port = response::port_create(client.reply(p, Status::OK)?).map_err(|_| "slot port")?;
     client.invoke(
