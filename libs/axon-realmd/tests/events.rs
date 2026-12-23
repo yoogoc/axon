@@ -386,6 +386,70 @@ fn closing_realm_revokes_pending_pre_connect_and_policy_authority() {
 }
 
 #[test]
+fn only_approved_disposal_revokes_descendant_callbacks_and_pending_publications() {
+    use axon_realmd::{
+        events::system::{LinkUp, Notification},
+        manager::{
+            Manager,
+            wire::{DisposeRealmRequest, ManagerServer, RealmError},
+        },
+    };
+    let mut tree = Realm::from_plan(&RealmPlan::build(&[]).unwrap());
+    let team = tree.create_child_realm(ROOT, &[], PlanOnly).unwrap();
+    let job = tree.create_child_realm(team, &[], PlanOnly).unwrap();
+    let sibling = tree.create_child_realm(ROOT, &[], PlanOnly).unwrap();
+    let broker = Broker::new(Loopback, ());
+    let event = Notification::LinkUp(LinkUp {
+        iface: "eth0".into(),
+    });
+    let register = |id| {
+        let session = broker.session(id).unwrap();
+        let trace = Rc::new(Trace::default());
+        subscribe_named(&session, event.name(), Target::new(&trace, None)).unwrap();
+        (session, trace)
+    };
+    let (parent, first) = register(team);
+    let (worker, pending) = register(job);
+    let (other, live) = register(sibling);
+    let revoke = |id| broker.close_realm(id);
+    let manager = Manager::new(&mut tree, ROOT, &revoke);
+    let request = DisposeRealmRequest {
+        realm: team.as_u64(),
+    };
+    pending.pause.set(true);
+    let mut call = pin!(broker.notify(&worker, &event));
+    assert!(
+        call.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(
+        ready(manager.dispose_realm(request.clone())),
+        Err(RealmError::PermissionDenied)
+    );
+    ready(broker.notify(&parent, &event)).unwrap();
+    assert_eq!(first.events.borrow().len(), 1);
+    assert_eq!(first.dropped.get(), 0);
+    let manager = manager.approve_disposal_once(team.as_u64());
+    ready(manager.dispose_realm(request)).unwrap();
+    assert_eq!(first.dropped.get(), 1);
+    assert_eq!(pending.dropped.get(), 0);
+    pending.pause.set(false);
+    assert_eq!(ready(call), Err(BusError::Disconnected));
+    assert_eq!(pending.dropped.get(), 1);
+    for session in [&parent, &worker] {
+        assert_eq!(
+            ready(broker.notify(session, &event)),
+            Err(BusError::Disconnected)
+        );
+    }
+    ready(broker.notify(&other, &event)).unwrap();
+    assert_eq!(live.events.borrow().len(), 1);
+    assert_eq!(live.events.borrow()[0].realm, sibling.as_u64());
+    assert_eq!(live.dropped.get(), 0);
+}
+
+#[test]
 fn realm_and_session_authority_are_not_wire_fields() {
     let mut tree = Realm::from_plan(&RealmPlan::build(&[]).unwrap());
     let child = tree.create_child_realm(ROOT, &[], PlanOnly).unwrap();
