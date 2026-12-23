@@ -277,3 +277,25 @@ pub fn wait(queue: &mut Queue) -> Result<usize, Status> {
         }
     }
 }
+
+pub fn wait_irq(
+    queue: &mut Queue,
+    device: &mut Device,
+    port: &axon_sys::OwnedHandle,
+) -> Result<usize, Status> {
+    let deadline = unsafe { axon_sys::clock_get()? }
+        .0
+        .saturating_add(2_000_000_000);
+    loop {
+        if let Some(n) = queue.poll().map_err(driver_error)? {
+            return Ok(n);
+        }
+        let (_, _, _, _, _, _, _) =
+            unsafe { axon_sys::port_wait(port.as_handle(), axon_abi::Instant(deadline)) }?;
+        let status = device.0.interrupt_status();
+        if status != 0 {
+            device.0.acknowledge_interrupt(status);
+        }
+        let _ = unsafe { axon_sys::irq_ack(device.1.as_handle()) };
+    }
+}
