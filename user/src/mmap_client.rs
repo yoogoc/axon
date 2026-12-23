@@ -1,8 +1,10 @@
 #![no_std]
 #![no_main]
-//! Exercise a Node pager view from a separate, short-lived EL0 process.
+//! Short-lived EL0 client for pager checks and ash file Slot pipelines.
 extern crate alloc;
+mod file_call;
 mod file_stream;
+mod slot_pipeline;
 mod stream_client;
 
 use alloc::vec::Vec;
@@ -57,18 +59,23 @@ fn check_slot(slot: &OwnedHandle, protocol: u64) -> Result<(), Status> {
 fn run(bootstrap: Handle) -> Result<(), Status> {
     let mut frame = [0; MAX_FRAME];
     let mut request = ipc::reply_recv(bootstrap, None, &mut frame, Instant(u64::MAX))?;
-    if request.header.protocol != PROTOCOL
+    let protocol = request.header.protocol;
+    if !matches!(protocol, PROTOCOL | file_call::PROTOCOL)
         || request.header.method != 1
         || request.header.flags != MsgHeader::HAS_HANDLES
         || request.header.handles != 4
     {
         return Err(Status::PROTOCOL_MISMATCH);
     }
-    let (offset, path) = request
-        .payload
-        .split_at_checked(8)
-        .ok_or(Status::PROTOCOL_MISMATCH)?;
-    let offset = u64::from_le_bytes(offset.try_into().unwrap());
+    let (offset, path) = if protocol == PROTOCOL {
+        let (bytes, path) = request
+            .payload
+            .split_at_checked(8)
+            .ok_or(Status::PROTOCOL_MISMATCH)?;
+        (u64::from_le_bytes(bytes.try_into().unwrap()), path)
+    } else {
+        (0, request.payload)
+    };
     let path = core::str::from_utf8(path).map_err(|_| Status::INVALID_ARGS)?;
     let mut take = || request.take_handle().ok_or(Status::BAD_STATE);
     let scope = take()?;
@@ -91,7 +98,7 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     // Release the launcher to serve Node and pager traffic before any RPC.
     // The reply is published before the private endpoint's next receive times out.
     let ack = MsgHeader {
-        protocol: PROTOCOL,
+        protocol,
         method: 1,
         ..Default::default()
     };
@@ -99,13 +106,21 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     if status != Some(Status::TIMED_OUT) {
         return Err(Status::BAD_STATE);
     }
+    if protocol == file_call::PROTOCOL {
+        let body = slot_pipeline::run(scope, slot, &path)?;
+        return send(report, protocol, &body);
+    }
     let (count, checksum) = exercise(scope, region, slot, offset, path)
         .unwrap_or_else(|error| (0, error.as_raw() as u64));
     let mut body = [0; 16];
     body[..8].copy_from_slice(&count.to_le_bytes());
     body[8..].copy_from_slice(&checksum.to_le_bytes());
+    send(report, protocol, &body)
+}
+
+fn send(report: OwnedHandle, protocol: u32, body: &[u8]) -> Result<(), Status> {
     let [lo, hi] = MsgHeader {
-        protocol: PROTOCOL,
+        protocol,
         method: 2,
         flags: MsgHeader::ONEWAY,
         len: body.len() as u32,

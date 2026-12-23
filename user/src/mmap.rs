@@ -5,12 +5,13 @@ use crate::{
     plugin_process::{PluginProcess, deadline},
     services::Services,
 };
-use alloc::{boxed::Box, vec};
+use alloc::{boxed::Box, string::String, vec};
 use axon_abi::{
     Handle, Instant, MsgHeader, Status,
     ipc::{IPC_BUFFER_BYTES, MAX_FRAME},
     signals,
 };
+use axon_axi::Message;
 use axon_boot::elf::Elf;
 use axon_rt::{
     executor::{Endpoint, Runtime},
@@ -23,29 +24,35 @@ use core::fmt::{self, Write};
 const CLIENT: u32 = 0x4d4d_4150;
 const PAGE: u64 = 4096;
 
+enum Job<'a> {
+    Map { path: &'a str, offset: u64 },
+    Call(&'a str),
+}
+
 enum Outcome {
+    Json(String),
     Lookup(ResolveError),
     InvalidRange,
     Mapped { bytes: u64, faults: u64, hash: u64 },
 }
 
-fn run(
-    host: &mut Services,
-    group: Handle,
-    image: &[u8],
-    path: &str,
-    offset: u64,
-) -> Result<Outcome, Status> {
+fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result<Outcome, Status> {
     let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
-    // Anchor relative input at ash's cwd; only Directory.lookup resolves it.
-    let absolute = host.files.path(path);
-    let name = absolute.trim_start_matches('/');
-    let name = if name.is_empty() { "." } else { name };
-    if name.len() > IPC_BUFFER_BYTES - 64 {
-        return Err(Status::NO_RESOURCES);
-    }
-    let mut payload = offset.to_le_bytes().to_vec();
-    payload.extend_from_slice(name.as_bytes());
+    let (protocol, payload, offset) = match job {
+        Job::Call(line) => (crate::file_call::PROTOCOL, line.as_bytes().to_vec(), 0),
+        Job::Map { path, offset } => {
+            // Anchor relative input at ash's cwd; only Directory.lookup resolves it.
+            let absolute = host.files.path(path);
+            let name = absolute.trim_start_matches('/');
+            let name = if name.is_empty() { "." } else { name };
+            if name.len() > IPC_BUFFER_BYTES - 64 {
+                return Err(Status::NO_RESOURCES);
+            }
+            let mut payload = offset.to_le_bytes().to_vec();
+            payload.extend_from_slice(name.as_bytes());
+            (CLIENT, payload, offset)
+        }
+    };
     let session = Session::new(host, group)?;
     let mut runtime = Runtime::new(group)?;
     let reactor = runtime.reactor();
@@ -56,7 +63,7 @@ fn run(
         group,
         &image,
         "mmap-client",
-        CLIENT,
+        protocol,
         session.slot()?,
         &payload,
     )?;
@@ -67,6 +74,9 @@ fn run(
     let service = async {
         loop {
             if let Some(page) = session.poll()? {
+                if protocol != CLIENT {
+                    return Err(Status::PROTOCOL_MISMATCH);
+                }
                 // Touch EOF first, then scan in file order. The last page is
                 // resident when revisited and must not fault twice.
                 let size = session.file().ok_or(Status::BAD_STATE)?.size;
@@ -103,14 +113,28 @@ fn run(
     let mut frame = vec![0; MAX_FRAME];
     let report = ipc::reply_recv(client.endpoint.as_handle(), None, &mut frame, Instant(0))?;
     let header = MsgHeader {
-        protocol: CLIENT,
+        protocol,
         method: 2,
         flags: MsgHeader::ONEWAY,
-        len: 16,
+        len: if protocol == CLIENT {
+            16
+        } else {
+            report.payload.len() as u32
+        },
         ..Default::default()
     };
     if report.header != header {
         return Err(Status::PROTOCOL_MISMATCH);
+    }
+    if protocol == crate::file_call::PROTOCOL {
+        return crate::file_call::Report::decode_with_handles(report.payload, 0)
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?
+            .map(Outcome::Json)
+            .map_err(|code| {
+                Status::from_raw(code)
+                    .filter(|s| *s != Status::OK)
+                    .unwrap_or(Status::PROTOCOL_MISMATCH)
+            });
     }
     let bytes = u64::from_le_bytes(report.payload[..8].try_into().unwrap());
     let hash = u64::from_le_bytes(report.payload[8..].try_into().unwrap());
@@ -146,20 +170,28 @@ fn run(
     })
 }
 
+fn scoped(host: &mut Services, image: &[u8], job: Job<'_>) -> Result<Outcome, Status> {
+    // Drop the session's routes and source before waiting for disposal.
+    let group =
+        unsafe { OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 6 << 20, 96, 48, 256)?) };
+    let result = run(host, group.as_handle(), image, job);
+    unsafe { axon_sys::scope_dispose(group.as_handle(), Instant(0))? };
+    result
+}
+
+pub fn call(host: &mut Services, image: &[u8], line: &str) -> Result<String, Status> {
+    match scoped(host, image, Job::Call(line))? {
+        Outcome::Json(text) => Ok(text),
+        _ => Err(Status::PROTOCOL_MISMATCH),
+    }
+}
+
 pub fn command(host: &mut Services, image: &[u8], arg: &str) -> fmt::Result {
     let Some((offset, path)) = crate::files::offset_path(arg) else {
         return host.console.write_str("mmap: invalid arguments\r\n");
     };
-    let result = (|| {
-        // Drop the session's routes and source before waiting for disposal.
-        let group = unsafe {
-            OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 6 << 20, 96, 48, 256)?)
-        };
-        let result = run(host, group.as_handle(), image, path, offset);
-        unsafe { axon_sys::scope_dispose(group.as_handle(), Instant(0))? };
-        result
-    })();
-    match result {
+    match scoped(host, image, Job::Map { path, offset }) {
+        Ok(Outcome::Json(_)) => Err(fmt::Error),
         Ok(Outcome::Mapped {
             bytes,
             faults,

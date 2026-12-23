@@ -14,7 +14,7 @@ use axon_rt::ipc;
 use core::fmt::{self, Write};
 
 impl Services {
-    pub fn call(&mut self, args: &str) -> fmt::Result {
+    pub fn call(&mut self, args: &str, file_client: &[u8]) -> fmt::Result {
         let (approval, args) = match args.strip_prefix("--approve ") {
             Some(args) => (Approval::Runtime, args.trim_start()),
             None => (Approval::Denied, args),
@@ -34,7 +34,12 @@ impl Services {
                 .console
                 .write_str("call: --approve is only for realm patch methods\r\n");
         }
-        match self.invoke(key, method, json.trim(), approval) {
+        let result = if key == "fs" && method == "mount" {
+            crate::mmap::call(self, file_client, args.trim_start())
+        } else {
+            self.invoke(key, method, json.trim(), approval)
+        };
+        match result {
             Ok(result) => write!(self.console, "{result}\r\n"),
             Err(error) => write!(self.console, "call: {error:?}\r\n"),
         }

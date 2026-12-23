@@ -8,6 +8,7 @@ mod counter;
 mod devices;
 mod disk;
 mod editor;
+mod file_call;
 mod file_discovery;
 mod file_node;
 mod file_pager;
