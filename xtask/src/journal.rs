@@ -161,9 +161,9 @@ pub fn verify_full(path: &str) -> io::Result<()> {
     }
     volume
         .scan(0, |seq, record| {
-            if seq < 2 {
+            if seq < 4 {
                 let log = axon_realmd::journal::decode_log(record)?;
-                if log.target != ["vfsd", "realmd"][seq as usize] {
+                if log.target != ["kernel", "kernel", "vfsd", "realmd"][seq as usize] {
                     return Err(Error::Corrupt);
                 }
                 return Ok(true);
@@ -182,7 +182,7 @@ pub fn verify_full(path: &str) -> io::Result<()> {
         .map_err(|e| io::Error::other(format!("guest append mismatch: {e:?}")))?;
     println!(
         "JOURNAL APPEND PASS: {} durable Bus commits, stable Scope and no acknowledgement or follow entry on full disk",
-        volume.count() - 2
+        volume.count() - 4
     );
     Ok(())
 }

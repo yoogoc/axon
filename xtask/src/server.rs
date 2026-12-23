@@ -3,6 +3,7 @@ mod dns;
 mod journal;
 mod streams;
 use crate::{qemu, test::ChildGuard};
+use journal::{APPROVE, BOOT, BOTH, COUNTER, DRIVER_LOG, FINAL, FIRST_PATCH, REVERT};
 use std::{
     error::Error,
     io::{Read, Write},
@@ -120,9 +121,9 @@ pub fn run(release: bool) -> Result<()> {
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
     dns::check(&options)?;
-    // The isolated Ethernet guest also persisted its two pre-mount logs.
-    for records in [2, 7, 10, 14, 17, 20] {
-        if records == 7 {
+    // The isolated Ethernet guest also persisted its pre-mount logs.
+    for records in [BOOT, BOTH, COUNTER, APPROVE, REVERT, FINAL] {
+        if records == BOTH {
             startup_override(&options)?;
             crate::image::prepare(release, &options.cmdline, options.profile)?;
         }
@@ -160,7 +161,7 @@ fn startup_override(options: &qemu::Options) -> Result<()> {
         Some(std::path::Path::new("examples/patches/audit.yml")),
     )?;
     let (mut term, child, boot) = launch(options)?;
-    if !boot.contains("journald: replayed 7 records") {
+    if !boot.contains(&format!("journald: replayed {BOTH} records")) {
         return Err("startup layer lost journal records".into());
     }
     term.check(
@@ -179,9 +180,13 @@ fn startup_override(options: &qemu::Options) -> Result<()> {
             return Err(format!("expected one {key} replacement: {tree}").into());
         }
     }
+    term.check(
+        "realm counter crash",
+        "counter exception=Breakpoint policy=Waiting",
+    )?;
     shutdown(term, child)?;
     check_unchanged(disk, &before)?;
-    println!("STARTUP PASS: temporary overrides above 7 records, journal byte-identical");
+    println!("STARTUP PASS: temporary overrides above {BOTH} records, journal byte-identical");
     Ok(())
 }
 
@@ -222,12 +227,17 @@ fn minimal(release: bool) -> Result<()> {
     let before = std::fs::read(&path)?;
     let (mut term, child, boot) = launch(&options)?;
     if !boot.contains("journald: replayed 255 records")
-        || !boot.contains("journald: volume full, 2 early logs in memory only")
+        || !boot.contains("journald: volume full, 4 early logs in memory only")
     {
         return Err("full journal prevented recovery or hid missing backfill".into());
     }
     term.check("journal tail", "seq=254 event name=ash/fill bytes=1 ")?;
     term.check(&format!("call log write {LOG_REQUEST}"), "call: Status(-6)")?;
+    term.check("realm counter on", "fs counter on calls=0")?;
+    term.check(
+        "realm counter crash",
+        "counter exception=Breakpoint policy=Waiting",
+    )?;
     shutdown(term, child)?;
     if std::fs::read(&path)? != before {
         return Err("full journal changed on reboot".into());
@@ -248,24 +258,21 @@ pub fn test_rollover(release: bool) -> Result<()> {
 fn rollover(mut options: qemu::Options) -> Result<()> {
     let path = format!("target/test-rollover-{}.journal", std::process::id());
     // Only the guest writes the boundary batch and subsequent checkpoint.
-    let first = axon_journald::volume::RECORDS_PER_FILE - 1;
+    let first = axon_journald::volume::RECORDS_PER_FILE - 3;
     crate::journal::history(&path, first)?;
     options.journal = Some(path.clone());
     let (mut term, child, boot) = launch(&options)?;
     journal::backfill(&mut term, &boot, first, 10)?;
     term.check(r#"call events publish {"event":{"name":"ash/rollover","realm":0,"payload":[0,255,7],"durable":true},"mode":"Emit"}"#, r#"{"Ok":[]}"#)?;
-    let range = format!(
-        r#"call journal query {{"filter":{{"realm":0,"scope":null,"kind":null}},"range":{{"first_seq":{first},"limit":3}}}}"#
-    );
-    let page = term.command(&range)?;
-    if !page.contains(r#""kind":"DurableEvent""#) {
-        return Err(format!("missing checkpoint: {page}").into());
+    let page = journal::range(&mut term, first, 6)?;
+    if page.len() != 5 || page[4].kind != axon_realmd::journal::wire::EventKind::DurableEvent {
+        return Err(format!("missing checkpoint: {page:?}").into());
     }
     shutdown(term, child)?;
     crate::journal::verify_boundary(&path)?;
     let (mut term, child, boot) = launch(&options)?;
-    journal::backfill(&mut term, &boot, first + 3, 10)?;
-    if term.command(&range)? != page {
+    journal::backfill(&mut term, &boot, first + 5, 10)?;
+    if journal::range(&mut term, first, 5)? != page {
         return Err("rollover history changed after reboot".into());
     }
     journal::boundary(&mut term, first)?;
@@ -283,7 +290,7 @@ fn full_segments(mut options: qemu::Options) -> Result<()> {
     let before = std::fs::read(&path)?;
     let (mut term, child, boot) = launch(&options)?;
     if !boot.contains(&format!("journald: replayed {capacity} records"))
-        || !boot.contains("journald: volume full, 2 early logs in memory only")
+        || !boot.contains("journald: volume full, 4 early logs in memory only")
     {
         return Err("full segmented history failed to recover".into());
     }
@@ -421,8 +428,8 @@ fn check_carrier(term: &mut Terminal) -> Result<()> {
 fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
     options.echo_port = std::num::NonZeroU16::new(addr.port());
-    let (mut term, child, boot) = launch_network(options, records == 20, None)?;
-    if records == 20 {
+    let (mut term, child, boot) = launch_network(options, records == FINAL, None)?;
+    if records == FINAL {
         check_carrier(&mut term)?;
     }
     for marker in [
@@ -439,11 +446,15 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
         return Err("unexpected journal length".into());
     }
     journal::backfill(&mut term, &boot, records, 14)?;
-    let event = "seq=5 event name=ash/checkpoint bytes=3 ";
-    if records == 2 {
+    let event = &format!("seq={} event name=ash/checkpoint bytes=3 ", FIRST_PATCH + 1);
+    if records == BOOT {
         check_server(&mut term, addr)?;
         check_devices(&mut term, &boot, true)?;
+        journal::exceptions(&mut term, true)?;
     } else {
+        if records == BOTH {
+            journal::exceptions(&mut term, false)?;
+        }
         check_event(&mut term, event)?;
     }
     let base = "active=[] fs_counter=false net=None";
@@ -452,13 +463,13 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     let apply = r#"realm apply_patch {"realm":0,"patch":{"layer":"runtime","operations":[{"Intercept":{"key":"fs","instance":18446744073709551615}}]}}"#;
     let revert = r#"realm revert_patch {"realm":0,"patch_id":3}"#;
     match records {
-        2 => {
+        BOOT => {
             term.check("patch ls", base)?;
             journal::follow(&mut term)?;
             term.check("patch apply /etc/motd", "invalid patch")?;
             term.check("journal next", "pending")?;
             term.check("patch apply /etc/counter.ap1", "patch committed id=1")?;
-            journal::next(&mut term, 4)?;
+            journal::next(&mut term, FIRST_PATCH)?;
             term.check("patch apply /etc/counter.ap1", "already applied")?;
             term.check("patch ls", counter)?;
             term.check("call fs sync {}", r#"{"Ok":null}"#)?;
@@ -482,26 +493,30 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
                 r#"{"Ok":[]}"#,
             )?;
             check_event(&mut term, event)?;
-            journal::next(&mut term, 5)?;
+            journal::next(&mut term, FIRST_PATCH + 1)?;
             term.check("journal next", "pending")?;
             term.check("patch apply /etc/net.ap1", "patch committed id=2")?;
-            journal::next(&mut term, 6)?;
+            journal::next(&mut term, FIRST_PATCH + 2)?;
             term.check("journal next", "eof")?;
             term.check("patch ls", both)?;
             term.check("realm counter status", "fs counter off")?;
             let tail = term.command("journal tail")?;
             let tail = tail.lines().collect::<Vec<_>>();
-            let expected = ["seq=4 apply id=1 ", event, "seq=6 apply id=2 "];
-            if tail.len() != 4 + expected.len()
-                || !tail[4..]
+            let expected = [
+                format!("seq={FIRST_PATCH} apply id=1 "),
+                event.clone(),
+                format!("seq={} apply id=2 ", FIRST_PATCH + 2),
+            ];
+            if tail.len() != BOTH as usize
+                || !tail[FIRST_PATCH as usize..]
                     .iter()
                     .zip(expected)
-                    .all(|(line, prefix)| line.starts_with(prefix))
+                    .all(|(line, prefix)| line.starts_with(&prefix))
             {
                 return Err(format!("bad mixed journal: {tail:?}").into());
             }
         }
-        7 => {
+        BOTH => {
             term.check("patch ls", both)?;
             term.check("realm counter status", "fs counter off")?;
             term.check("realm ls", "Active generation=2 restarts=0")?;
@@ -510,9 +525,12 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             journal::drain_frozen(&mut term)?;
             term.check("patch ls", counter)?;
             term.check("realm counter status", "on calls=0 ")?;
-            term.check("journal query revert", "seq=9 revert id=2 ")?;
+            term.check(
+                "journal query revert",
+                &format!("seq={} revert id=2 ", COUNTER - 1),
+            )?;
         }
-        10 => {
+        COUNTER => {
             term.check("patch ls", counter)?;
             term.check("call fs sync {}", r#"{"Ok":null}"#)?;
             term.check("realm counter status", "on calls=1 ")?;
@@ -522,6 +540,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             term.check("slot describe log", "axon.log.Sink@1")?;
             let prior = term.command("journal query log")?;
             term.check(r#"call log write {"record":{"level":"Error","target":"bad target","message":"skip","fields":{}}}"#, "call: Status(-1)")?;
+            term.check(r#"call log write {"record":{"level":"Warn","target":"kernel","message":"supervised EL0 exception: Breakpoint","fields":{"seq":"2"}}}"#, "call: Status(-1)")?;
             if term.command("journal query log")? != prior {
                 return Err("invalid log was persisted".into());
             }
@@ -533,7 +552,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             journal::wait_log(&mut term)?;
             check_log(&mut term)?;
         }
-        14 => {
+        APPROVE => {
             if boot.contains("driver.test: ") {
                 return Err("re-emitted historical log".into());
             }
@@ -541,8 +560,20 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             term.check("patch ls", base)?;
             term.check("realm counter status", "fs counter off")?;
             for (filter, expected) in [
-                ("apply", ["seq=4 apply id=1 ", "seq=6 apply id=2 "]),
-                ("revert", ["seq=9 revert id=2 ", "seq=12 revert id=1 "]),
+                (
+                    "apply",
+                    [
+                        format!("seq={FIRST_PATCH} apply id=1 "),
+                        format!("seq={} apply id=2 ", FIRST_PATCH + 2),
+                    ],
+                ),
+                (
+                    "revert",
+                    [
+                        format!("seq={} revert id=2 ", COUNTER - 1),
+                        format!("seq={} revert id=1 ", DRIVER_LOG - 1),
+                    ],
+                ),
             ] {
                 let reply = term.command(&format!("journal query {filter}"))?;
                 if reply.lines().count() != 2 || !expected.iter().all(|line| reply.contains(line)) {
@@ -576,9 +607,12 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             term.check(&format!("call --approve {apply}"), r#"{"Ok":3}"#)?;
             term.check(&format!("call {revert}"), r#"{"Err":"PermissionDenied"}"#)?;
             term.check("patch ls", "active=[3] fs_counter=true net=None")?;
-            term.check("journal query apply", "seq=16 apply id=3 ")?;
+            term.check(
+                "journal query apply",
+                &format!("seq={} apply id=3 ", REVERT - 1),
+            )?;
         }
-        17 => {
+        REVERT => {
             term.check("patch ls", "active=[3] fs_counter=true net=None")?;
             term.check("call fs sync {}", r#"{"Ok":null}"#)?;
             term.check("realm counter status", "on calls=1 ")?;
@@ -586,9 +620,12 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             term.check(&format!("call --approve {revert}"), r#"{"Err":"NotFound"}"#)?;
             term.check("realm counter status", "fs counter off")?;
         }
-        20 => {
+        FINAL => {
             term.check("patch ls", base)?;
-            term.check("journal query revert", "seq=19 revert id=3 ")?;
+            term.check(
+                "journal query revert",
+                &format!("seq={} revert id=3 ", FINAL - 1),
+            )?;
             journal::replay(&mut term)?;
             term.check("realm counter status", "fs counter off")?;
             check_log(&mut term)?;
@@ -597,8 +634,8 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     }
     let applied = term.command("events patch/applied")?;
     let expected = match records {
-        2 => "patch/applied id=1\r\npatch/applied id=2",
-        14 => "patch/applied id=3",
+        BOOT => "patch/applied id=1\r\npatch/applied id=2",
+        APPROVE => "patch/applied id=3",
         _ => "",
     };
     if applied != expected {
@@ -606,8 +643,8 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     }
     let rebound = term.command("events service/rebound")?;
     let generations: &[u64] = match records {
-        2 => &[2, 3, 4, 5],
-        7 => &[3],
+        BOOT => &[2, 3, 4, 5],
+        BOTH => &[3],
         _ => &[],
     };
     let mut lines = rebound.lines();
@@ -645,7 +682,7 @@ fn check_log(term: &mut Terminal) -> Result<()> {
         .map_err(|_| "bad log schema")?;
     let expected = dynamic::encode(&doc, "Sink", "write", Part::Arguments, LOG_REQUEST)
         .map_err(|_| "invalid sample log")?;
-    let rows = term.command(r#"call journal query {"filter":{"realm":0,"scope":null,"kind":"Log"},"range":{"first_seq":13,"limit":1}}"#)?;
+    let rows = term.command(&format!(r#"call journal query {{"filter":{{"realm":0,"scope":null,"kind":"Log"}},"range":{{"first_seq":{DRIVER_LOG},"limit":1}}}}"#))?;
     let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.journal.axi"))
         .map_err(|_| "bad journal schema")?;
     let body = dynamic::encode(&doc, "Journal", "query", Part::Return, &rows)
@@ -653,13 +690,13 @@ fn check_log(term: &mut Terminal) -> Result<()> {
     let records = QueryResponse::decode(&body)
         .map_err(|_| "bad journal bytes")?
         .map_err(|_| "failed log query")?;
-    if !matches!(records.as_slice(), [entry] if entry.seq == 13 && entry.realm == 0 && entry.scope != 0 && entry.time != 0 && entry.kind == EventKind::Log && entry.payload.0 == expected)
+    if !matches!(records.as_slice(), [entry] if entry.seq == DRIVER_LOG && entry.realm == 0 && entry.scope != 0 && entry.time != 0 && entry.kind == EventKind::Log && entry.payload.0 == expected)
     {
         return Err(format!("bad persisted log: {rows}").into());
     }
     term.check(
         "journal query log",
-        r#"seq=13 log Warn driver.test: "retry" {"iface": "eth0", "reason": "late"}"#,
+        &format!(r#"seq={DRIVER_LOG} log Warn driver.test: "retry" {{"iface": "eth0", "reason": "late"}}"#),
     )
 }
 
@@ -691,7 +728,7 @@ fn check_event(term: &mut Terminal, prefix: &str) -> Result<()> {
     let entries = QueryResponse::decode(&body)
         .map_err(|_| "bad query wire data")?
         .map_err(|e| format!("journal query failed: {e:?}"))?;
-    if !matches!(entries.as_slice(), [entry] if entry.seq == 5 && entry.realm == 0 && entry.scope != 0
+    if !matches!(entries.as_slice(), [entry] if entry.seq == FIRST_PATCH + 1 && entry.realm == 0 && entry.scope != 0
         && entry.kind == EventKind::DurableEvent && entry.payload.0 == expected)
     {
         return Err(format!("wrong persisted AXI event: {rows}").into());

@@ -10,6 +10,81 @@ const SNAPSHOT: &str = r#"call journal tail {"follow":false}"#;
 const FOLLOW: &str = r#"call journal tail {"follow":true}"#;
 const GRANT: &str = r#"{"Ok":0}"#;
 
+// Expected commit positions in the shared Server disk, including the four
+// supervised counter exceptions before the first patch. Overrides add none.
+pub(super) const BOOT: u64 = 4;
+pub(super) const FIRST_PATCH: u64 = BOOT * 2 + 4;
+pub(super) const BOTH: u64 = FIRST_PATCH + 3;
+pub(super) const COUNTER: u64 = BOTH + BOOT + 1;
+pub(super) const DRIVER_LOG: u64 = COUNTER + BOOT + 1;
+pub(super) const APPROVE: u64 = DRIVER_LOG + 1;
+pub(super) const REVERT: u64 = APPROVE + BOOT + 1;
+pub(super) const FINAL: u64 = REVERT + BOOT + 1;
+
+pub(super) fn exceptions(term: &mut Terminal, live: bool) -> Result<()> {
+    use axon_realmd::journal::wire::EventKind;
+    let schema = axon_axi::parse_and_validate(include_str!("../../../axi/axon.log.axi"))
+        .map_err(|_| "invalid log schema")?;
+    let codec = Codec::for_type(&schema, &[], "Record").map_err(|_| "invalid log type")?;
+    let deadline = std::time::Instant::now() + super::TIMEOUT;
+    let rows = loop {
+        let rows = range(term, 2 * BOOT, if live { 5 } else { 4 })?;
+        if rows.len() == 4 {
+            break rows;
+        }
+        if !live || rows.len() > 4 || std::time::Instant::now() >= deadline {
+            return Err(format!("unexpected supervised fault logs: {rows:?}").into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    for (i, entry) in rows.iter().enumerate() {
+        let seq = i + 2;
+        let expected = codec.encode(&format!(r#"{{"level":"Warn","target":"kernel","message":"supervised EL0 exception: Breakpoint","fields":{{"seq":"{seq}"}}}}"#)).map_err(|_| "bad exception schema")?;
+        if entry.kind != EventKind::Log
+            || entry.payload.0 != expected
+            || entry.scope != rows[0].scope
+            || (i > 0 && entry.time <= rows[i - 1].time)
+        {
+            return Err(format!("invalid supervised fault at {}", entry.seq).into());
+        }
+    }
+    println!("DEBUGLOG PASS: four supervised exceptions in order, live={live}");
+    Ok(())
+}
+
+/// The dynamic AXI budget counts every payload byte, so even a short range
+/// can span several pages. Never silently accept the first page as the range.
+pub(super) fn range(term: &mut Terminal, first: u64, limit: usize) -> Result<Vec<Entry>> {
+    let doc = axon_axi::parse_and_validate(include_str!("../../../axi/axon.journal.axi"))
+        .map_err(|_| "bad journal schema")?;
+    let codec =
+        Codec::new(&doc, &[], "Journal", "query", Part::Return).map_err(|_| "bad query schema")?;
+    let mut rows = Vec::new();
+    while rows.len() < limit {
+        let seq = first + rows.len() as u64;
+        let remaining = limit - rows.len();
+        let page = term.command(&format!(r#"call journal query {{"filter":{{"realm":0,"scope":null,"kind":null}},"range":{{"first_seq":{seq},"limit":{remaining}}}}}"#))?;
+        let bytes = codec
+            .encode(&page)
+            .map_err(|_| format!("bad query JSON: {page}"))?;
+        let entries = QueryResponse::decode(&bytes)
+            .map_err(|_| "bad query bytes")?
+            .map_err(|_| "query rejected")?;
+        if entries.is_empty() {
+            break;
+        }
+        if entries.len() > remaining
+            || entries.iter().enumerate().any(|(i, e)| {
+                e.seq != seq + i as u64 || e.realm != 0 || e.scope == 0 || e.time == 0
+            })
+        {
+            return Err(format!("wrong journal metadata: {page}").into());
+        }
+        rows.extend(entries);
+    }
+    Ok(rows)
+}
+
 pub(super) fn backfill(term: &mut Terminal, boot: &str, first: u64, services: usize) -> Result<()> {
     use axon_realmd::journal::wire::EventKind;
     let (early, mounted) = boot
@@ -18,58 +93,56 @@ pub(super) fn backfill(term: &mut Terminal, boot: &str, first: u64, services: us
     let (_, after) = mounted
         .split_once(&format!("journald: replayed {first} records"))
         .ok_or("wrong pre-backfill count")?;
-    if !after.contains("journald: backfilled 2 early logs, lost=0") {
+    if !after.contains("journald: backfilled 4 early logs, lost=0") {
         return Err("missing ordered backfill".into());
     }
-    let page = term.command(&format!(r#"call journal query {{"filter":{{"realm":0,"scope":null,"kind":null}},"range":{{"first_seq":{first},"limit":3}}}}"#))?;
-    let doc = axon_axi::parse_and_validate(include_str!("../../../axi/axon.journal.axi"))
-        .map_err(|_| "bad journal schema")?;
-    let bytes = Codec::new(&doc, &[], "Journal", "query", Part::Return)
-        .map_err(|_| "bad query schema")?
-        .encode(&page)
-        .map_err(|_| "bad boot log JSON")?;
-    let rows = QueryResponse::decode(&bytes)
-        .map_err(|_| "bad boot logs")?
-        .map_err(|_| "boot log query failed")?;
-    let [a, b] = rows.as_slice() else {
-        return Err(format!("wrong backfill count: {page}").into());
+    let rows = range(term, first, 5)?;
+    if rows.len() != 4
+        || rows
+            .windows(2)
+            .any(|p| p[0].time > p[1].time || p[0].scope != p[1].scope)
+    {
+        return Err(format!("wrong boot log metadata at {first}: {rows:?}").into());
+    }
+    let diagnostic = |prefix: &str| {
+        early
+            .lines()
+            .filter_map(|s| s.strip_prefix("[INFO ] "))
+            .find(|s| s.starts_with(prefix))
+            .ok_or("missing original kernel diagnostic")
     };
-    if a.time == 0 || a.time > b.time || a.scope == 0 || a.scope != b.scope {
-        return Err("wrong boot log metadata".into());
+    let timer = diagnostic("timer: frequency=")?;
+    let shared = diagnostic("init: ")?;
+    if !timer.contains(" Hz, tick=") || !shared.ends_with(" immutable ELF pages shared with bootfs")
+    {
+        return Err("unexpected kernel diagnostics".into());
     }
     let log = axon_axi::parse_and_validate(include_str!("../../../axi/axon.log.axi"))
         .map_err(|_| "bad log schema")?;
     let codec = Codec::for_type(&log, &[], "Record").map_err(|_| "bad log record schema")?;
-    for (seq, entry, target, message) in [
-        (
-            first,
-            a,
-            "vfsd",
-            "loaded /profile from early tmpfs root".to_string(),
-        ),
-        (
-            first + 1,
-            b,
-            "realmd",
-            format!("AXI profile planned {services} services"),
-        ),
-    ] {
+    let plan = format!("AXI profile planned {services} services");
+    for (entry, (target, message, fields)) in rows.iter().zip([
+        ("kernel", timer, r#"{"seq":"0"}"#),
+        ("kernel", shared, r#"{"seq":"1"}"#),
+        ("vfsd", "loaded /profile from early tmpfs root", "{}"),
+        ("realmd", plan.as_str(), "{}"),
+    ]) {
         let expected = codec
             .encode(&format!(
-                r#"{{"level":"Info","target":"{target}","message":"{message}","fields":{{}}}}"#
+                r#"{{"level":"Info","target":"{target}","message":"{message}","fields":{fields}}}"#
             ))
             .map_err(|_| "bad expected log bytes")?;
         let stamp = format!("{target}: {message} time={}", entry.time);
-        if entry.seq != seq
-            || entry.realm != 0
-            || entry.kind != EventKind::Log
+        if entry.kind != EventKind::Log
             || entry.payload.0 != expected
             || !early.lines().any(|line| line.ends_with(&stamp))
         {
-            return Err(format!("unmatched pre-mount record {stamp}: {page}").into());
+            return Err(format!("unmatched pre-mount record {stamp} at {}", entry.seq).into());
         }
     }
-    println!("BOOT LOG PASS: two pre-mount AXI records at {first}, original timestamps and Scope");
+    println!(
+        "BOOT LOG PASS: kernel and service AXI records at {first}, original timestamps and Scope"
+    );
     Ok(())
 }
 
@@ -104,7 +177,7 @@ pub(super) fn fill(term: &mut Terminal) -> Result<()> {
         )
     };
     let mut warm = None;
-    for seq in 2..capacity {
+    for seq in BOOT..capacity {
         term.check(&publish(seq), r#"{"Ok":[]}"#)?;
         if seq == 127 || seq == capacity - 1 {
             let after = term.command("realm scope")?;
@@ -127,6 +200,13 @@ pub(super) fn fill(term: &mut Terminal) -> Result<()> {
     term.check("journal close", "closed")
 }
 
+fn submit(term: &mut Terminal, first: u64, limit: u64) -> Result<()> {
+    term.check(
+        &format!(r#"journal range {{"first_seq":{first},"limit":{limit}}}"#),
+        "submitted",
+    )
+}
+
 pub(super) fn follow(term: &mut Terminal) -> Result<()> {
     term.check(FOLLOW, GRANT)?;
     term.check(SNAPSHOT, r#"{"Err":"OutOfRange"}"#)?;
@@ -134,13 +214,13 @@ pub(super) fn follow(term: &mut Terminal) -> Result<()> {
         r#"journal range {"first_seq":0,"limit":0}"#,
         "journal: Status(-1)",
     )?;
-    term.check(r#"journal range {"first_seq":4,"limit":3}"#, "submitted")?;
+    submit(term, FIRST_PATCH, 3)?;
     term.check("journal next", "pending")
 }
 
 pub(super) fn follow_log(term: &mut Terminal) -> Result<()> {
     term.check(FOLLOW, GRANT)?;
-    term.check(r#"journal range {"first_seq":13,"limit":1}"#, "submitted")?;
+    submit(term, DRIVER_LOG, 1)?;
     term.check("journal next", "pending")
 }
 
@@ -150,7 +230,7 @@ pub(super) fn wait_log(term: &mut Terminal) -> Result<()> {
     loop {
         let row = term.command("journal next")?;
         if row != "pending" {
-            compare(term, 13, row)?;
+            compare(term, DRIVER_LOG, row)?;
             term.check("journal next", "eof")?;
             println!("LOG FLUSH PASS: follow delivered the timed batch before any storage barrier");
             return Ok(());
@@ -191,11 +271,9 @@ fn compare(term: &mut Terminal, seq: u64, row: String) -> Result<()> {
 
 pub(super) fn boundary(term: &mut Terminal, first: u64) -> Result<()> {
     term.check(SNAPSHOT, GRANT)?;
-    term.check(
-        &format!(r#"journal range {{"first_seq":{first},"limit":6}}"#),
-        "submitted",
-    )?;
-    for seq in first..first + 5 {
+    let count = 2 * BOOT + 1;
+    submit(term, first, count + 1)?;
+    for seq in first..first + count {
         next(term, seq)?;
     }
     term.check("journal next", "eof")
@@ -206,9 +284,9 @@ pub(super) fn freeze(term: &mut Terminal) -> Result<()> {
 }
 
 pub(super) fn drain_frozen(term: &mut Terminal) -> Result<()> {
-    // The revert committed at seq 9 after open must not enter the snapshot.
-    term.check(r#"journal range {"first_seq":0,"limit":12}"#, "submitted")?;
-    for seq in 0..9 {
+    // The revert committed after open must not enter the snapshot.
+    submit(term, 0, COUNTER + 2)?;
+    for seq in 0..COUNTER - 1 {
         next(term, seq)?;
     }
     term.check("journal next", "eof")
@@ -218,14 +296,15 @@ pub(super) fn replay(term: &mut Terminal) -> Result<()> {
     let mut baseline = None;
     for _ in 0..3 {
         term.check(SNAPSHOT, GRANT)?;
-        term.check(r#"journal range {"first_seq":1,"limit":24}"#, "submitted")?;
+        let end = FINAL + BOOT;
+        submit(term, 1, end + 2)?;
         // Drain mixed history through a two-entry queue without resubmitting.
-        for seq in 1..22 {
+        for seq in 1..end {
             next(term, seq)?;
         }
         term.check("journal next", "eof")?;
         term.check(FOLLOW, GRANT)?;
-        term.check(r#"journal range {"first_seq":22,"limit":1}"#, "submitted")?;
+        submit(term, end, 1)?;
         term.check("journal next", "pending")?;
         term.check("journal close", "closed")?;
         let after = term.command("realm scope")?;
