@@ -220,7 +220,7 @@ pub fn run(
     let quota = Quota {
         kernel_bytes: 36 << 20,
         objects: 576,
-        handles: 544,
+        handles: 576,
         phys_pages: 2304 + archive_pages,
     };
     let root = Scope::root(quota, SlabAllocator)?;
@@ -229,7 +229,7 @@ pub fn run(
         Quota {
             kernel_bytes: 12 << 20,
             objects: 128,
-            handles: 128,
+            handles: 160,
             phys_pages: 512 + archive_pages,
         },
         "init",
