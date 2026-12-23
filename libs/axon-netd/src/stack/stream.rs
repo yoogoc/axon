@@ -64,20 +64,57 @@ struct Flow {
     closing: Option<i64>,
 }
 
+struct Listener {
+    local: Endpoint,
+    options: TcpOptions,
+    backlog: Vec<SocketHandle>,
+}
+
+impl Listener {
+    fn parked(&self) -> Result<Socket<'static>, StreamError> {
+        let mut socket = self.options.socket()?;
+        socket
+            .listen((
+                Ipv4Address::from(self.local.address.octets),
+                self.local.port,
+            ))
+            .map_err(|_| StreamError::InvalidOption)?;
+        socket.set_timeout(Some(smoltcp::time::Duration::from_secs(30)));
+        Ok(socket)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Streams {
+    listener: Option<Listener>,
     last: u64,
     flows: Vec<Flow>,
 }
 
 impl Streams {
     pub(super) fn clear(&mut self, sockets: &mut SocketSet<'static>) {
+        if let Some(listener) = self.listener.take() {
+            for handle in listener.backlog {
+                sockets.remove(handle);
+            }
+        }
         for flow in self.flows.drain(..) {
             sockets.remove(flow.handle);
         }
     }
 
     pub(super) fn poll(&mut self, sockets: &mut SocketSet<'static>, now: i64) {
+        if let Some(listener) = &self.listener {
+            for &handle in &listener.backlog {
+                let socket = sockets.get_mut::<Socket>(handle);
+                if socket.state() == State::Closed {
+                    let ip = Ipv4Address::from(listener.local.address.octets);
+                    socket
+                        .listen((ip, listener.local.port))
+                        .expect("validated listener");
+                }
+            }
+        }
         self.flows.retain(|flow| {
             let socket = sockets.get_mut::<Socket>(flow.handle);
             if !flow.read {
@@ -105,25 +142,25 @@ impl Streams {
             .ok_or(StreamError::Closed)
     }
 
-    fn insert(
-        &mut self,
-        sockets: &mut SocketSet<'static>,
-        local: Endpoint,
-        socket: Socket<'static>,
-    ) -> Result<StreamId, StreamError> {
-        if self.flows.len() >= LIMIT {
-            return Err(StreamError::Busy);
+    fn available(&self) -> Result<(), StreamError> {
+        if self.flows.len() >= LIMIT || self.last == u64::MAX {
+            Err(StreamError::Busy)
+        } else {
+            Ok(())
         }
-        self.last = self.last.checked_add(1).ok_or(StreamError::Busy)?;
+    }
+
+    fn insert(&mut self, local: Endpoint, handle: SocketHandle) -> StreamId {
+        self.last += 1;
         let id = StreamId(self.last);
         self.flows.push(Flow {
             id,
-            handle: sockets.add(socket),
+            handle,
             local,
             read: true,
             closing: None,
         });
-        Ok(id)
+        id
     }
 }
 
@@ -133,6 +170,76 @@ impl<D: Ethernet> Stack<D> {
             .ipv4_addr()
             .filter(|_| self.link_up() == Some(true))
             .ok_or(StreamError::Unreachable)
+    }
+
+    pub fn tcp_listen(
+        &mut self,
+        mut local: Endpoint,
+        backlog: usize,
+        options: TcpOptions,
+    ) -> Result<(), StreamError> {
+        if !(1..=2).contains(&backlog) || local.port == 0 {
+            return Err(StreamError::InvalidOption);
+        }
+        if local.port == super::ECHO_PORT
+            || self.streams.listener.is_some()
+            || self
+                .streams
+                .flows
+                .iter()
+                .any(|f| f.local.port == local.port && f.closing.is_none())
+        {
+            return Err(StreamError::AddressInUse);
+        }
+        let ip = self.tcp_ip()?.octets();
+        if local.address.octets != [0; 4] && local.address.octets != ip {
+            return Err(StreamError::Unreachable);
+        }
+        local.address.octets = ip;
+        let mut listener = Listener {
+            local,
+            options,
+            backlog: Vec::with_capacity(backlog),
+        };
+        let parked = (0..backlog)
+            .map(|_| listener.parked())
+            .collect::<Result<Vec<_>, _>>()?;
+        for socket in parked {
+            listener.backlog.push(self.sockets.add(socket));
+        }
+        self.streams.listener = Some(listener);
+        Ok(())
+    }
+
+    pub fn tcp_listener(&self) -> Option<Endpoint> {
+        self.streams.listener.as_ref().map(|l| l.local)
+    }
+
+    pub fn tcp_unlisten(&mut self) -> Result<(), StreamError> {
+        let listener = self.streams.listener.take().ok_or(StreamError::Closed)?;
+        for handle in listener.backlog {
+            self.sockets.remove(handle);
+        }
+        Ok(())
+    }
+
+    pub fn tcp_accept(&mut self) -> Result<Option<StreamId>, StreamError> {
+        self.streams.available()?;
+        let listener = self.streams.listener.as_mut().ok_or(StreamError::Closed)?;
+        let Some(index) = listener
+            .backlog
+            .iter()
+            .position(|&h| self.sockets.get::<Socket>(h).may_send())
+        else {
+            return Ok(None);
+        };
+        let replacement = listener.parked()?;
+        let local = listener.local;
+        let handle = listener.backlog.remove(index);
+        listener.backlog.push(self.sockets.add(replacement));
+        let socket = self.sockets.get_mut::<Socket>(handle);
+        socket.set_timeout(None);
+        Ok(Some(self.streams.insert(local, handle)))
     }
 
     pub fn tcp_connect(
@@ -164,9 +271,13 @@ impl<D: Ethernet> Stack<D> {
         {
             return Err(StreamError::Unreachable);
         }
+        self.streams.available()?;
         let port = (0..=LIMIT)
             .map(|i| 49152 | random.wrapping_add(i as u16))
-            .find(|&p| self.streams.flows.iter().all(|f| f.local.port != p))
+            .find(|&p| {
+                self.tcp_listener().is_none_or(|l| l.port != p)
+                    && self.streams.flows.iter().all(|f| f.local.port != p)
+            })
             .ok_or(StreamError::Busy)?;
         let local = Endpoint {
             address: Ipv4 {
@@ -178,7 +289,7 @@ impl<D: Ethernet> Stack<D> {
         socket
             .connect(self.iface.context(), (target, peer.port), (ip, port))
             .map_err(|_| StreamError::Unreachable)?;
-        self.streams.insert(&mut self.sockets, local, socket)
+        Ok(self.streams.insert(local, self.sockets.add(socket)))
     }
 
     pub fn tcp_connected(&self, id: StreamId) -> Result<bool, StreamError> {

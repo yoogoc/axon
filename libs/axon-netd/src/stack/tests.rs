@@ -384,6 +384,67 @@ fn endpoint(ip: Ipv4Address, port: u16) -> crate::Endpoint {
 }
 
 #[test]
+fn listener_backlog_retains_two_independent_flows_after_unlisten() {
+    let mut stack = acquire_lease();
+    let options = TcpOptions::default();
+    let local = endpoint(CLIENT, 49152);
+    assert_eq!(
+        stack.tcp_listen(local, 3, options),
+        Err(StreamError::InvalidOption)
+    );
+    assert_eq!(
+        stack.tcp_listen(endpoint(CLIENT, ECHO_PORT), 1, options),
+        Err(StreamError::AddressInUse)
+    );
+    stack.tcp_listen(local, 2, options).unwrap();
+    let outbound = stack
+        .tcp_connect(endpoint(SERVER, 9999), 0, options)
+        .unwrap();
+    assert_eq!(stack.tcp_local(outbound).unwrap().port, 49153);
+    stack.tcp_cancel(outbound);
+    assert_eq!(stack.tcp_accept(), Ok(None));
+    let (mut peer, mut iface) = ethernet_peer();
+    let mut sockets = SocketSet::new(Vec::new());
+    for n in 0..2 {
+        let mut client = echo_socket();
+        client
+            .connect(iface.context(), (CLIENT, local.port), 30000 + n)
+            .unwrap();
+        sockets.add(client);
+    }
+    let mut sent = [false; 2];
+    for ms in 5..100 {
+        iface.poll(Instant::from_millis(ms), &mut peer, &mut sockets);
+        for (i, (_, socket)) in sockets.iter_mut().enumerate() {
+            let smoltcp::socket::Socket::Tcp(client) = socket else {
+                unreachable!()
+            };
+            if client.can_send() && !sent[i] {
+                client.send_slice(&[i as u8]).unwrap();
+                sent[i] = true;
+            }
+        }
+        stack.adapter.device.rx.append(&mut peer.device.tx);
+        stack.poll(ms);
+        peer.device.rx.append(&mut stack.adapter.device.tx);
+    }
+    let a = stack.tcp_accept().unwrap().unwrap();
+    let b = stack.tcp_accept().unwrap().unwrap();
+    assert_ne!(a, b);
+    assert_eq!(stack.tcp_accept(), Ok(None));
+    stack.tcp_unlisten().unwrap();
+    assert_eq!(stack.tcp_accept(), Err(StreamError::Closed));
+    let mut bytes = [0; 2];
+    assert_eq!(stack.tcp_recv(a, &mut bytes[..1]), Ok(Some(1)));
+    assert_eq!(stack.tcp_recv(b, &mut bytes[1..]), Ok(Some(1)));
+    bytes.sort();
+    assert_eq!(bytes, [0, 1]);
+    stack.poll(60_003);
+    assert_eq!(stack.tcp_local(a), Err(StreamError::Closed));
+    assert_eq!(stack.tcp_local(b), Err(StreamError::Closed));
+}
+
+#[test]
 fn outbound_stream_backpressure_fin_and_stale_id() {
     let mut stack = acquire_lease();
     let (mut peer, mut iface) = ethernet_peer();
