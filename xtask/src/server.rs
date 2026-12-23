@@ -530,6 +530,54 @@ pub fn test_plugins(release: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn test_builtin_interceptors(release: bool) -> Result<()> {
+    crate::build(release)?;
+    let mut options = minimal_options(release)?;
+    let source = "bundles: [base, storage]\npackages: [demo-counter]\nlaunch:\n  - {package: demo-counter}\nmount:\n  /: {fs: ext4, dev: dev.blk.0, read_only: true}\n  /tmp: {fs: tmpfs, read_only: false}\n";
+    crate::image::prepare_composition(release, &options.cmdline, options.profile, source, None)?;
+    let path = format!(
+        "target/test-builtin-interceptors-{}.journal",
+        std::process::id()
+    );
+    crate::journal::provision(&path, true)?;
+    options.journal = Some(path);
+    let (mut term, child, _) = open_terminal(&options, false, None)?;
+    term.check("events instance/state", "instance/state demo-counter id=")?;
+    let states = term.command("events instance/state")?;
+    let instance = states
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("instance/state demo-counter id=")
+                .and_then(|rest| rest.split_whitespace().next())
+        })
+        .ok_or("no builtin interceptor identity")?;
+    let patch = format!(
+        r#"call --approve realm apply_patch {{"realm":0,"patch":{{"layer":"runtime","operations":[{{"Intercept":{{"key":"fs","instance":{instance}}}}}]}}}}"#
+    );
+    term.exact(&patch, r#"{"Ok":1}"#)?;
+    term.check("call fs sync {}", "Ok")?;
+    term.check(
+        "call sysgraph describe_slot {\"realm\":0,\"key\":\"fs\"}",
+        "interceptors",
+    )?;
+    term.check("realm count demo-counter", "calls=")?;
+    let revert = term.command("patch ls")?;
+    if !revert.contains("active=[1]") {
+        return Err(format!("missing builtin patch: {revert}").into());
+    }
+    term.exact(
+        "call --approve realm patch_revert {\"id\":1}",
+        r#"{"Ok":null}"#,
+    )?;
+    term.check(
+        "call sysgraph describe_slot {\"realm\":0,\"key\":\"fs\"}",
+        "interceptors=[]",
+    )?;
+    shutdown(term, child)?;
+    println!("BUILTIN INTERCEPTOR PASS");
+    Ok(())
+}
+
 fn mount_profiles(release: bool) -> Result<()> {
     let mut options = minimal_options(release)?;
     let path = format!("target/test-mounts-{}.journal", std::process::id());
