@@ -53,6 +53,36 @@ pub fn provision(path: &str, fresh: bool) -> io::Result<()> {
         .map_err(|e| io::Error::other(format!("journal {path}: {e:?}")))
 }
 
+/// Reopen the real guest disk after shutdown; every acknowledged publish must
+/// occur exactly once, in order, with its original AXI body.
+pub fn verify_full(path: &str) -> io::Result<()> {
+    use axon_realmd::events::durable::decode_event;
+    let mut volume = Volume::open(Image(File::open(path)?))
+        .map_err(|e| io::Error::other(format!("bad guest journal: {e:?}")))?;
+    if volume.count() != SECTORS - 1 {
+        return Err(io::Error::other("wrong full volume length"));
+    }
+    volume
+        .scan(0, |seq, record| {
+            let event = decode_event(record)?;
+            if event.realm != 0
+                || event.name != "ash/fill"
+                || event.payload.0 != [seq as u8]
+                || record.scope == 0
+                || record.time == 0
+            {
+                return Err(Error::Corrupt);
+            }
+            Ok(true)
+        })
+        .map_err(|e| io::Error::other(format!("guest append mismatch: {e:?}")))?;
+    println!(
+        "JOURNAL APPEND PASS: {} durable Bus commits, stable Scope and no acknowledgement or follow entry on full disk",
+        volume.count()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

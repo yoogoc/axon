@@ -195,7 +195,9 @@ fn minimal(release: bool) -> Result<()> {
     term.check("slot describe dev.net.0", "slot: not found")?;
     term.check("call net addresses {}", "call: Status(-10)")?;
     term.check(r#"call realm list {"parent":0}"#, r#"{"Ok":[]}"#)?;
+    journal::fill(&mut term)?;
     shutdown(term, child)?;
+    crate::journal::verify_full(&path)?;
     std::fs::remove_file(path)?;
     println!("MINIMAL PASS: storage and Realm services without network Slots");
     Ok(())
@@ -363,6 +365,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             term.check("call fs sync {}", r#"{"Ok":null}"#)?;
             term.check("realm counter status", "on calls=1 ")?;
             term.check("slot describe events", "axon.events.Bus@1")?;
+            journal::deny_direct_append(&mut term)?;
             term.check(
                 r#"call events publish {"event":{"name":"patch/applied","realm":0,"payload":[9,0,0,0,0,0,0,0],"durable":true},"mode":"Emit"}"#,
                 r#"{"Err":"PermissionDenied"}"#,

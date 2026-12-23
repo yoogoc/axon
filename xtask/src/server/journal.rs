@@ -10,6 +10,60 @@ const SNAPSHOT: &str = r#"call journal tail {"follow":false}"#;
 const FOLLOW: &str = r#"call journal tail {"follow":true}"#;
 const GRANT: &str = r#"{"Ok":0}"#;
 
+pub(super) fn deny_direct_append(term: &mut Terminal) -> Result<()> {
+    use axon_realmd::events::{bus::Event, durable::append_request};
+    let event = Event {
+        name: "ash/checkpoint".into(),
+        realm: 0,
+        durable: true,
+        payload: axon_axi::message::Bytes(vec![0, 255, 1]),
+    };
+    let request = append_request(&event).map_err(|_| "invalid append request")?;
+    let doc = axon_axi::parse_and_validate(include_str!("../../../axi/axon.journal.axi"))
+        .map_err(|_| "bad journal schema")?;
+    let args = Codec::new(&doc, &[], "Journal", "append", Part::Arguments)
+        .map_err(|_| "bad append schema")?
+        .decode(&request.encode().map_err(|_| "bad append wire body")?)
+        .map_err(|_| "bad append JSON")?;
+    term.check(
+        &format!("call journal append {args}"),
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
+    term.check("journal next", "pending")
+}
+
+// The Minimal disk is disposable and independent of the Server replay sequence.
+pub(super) fn fill(term: &mut Terminal) -> Result<()> {
+    let capacity = axon_journald::volume::SECTORS - 1;
+    let publish = |i| {
+        format!(
+            r#"call events publish {{"event":{{"name":"ash/fill","realm":0,"payload":[{i}],"durable":true}},"mode":"Emit"}}"#
+        )
+    };
+    let mut warm = None;
+    for seq in 0..capacity {
+        term.check(&publish(seq), r#"{"Ok":[]}"#)?;
+        if seq == 127 || seq == capacity - 1 {
+            let after = term.command("realm scope")?;
+            if !after.starts_with("children=")
+                || warm.get_or_insert_with(|| after.clone()) != &after
+            {
+                return Err(format!("append Scope drift: {warm:?} -> {after}").into());
+            }
+        }
+    }
+    term.check(FOLLOW, GRANT)?;
+    term.check(
+        &format!(r#"journal range {{"first_seq":{capacity},"limit":1}}"#),
+        "submitted",
+    )?;
+    for _ in 0..2 {
+        term.check(&publish(capacity), r#"{"Err":"Disconnected"}"#)?;
+        term.check("journal next", "pending")?;
+    }
+    term.check("journal close", "closed")
+}
+
 pub(super) fn follow(term: &mut Terminal) -> Result<()> {
     term.check(FOLLOW, GRANT)?;
     term.check(SNAPSHOT, r#"{"Err":"OutOfRange"}"#)?;
