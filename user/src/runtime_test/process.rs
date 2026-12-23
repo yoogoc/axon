@@ -190,10 +190,16 @@ fn publication(
             .ok_or(Status::NOT_FOUND)?;
         let generation = group.replace(
             "telemetry-provider",
+            true,
             parent,
             runtime,
             &mut alloc::vec::Vec::new(),
         )?;
+        let calls = runtime
+            .block_on(reactor.timeout(retained.call(protocol, 1, &[]), deadline()?))???;
+        if calls != 1u64.to_le_bytes() {
+            return Err(Status::BAD_STATE);
+        }
         let reply = runtime.block_on(reactor.timeout(
             retained.call(protocol, 0, &41u64.to_le_bytes()),
             deadline()?,

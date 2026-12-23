@@ -375,7 +375,9 @@ impl Services {
         if cmd == "realm"
             && let Some(name) = args.strip_prefix("replace ")
         {
-            return match self.replace_process(name) {
+            let target = name.strip_prefix("--handoff ");
+            let name = target.unwrap_or(name);
+            return match self.replace_process(name, target.is_some()) {
                 Ok(generation) => write!(self.console, "{name} generation={generation}\r\n"),
                 Err(error) => write!(self.console, "replace: {error:?}\r\n"),
             };

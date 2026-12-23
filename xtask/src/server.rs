@@ -267,6 +267,26 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.exact("call telemetry increment {}", "call: Status(-1)")?;
     term.exact("call telemetry unknown {}", "call: Status(-10)")?;
     term.exact(r#"call telemetry increment {"value":6}"#, "7")?;
+    term.exact("call telemetry calls {}", "1")?;
+    term.exact(
+        "realm replace --handoff telemetry-provider",
+        "telemetry-provider generation=3",
+    )?;
+    term.exact("call telemetry calls {}", "1")?;
+    term.exact(r#"call telemetry increment {"value":10}"#, "11")?;
+    term.exact("call telemetry calls {}", "2")?;
+    term.exact(
+        "realm replace --handoff hello-service",
+        "replace: Status(-13)",
+    )?;
+    term.exact(
+        r#"call hello greet {"name":"Axon"}"#,
+        r#"{"message":"Hello, Axon!"}"#,
+    )?;
+    term.check(
+        "realm ls",
+        "/hello-service    healthy generation=1 restarts=0",
+    )?;
     term.check("cat /etc/motd", "Welcome to Axon")?;
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
