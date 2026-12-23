@@ -42,13 +42,6 @@ fn driver_error(error: Error) -> Status {
     Status::BAD_STATE
 }
 impl Devices {
-    pub fn resource_authority(&self, key: &str) -> Result<axon_sys::OwnedHandle, Status> {
-        match key {
-            "resource.dma" => self.dma_resource.restrict(axon_abi::Rights::MANAGE),
-            "resource.irq" => self.irq_resource.restrict(axon_abi::Rights::MANAGE),
-            _ => Err(Status::NOT_FOUND),
-        }
-    }
     /// # Safety
     /// Called once with the initial process's kernel-only bootstrap endpoint.
     /// Its VMAR mappings must be retained while any driver is live.
