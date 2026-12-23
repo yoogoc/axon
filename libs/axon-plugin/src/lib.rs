@@ -248,6 +248,7 @@ impl<P: ?Sized + 'static> Client<P> {
 /// registry is not permission to resolve every installed service.
 pub struct Ctx {
     imports: Vec<process::Import>,
+    resources: Vec<axon_sys::OwnedHandle>,
     providers: Vec<process::Provider>,
     services: &'static [ServiceKey<'static>],
     exports: &'static [ServiceKey<'static>],
@@ -274,6 +275,7 @@ impl Ctx {
     ) -> Self {
         Self {
             imports: Vec::new(),
+            resources: Vec::new(),
             providers: Vec::new(),
             services,
             exports,
@@ -310,6 +312,13 @@ impl Ctx {
     }
     pub const fn service_count(&self) -> usize {
         self.services.len() + self.imports.len()
+    }
+
+    pub fn resource(&self, index: usize) -> Result<&axon_sys::OwnedHandle, Error> {
+        if self.is_disposed() {
+            return Err(Error::Disposed);
+        }
+        self.resources.get(index).ok_or(Error::NotFound)
     }
     pub fn provide(&self, key: &'static str) -> Result<ServiceKey<'static>, Error> {
         if self.is_disposed() {
