@@ -45,6 +45,8 @@ pub struct Services {
     pub net_client: Option<OwnedHandle>,
     pub resolver_client: Option<OwnedHandle>,
     pub socket_client: Option<axon_rt::axi::Slot>,
+    pub journal_client: axon_rt::axi::Slot,
+    pub subscription: Option<crate::journal_tail::Subscription>,
     pub(super) scope: Handle,
     pub(super) region: Handle,
 }
@@ -270,6 +272,10 @@ impl Services {
                 .map(|slot| slot.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT))
                 .transpose()
         };
+        let journal_client = axon_rt::axi::Slot::new(
+            runtime.reactor(),
+            client("journal")?.ok_or(Status::NOT_FOUND)?,
+        );
         let net_client = client("net")?;
         let resolver_client = client("net.resolver")?;
         let socket_client =
@@ -300,6 +306,8 @@ impl Services {
             net_client,
             resolver_client,
             socket_client,
+            journal_client,
+            subscription: None,
             files: files.ok_or(Status::BAD_STATE)?,
             journal,
             events,

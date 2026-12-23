@@ -139,6 +139,9 @@ impl Services {
         if key == "net.socket" {
             return self.socket_call(&codec, json);
         }
+        if key == "journal" {
+            return self.journal_call(&codec, json);
+        }
         // This colocated route has no attachment table. Reject indices before
         // submission, including in requests transformed by an interceptor.
         let args = codec.arguments();
@@ -318,14 +321,6 @@ impl Services {
                 .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH))
         } else if key == "realm" {
             self.manager_request(header, body, approval)
-        } else if key == "journal" {
-            let reader =
-                axon_realmd::journal::Reader::new(self.journal.clone(), axon_realmd::RealmId::ROOT);
-            let dispatch =
-                axon_realmd::journal::wire::dispatch(&reader, header.protocol, header.method, body);
-            self.runtime
-                .block_on(dispatch)
-                .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH))
         } else if key == "events" {
             let packet = axon_axi::rpc::Packet {
                 body: body.to_vec(),

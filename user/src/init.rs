@@ -14,6 +14,7 @@ mod file_node;
 mod file_pager;
 mod file_stream;
 mod files;
+mod journal_tail;
 mod kv_wire;
 mod kvd;
 mod logging;
