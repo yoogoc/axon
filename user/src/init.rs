@@ -145,7 +145,9 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         host.replay_patches(startup)?;
         host.processes =
             process_group::Group::start(scope, &fs, profile, &mut host.runtime, |key| {
-                host.realm.slot(key)
+                host.realm
+                    .slot(key)
+                    .or_else(|| devices.resource_authority(key))
             })?;
         host.announce();
         axon_rt::println!(
