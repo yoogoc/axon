@@ -231,12 +231,8 @@ impl Changes<'_> {
         } else {
             None
         };
-        let attach = next.fs_counter && !self.counter.active();
-        if attach {
-            self.counter.set(true).map_err(|_| RealmError::Busy)?;
-        }
-        // Start an added process before persisting, but defer destroying a
-        // removed one until success so an abort preserves the old count.
+        // Keep both publications behind the same admission gate. On failure
+        // restore network routes before retiring the staged interceptor.
         let mut persist = || {
             let writer = axon_realmd::journal::PatchWriter::new(
                 self.journal,
@@ -251,15 +247,19 @@ impl Changes<'_> {
             );
             crate::durable::persist_patch(self.owner, self.runtime, &writer)
         };
-        let outcome = if replacement.is_some() {
-            realm.replace_group_in(RealmId::ROOT, axon_realmd::builtin::NETD, persist)
+        let commit = || {
+            if replacement.is_some() {
+                realm.replace_group_in(RealmId::ROOT, axon_realmd::builtin::NETD, persist)
+            } else {
+                persist()
+            }
+        };
+        let outcome = if next.fs_counter && !self.counter.active() {
+            self.counter.attach_transactional(commit)
         } else {
-            persist()
+            commit()
         };
         if let Err(error) = outcome {
-            if attach {
-                self.counter.set(false).expect("abort staged interceptor");
-            }
             axon_rt::println!("realmd: patch commit failed: {error:?}");
             return Err(RealmError::Busy);
         }

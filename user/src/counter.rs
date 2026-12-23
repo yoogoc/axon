@@ -138,6 +138,13 @@ impl Counter {
             self.0.stop(NAME)
         }
     }
+    pub fn attach_transactional(
+        &mut self,
+        persist: impl FnOnce() -> Result<(), axon_realmd::Error>,
+    ) -> Result<(), axon_realmd::Error> {
+        self.0
+            .start_transactional_in(axon_realmd::RealmId::ROOT, NAME, persist)
+    }
     fn exception(&mut self, until: Instant) -> Result<Option<ExceptionReport>, Status> {
         let generation = self.0.get(NAME).unwrap().generation;
         let Some(child) = self.0.provider_mut(NAME) else {
