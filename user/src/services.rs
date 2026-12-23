@@ -453,13 +453,19 @@ impl Services {
                     write!(out, "{key:<16} {}.{}@1\r\n", s.package, s.protocol)?;
                 }
                 for (key, slot) in self.processes.slots() {
+                    let state = match self.processes.supervision(key) {
+                        Some(axon_realmd::RestartStatus::Idle) => "healthy",
+                        Some(axon_realmd::RestartStatus::Waiting { .. }) => "waiting",
+                        Some(axon_realmd::RestartStatus::CircuitOpen) => "circuit-open",
+                        None => "unknown",
+                    };
                     match crate::process_group::schema(slot) {
                         Ok(entry) => write!(
                             out,
-                            "{key:<16} {}.{}@{}\r\n",
-                            entry.package, entry.protocol, entry.version
+                            "{key:<16} {}.{}@{} state={state}\r\n",
+                            entry.package, entry.protocol, entry.version,
                         )?,
-                        Err(error) => write!(out, "{key:<16} {error:?}\r\n")?,
+                        Err(error) => write!(out, "{key:<16} {error:?} state={state}\r\n")?,
                     }
                 }
             }
