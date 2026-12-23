@@ -155,8 +155,8 @@ impl VirtioLayout {
     pub const LEN: usize = 72;
     /// Method 5 adds a separate read-only debuglog grant for colocated logd.
     pub const HEADER: MsgHeader = MsgHeader {
-        method: 6,
-        len: (DriverMemory::LEN + Self::LEN + 8) as u32,
+        method: 7,
+        len: (DriverMemory::LEN + Self::LEN + 12) as u32,
         ..Bootstrap::HEADER
     };
     pub fn pack(
@@ -164,10 +164,12 @@ impl VirtioLayout {
         memory: DriverMemory,
         reader: Handle,
         dma_resource: Handle,
+        irq_resource: Handle,
         body: &mut [u8],
     ) -> Result<(), Status> {
         if reader == Handle::INVALID
             || dma_resource == Handle::INVALID
+            || irq_resource == Handle::INVALID
             || body.len() != Self::HEADER.len as usize
         {
             return Err(Status::INVALID_ARGS);
@@ -178,13 +180,14 @@ impl VirtioLayout {
         }
         layout[..Self::LEN].copy_from_slice(&self.encode());
         layout[Self::LEN..Self::LEN + 4].copy_from_slice(&reader.as_raw().to_le_bytes());
-        layout[Self::LEN + 4..].copy_from_slice(&dma_resource.as_raw().to_le_bytes());
+        layout[Self::LEN + 4..Self::LEN + 8].copy_from_slice(&dma_resource.as_raw().to_le_bytes());
+        layout[Self::LEN + 8..Self::LEN + 12].copy_from_slice(&irq_resource.as_raw().to_le_bytes());
         Ok(())
     }
     pub fn unpack(
         header: MsgHeader,
         body: &[u8],
-    ) -> Result<(DriverMemory, Self, Handle, Handle), Status> {
+    ) -> Result<(DriverMemory, Self, Handle, Handle, Handle), Status> {
         if header != Self::HEADER || body.len() != header.len as usize {
             return Err(Status::INVALID_ARGS);
         }
@@ -193,8 +196,12 @@ impl VirtioLayout {
         let words = core::array::from_fn(|i| u64::from_le_bytes(chunks[i]));
         let (layout, raw) = layout.split_at(Self::LEN);
         let reader = Handle::from_raw(u32::from_le_bytes(raw[..4].try_into().unwrap()));
-        let dma_resource = Handle::from_raw(u32::from_le_bytes(raw[4..].try_into().unwrap()));
-        if reader == Handle::INVALID || dma_resource == Handle::INVALID {
+        let dma_resource = Handle::from_raw(u32::from_le_bytes(raw[4..8].try_into().unwrap()));
+        let irq_resource = Handle::from_raw(u32::from_le_bytes(raw[8..12].try_into().unwrap()));
+        if reader == Handle::INVALID
+            || dma_resource == Handle::INVALID
+            || irq_resource == Handle::INVALID
+        {
             return Err(Status::INVALID_ARGS);
         }
         Ok((
@@ -202,6 +209,7 @@ impl VirtioLayout {
             Self::decode(layout)?,
             reader,
             dma_resource,
+            irq_resource,
         ))
     }
     fn encode(self) -> [u8; Self::LEN] {
@@ -253,11 +261,16 @@ fn layout_requires_one_distinct_spi_per_transport() {
     let mut frame = [0; VirtioLayout::HEADER.len as usize];
     let reader = Handle::from_raw(0x8000_0042);
     let dma = Handle::from_raw(0x8000_0043);
-    assert!(layout.pack(mem, Handle::INVALID, dma, &mut frame).is_err());
-    layout.pack(mem, reader, dma, &mut frame).unwrap();
+    let irq = Handle::from_raw(0x8000_0044);
+    assert!(
+        layout
+            .pack(mem, Handle::INVALID, dma, irq, &mut frame)
+            .is_err()
+    );
+    layout.pack(mem, reader, dma, irq, &mut frame).unwrap();
     assert_eq!(
         VirtioLayout::unpack(VirtioLayout::HEADER, &frame),
-        Ok((mem, layout, reader, dma))
+        Ok((mem, layout, reader, dma, irq))
     );
     let no_reader = MsgHeader {
         method: 4,

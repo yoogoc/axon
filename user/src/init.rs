@@ -107,7 +107,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     let manifest = early.read("/profile").map_err(|_| Status::BAD_STATE)?;
     let profile = axon_realmd::Profile::from_manifest(manifest).ok_or(Status::INVALID_ARGS)?;
     // SAFETY: the kernel grants this endpoint and its mappings only to init.
-    let (mut devices, reader) = unsafe { devices::Devices::receive(record.drivers)? };
+    let (mut devices, reader) = unsafe { devices::Devices::receive(record.drivers, scope)? };
     let mut logs = logging::EarlyLog::new();
     if profile == axon_realmd::Profile::Boot || seconds != 0 {
         runtime_test::debuglog(&reader, record.log, record.bootfs)?;

@@ -13,15 +13,17 @@ use axon_virtio::{
 };
 
 pub struct Devices {
+    scope: Handle,
     memory: DriverMemory,
     dma_resource: axon_sys::OwnedHandle,
+    irq_resource: axon_sys::OwnedHandle,
     layout: VirtioLayout,
     available: [Option<MatchedTransport<Mmio>>; 32],
     inventory: axon_devmgr::DeviceTree,
     pending: Option<alloc::string::String>,
     pages: u8,
 }
-pub struct Device(pub Transport<Mmio>);
+pub struct Device(pub Transport<Mmio>, pub axon_sys::OwnedHandle);
 impl Drop for Device {
     fn drop(&mut self) {
         // Do not reclaim the driver's DMA pages while its queues are live.
@@ -37,10 +39,13 @@ impl Devices {
     /// # Safety
     /// Called once with the initial process's kernel-only bootstrap endpoint.
     /// Its VMAR mappings must be retained while any driver is live.
-    pub unsafe fn receive(endpoint: Handle) -> Result<(Self, axon_sys::OwnedHandle), Status> {
+    pub unsafe fn receive(
+        endpoint: Handle,
+        scope: Handle,
+    ) -> Result<(Self, axon_sys::OwnedHandle), Status> {
         let mut buf = alloc::vec![0; MAX_FRAME];
         let record = axon_sys::ipc::reply_recv(endpoint, None, &mut buf, Instant(0))?;
-        let (memory, layout, reader, dma_resource) =
+        let (memory, layout, reader, dma_resource, irq_resource) =
             VirtioLayout::unpack(record.header, record.payload)?;
         // SAFETY: a distinct entry installed by the kernel for this one-shot receiver.
         let reader = unsafe { axon_sys::OwnedHandle::from_raw(reader) };
@@ -81,10 +86,13 @@ impl Devices {
             }
         }
         let _dma_resource = unsafe { axon_sys::OwnedHandle::from_raw(dma_resource) };
+        let irq_resource = unsafe { axon_sys::OwnedHandle::from_raw(irq_resource) };
         Ok((
             Self {
+                scope,
                 memory,
                 dma_resource: _dma_resource,
+                irq_resource,
                 layout,
                 available,
                 inventory,
@@ -118,12 +126,33 @@ impl Devices {
             .initialize(required, optional)
             .map_err(driver_error)?;
         let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
+        let irq = unsafe {
+            axon_sys::OwnedHandle::from_raw(axon_sys::irq_create(
+                self.irq_resource.as_handle(),
+                u64::from(self.layout.irqs[i]),
+            )?)
+        };
         self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
         axon_rt::println!(
             "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
             self.layout.irqs[i]
         );
-        Ok(Device(transport))
+        Ok(Device(transport, irq))
+    }
+
+    pub fn bind_irq(
+        &self,
+        device: &Device,
+        port: &axon_sys::OwnedHandle,
+        key: u64,
+    ) -> Result<(), Status> {
+        unsafe { axon_sys::irq_bind(device.1.as_handle(), port.as_handle(), key) }
+    }
+    pub fn irq_port(&self, device: &Device, key: u64) -> Result<axon_sys::OwnedHandle, Status> {
+        let port =
+            unsafe { axon_sys::OwnedHandle::from_raw(axon_sys::port_create(self.scope, 4)?) };
+        self.bind_irq(device, &port, key)?;
+        Ok(port)
     }
     pub fn queue(&mut self, device: &mut Device, index: u32) -> Result<Queue, Status> {
         self.queue_window(device, index, 1)
@@ -155,14 +184,20 @@ impl Devices {
 pub struct Rng {
     device: Device,
     queue: Queue,
+    irq_port: axon_sys::OwnedHandle,
 }
 
 impl Rng {
     pub fn open(devices: &mut Devices) -> Result<Self, Status> {
         let mut device = devices.take(RNG_DEVICE_ID, 0, 0)?;
+        let irq_port = devices.irq_port(&device, 1)?;
         let queue = devices.queue(&mut device, 0)?;
         device.0.driver_ready().map_err(driver_error)?;
-        Ok(Self { device, queue })
+        Ok(Self {
+            device,
+            queue,
+            irq_port,
+        })
     }
 
     pub fn seed(&mut self) -> Result<u64, Status> {
@@ -175,11 +210,18 @@ impl Rng {
     pub fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Status> {
         // Leave time for the IPC reply before the two-second client deadline.
         let deadline = now_ms()? + 1000;
-        rng::fill(
+        rng::fill_with_wait(
             &mut self.device.0,
             &mut self.queue,
             bytes,
             || !matches!(now_ms(), Ok(now) if now < deadline),
+            || {
+                let deadline = unsafe { axon_sys::clock_get() }
+                    .map(|now| Instant(now.0.saturating_add(1_000_000)));
+                if let Ok(deadline) = deadline {
+                    let _ = unsafe { axon_sys::port_wait(self.irq_port.as_handle(), deadline) };
+                }
+            },
         )
         .map_err(|error| match error {
             ReadError::Timeout => Status::TIMED_OUT,

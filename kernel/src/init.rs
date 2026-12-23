@@ -112,7 +112,7 @@ fn driver_memory(
     child: &Created,
     root: &Scope<A>,
     window: axon_hal::devices::Region,
-) -> Result<(axon_abi::bootstrap::DriverMemory, Handle), Status> {
+) -> Result<(axon_abi::bootstrap::DriverMemory, Handle, Handle), Status> {
     use axon_abi::bootstrap::DriverMemory;
     use axon_hal::paging::MemoryType;
     use axon_object::resource::MmioResource;
@@ -191,6 +191,8 @@ fn driver_memory(
     > = axon_hal::sync::Once::new();
     QUEUES.set(pin).map_err(|_| Status::BAD_STATE)?;
     let dma_handle = export(child, root, dma_resource, Rights::MANAGE)?;
+    let irq_resource = axon_object::resource::IrqResource::bootstrap(root)?;
+    let irq_handle = export(child, root, irq_resource, Rights::MANAGE)?;
     Ok((
         DriverMemory {
             mmio: mmio.range.start,
@@ -198,6 +200,7 @@ fn driver_memory(
             physical,
         },
         dma_handle,
+        irq_handle,
     ))
 }
 
@@ -321,14 +324,14 @@ pub fn run(
     use axon_abi::bootstrap::Bootstrap;
     let mut payload = [0; 64];
     let drivers = if let Some((window, layout)) = virtio {
-        let (memory, dma_resource) = driver_memory(&child, &root, window.region())?;
+        let (memory, dma_resource, irq_resource) = driver_memory(&child, &root, window.region())?;
         let drivers = Endpoint::new(&child.scope)?;
         let handle = export(&child, &child.scope, drivers.clone(), Rights::READ)?;
         let reader = export(&child, &root, logger, Rights::READ)?;
         let record = Message::snapshot(
             &child.scope,
             axon_abi::bootstrap::VirtioLayout::HEADER,
-            |body| layout.pack(memory, reader, dma_resource, body),
+            |body| layout.pack(memory, reader, dma_resource, irq_resource, body),
         )?;
         Endpoint::submit(&drivers, 0, record)?;
         handle
