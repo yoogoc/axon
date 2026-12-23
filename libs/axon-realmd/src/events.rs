@@ -48,6 +48,7 @@ pub const MAX_NAME_BYTES: usize = 128;
 // Each live runtime call needs a reactor entry both for IPC and for its timer.
 const PARALLELISM: usize = 4;
 const CALL_TIMEOUT_NS: u64 = 1_000_000_000;
+const PRE_CONNECT: &str = "net/pre-connect";
 
 /// A successful append must acknowledge storage, not just queue the event.
 /// Implementations must bound their own I/O and support cancellation.
@@ -104,7 +105,8 @@ struct Registration<S> {
     owner: u64,
     realm: RealmId,
     name: String,
-    client: Rc<SubscriberClient<S>>,
+    // A disconnected policy keeps its ID and place in the waterfall, but no slot.
+    client: Option<Rc<SubscriberClient<S>>>,
 }
 
 pub struct Broker<T: Transport, J = ()> {
@@ -154,6 +156,14 @@ impl<T: Transport, J> Broker<T, J> {
         })
     }
 
+    /// Host-only: keep this session private, separate from any client's Bus.
+    pub fn policy_session(
+        self: &Rc<Self>,
+        realm: RealmId,
+    ) -> Result<PolicySession<T, J>, BusError> {
+        self.session(realm).map(PolicySession)
+    }
+
     /// Revoke all sessions in this exact Realm. Call for each disposed node.
     pub fn close_realm(&self, realm: RealmId) {
         self.sessions.borrow_mut().retain(|&(_, r)| r != realm);
@@ -167,6 +177,23 @@ impl<T: Transport, J> Broker<T, J> {
             .extract_if(.., |e| matches(e))
             .collect();
         drop(removed);
+    }
+}
+
+/// Private host registration authority. Never implements the wire Bus server.
+#[must_use = "dropping the policy session removes its policies, including failed ones"]
+pub struct PolicySession<T: Transport, J = ()>(Session<T, J>);
+
+impl<T: Transport, J> PolicySession<T, J> {
+    /// Install a trusted Subscriber slot for this Realm's pre-connect waterfall.
+    /// A disconnect blocks subsequent requests until the host unsubscribes
+    /// the returned ID or tears down this policy session.
+    pub fn subscribe_pre_connect(&self, target: T::Handle) -> bus::SubscribeResponse {
+        self.0.register(PRE_CONNECT.into(), target)
+    }
+
+    pub fn unsubscribe(&self, id: u64) -> bus::UnsubscribeResponse {
+        self.0.unregister(id)
     }
 }
 
@@ -198,16 +225,10 @@ impl<T: Transport, J> Session<T, J> {
         self.broker.remove(|entry| entry.owner == self.owner);
     }
 
-    fn register(
-        &self,
-        mut request: Packet<bus::SubscribeRequest, T::Handle>,
-    ) -> bus::SubscribeResponse {
+    fn register(&self, name: String, target: T::Handle) -> bus::SubscribeResponse {
         self.check_open()?;
-        check_name(&request.body.name)?;
-        if request.body.target != HandleIndex(0) || request.handles.len() != 1 {
-            return Err(BusError::PermissionDenied);
-        }
-        let slot = self.broker.transport.bind(request.handles.pop().unwrap());
+        check_name(&name)?;
+        let slot = self.broker.transport.bind(target);
         // The u32 IPC header alone cannot distinguish protocols with colliding IDs.
         if slot.protocol_id().ok() != Some(subscriber::PROTOCOL_ID) {
             return Err(BusError::PermissionDenied);
@@ -222,8 +243,8 @@ impl<T: Transport, J> Session<T, J> {
             id,
             owner: self.owner,
             realm: self.realm,
-            name: request.body.name,
-            client: Rc::new(SubscriberClient { slot }),
+            name,
+            client: Some(Rc::new(SubscriberClient { slot })),
         });
         Ok(id)
     }
@@ -270,6 +291,41 @@ impl Drop for Permit<'_> {
 }
 
 impl<T: Transport, J: Journal> Broker<T, J> {
+    /// Host-only: run this live Realm's policies on an AXI SocketAddr body.
+    /// The socket service must validate the returned bytes before connecting.
+    pub async fn pre_connect(
+        &self,
+        source: &Session<T, J>,
+        destination: Bytes,
+    ) -> Result<Bytes, BusError> {
+        if !core::ptr::eq(self, source.broker.as_ref()) {
+            return Err(BusError::PermissionDenied);
+        }
+        source.check_open()?;
+        let realm = source.realm;
+        if !self
+            .entries
+            .borrow()
+            .iter()
+            .any(|e| e.realm == realm && e.name == PRE_CONNECT)
+        {
+            return Ok(destination);
+        }
+        let event = Event {
+            name: PRE_CONNECT.into(),
+            realm: realm.as_u64(),
+            payload: destination.clone(),
+            durable: false,
+        };
+        let mut replies = source
+            .publish_event(bus::PublishRequest {
+                event,
+                mode: Dispatch::Waterfall,
+            })
+            .await?;
+        Ok(replies.pop().unwrap_or(destination))
+    }
+
     /// Only the host owns the broker. A Session alone cannot emit notifications.
     /// Reports describe committed state and do not replay into the journal.
     pub async fn notify(
@@ -311,6 +367,7 @@ impl<T: Transport, J: Journal> Session<T, J> {
         let Some(client) = client else {
             return Ok(None);
         };
+        let client = client.ok_or(BusError::Disconnected)?;
         let request = OnEventRequest {
             event: subscriber::Event {
                 name: event.name.clone(),
@@ -329,7 +386,20 @@ impl<T: Transport, J: Journal> Session<T, J> {
                 Status::NO_RESOURCES | Status::NO_MEMORY | Status::SHOULD_WAIT | Status::CANCELED,
             )) => Err(BusError::Disconnected),
             Ok(Err(Remote::Disconnected)) | Err(_) => {
-                self.broker.remove(|e| e.id == id);
+                if event.name == PRE_CONNECT {
+                    // Never turn a failed policy into implicit approval. Release the
+                    // slot outside the registry borrow and keep the registration.
+                    let dead = self
+                        .broker
+                        .entries
+                        .borrow_mut()
+                        .iter_mut()
+                        .find(|e| e.id == id)
+                        .and_then(|e| e.client.take());
+                    drop(dead);
+                } else {
+                    self.broker.remove(|e| e.id == id);
+                }
                 Err(BusError::Disconnected)
             }
         }
@@ -449,9 +519,15 @@ fn plain<R, H>(body: R) -> Packet<R, H> {
 impl<T: Transport, J: Journal> bus::BusResourceServer<T::Handle> for Session<T, J> {
     async fn subscribe(
         &self,
-        request: Packet<bus::SubscribeRequest, T::Handle>,
+        mut request: Packet<bus::SubscribeRequest, T::Handle>,
     ) -> Packet<bus::SubscribeResponse, T::Handle> {
-        plain(self.register(request))
+        if request.body.name == PRE_CONNECT
+            || request.body.target != HandleIndex(0)
+            || request.handles.len() != 1
+        {
+            return plain(Err(BusError::PermissionDenied));
+        }
+        plain(self.register(request.body.name, request.handles.pop().unwrap()))
     }
     async fn unsubscribe(
         &self,
@@ -466,7 +542,9 @@ impl<T: Transport, J: Journal> bus::BusResourceServer<T::Handle> for Session<T, 
         &self,
         request: Packet<bus::PublishRequest, T::Handle>,
     ) -> Packet<PublishResponse, T::Handle> {
-        if !request.handles.is_empty() || system::NAMES.contains(&request.body.event.name.as_str())
+        if !request.handles.is_empty()
+            || request.body.event.name == PRE_CONNECT
+            || system::NAMES.contains(&request.body.event.name.as_str())
         {
             return plain(Err(BusError::PermissionDenied));
         }

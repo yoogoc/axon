@@ -100,9 +100,16 @@ impl Transport for Loopback {
 }
 
 fn subscribe<J: Journal>(session: &Session<Loopback, J>, target: Target) -> bus::SubscribeResponse {
+    subscribe_named(session, NAME, target)
+}
+fn subscribe_named<J: Journal>(
+    session: &Session<Loopback, J>,
+    name: &str,
+    target: Target,
+) -> bus::SubscribeResponse {
     let packet = Packet {
         body: bus::SubscribeRequest {
-            name: NAME.into(),
+            name: name.into(),
             target: HandleIndex(0),
         },
         handles: vec![target],
@@ -209,6 +216,173 @@ fn reserved_events_require_the_owning_broker_and_a_live_source() {
         Err(BusError::Disconnected)
     );
     assert_eq!(trace.events.borrow().len(), 1);
+}
+
+fn destination(port: u16) -> Bytes {
+    let doc = axon_axi::parse_and_validate(include_str!("../../../axi/axon.net.axi")).unwrap();
+    let codec = axon_axi::dynamic::Codec::for_type(&doc, &[], "SocketAddr").unwrap();
+    let json = format!(r#"{{"ip":{{"V4":{{"octets":[192,0,2,1]}}}},"port":{port}}}"#);
+    Bytes(codec.encode(&json).unwrap())
+}
+
+#[test]
+fn pre_connect_is_private_to_host_and_policy_owner() {
+    let broker = Broker::new(Loopback, ());
+    let public = broker.session(ROOT).unwrap();
+    let policy = broker.policy_session(ROOT).unwrap();
+    let trace = Rc::new(Trace::default());
+    let id = policy
+        .subscribe_pre_connect(Target::new(&trace, None))
+        .unwrap();
+    assert_eq!(
+        subscribe_named(&public, "net/pre-connect", Target::new(&trace, None)),
+        Err(BusError::PermissionDenied)
+    );
+    assert_eq!(unsubscribe(&public, id), Err(BusError::PermissionDenied));
+    let peer = broker.policy_session(ROOT).unwrap();
+    assert_eq!(peer.unsubscribe(id), Err(BusError::PermissionDenied));
+    let mut invalid = Target::new(&trace, None);
+    invalid.protocol = Ok(bus::PROTOCOL_ID);
+    assert_eq!(
+        policy.subscribe_pre_connect(invalid),
+        Err(BusError::PermissionDenied)
+    );
+    let addr = destination(443);
+    for durable in [false, true] {
+        for mode in [Dispatch::Waterfall, Dispatch::Emit] {
+            let mut forged = request(mode);
+            forged.body.event.name = "net/pre-connect".into();
+            forged.body.event.payload = addr.clone();
+            forged.body.event.durable = durable;
+            assert_eq!(
+                ready(public.publish(forged)).body,
+                Err(BusError::PermissionDenied)
+            );
+        }
+    }
+    assert!(trace.events.borrow().is_empty());
+    assert_eq!(ready(broker.pre_connect(&public, addr.clone())), Ok(addr));
+    assert_eq!(trace.events.borrow().len(), 1);
+}
+
+#[test]
+fn pre_connect_waterfall_preserves_order_and_realm() {
+    let mut tree = Realm::from_plan(&RealmPlan::build(&[]).unwrap());
+    let child = tree.create_child_realm(ROOT, &[], PlanOnly).unwrap();
+    let broker = Broker::new(Loopback, ());
+    let public = broker.session(ROOT).unwrap();
+    let child_source = broker.session(child).unwrap();
+    let original = destination(80);
+    assert_eq!(
+        ready(Broker::new(Loopback, ()).pre_connect(&public, original.clone())),
+        Err(BusError::PermissionDenied)
+    );
+    let redirected = destination(8080);
+    let final_addr = destination(8443);
+    assert_eq!(
+        ready(broker.pre_connect(&child_source, original.clone())),
+        Ok(original.clone())
+    );
+    let first = broker.policy_session(child).unwrap();
+    let second = broker.policy_session(child).unwrap();
+    let trace = Rc::new(Trace::default());
+    for (owner, reply) in [
+        (&first, Some(redirected.clone())),
+        (&second, None),
+        (&first, Some(final_addr.clone())),
+    ] {
+        let mut target = Target::new(&trace, None);
+        target.result = Ok(Ok(reply));
+        owner.subscribe_pre_connect(target).unwrap();
+    }
+    assert_eq!(
+        ready(broker.pre_connect(&public, original.clone())),
+        Ok(original.clone())
+    );
+    assert_eq!(
+        ready(broker.pre_connect(&child_source, original.clone())),
+        Ok(final_addr)
+    );
+    let events = trace.events.borrow();
+    assert_eq!(events.len(), 3);
+    for (event, payload) in events.iter().zip([&original, &redirected, &redirected]) {
+        assert_eq!(event.name, "net/pre-connect");
+        assert_eq!(event.realm, child.as_u64());
+        assert!(!event.durable);
+        assert_eq!(&event.payload, payload);
+    }
+}
+
+#[test]
+fn pre_connect_stops_on_error_and_latches_disconnect_until_trusted_unsubscribe() {
+    use subscriber::BusError as Remote;
+    let broker = Broker::new(Loopback, ());
+    let host = broker.policy_session(ROOT).unwrap();
+    let public = broker.session(ROOT).unwrap();
+    let addr = destination(443);
+    for (result, error, calls) in [
+        (
+            Ok(Err(Remote::PermissionDenied)),
+            BusError::PermissionDenied,
+            2,
+        ),
+        (Ok(Err(Remote::UnknownEvent)), BusError::UnknownEvent, 2),
+        (Ok(Err(Remote::Disconnected)), BusError::Disconnected, 1),
+        (Err(Status::PEER_CLOSED), BusError::Disconnected, 0),
+        (Err(Status::TIMED_OUT), BusError::Disconnected, 0),
+    ] {
+        let trace = Rc::new(Trace::default());
+        let later = Rc::new(Trace::default());
+        let mut target = Target::new(&trace, None);
+        target.result = result;
+        let id = host.subscribe_pre_connect(target).unwrap();
+        let next = host
+            .subscribe_pre_connect(Target::new(&later, None))
+            .unwrap();
+        assert_eq!(
+            ready(broker.pre_connect(&public, addr.clone())),
+            Err(error.clone())
+        );
+        assert_eq!(unsubscribe(&public, id), Err(BusError::PermissionDenied));
+        assert_eq!(ready(broker.pre_connect(&public, addr.clone())), Err(error));
+        assert_eq!(trace.events.borrow().len(), calls);
+        assert!(later.events.borrow().is_empty());
+        host.unsubscribe(id).unwrap();
+        assert_eq!(
+            ready(broker.pre_connect(&public, addr.clone())),
+            Ok(addr.clone())
+        );
+        assert_eq!(later.events.borrow().len(), 1);
+        host.unsubscribe(next).unwrap();
+    }
+}
+
+#[test]
+fn closing_realm_revokes_pending_pre_connect_and_policy_authority() {
+    let broker = Broker::new(Loopback, ());
+    let host = broker.policy_session(ROOT).unwrap();
+    let trace = Rc::new(Trace::default());
+    trace.pause.set(true);
+    host.subscribe_pre_connect(Target::new(&trace, None))
+        .unwrap();
+    let public = broker.session(ROOT).unwrap();
+    let mut work = pin!(broker.pre_connect(&public, destination(443)));
+    assert!(
+        work.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    broker.close_realm(ROOT);
+    trace.pause.set(false);
+    assert_eq!(ready(work), Err(BusError::Disconnected));
+    assert_eq!(
+        ready(broker.pre_connect(&public, destination(443))),
+        Err(BusError::Disconnected)
+    );
+    assert_eq!(
+        host.subscribe_pre_connect(Target::new(&trace, None)),
+        Err(BusError::Disconnected)
+    );
 }
 
 #[test]
