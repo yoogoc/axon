@@ -60,13 +60,13 @@ impl<'boot> Package<'boot> {
         let mut imports = alloc::vec::Vec::new();
         for dependency in &manifest.injects {
             let key = &dependency.service.key;
+            let protocol = axon_plugin::process::protocol_id(&dependency.service.protocol)?;
             let Some(slot) = resolve(key) else {
                 if dependency.optional {
                     continue;
                 }
                 return Err(Status::NOT_FOUND);
             };
-            let protocol = axon_plugin::process::protocol_id(&dependency.service.protocol)?;
             if axon_rt::axi::protocol_id(slot)? != protocol {
                 return Err(Status::PROTOCOL_MISMATCH);
             }
