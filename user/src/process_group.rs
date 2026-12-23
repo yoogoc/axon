@@ -78,6 +78,15 @@ struct Running<'boot> {
 }
 
 impl Running<'_> {
+    fn state(&self) -> &'static str {
+        match self.supervisor.status() {
+            RestartStatus::Waiting { .. } => "waiting",
+            RestartStatus::CircuitOpen => "circuit-open",
+            RestartStatus::Idle if self.active.is_some() => "healthy",
+            RestartStatus::Idle => "unavailable",
+        }
+    }
+
     fn unbind(&self) -> Result<(), Status> {
         let mut result = Ok(());
         for slot in self.slots.values() {
@@ -273,11 +282,21 @@ impl<'boot> Group<'boot> {
             .map(|item| item.supervisor.status())
     }
 
-    pub fn available(&self, key: &str) -> bool {
+    pub fn slot_state(&self, key: &str) -> &'static str {
         self.instances
             .iter()
             .find(|item| item.slots.contains_key(key))
-            .is_some_and(|item| item.active.is_some())
+            .map_or("unknown", Running::state)
+    }
+
+    pub fn process_states(&self) -> impl Iterator<Item = (&str, &'static str, u64)> {
+        self.instances.iter().map(|item| {
+            (
+                item.package.manifest.name.as_str(),
+                item.state(),
+                item.generation,
+            )
+        })
     }
 
     pub fn start<'slot>(

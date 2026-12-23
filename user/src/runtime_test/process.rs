@@ -262,7 +262,7 @@ fn restart_provider(
     let id = group.instances().next().ok_or(Status::NOT_FOUND)?.0;
     let mut events = alloc::vec::Vec::new();
     for attempt in 0..=3 {
-        if call(runtime)? != 42u64.to_le_bytes() {
+        if group.slot_state("telemetry") != "healthy" || call(runtime)? != 42u64.to_le_bytes() {
             return Err(Status::PROTOCOL_MISMATCH);
         }
         fault(
@@ -279,7 +279,12 @@ fn restart_provider(
             return Err(Status::BAD_STATE);
         }
         events.clear();
-        if group.available("telemetry") || call(runtime) != Err(Status::SHOULD_WAIT) {
+        let expected = if attempt < 3 {
+            "waiting"
+        } else {
+            "circuit-open"
+        };
+        if group.slot_state("telemetry") != expected || call(runtime) != Err(Status::SHOULD_WAIT) {
             return Err(Status::BAD_STATE);
         }
         match group.supervision("telemetry") {
