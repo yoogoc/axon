@@ -2,6 +2,19 @@ use std::{env, path::PathBuf, process::Command};
 
 pub use axon_realmd::Profile;
 
+fn qemu_path(path: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        let text = path.to_string_lossy();
+        let bytes = text.as_bytes();
+        if bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+            let drive = (bytes[0] as char).to_ascii_lowercase();
+            let rest = text[3..].replace('\\', "/");
+            return PathBuf::from(format!("/mnt/{drive}/{rest}"));
+        }
+    }
+    path
+}
+
 #[derive(Debug)]
 pub struct Options {
     pub accel: String,
@@ -152,6 +165,7 @@ pub fn command_with_peer(
     if !firmware.is_file() {
         return Err("AXON_EDK2 does not name a firmware file".into());
     }
+    let firmware = qemu_path(firmware);
     let mut command = Command::new("qemu-system-aarch64");
     command
         .args([
@@ -178,6 +192,8 @@ pub fn command_with_peer(
             "-device",
             "virtio-blk-pci,drive=esp",
             "-nographic",
+            "-audio",
+            "none",
             "-monitor",
             "none",
             "-no-reboot",
@@ -194,7 +210,10 @@ pub fn command_with_peer(
         let path = options.journal.as_ref().ok_or("missing journal image")?;
         command.args([
             "-drive",
-            &format!("if=none,id=journal,format=raw,file={path}"),
+            &format!(
+                "if=none,id=journal,format=raw,file={}",
+                qemu_path(PathBuf::from(path)).display()
+            ),
             "-device",
             "virtio-blk-device,drive=journal",
         ]);
