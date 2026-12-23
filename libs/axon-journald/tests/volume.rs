@@ -110,6 +110,66 @@ fn ambiguous_flush_or_write_poison_the_writer_until_recovery() {
     }
 }
 #[test]
+fn batch_has_one_commit_boundary_and_validates_before_writing() {
+    let mut v = Volume::open_or_create(Disk::blank()).unwrap();
+    v.append(ENTRY).unwrap();
+    let mut disk = v.into_device();
+    // Two data writes, a data flush, one header and a final flush.
+    disk.writes_left = 5;
+    let mut v = Volume::open(disk).unwrap();
+    let bad = Record {
+        payload: &[0; MAX_PAYLOAD + 1],
+        ..ENTRY
+    };
+    assert_eq!(v.append_batch(&[]), Err(Error::Invalid));
+    assert_eq!(v.append_batch(&[ENTRY, bad]), Err(Error::Invalid));
+    assert_eq!(
+        v.append_batch(&[ENTRY; SECTORS as usize - 1]),
+        Err(Error::Full)
+    );
+    let last = Record {
+        payload: b"last",
+        ..ENTRY
+    };
+    assert_eq!(v.append_batch(&[ENTRY, last]), Ok(1));
+    let disk = v.into_device();
+    assert_eq!(disk.writes_left, 0);
+    let mut v = Volume::open(disk).unwrap();
+    let mut rows = vec![];
+    v.scan(0, |seq, r| {
+        rows.push((seq, r.payload.to_vec()));
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (0, b"patch".to_vec()),
+            (1, b"patch".to_vec()),
+            (2, b"last".to_vec())
+        ]
+    );
+}
+
+#[test]
+fn interrupted_batch_never_recovers_as_a_committed_prefix() {
+    for step in 0..5 {
+        let mut disk = Volume::open_or_create(Disk::blank()).unwrap().into_device();
+        disk.writes_left = step;
+        let mut v = Volume::open(disk).unwrap();
+        assert_eq!(v.append_batch(&[ENTRY; 2]), Err(Error::Io));
+        assert_eq!(v.committed_count(), Err(Error::Uncertain));
+        assert_eq!(v.append(ENTRY), Err(Error::Uncertain));
+        let cold = Volume::open(v.into_device());
+        match step {
+            0 => assert_eq!(cold.unwrap().count(), 0),
+            4 => assert_eq!(cold.unwrap().count(), 2),
+            _ => assert!(matches!(cold, Err(Error::Corrupt))),
+        }
+    }
+}
+
+#[test]
 fn scans_stop_at_the_requested_match_and_propagate_visitor_errors() {
     let mut v = Volume::open_or_create(Disk::blank()).unwrap();
     for _ in 0..6 {

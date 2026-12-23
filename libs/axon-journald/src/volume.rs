@@ -148,20 +148,37 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn append(&mut self, record: Record<'_>) -> Result<u64, Error> {
-        if self.uncertain {
-            return Err(Error::Uncertain);
-        }
-        if self.count == SECTORS - 1 {
+        self.append_batch(core::slice::from_ref(&record))
+    }
+
+    /// Commit a nonempty batch under one high-water mark and return its first
+    /// sequence. Validate the entire batch before dirtying any sector.
+    pub fn append_batch(&mut self, records: &[Record<'_>]) -> Result<u64, Error> {
+        let first = self.committed_count()?;
+        if records.len() as u64 > SECTORS - 1 - first {
             return Err(Error::Full);
         }
-        if record.payload.len() > MAX_PAYLOAD {
+        if records.is_empty() || records.iter().any(|r| r.payload.len() > MAX_PAYLOAD) {
             return Err(Error::Invalid);
         }
+        let end = first + records.len() as u64;
+        self.uncertain = true;
+        for (seq, record) in (first..end).zip(records) {
+            self.device.write(seq + 1, &Self::encode(seq, record))?;
+        }
+        self.device.flush()?;
+        self.device.write(0, &header(end))?;
+        self.device.flush()?;
+        self.count = end;
+        self.uncertain = false;
+        Ok(first)
+    }
+
+    fn encode(seq: u64, record: &Record<'_>) -> Sector {
         let mut sector = [0; 512];
         sector[..4].copy_from_slice(b"AXE1");
         sector[4..6].copy_from_slice(&record.kind.to_le_bytes());
         sector[6..8].copy_from_slice(&(record.payload.len() as u16).to_le_bytes());
-        let seq = self.count;
         for (chunk, value) in sector[8..BODY].as_chunks_mut::<8>().0.iter_mut().zip([
             seq,
             record.time,
@@ -172,14 +189,7 @@ impl<D: Device> Volume<D> {
         }
         sector[BODY..BODY + record.payload.len()].copy_from_slice(record.payload);
         seal(&mut sector);
-        self.uncertain = true;
-        self.device.write(seq + 1, &sector)?;
-        self.device.flush()?;
-        self.device.write(0, &header(seq + 1))?;
-        self.device.flush()?;
-        self.count += 1;
-        self.uncertain = false;
-        Ok(seq)
+        sector
     }
 
     pub fn query(
