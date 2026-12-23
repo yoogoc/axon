@@ -105,7 +105,8 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         .map_err(|_| Status::NO_RESOURCES)?;
     let manifest = early.read("/profile").map_err(|_| Status::BAD_STATE)?;
     let profile = axon_realmd::Profile::from_manifest(manifest).ok_or(Status::INVALID_ARGS)?;
-    axon_rt::println!("vfsd: loaded /profile from early tmpfs root");
+    let mut logs = logging::EarlyLog::new();
+    logs.info("vfsd", "loaded /profile from early tmpfs root".into())?;
     axon_rt::println!("init: profile {}", profile.name());
     let layer = fs.get("realm.patch").ok_or(Status::NOT_FOUND)?;
     let plan = axon_realmd::builtin::load(profile, layer).map_err(|e| {
@@ -118,7 +119,10 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         .transpose()
         .map_err(|_| Status::INVALID_ARGS)?
         .unwrap_or_default();
-    axon_rt::println!("realmd: AXI profile planned {} services", plan.len());
+    logs.info(
+        "realmd",
+        alloc::format!("AXI profile planned {} services", plan.len()),
+    )?;
     // SAFETY: the kernel grants this endpoint and its mappings only to init.
     let mut devices = unsafe { devices::Devices::receive(record.drivers)? };
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
@@ -131,6 +135,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             "journald: replayed {} records",
             host.journal.borrow().count()
         );
+        logs.install(&mut host)?;
         host.console
             .send(b"Axon ash v0. Type help for commands.\r\n")?;
         *stage = axon_abi::bootstrap::Bootstrap::SERVICE_READY;

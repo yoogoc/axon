@@ -54,7 +54,9 @@ impl<'a, B: Backend> Sink<'a, B> {
         self.result.take()
     }
 
-    fn route(&self, record: wire::Record) -> Result<u64, Error<B::Error>> {
+    /// Trusted producers before IPC startup share validation, clock sampling
+    /// and retention with the generated Sink server.
+    pub fn route(&self, record: wire::Record) -> Result<u64, Error<B::Error>> {
         let mut state = self.state.try_borrow_mut().map_err(|_| Error::Busy)?;
         let (logger, backend) = &mut *state;
         if logger.capacity == 0 {
