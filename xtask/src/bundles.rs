@@ -308,12 +308,15 @@ mod tests {
     fn process_bundle_composition_rejects_conflicts_and_paths() {
         let source = include_str!("../../examples/process-profile.yml");
         let plan = compose(Profile::Minimal, source).unwrap();
-        assert_eq!(plan.packages, ["lifecycle-probe", "telemetry-provider"]);
-        assert_eq!(plan.launch.len(), 2);
+        assert_eq!(
+            plan.packages,
+            ["hello-service", "lifecycle-probe", "telemetry-provider"]
+        );
+        assert_eq!(plan.launch.len(), 3);
         assert!(
             compose(
                 Profile::Minimal,
-                &format!("{source}\npackages: [lifecycle-probe]")
+                &source.replace("[hello-service]", "[hello-service, lifecycle-probe]")
             )
             .is_err()
         );

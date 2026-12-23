@@ -51,6 +51,8 @@ cargo xtask run --profile minimal --composition examples/process-profile.yml --r
 
 ```text
 slot ls
+slot describe hello
+call hello greet {"name":"Axon"}
 slot describe telemetry
 call telemetry increment {"value":41}
 events service/added
