@@ -105,10 +105,21 @@ impl<J> subscriber::SubscriberServer for Observer<J> {
 
 impl Services {
     pub fn process_membership(&mut self, name: &str, add: bool) -> Result<(), Status> {
+        let instance = self
+            .processes
+            .instances()
+            .find(|(_, candidate, _, _)| *candidate == name)
+            .map(|(id, _, _, _)| id);
         let mut events = alloc::vec::Vec::new();
         let result =
             self.processes
                 .membership(name, add, self.scope, &mut self.runtime, &mut events);
+        if !add
+            && result.is_ok()
+            && let Some(instance) = instance
+        {
+            let _ = self.inventory.unbind_instance(instance);
+        }
         for event in events {
             self.notify(event);
         }
@@ -361,6 +372,9 @@ impl Services {
         self.counter_changed(before);
         let services: alloc::vec::Vec<_> = self.realm.instances().collect();
         for item in services.into_iter().rev() {
+            if let Some(instance) = self.realm.declaration_id(RealmId::ROOT, item.service) {
+                let _ = self.inventory.unbind_instance(instance);
+            }
             self.realm
                 .stop(item.service)
                 .map_err(|_| Status::BAD_STATE)?;
