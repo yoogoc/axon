@@ -40,6 +40,8 @@ struct Lifecycle {
     restart: Option<Restart>,
     #[serde(default)]
     handoff: bool,
+    #[serde(default)]
+    hot_config: bool,
 }
 
 #[derive(Deserialize)]
@@ -109,8 +111,15 @@ fn valid_component(name: &str) -> bool {
 
 pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     let data: Manifest = toml::from_str(source)?;
-    if data.lifecycle.as_ref().is_some_and(|policy| policy.handoff) {
-        return Err("handoff requires BootFS package metadata, not a standalone Manifest@1".into());
+    if data
+        .lifecycle
+        .as_ref()
+        .is_some_and(|policy| policy.handoff || policy.hot_config)
+    {
+        return Err(
+            "handoff and hot_config require BootFS package metadata, not a standalone Manifest@1"
+                .into(),
+        );
     }
     encode(data)
 }
@@ -203,11 +212,15 @@ pub fn check_packages(names: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-fn package_manifest(name: &str, source: &str) -> Result<(String, Vec<u8>, bool), Error> {
+fn package_manifest(name: &str, source: &str) -> Result<(String, Vec<u8>, bool, bool), Error> {
     let data: Manifest = toml::from_str(source)?;
     let handoff = data.lifecycle.as_ref().is_some_and(|policy| policy.handoff);
-    if handoff && (!data.resources.is_empty() || !data.intercept.is_empty()) {
-        return Err(format!("{name}: handoff requires a replaceable process").into());
+    let hot_config = data
+        .lifecycle
+        .as_ref()
+        .is_some_and(|policy| policy.hot_config);
+    if (handoff || hot_config) && (!data.resources.is_empty() || !data.intercept.is_empty()) {
+        return Err(format!("{name}: handoff and hot_config require a replaceable process").into());
     }
     let body = encode(data)?;
     let manifest = wire::Manifest::decode_with_handles(&body, 0)
@@ -215,7 +228,7 @@ fn package_manifest(name: &str, source: &str) -> Result<(String, Vec<u8>, bool),
     if manifest.name != name || !valid_component(&manifest.plugin) {
         return Err(format!("{name}: expected matching name and a flat bootfs binary").into());
     }
-    Ok((manifest.plugin, body, handoff))
+    Ok((manifest.plugin, body, handoff, hot_config))
 }
 
 pub fn package_files(
@@ -228,7 +241,10 @@ pub fn package_files(
     for name in names {
         let path = format!("user/{name}/plugin.toml");
         let source = fs::read_to_string(&path).map_err(|err| format!("{path}: {err}"))?;
-        let (binary, body, handoff) = package_manifest(name, &source)?;
+        let (binary, body, handoff, hot_config) = package_manifest(name, &source)?;
+        if hot_config {
+            files.insert(format!("{name}.hot_config"), vec![1]);
+        }
         files.insert(format!("{name}.manifest"), body);
         if handoff {
             files.insert(format!("{name}.handoff"), vec![1]);
@@ -348,12 +364,29 @@ mod tests {
     #[test]
     fn handoff_is_package_metadata_not_an_implicit_wire_change() {
         let source = format!("{DEMO}\n[lifecycle]\nhandoff=true");
-        let (_, body, handoff) = package_manifest("demo-instance", &source).unwrap();
+        let (_, body, handoff, hot_config) = package_manifest("demo-instance", &source).unwrap();
+        assert!(!hot_config);
         assert!(handoff);
         assert_eq!(body, compile(DEMO).unwrap());
         assert!(compile(&source).is_err());
         assert!(!package_manifest("demo-instance", DEMO).unwrap().2);
         assert!(package_manifest("demo-instance", &source.replace("true", "'yes'")).is_err());
+        assert!(
+            package_manifest(
+                "demo-instance",
+                &format!("{source}\n[intercept]\nfs='p.S@1'")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hot_config_requires_package_metadata() {
+        let source = format!("{DEMO}\n[lifecycle]\nhot_config=true");
+        let (_, body, handoff, hot_config) = package_manifest("demo-instance", &source).unwrap();
+        assert!(hot_config && !handoff);
+        assert_eq!(body, compile(DEMO).unwrap());
+        assert!(compile(&source).is_err());
         assert!(
             package_manifest(
                 "demo-instance",
