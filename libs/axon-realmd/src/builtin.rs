@@ -3,6 +3,7 @@
 use crate::{Profile, RealmPlan, Service, manager::wire};
 use alloc::{format, vec, vec::Vec};
 use axon_axi::{Message, message::Bytes};
+pub use axon_vfsd::mounts::{MountConfig, MountPlan, MountSpec};
 
 pub struct Schema {
     pub service: Service,

@@ -6,3 +6,9 @@ license.workspace = true
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+axon-axi = { path = "../axon-axi" }
+
+[build-dependencies]
+axon-axi = { path = "../axon-axi" }

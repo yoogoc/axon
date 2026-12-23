@@ -14,6 +14,7 @@ mod ext4_path;
 mod ext4_tests;
 pub mod fat;
 pub mod fixed_fat;
+pub mod mounts;
 pub mod node;
 mod path;
 pub mod tmpfs;

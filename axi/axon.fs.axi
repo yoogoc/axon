@@ -6,6 +6,8 @@ struct Attributes { inode: u64, kind: NodeKind, size: u64, mode: u32, modified_n
 struct AttributeUpdate { size: option<u64>, mode: option<u32>, modified_ns: option<u64> }
 struct DirectoryEntry { name: string, inode: u64, kind: NodeKind, next_cookie: u64 }
 struct FsStats { block_size: u32, blocks: u64, free_blocks: u64 }
+struct MountSpec { path: string, fs: string, dev: option<string>, read_only: bool }
+struct MountConfig { mounts: vec<MountSpec> }
 enum StreamMode { Read, Write, ReadWrite }
 struct IoOp { op: StreamMode, offset: u64, length: u32, buffer_offset: u32 }
 struct IoDone { transferred: u32, error: option<FsError> }

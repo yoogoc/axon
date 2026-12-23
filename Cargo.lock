@@ -189,6 +189,7 @@ dependencies = [
  "axon-logd",
  "axon-rt",
  "axon-sys",
+ "axon-vfsd",
 ]
 
 [[package]]
@@ -253,6 +254,9 @@ dependencies = [
 [[package]]
 name = "axon-vfsd"
 version = "0.1.0"
+dependencies = [
+ "axon-axi",
+]
 
 [[package]]
 name = "axon-virtio"
