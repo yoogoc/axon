@@ -793,10 +793,12 @@ fn slot_case(
     client.invoke(calls::slot_unbind(second), Status::OK)?;
     client.invoke(calls::handle_close(second), Status::OK)?;
     client.invoke(calls::slot_unbind(slot), Status::OK)?;
-    client.invoke(
-        calls::notify_take(slot, axon_abi::signals::PEER_CHANGED),
-        Status::OK,
-    )?;
+    let changed = client.start(calls::notify_take(slot, axon_abi::signals::PEER_CHANGED))?;
+    if response::notify_take(client.reply(changed, Status::OK)?)
+        != Ok(axon_abi::signals::PEER_CHANGED)
+    {
+        return Err("batch slot peer change");
+    }
     let p = client.start(calls::port_create(target, 1))?;
     let port = response::port_create(client.reply(p, Status::OK)?).map_err(|_| "slot port")?;
     client.invoke(
