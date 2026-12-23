@@ -476,13 +476,23 @@ impl Services {
             ("slot", args) if args.starts_with("describe ") => {
                 let key = args[9..].trim();
                 if let Some(slot) = self.processes.slot(key) {
+                    let state = if !self.processes.available(key) {
+                        "unavailable"
+                    } else {
+                        match self.processes.supervision(key) {
+                            Some(axon_realmd::RestartStatus::Idle) => "healthy",
+                            Some(axon_realmd::RestartStatus::Waiting { .. }) => "waiting",
+                            Some(axon_realmd::RestartStatus::CircuitOpen) => "circuit-open",
+                            None => "unknown",
+                        }
+                    };
                     let entry = match crate::process_group::schema(slot) {
                         Ok(entry) => entry,
                         Err(error) => return write!(out, "slot: {error:?}\r\n"),
                     };
                     write!(
                         out,
-                        "{key}: {}.{}@{} ({:#010x})\r\n",
+                        "{key}: {}.{}@{} ({:#010x}) state={state}\r\n",
                         entry.package, entry.protocol, entry.version, entry.id as u32
                     )?;
                     return out.write_str(&entry.source.replace('\n', "\r\n"));
