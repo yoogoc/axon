@@ -34,6 +34,7 @@ struct ProcessBundle {
 #[serde(deny_unknown_fields)]
 struct Launch {
     package: String,
+    intercept_position: Option<u8>,
     #[serde(default)]
     config: Vec<u8>,
 }
@@ -62,6 +63,12 @@ impl Selection {
         crate::manifest::check_packages(&self.packages)?;
         let mut selected = std::collections::BTreeSet::new();
         for item in &self.launch {
+            if item
+                .intercept_position
+                .is_some_and(|position| position >= 8)
+            {
+                return Err(format!("{}: intercept_position must be in 0..8", item.package).into());
+            }
             if !item.config.len().is_multiple_of(8) {
                 return Err(format!("{}: expected aligned AXI config", item.package).into());
             }
@@ -205,6 +212,56 @@ pub struct Composition {
 }
 
 impl Composition {
+    fn order_interceptors(&self, operations: &mut [Operation]) -> Result<()> {
+        let mut chains = std::collections::BTreeMap::<String, Vec<(usize, Option<u8>)>>::new();
+        for (index, (item, operation)) in self.launch.iter().zip(operations.iter()).enumerate() {
+            let Operation::Add { manifest } = operation else {
+                return Err("expected launch operation".into());
+            };
+            match manifest.intercepts.as_slice() {
+                [] if item.intercept_position.is_none() => continue,
+                [target] => chains
+                    .entry(target.key.clone())
+                    .or_default()
+                    .push((index, item.intercept_position)),
+                _ => {
+                    return Err(format!("{}: expected one interceptor target", item.package).into());
+                }
+            }
+        }
+        for (key, chain) in chains {
+            if chain.len() > 8 {
+                return Err(format!("{key}: interceptor chain exceeds 8 entries").into());
+            }
+            let mut ordered = vec![None; chain.len()];
+            for &(index, position) in &chain {
+                if let Some(position) = position {
+                    let slot = ordered
+                        .get_mut(position as usize)
+                        .ok_or_else(|| format!("{key}: interceptor position outside chain"))?;
+                    if slot.replace(operations[index].clone()).is_some() {
+                        return Err(
+                            format!("{key}: duplicate interceptor position {position}").into()
+                        );
+                    }
+                }
+            }
+            let mut remaining = chain
+                .iter()
+                .filter(|(_, pos)| pos.is_none())
+                .map(|(index, _)| operations[*index].clone());
+            for slot in &mut ordered {
+                if slot.is_none() {
+                    *slot = remaining.next();
+                }
+            }
+            for ((index, _), operation) in chain.into_iter().zip(ordered) {
+                operations[index] = operation.ok_or("incomplete interceptor chain")?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn package_files(
         &self,
         bin: &std::path::Path,
@@ -218,6 +275,7 @@ impl Composition {
             manifest.config.0.clone_from(&item.config);
             operations.push(Operation::Add { manifest });
         }
+        self.order_interceptors(&mut operations)?;
         let patch = Patch {
             layer: self.profile.name().into(),
             operations,
@@ -303,6 +361,43 @@ pub fn compose(profile: Profile, source: &str) -> Result<Composition> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_interceptor_positions_keep_other_launches_and_fill_gaps_in_order() {
+        let mut plan = compose(
+            Profile::Minimal,
+            include_str!("../../examples/process-profile.yml"),
+        )
+        .unwrap();
+        let source = "bundles: []\npackages: [first,provider,second,third]\nlaunch:\n  - {package: first}\n  - {package: provider}\n  - {package: second}\n  - {package: third, intercept_position: 0}";
+        plan.launch = Selection::parse(source).unwrap().launch;
+        let mut operations: Vec<_> = plan
+            .launch
+            .iter()
+            .map(|launch| {
+                let mut manifest = builtin::schema("fs").unwrap().manifest();
+                manifest.name.clone_from(&launch.package);
+                if launch.package != "provider" {
+                    manifest.intercepts = core::mem::take(&mut manifest.provides);
+                }
+                Operation::Add { manifest }
+            })
+            .collect();
+        let original = operations.clone();
+        plan.order_interceptors(&mut operations).unwrap();
+        assert_eq!(
+            operations,
+            [3, 1, 0, 2].map(|index| original[index].clone())
+        );
+        plan.launch[0].intercept_position = Some(0);
+        assert!(plan.order_interceptors(&mut operations).is_err());
+        plan.launch[0].intercept_position = Some(3);
+        assert!(plan.order_interceptors(&mut operations).is_err());
+        plan.launch[0].intercept_position = None;
+        plan.launch[1].intercept_position = Some(0);
+        assert!(plan.order_interceptors(&mut operations).is_err());
+        assert!(Selection::parse(&source.replace("position: 0", "position: 8")).is_err());
+    }
 
     #[test]
     fn process_bundle_composition_rejects_conflicts_and_paths() {

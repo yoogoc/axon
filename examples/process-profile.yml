@@ -3,7 +3,7 @@ process_bundles: [probe]
 packages: [hello-service, bonjour-service, hello-counter]
 launch:
   - {package: hello-service, config: [0, 0, 0, 0, 0, 0, 0, 0]}
-  - {package: hello-counter}
+  - {package: hello-counter, intercept_position: 0}
 mount:
   /: {fs: ext4, dev: dev.blk.0, read_only: true}
   /tmp: {fs: tmpfs, read_only: false}

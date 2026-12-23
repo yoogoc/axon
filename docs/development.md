@@ -133,8 +133,10 @@ call --approve realm apply_patch {"realm":0,"patch":{"layer":"runtime","operatio
 
 单操作 AP5 和批量 AP4 按提交顺序解析同一包名和服务键的挂载意图，支持 `patch revert <ID>`，不保存进程内计数。
 例如将 `hello-counter` 的 `Intercept` 和 `hello-service` 的 `Set` 放入同一补丁，写盘失败会同时恢复原配置和路由，
-重启时两者也会一起重放。多个拦截器按声明顺序排列，
-重启时重新分配绑定 ID。`realm ls` 显示状态和重启次数；`realm count` 只适用于 `demo-counter` 二进制。
+重启时两者也会一起重放。可在 profile 或 bundle 的 `launch` 中写 `{package: hello-counter, intercept_position: 0}`。
+位置按目标服务分别从 0 开始，0 最先收到请求；未指定位置的拦截器按声明顺序填补空位。每条链最多 8 项，
+重复、超出链长度或在普通服务上指定位置会导致打包失败。挂载先后不改变顺序，重启时重新分配绑定 ID。
+`realm ls` 显示状态和重启次数；`realm count` 只适用于 `demo-counter` 二进制。
 `cargo xtask test-plugins --release` 用同一日志盘启动八次，验证交互、跨包替换、配置和成员重放、批量撤销、拦截器混合事务及正常退出。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
