@@ -27,7 +27,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
-                    host.console.send(b"help  ls [path]  cat [-o offset] path  mmap [-o offset] path  cd [path]  pwd  mount  pager  dentries  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\ncall fs mount <json> [| lookup <json> | read <json>]  (attachments close at end)\r\ncall --approve realm apply_patch|revert_patch <json>\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\n")?
+                    host.console.send(b"help  ls [path]  cat [-o offset] path  mmap [-o offset] path  cd [path]  pwd  mount  pager  dentries  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\ncall fs mount <json> [| lookup <json> | read <json>]  (attachments close at end)\r\ncall fs mount {\"device\":\"tmpfs\",\"read_only\":false} | create {\"name\":\"note\",\"kind\":\"File\",\"mode\":384} | write {\"offset\":0,\"data\":[65]}\r\ncall --approve realm apply_patch|revert_patch <json>\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\n")?
                 }
                 "mmap" => crate::mmap::command(&mut host, mmap, arg.trim()).map_err(|_| Status::BAD_STATE)?,
                 "dentries" if arg.is_empty() => {

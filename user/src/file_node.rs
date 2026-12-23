@@ -1,4 +1,4 @@
-//! Temporary read-only Node for a regular file resolved by the init host.
+//! Command-scoped Node bindings. Only disk files have a pager and read stream.
 use crate::file_stream::{self, Entry, HEADER};
 use alloc::{vec, vec::Vec};
 use axon_abi::{Handle, Rights, Status, channel::Side, signals};
@@ -114,17 +114,102 @@ fn io(status: Status) -> FsError {
     }
 }
 
-impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
-    pub async fn reply(&self, request: Request) -> Result<Packet<Vec<u8>, OwnedHandle>, Status> {
-        let header = request.header;
-        if header.flags != 0 || header.handles != 0 || !request.handles.is_empty() {
-            return Err(Status::PROTOCOL_MISMATCH);
-        }
-        dispatch_resources(self, header.protocol, header.method, plain(request.payload))
-            .await
-            .map_err(|_| Status::PROTOCOL_MISMATCH)
+pub async fn reply(
+    server: &impl NodeResourceServer<OwnedHandle>,
+    request: Request,
+) -> Result<Owned<Vec<u8>>, Status> {
+    let header = request.header;
+    if header.flags != 0 || header.handles != 0 || !request.handles.is_empty() {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    dispatch_resources(
+        server,
+        header.protocol,
+        header.method,
+        plain(request.payload),
+    )
+    .await
+    .map_err(|_| Status::PROTOCOL_MISMATCH)
+}
+
+// Short reads leave room for the aligned AXI result and byte descriptor.
+const READ_LIMIT: usize = axon_abi::ipc::IPC_BUFFER_BYTES - ReadResponse::WIDTH.next_multiple_of(8);
+
+pub struct TmpNode<'a, 'b> {
+    pub host: &'a RefCell<&'b mut crate::services::Services>,
+    pub id: u64,
+    pub read_only: bool,
+}
+
+impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
+    async fn getattr(&self, _: Owned<GetattrRequest>) -> Owned<GetattrResponse> {
+        let host = self.host.borrow();
+        plain(
+            host.files
+                .tmp
+                .file(self.id)
+                .map(|f| Attributes {
+                    inode: f.id,
+                    kind: NodeKind::File,
+                    size: f.data.len() as u64,
+                    mode: f.mode,
+                    modified_ns: 0,
+                })
+                .map_err(|_| FsError::NotFound),
+        )
     }
 
+    async fn read(&self, request: Owned<ReadRequest>) -> Owned<ReadResponse> {
+        let ReadRequest { offset, len } = request.body;
+        let host = self.host.borrow();
+        let Ok(file) = host.files.tmp.file(self.id) else {
+            return plain(Err(FsError::NotFound));
+        };
+        if file.mode & 0o400 == 0 {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        let mut bytes = vec![0; READ_LIMIT.min(len as usize)];
+        plain(
+            host.files
+                .tmp
+                .read_at(self.id, offset, &mut bytes)
+                .map(|n| {
+                    bytes.truncate(n);
+                    Bytes(bytes)
+                })
+                .map_err(|_| FsError::NotFound),
+        )
+    }
+
+    async fn write(&self, request: Owned<WriteRequest>) -> Owned<WriteResponse> {
+        let mut host = self.host.borrow_mut();
+        let tmp = &mut host.files.tmp;
+        let Ok(file) = tmp.file(self.id) else {
+            return plain(Err(FsError::NotFound));
+        };
+        if self.read_only || file.mode & 0o200 == 0 {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        let WriteRequest { offset, data } = request.body;
+        plain(
+            tmp.write_at(self.id, offset, &data.0)
+                .map(|n| n as u32)
+                .map_err(|_| FsError::NoSpace),
+        )
+    }
+
+    async fn mmap(&self, _: Owned<MmapRequest>) -> Owned<MmapResponse> {
+        plain(Err(io(Status::NOT_SUPPORTED)))
+    }
+    async fn open_stream(&self, _: Owned<OpenStreamRequest>) -> Owned<OpenStreamResponse> {
+        plain(Err(io(Status::NOT_SUPPORTED)))
+    }
+    async fn setattr(&self, _: Owned<SetattrRequest>) -> Owned<SetattrResponse> {
+        plain(Err(FsError::PermissionDenied))
+    }
+}
+
+impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
     fn stream_read(&self, entry: &mut Entry) -> Result<u32, FsError> {
         let request = file_stream::decode::<IoOp>(entry);
         entry.fill(0);
@@ -249,16 +334,13 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> NodeResourceServer<OwnedHandle
     }
 
     async fn read(&self, request: Owned<ReadRequest>) -> Owned<ReadResponse> {
-        // Short reads leave room for the aligned AXI result and byte descriptor.
-        const LIMIT: usize =
-            axon_abi::ipc::IPC_BUFFER_BYTES - ReadResponse::WIDTH.next_multiple_of(8);
         let ReadRequest { offset, len } = request.body;
         let count = self
             .file
             .size
             .saturating_sub(offset)
             .min(u64::from(len))
-            .min(LIMIT as u64);
+            .min(READ_LIMIT as u64);
         let mut bytes = vec![0; count as usize];
         plain(
             (self.read_at)(offset, &mut bytes)

@@ -1,5 +1,5 @@
-//! Serve the existing read-only root through the Realm's fs route. Each
-//! session owns one Directory and at most one immutable file binding.
+//! Each session exports one fixed mount view and at most one file identity.
+use crate::files::{ROOT_DEVICE, TMP_DEVICE};
 use crate::{
     file_node::{FileNode, PROTOCOL, ReadStream},
     file_pager::MappedFile,
@@ -59,7 +59,18 @@ impl Publication {
     }
 }
 
-struct Open {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Root,
+    Tmp { read_only: bool },
+}
+
+enum Open {
+    Disk(alloc::boxed::Box<DiskFile>),
+    Tmp { id: u64, read_only: bool },
+}
+
+struct DiskFile {
     file: Inode,
     mapped: RefCell<MappedFile>,
     stream: RefCell<ReadStream>,
@@ -70,6 +81,7 @@ pub struct Session<'a> {
     pub filesystem: OwnedHandle,
     pub directory: Publication,
     pub node: Publication,
+    view: OnceCell<View>,
     open: OnceCell<Open>,
     pub lookup_error: Cell<Option<ResolveError>>,
 }
@@ -87,6 +99,7 @@ impl<'a> Session<'a> {
             filesystem,
             directory: Publication::new(group, dir::PROTOCOL_ID)?,
             node: Publication::new(group, PROTOCOL)?,
+            view: OnceCell::new(),
             open: OnceCell::new(),
             lookup_error: Cell::new(None),
         })
@@ -106,6 +119,24 @@ impl<'a> Session<'a> {
             return Err(io(Status::INVALID_ARGS));
         }
         let mut host = self.host.borrow_mut();
+        if matches!(self.view.get(), Some(View::Tmp { .. })) {
+            // IDs increase in insertion order, so deletion never shifts a cursor.
+            let files = host.files.tmp.entries();
+            if request.cookie != 0 && !files.iter().any(|f| f.id == request.cookie) {
+                return Err(io(Status::INVALID_ARGS));
+            }
+            return Ok(files
+                .iter()
+                .filter(|f| f.id > request.cookie)
+                .take(limit)
+                .map(|f| DirectoryEntry {
+                    name: f.name.clone(),
+                    inode: f.id,
+                    kind: NodeKind::File,
+                    next_cookie: f.id,
+                })
+                .collect());
+        }
         let root = &mut host.files.root;
         let mut entries = Vec::with_capacity(limit);
         root.read_dir_from(axon_vfsd::ROOT_INODE, request.cookie, |entry, next| {
@@ -160,18 +191,23 @@ impl<'a> Session<'a> {
                 .ok_or(Status::NOT_FOUND)?,
         )
     }
+    fn disk(&self) -> Option<&DiskFile> {
+        match self.open.get()? {
+            Open::Disk(file) => Some(file),
+            Open::Tmp { .. } => None,
+        }
+    }
     pub fn file(&self) -> Option<Inode> {
-        self.open.get().map(|open| open.file)
+        self.disk().map(|open| open.file)
     }
     pub fn supplied(&self) -> u64 {
-        self.open
-            .get()
+        self.disk()
             .map_or(0, |open| open.mapped.borrow().supplied())
     }
     pub fn poll(&self) -> Result<Option<u64>, Status> {
         let mut host = self.host.borrow_mut();
         crate::ash::poll_services(&mut host)?;
-        let Some(open) = self.open.get() else {
+        let Some(open) = self.disk() else {
             return Ok(None);
         };
         let fault = open
@@ -210,17 +246,29 @@ impl<'a> Session<'a> {
         .map_err(|_| Status::PROTOCOL_MISMATCH)
     }
     pub async fn node_reply(&self, req: Request) -> Result<Owned<Vec<u8>>, Status> {
-        let open = self.open.get().ok_or(Status::BAD_STATE)?;
-        self.file_node(open).reply(req).await
+        use crate::file_node::{TmpNode, reply};
+        match self.open.get().ok_or(Status::BAD_STATE)? {
+            Open::Disk(open) => reply(&self.file_node(open), req).await,
+            &Open::Tmp { id, read_only } => {
+                reply(
+                    &TmpNode {
+                        host: &self.host,
+                        id,
+                        read_only,
+                    },
+                    req,
+                )
+                .await
+            }
+        }
     }
     pub fn streamed(&self) -> u64 {
-        self.open
-            .get()
+        self.disk()
             .map_or(0, |open| open.stream.borrow().transferred)
     }
     fn file_node<'b>(
         &'b self,
-        open: &'b Open,
+        open: &'b DiskFile,
     ) -> FileNode<'b, impl Fn(u64, &mut [u8]) -> Result<(), Status> + 'b> {
         let source = open.mapped.borrow().source();
         FileNode {
@@ -243,16 +291,29 @@ impl<'a> Session<'a> {
 impl fs::FilesystemResourceServer<OwnedHandle> for Session<'_> {
     async fn mount(&self, req: Owned<fs::MountRequest>) -> Owned<fs::MountResponse> {
         // Export a view, never reconfigure the boot device or the mount table.
-        if !req.body.read_only {
+        let read_only = req.body.read_only;
+        let view = match req.body.device.as_deref() {
+            Some(TMP_DEVICE) => {
+                let host = self.host.borrow();
+                let Some(mount) = host
+                    .files
+                    .namespace
+                    .mounts()
+                    .find(|m| m.path == "/tmp" && m.filesystem == TMP_DEVICE)
+                else {
+                    return plain(Err(fs::FsError::NotFound));
+                };
+                if !read_only && mount.read_only {
+                    return plain(Err(fs::FsError::PermissionDenied));
+                }
+                View::Tmp { read_only }
+            }
+            None | Some(ROOT_DEVICE) if read_only => View::Root,
+            None | Some(ROOT_DEVICE) => return plain(Err(fs::FsError::PermissionDenied)),
+            _ => return plain(Err(fs::FsError::NotFound)),
+        };
+        if *self.view.get_or_init(|| view) != view {
             return plain(Err(fs::FsError::PermissionDenied));
-        }
-        if req
-            .body
-            .device
-            .as_deref()
-            .is_some_and(|d| d != crate::files::ROOT_DEVICE)
-        {
-            return plain(Err(fs::FsError::NotFound));
         }
         export(&self.directory.slot, fs::FsError::NoSpace)
     }
@@ -278,6 +339,21 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
         if name.is_empty() || name.starts_with('/') || name.contains('\0') {
             return plain(Err(FsError::NotFound));
         }
+        if let Some(&View::Tmp { read_only }) = self.view.get() {
+            // A temporary directory grants only its direct children, never `..`.
+            let host = self.host.borrow();
+            let Some(file) = host.files.tmp.entries().iter().find(|f| f.name == name) else {
+                return plain(Err(FsError::NotFound));
+            };
+            let open = self.open.get_or_init(|| Open::Tmp {
+                id: file.id,
+                read_only,
+            });
+            if !matches!(open, Open::Tmp { id, .. } if *id == file.id) {
+                return plain(Err(FsError::NoSpace));
+            }
+            return export(&self.node.slot, FsError::NoSpace);
+        }
         let path = alloc::format!("/{name}");
         let file = match self.host.borrow_mut().files.open_regular(&path) {
             Ok(file) => file,
@@ -294,17 +370,19 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
         };
         if let Some(open) = self.open.get() {
             // Never retarget a Slot that has already been exported.
-            if open.file.number != file.number {
+            if !matches!(open, Open::Disk(disk) if disk.file.number == file.number) {
                 return plain(Err(FsError::NoSpace));
             }
         } else {
             let Ok(mapped) = MappedFile::open(self.group, file) else {
                 return plain(Err(FsError::NoSpace));
             };
-            self.open.get_or_init(|| Open {
-                file,
-                mapped: RefCell::new(mapped),
-                stream: RefCell::default(),
+            self.open.get_or_init(|| {
+                Open::Disk(alloc::boxed::Box::new(DiskFile {
+                    file,
+                    mapped: RefCell::new(mapped),
+                    stream: RefCell::default(),
+                }))
             });
         }
         export(&self.node.slot, FsError::NoSpace)
@@ -312,8 +390,40 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
     async fn readdir(&self, request: Owned<ReaddirRequest>) -> Owned<ReaddirResponse> {
         plain(self.entries(request.body))
     }
-    async fn create(&self, _: Owned<CreateRequest>) -> Owned<CreateResponse> {
-        plain(Err(FsError::PermissionDenied))
+    async fn create(&self, req: Owned<CreateRequest>) -> Owned<CreateResponse> {
+        use axon_vfsd::TmpfsError;
+        if !matches!(self.view.get(), Some(View::Tmp { read_only: false }))
+            || req.body.kind != NodeKind::File
+        {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        if self.open.get().is_some() {
+            return plain(Err(FsError::NoSpace));
+        }
+        // Reserve the outgoing grant before modifying the directory.
+        let grant = export(&self.node.slot, FsError::NoSpace);
+        if grant.body.is_err() {
+            return grant;
+        }
+        let mut host = self.host.borrow_mut();
+        let id = match host.files.tmp.insert(&req.body.name, req.body.mode, &[]) {
+            Ok(id) => id,
+            Err(error) => {
+                return plain(Err(match error {
+                    TmpfsError::AlreadyExists => FsError::AlreadyExists,
+                    TmpfsError::Full => FsError::NoSpace,
+                    TmpfsError::InvalidName => FsError::Io {
+                        code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
+                    },
+                    TmpfsError::NotFound => FsError::NotFound,
+                }));
+            }
+        };
+        self.open.get_or_init(|| Open::Tmp {
+            id,
+            read_only: false,
+        });
+        grant
     }
     async fn unlink(&self, _: Owned<UnlinkRequest>) -> Owned<UnlinkResponse> {
         plain(Err(FsError::PermissionDenied))

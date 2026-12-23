@@ -153,7 +153,12 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
     ) -> Result<usize, ResolveError> {
         let path = self.resolve(arg)?;
         if path.mount.filesystem == TMP_DEVICE {
-            if path.kind != NodeKind::File {
+            if path.kind != NodeKind::File
+                || !self
+                    .tmp
+                    .file(path.id)
+                    .is_ok_and(|file| file.mode & 0o400 != 0)
+            {
                 return Err(ResolveError::InvalidPath);
             }
             return self
