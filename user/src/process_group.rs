@@ -242,7 +242,7 @@ impl Running<'_> {
     ) -> Result<Generation, Status> {
         let expires = deadline()?;
         let process = package.launch_instance(parent, |key| {
-            resolve(key).or_else(|| self.external.get(key))
+            self.external.get(key).or_else(|| resolve(key))
         })?;
         let reactor = runtime.reactor();
         let slot = match process.instance_slot() {
@@ -433,6 +433,7 @@ impl Running<'_> {
 
 #[derive(Default)]
 pub struct Group<'boot> {
+    pub(crate) log_outputs: Option<crate::logging::LogOutputs>,
     interceptors: Vec<interception::Interceptor<'boot>>,
     bootfs: Option<BootFs<'boot>>,
     instances: Vec<Running<'boot>>,
@@ -718,6 +719,10 @@ impl<'boot> Group<'boot> {
         for (package, config) in packages {
             let result = (|| {
                 let mut external = BTreeMap::new();
+                if package.manifest.name == "logd" {
+                    group.log_outputs =
+                        Some(crate::logging::LogOutputs::new(parent, &mut external)?);
+                }
                 if package.manifest.restart != axon_realmd::manager::wire::RestartPolicy::Never
                     || package.manifest.resources.is_empty()
                     || package.manifest.injects.iter().any(|dependency| {
@@ -726,7 +731,8 @@ impl<'boot> Group<'boot> {
                 {
                     for dependency in &package.manifest.injects {
                         let key = &dependency.service.key;
-                        if group.slot(key).is_none()
+                        if !external.contains_key(key)
+                            && group.slot(key).is_none()
                             && let Some(slot) = resolve(key)
                         {
                             let rights =
@@ -1065,6 +1071,7 @@ impl<'boot> Group<'boot> {
                 result = result.and(dispose);
             }
         }
+        self.log_outputs.take();
         if let Some(scope) = self.owner.take() {
             let dispose = unsafe {
                 axon_sys::scope_dispose(
