@@ -5,7 +5,11 @@ use super::{
     bus::{BusError, Event},
     check_name,
 };
-use crate::patch::{APPLY, PatchLayers, REVERT};
+use crate::{
+    RealmId,
+    journal::wire,
+    patch::{APPLY, PatchLayers, REVERT},
+};
 use alloc::rc::Rc;
 use axon_axi::Message;
 use axon_journald::volume::{Device, Error, MAX_PAYLOAD, Record, Volume};
@@ -33,22 +37,22 @@ impl<D> VolumeJournal<D> {
     }
 }
 
-impl<D: Device> Journal for VolumeJournal<D> {
-    async fn append(&self, event: &Event) -> Result<(), BusError> {
+impl<D: Device> VolumeJournal<D> {
+    fn commit(&self, event: &Event, bytes: &[u8]) -> Result<u64, BusError> {
         check_name(&event.name)?;
-        if !event.durable || event.payload.0.len() > MAX_PAYLOAD {
+        if event.name == super::PRE_CONNECT || super::system::NAMES.contains(&event.name.as_str()) {
+            return Err(BusError::PermissionDenied);
+        }
+        if !event.durable || bytes.len() > MAX_PAYLOAD || self.scope == 0 {
             return Err(BusError::Disconnected);
         }
         let realm = event.realm.checked_add(1).ok_or(BusError::Disconnected)?;
-        let bytes = event
-            .encode_with_handles(0)
-            .map_err(|_| BusError::Disconnected)?;
         let record = Record {
             time: (self.now)()?,
             realm,
             scope: self.scope,
             kind: DURABLE_EVENT,
-            payload: &bytes,
+            payload: bytes,
         };
         // No suspension between the data and commit flushes, or with the
         // volume borrowed. Volume rejects oversized bodies before writing.
@@ -56,8 +60,82 @@ impl<D: Device> Journal for VolumeJournal<D> {
             .try_borrow_mut()
             .map_err(|_| BusError::Disconnected)?
             .append(record)
-            .map(|_| ())
             .map_err(|_| BusError::Disconnected)
+    }
+
+    /// Bind only to a private endpoint owned by the authenticated broker.
+    pub fn writer(self, realm: RealmId) -> EventWriter<D> {
+        EventWriter { sink: self, realm }
+    }
+}
+
+impl<D: Device> Journal for VolumeJournal<D> {
+    async fn append(&self, event: &Event) -> Result<(), BusError> {
+        let request = append_request(event)?;
+        self.commit(event, &request.entry.payload.0).map(|_| ())
+    }
+}
+
+/// Zeroes designate metadata the writer must assign, never caller assertions.
+pub fn append_request(event: &Event) -> Result<wire::AppendRequest, BusError> {
+    if !event.durable || event.payload.0.len() > MAX_PAYLOAD {
+        return Err(BusError::Disconnected);
+    }
+    let bytes = event
+        .encode_with_handles(0)
+        .map_err(|_| BusError::Disconnected)?;
+    if bytes.len() > MAX_PAYLOAD {
+        return Err(BusError::Disconnected);
+    }
+    Ok(wire::AppendRequest {
+        entry: wire::Entry {
+            seq: 0,
+            time: 0,
+            realm: event.realm,
+            scope: 0,
+            kind: wire::EventKind::DurableEvent,
+            payload: axon_axi::message::Bytes(bytes),
+        },
+    })
+}
+
+pub struct EventWriter<D> {
+    sink: VolumeJournal<D>,
+    realm: RealmId,
+}
+
+impl<D: Device> wire::JournalServer for EventWriter<D> {
+    async fn append(&self, request: wire::AppendRequest) -> wire::AppendResponse {
+        use wire::JournalError::*;
+        let entry = request.entry;
+        if entry.realm != self.realm.as_u64()
+            || entry.kind != wire::EventKind::DurableEvent
+            || entry.scope != 0
+            || entry.time != 0
+            || entry.seq != 0
+        {
+            return Err(PermissionDenied);
+        }
+        if entry.payload.0.len() > MAX_PAYLOAD {
+            return Err(OutOfRange);
+        }
+        let event = Event::decode_with_handles(&entry.payload.0, 0).map_err(|_| OutOfRange)?;
+        if event.realm != entry.realm || !event.durable {
+            return Err(PermissionDenied);
+        }
+        self.sink
+            .commit(&event, &entry.payload.0)
+            .map_err(|e| match e {
+                BusError::PermissionDenied => PermissionDenied,
+                BusError::Disconnected => Io,
+                _ => OutOfRange,
+            })
+    }
+    async fn query(&self, _: wire::QueryRequest) -> wire::QueryResponse {
+        Err(wire::JournalError::PermissionDenied)
+    }
+    async fn tail(&self, _: wire::TailRequest) -> wire::TailResponse {
+        Err(wire::JournalError::PermissionDenied)
     }
 }
 

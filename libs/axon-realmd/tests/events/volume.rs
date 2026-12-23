@@ -205,6 +205,96 @@ fn query_filters_before_counting_matches_and_cannot_expand_realm_authority() {
 }
 
 #[test]
+fn private_event_writer_stamps_metadata_and_cannot_write_other_record_kinds() {
+    use axon_realmd::events::durable::append_request;
+    let (v, flushes) = volume(usize::MAX);
+    let writer = VolumeJournal::new(v.clone(), 37, || Ok(45)).writer(ROOT);
+    let request = append_request(&event()).unwrap();
+    let denied = Err(JournalError::PermissionDenied);
+    for entry in [
+        wire::Entry {
+            realm: 1,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            time: 1,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            seq: 1,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            scope: 1,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            kind: EventKind::PatchApplied,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            kind: EventKind::Log,
+            ..request.entry.clone()
+        },
+    ] {
+        assert_eq!(ready(writer.append(wire::AppendRequest { entry })), denied);
+    }
+    for bad in [
+        bus::Event {
+            realm: 1,
+            ..event()
+        },
+        bus::Event {
+            durable: false,
+            ..event()
+        },
+        bus::Event {
+            name: "net/pre-connect".into(),
+            ..event()
+        },
+        bus::Event {
+            name: "patch/applied".into(),
+            ..event()
+        },
+    ] {
+        let mut forged = request.clone();
+        forged.entry.payload = Bytes(bad.encode().unwrap());
+        assert_eq!(ready(writer.append(forged)), denied);
+    }
+    assert_eq!(
+        ready(writer.query(query(0, 1))),
+        Err(JournalError::PermissionDenied)
+    );
+    assert_eq!(
+        ready(writer.tail(wire::TailRequest { follow: true })),
+        Err(JournalError::PermissionDenied)
+    );
+    assert_eq!(flushes.get(), 0);
+    for seq in 0..2 {
+        let response = ready(wire::dispatch(
+            &writer,
+            wire::PROTOCOL_ID as u32,
+            0,
+            &request.encode().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(wire::AppendResponse::decode(&response).unwrap(), Ok(seq));
+        assert_eq!(flushes.get(), (seq as usize + 1) * 2);
+    }
+    let rows = ready(Reader::new(v, ROOT).query(query(0, 3))).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[1],
+        wire::Entry {
+            time: 45,
+            scope: 37,
+            seq: 1,
+            ..request.entry
+        }
+    );
+}
+
+#[test]
 fn snapshot_pins_the_open_boundary_and_follow_skips_other_realms() {
     use axon_realmd::journal::Progress::*;
     let (v, _) = volume(usize::MAX);
