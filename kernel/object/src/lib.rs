@@ -14,6 +14,7 @@ pub mod endpoint;
 pub mod handle_table;
 pub mod handle_value;
 mod identity;
+pub mod irq;
 pub mod notification;
 mod object;
 pub mod port;
