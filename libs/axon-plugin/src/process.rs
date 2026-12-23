@@ -4,7 +4,7 @@ use crate::{
     Ctx, Plugin,
     lifecycle::{Instance, State, wire::PROTOCOL_ID},
 };
-use alloc::{string::String, vec::Vec};
+use alloc::{rc::Rc, string::String, vec::Vec};
 use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME};
 use axon_axi::Message;
 use axon_rt::{executor::Runtime, ipc};
@@ -18,7 +18,7 @@ pub type Exports = &'static [(&'static str, &'static str)];
 
 pub(super) struct Provider {
     key: &'static str,
-    endpoint: core::cell::RefCell<Option<OwnedHandle>>,
+    endpoint: core::cell::RefCell<Option<Rc<OwnedHandle>>>,
     reactor: axon_rt::executor::Reactor,
 }
 
@@ -46,15 +46,17 @@ impl Ctx {
             .ok_or(crate::Error::NotFound)?;
         let handle = provider
             .endpoint
-            .borrow_mut()
-            .take()
+            .borrow()
+            .clone()
             .ok_or(crate::Error::AlreadyRegistered)?;
         let reactor = provider.reactor.clone();
         self.spawn(async move {
             let endpoint =
                 axon_rt::executor::Endpoint::new(&reactor, &handle, 1).expect("provider endpoint");
             endpoint.serve(handler).await.expect("provider stopped");
-        })
+        })?;
+        provider.endpoint.take();
+        Ok(())
     }
 
     pub(super) fn providers_ready(&self) -> bool {
@@ -199,9 +201,9 @@ pub unsafe fn enter<P: Plugin, S: State + Default>(
         }
         ctx.providers.push(Provider {
             key,
-            endpoint: core::cell::RefCell::new(Some(
+            endpoint: core::cell::RefCell::new(Some(Rc::new(
                 request.take_handle().ok_or(Status::BAD_HANDLE)?,
-            )),
+            ))),
             reactor: runtime.reactor(),
         });
     }
