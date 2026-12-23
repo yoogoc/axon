@@ -376,6 +376,30 @@ fn dependency_recovery(
     {
         return Err(Status::BAD_STATE);
     }
+    events.clear();
+    group.membership("telemetry-provider", false, parent, runtime, &mut events)?;
+    group.poll(parent, runtime, &mut events)?;
+    if group.slot("telemetry").is_some()
+        || group.slot_state("stats.snapshot") != "pending"
+        || snapshot(runtime) != Err(Status::SHOULD_WAIT)
+        || group.instance_endpoint("lifecycle-probe") != Some(optional)
+        || !matches!(events.first(), Some(Notification::StateChanged(state)) if state.instance.name == "stats-probe" && state.instance.state == InstanceState::Pending)
+        || !matches!(events.last(), Some(Notification::StateChanged(state)) if state.instance.name == "telemetry-provider" && state.instance.state == InstanceState::Disposed)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    events.clear();
+    group.membership("telemetry-provider", true, parent, runtime, &mut events)?;
+    if snapshot(runtime)? != 0u64.to_le_bytes()
+        || group.instance_endpoint("lifecycle-probe") != Some(optional)
+        || !group
+            .process_states()
+            .any(|state| state == ("stats-probe", "healthy", 3, 0))
+        || !matches!(events.first(), Some(Notification::ServiceAdded(added)) if added.key == "telemetry" && added.generation == 3)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    axon_rt::println!("realmd: explicit removal cascaded, original client recovered after add");
     drop(client);
     group.stop(runtime)
 }

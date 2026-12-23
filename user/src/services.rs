@@ -361,6 +361,14 @@ impl Services {
     }
 
     pub fn inspect(&mut self, cmd: &str, args: &str) -> fmt::Result {
+        if cmd == "realm"
+            && let Some((action @ ("add" | "remove"), name)) = args.split_once(' ')
+        {
+            return match self.process_membership(name, action == "add") {
+                Ok(()) => write!(self.console, "{action} {name}: ok\r\n"),
+                Err(error) => write!(self.console, "{action}: {error:?}\r\n"),
+            };
+        }
         if (cmd, args) == ("realm", "replace net") {
             return match self.replace_net() {
                 Ok(generation) => {

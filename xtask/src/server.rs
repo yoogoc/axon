@@ -284,6 +284,32 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.exact("call telemetry calls {}", "4")?;
     term.exact("call telemetry.stats total {}", "4")?;
     term.exact(
+        "realm remove telemetry-provider",
+        "remove telemetry-provider: ok",
+    )?;
+    term.check(
+        "events service/removed",
+        "service/removed telemetry.stats id=",
+    )?;
+    term.check(
+        "realm ls",
+        "/telemetry-provider removed generation=3 restarts=0",
+    )?;
+    if term.command("slot ls")?.contains("telemetry") {
+        return Err("removed provider is still discoverable".into());
+    }
+    term.exact("realm remove telemetry-provider", "remove: Status(-10)")?;
+    term.check("realm add telemetry-provider", "add telemetry-provider: ok")?;
+    term.check(
+        "realm ls",
+        "/telemetry-provider healthy generation=4 restarts=0",
+    )?;
+    term.check(
+        "realm ls",
+        "/lifecycle-probe  healthy generation=1 restarts=0",
+    )?;
+    term.exact("call telemetry.stats total {}", "0")?;
+    term.exact(
         "realm replace --handoff hello-service",
         "replace: Status(-13)",
     )?;
