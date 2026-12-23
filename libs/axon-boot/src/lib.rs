@@ -38,6 +38,7 @@ fn aligned(v: usize) -> Result<usize, Error> {
         .map(|v| v & !(PAGE - 1))
         .ok_or(Error::Bounds)
 }
+#[derive(Clone)]
 pub struct BootFs<'a> {
     bytes: &'a [u8],
     count: usize,

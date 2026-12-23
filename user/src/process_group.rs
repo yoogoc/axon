@@ -224,8 +224,19 @@ impl Running<'_> {
         config: axon_axi::message::Bytes,
         resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
     ) -> Result<Generation, Status> {
+        self.prepare_package(&self.package, parent, runtime, config, resolve)
+    }
+
+    fn prepare_package<'slot>(
+        &self,
+        package: &Package<'_>,
+        parent: Handle,
+        runtime: &mut Runtime,
+        config: axon_axi::message::Bytes,
+        resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
+    ) -> Result<Generation, Status> {
         let expires = deadline()?;
-        let process = self.package.launch_instance(parent, |key| {
+        let process = package.launch_instance(parent, |key| {
             resolve(key).or_else(|| self.external.get(key))
         })?;
         let reactor = runtime.reactor();
@@ -408,6 +419,7 @@ impl Running<'_> {
 
 #[derive(Default)]
 pub struct Group<'boot> {
+    bootfs: Option<BootFs<'boot>>,
     instances: Vec<Running<'boot>>,
     owner: Option<OwnedHandle>,
 }
@@ -588,7 +600,10 @@ impl<'boot> Group<'boot> {
                 }
             }
         }
-        let mut group = Self::default();
+        let mut group = Self {
+            bootfs: Some(fs.clone()),
+            ..Self::default()
+        };
         if packages.is_empty() {
             return Ok(group);
         }
@@ -749,6 +764,25 @@ impl<'boot> Group<'boot> {
         Ok(group)
     }
 
+    pub fn validate_replacement(
+        &self,
+        name: &str,
+        manifest: &axon_realmd::manager::wire::Manifest,
+    ) -> Result<(), Status> {
+        let item = self
+            .instances
+            .iter()
+            .find(|item| item.package.manifest.name == name && !item.removed)
+            .ok_or(Status::NOT_FOUND)?;
+        let fs = self.bootfs.as_ref().ok_or(Status::BAD_STATE)?;
+        let mut candidate = item.package.replacement(fs, &manifest.name)?;
+        candidate.manifest.name.clone_from(&manifest.name);
+        if candidate.manifest != *manifest {
+            return Err(Status::INVALID_ARGS);
+        }
+        Ok(())
+    }
+
     pub fn validate_add(
         &self,
         manifest: &axon_realmd::manager::wire::Manifest,
@@ -758,7 +792,8 @@ impl<'boot> Group<'boot> {
             .iter()
             .find(|item| item.package.manifest.name == manifest.name)
             .ok_or(Status::NOT_FOUND)?;
-        if item.package.manifest != *manifest {
+        let fs = self.bootfs.as_ref().ok_or(Status::BAD_STATE)?;
+        if Package::load(fs, &manifest.name)?.manifest != *manifest {
             return Err(Status::INVALID_ARGS);
         }
         if !item.removed {

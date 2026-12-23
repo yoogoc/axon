@@ -3,7 +3,8 @@ use axon_axi::message::Bytes;
 use axon_realmd::patch::ProcessEdit;
 
 #[derive(Default)]
-struct Stage {
+struct Stage<'boot> {
+    replacement: Option<Package<'boot>>,
     removed: bool,
     pending: bool,
     config: Option<Bytes>,
@@ -12,9 +13,9 @@ struct Stage {
     updated: bool,
 }
 
-impl Group<'_> {
-    fn plan_batch(&self, edits: &[ProcessEdit]) -> Result<Vec<Stage>, Status> {
-        let mut stages: Vec<Stage> = Vec::with_capacity(self.instances.len());
+impl<'boot> Group<'boot> {
+    fn plan_batch(&self, edits: &[ProcessEdit]) -> Result<Vec<Stage<'boot>>, Status> {
+        let mut stages: Vec<Stage<'boot>> = Vec::with_capacity(self.instances.len());
         let mut matched = 0;
         for (index, item) in self.instances.iter().enumerate() {
             let manifest = &item.package.manifest;
@@ -27,7 +28,13 @@ impl Group<'_> {
             if let Some(edit) = edit {
                 matched += 1;
                 match edit {
-                    ProcessEdit::Replace(..) => return Err(Status::NOT_SUPPORTED),
+                    ProcessEdit::Replace(_, package, config) => {
+                        let fs = self.bootfs.as_ref().ok_or(Status::BAD_STATE)?;
+                        stage.replacement = Some(item.package.replacement(fs, package)?);
+                        stage.config = Some(Bytes(
+                            config.as_ref().unwrap_or(&item.base_config.0).clone(),
+                        ));
+                    }
                     ProcessEdit::Membership(_, present) => stage.removed = !present,
                     ProcessEdit::Config(_, config) => {
                         let bytes = config.as_ref().unwrap_or(&item.base_config.0);
@@ -83,12 +90,15 @@ impl Group<'_> {
             for (index, (item, stage)) in self.instances.iter().zip(&mut stages).enumerate() {
                 if stage.removed
                     || stage.pending
-                    || (!item.removed && (stage.config.is_none() || item.package.hot_config))
+                    || (!item.removed
+                        && stage.replacement.is_none()
+                        && (stage.config.is_none() || item.package.hot_config))
                 {
                     continue;
                 }
                 let config = stage.config.as_ref().unwrap_or(&item.config).clone();
-                let candidate = item.prepare(owner, runtime, config, |key| {
+                let package = stage.replacement.as_ref().unwrap_or(&item.package);
+                let candidate = item.prepare_package(package, owner, runtime, config, |key| {
                     self.instances[..index]
                         .iter()
                         .find_map(|provider| provider.slots.get(key))
@@ -175,6 +185,9 @@ impl Group<'_> {
         }
         let published = Running::publish_bindings(&bindings).is_ok();
         for (item, stage) in self.instances.iter_mut().zip(stages) {
+            if let Some(package) = stage.replacement {
+                item.package = package;
+            }
             if let Some(config) = stage.config {
                 item.config = config;
             }

@@ -215,6 +215,17 @@ impl Changes<'_> {
                             .ok_or(RealmError::NotFound)
                     };
                     edits.push(match operation {
+                        Operation::Replace {
+                            instance,
+                            mut manifest,
+                        } => {
+                            let target = name(instance)?;
+                            let config = core::mem::take(&mut manifest.config.0);
+                            self.processes
+                                .validate_replacement(&target, &manifest)
+                                .map_err(|_| RealmError::InvalidPatch)?;
+                            ProcessEdit::Replace(target, manifest.name, Some(config))
+                        }
                         Operation::Add { manifest } => {
                             self.processes
                                 .validate_add(&manifest)
