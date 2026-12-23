@@ -73,6 +73,22 @@ fn write(server: &Sink<'_, Output>, record: wire::Record) -> Result<u64, Error<&
 }
 
 #[test]
+fn external_writes_cannot_impersonate_kernel_history() {
+    use axon_logd::sink::{decode_payload, decode_submission};
+    let mut record = sample();
+    let encoded = |record| wire::WriteRequest { record }.encode().unwrap();
+    assert_eq!(
+        decode_submission(&encoded(record.clone())),
+        Some(record.clone())
+    );
+    record.target = "kernel".into();
+    let bytes = encoded(record);
+    assert!(decode_payload(&bytes).is_some());
+    assert!(decode_submission(&bytes).is_none());
+    assert!(decode_submission(&bytes[..bytes.len() - 1]).is_none());
+}
+
+#[test]
 fn generated_dispatch_shares_history_and_fans_out_the_same_record() {
     let mut logger = Logger::new(2);
     logger.append(1, Level::Info, "boot", "start");

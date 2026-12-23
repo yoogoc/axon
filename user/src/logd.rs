@@ -142,7 +142,15 @@ impl Plugin for Logd {
             journal,
             console,
         }));
-        ctx.provide_remote("log", move |request| write(state.clone(), request))
+        ctx.provide_remote("log", move |request| {
+            let state = state.clone();
+            async move {
+                match write(state, request).await {
+                    Ok(reply) => Ok(reply),
+                    Err(_) => Ok(Vec::new()),
+                }
+            }
+        })
     }
 }
 
