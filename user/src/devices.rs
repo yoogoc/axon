@@ -33,7 +33,9 @@ pub struct DeviceCaps {
 impl Drop for Device {
     fn drop(&mut self) {
         // Do not reclaim the driver's DMA pages while its queues are live.
-        self.0.reset().expect("virtio reset");
+        if let Err(error) = self.0.reset() {
+            axon_rt::println!("virtio: reset during device cleanup failed: {error:?}");
+        }
     }
 }
 
@@ -192,19 +194,24 @@ impl Devices {
     ) -> Result<Queue, Status> {
         let i = self.pages as usize;
         let end = i.checked_add(pages).ok_or(Status::NO_RESOURCES)?;
+        if end > u8::MAX as usize {
+            return Err(Status::NO_RESOURCES);
+        }
         let physical = *self
             .memory
             .physical
             .get(i..end)
             .and_then(|p| p.first())
             .ok_or(Status::NO_RESOURCES)?;
-        self.pages = end as u8;
         let page = self.memory.dma + i as u64 * DriverMemory::PAGE;
         // SAFETY: each zeroed root-owned frame is granted once and remains
         // pinned across all calls until the boot driver host terminates.
         // The receive path checked physical adjacency for the entire window.
-        unsafe { Queue::attach_window(&mut device.0, index, page as usize, physical, pages) }
-            .map_err(driver_error)
+        let queue =
+            unsafe { Queue::attach_window(&mut device.0, index, page as usize, physical, pages) }
+                .map_err(driver_error)?;
+        self.pages = end as u8;
+        Ok(queue)
     }
 }
 
