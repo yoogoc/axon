@@ -52,6 +52,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
+            let composition = if let Some(index) = run_args.iter().position(|arg| arg == "--composition") {
+                let path = run_args.get(index + 1).filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or("--composition requires a YAML path")?;
+                let source = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+                run_args.drain(index..=index + 1);
+                Some(source)
+            } else {
+                None
+            };
             let mut options = qemu::Options::parse(&run_args)?;
             options.profile = profile;
             if profile != qemu::Profile::Boot && !run_args.iter().any(|arg| arg == "--cmdline") {
@@ -59,9 +68,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 options.cmdline = "log=info".into();
             }
             build(options.release)?;
-            image::prepare_with_patch(options.release, &options.cmdline, profile, patch.as_deref().map(Path::new))?;
+            image::prepare_composition(options.release, &options.cmdline, profile, composition.as_deref().unwrap_or_else(|| bundles::profile_source(profile)), patch.as_deref().map(Path::new))?;
             if profile != qemu::Profile::Boot {
-                let path = format!("target/axon-{}.journal", profile.name());
+                let path = if let Some(source) = &composition {
+                    use sha2::{Digest, Sha256};
+                    format!("target/axon-{}-{:x}.journal", profile.name(), Sha256::digest(source.as_bytes()))
+                } else {
+                    format!("target/axon-{}.journal", profile.name())
+                };
                 journal::provision(&path, false)?;
                 options.journal = Some(path);
             }
@@ -87,7 +101,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("symbolize") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => symbolize::run(args.len() == 2)?,
-        _ => return Err("usage: cargo xtask build [--release] | run [--profile boot|minimal|server] [--patch file.yml] [--echo-port PORT] [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test-server [--release] | test-plugins [--release] | test-mounts [--release] | test-rollover [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | manifest <plugin.toml> <output> | clean".into()),
+        _ => return Err("usage: cargo xtask build [--release] | run [--profile boot|minimal|server] [--composition file.yml] [--patch file.yml] [--echo-port PORT] [--accel hvf|tcg] [--smp N] [--mem 2G] [--gdb] [--release] | test-server [--release] | test-plugins [--release] | test-mounts [--release] | test-rollover [--release] | test [--release] [--accel tcg|hvf] [--inject-failure] [--wall-clock] | symbolize [--release] | check-arch | manifest <plugin.toml> <output> | clean".into()),
     }
     Ok(())
 }
