@@ -64,9 +64,11 @@ exit
 默认不迁移状态，不支持多 Slot 或声明硬件资源的进程。`realm replace net` 仍走网络服务专用路径。
 在 `plugin.toml` 的 `[lifecycle]` 中声明 `handoff = true` 可让普通替换自动迁移状态，`telemetry-provider` 已启用。
 打包时策略写入 BootFS 的 `<name>.handoff`，不改变 `Manifest@1`；单独导出该格式无法携带策略，会报错。
-也可用 `realm replace --handoff <name>` 显式要求迁移。迁移时暂时解绑 Slot，通过生命周期 RPC 将旧实例的 VMO 快照交给候选实例，
-导入和健康检查成功后再发布。用 `call telemetry calls {}` 比较替换前后的计数。迁移期间新调用可返回
-`SHOULD_WAIT`，尚不保证排空已在途的并发调用。若插件不支持迁移（例如 `hello-service`），恢复原绑定并返回错误。
+也可用 `realm replace --handoff <name>` 显式要求迁移。替换时用 `slot_quiesce(slot, 1)` 暂停新路由，
+保留旧绑定，等待已接收的调用和延迟回复排空。迁移通过生命周期 RPC 将旧实例的 VMO 快照交给候选实例，
+导入和健康检查成功后再发布。用 `call telemetry calls {}` 比较替换前后的计数。暂停期间新调用返回
+`SHOULD_WAIT`；无附件的 AXI 调用可在超时保护下用 `wait_for_admission()` 等待，不重发已提交请求。
+若排空超时或迁移失败，`slot_quiesce(slot, 0)` 恢复原绑定，不改变代数。该操作需要 Slot 的 `MANAGE` 权限。
 `cargo xtask test-plugins --release` 自动验证交互、热替换、错误参数和退出时的服务移除。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
