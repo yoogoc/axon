@@ -562,7 +562,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         let object = (authority.object().as_ref() as &dyn core::any::Any)
             .downcast_ref::<axon_object::resource::IrqResource<A>>()
             .ok_or(Status::BAD_HANDLE)?;
-        object.authorize(&authority, now)?;
+        object.authorize(&authority, now, number)?;
         let irq = axon_object::irq::Irq::new(self.owner, number)?;
         self.publish(self.owner, irq, now)
     }
