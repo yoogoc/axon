@@ -1,4 +1,4 @@
-//! Command-scoped Node bindings. Only disk files have a pager.
+//! Command-scoped Node bindings with immutable disk and shared tmpfs pagers.
 use crate::file_stream::{self, Entry, HEADER};
 use alloc::{vec, vec::Vec};
 use axon_abi::{Handle, Rights, Status, channel::Side, signals};
@@ -159,13 +159,84 @@ const READ_LIMIT: usize = axon_abi::ipc::IPC_BUFFER_BYTES - ReadResponse::WIDTH.
 
 pub struct TmpNode<'a, 'b> {
     pub host: &'a RefCell<&'b mut crate::services::Services>,
+    pub pager: &'a RefCell<Option<crate::tmp_pager::TmpPager>>,
     pub group: Handle,
     pub stream: &'a RefCell<FileStream>,
     pub id: u64,
     pub read_only: bool,
 }
 
+fn view_span(offset: u64, length: u64, size: u64) -> Result<u64, FsError> {
+    let invalid = || io(Status::INVALID_ARGS);
+    let end = offset.checked_add(length).ok_or_else(invalid)?;
+    if length == 0
+        || !offset.is_multiple_of(PAGE)
+        || end > size
+        || (end != size && !end.is_multiple_of(PAGE))
+    {
+        return Err(invalid());
+    }
+    Ok(end.checked_next_multiple_of(PAGE).ok_or_else(invalid)? - offset)
+}
+
 impl TmpNode<'_, '_> {
+    fn view(&self, request: MmapRequest) -> Result<OwnedHandle, FsError> {
+        let host = self.host.borrow();
+        let file = host
+            .files
+            .tmp
+            .file(self.id)
+            .map_err(|_| FsError::NotFound)?;
+        let mode = if request.writable {
+            StreamMode::ReadWrite
+        } else {
+            StreamMode::Read
+        };
+        if !self.permitted(file, &mode) {
+            return Err(FsError::PermissionDenied);
+        }
+        let size = file.data.len() as u64;
+        let span = view_span(request.offset, request.length, size)?;
+        let mut source = self.pager.borrow_mut();
+        if source.is_none() {
+            *source = Some(crate::tmp_pager::TmpPager::new(self.group, self.id, size).map_err(io)?);
+        }
+        source
+            .as_ref()
+            .unwrap()
+            .view(request.offset, span, request.writable)
+            .map_err(io)
+    }
+    fn read_at(
+        &self,
+        tmp: &axon_vfsd::Tmpfs,
+        offset: u64,
+        data: &mut [u8],
+    ) -> Result<usize, FsError> {
+        if let Some(pager) = self.pager.borrow_mut().as_mut() {
+            return pager.read(tmp, offset, data).map_err(io);
+        }
+        tmp.read_at(self.id, offset, data)
+            .map_err(|_| FsError::NotFound)
+    }
+    fn write_at(
+        &self,
+        tmp: &mut axon_vfsd::Tmpfs,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, FsError> {
+        if let Some(pager) = self.pager.borrow_mut().as_mut() {
+            return pager.write(tmp, offset, data).map_err(|s| {
+                if s == Status::NO_RESOURCES {
+                    FsError::NoSpace
+                } else {
+                    io(s)
+                }
+            });
+        }
+        tmp.write_at(self.id, offset, data)
+            .map_err(|_| FsError::NoSpace)
+    }
     fn permitted(&self, file: &axon_vfsd::File, mode: &StreamMode) -> bool {
         let read = file.mode & 0o400 != 0;
         let write = !self.read_only && file.mode & 0o200 != 0;
@@ -186,12 +257,8 @@ impl TmpNode<'_, '_> {
                 return Err(FsError::PermissionDenied);
             }
             match op {
-                StreamMode::Read => tmp
-                    .read_at(self.id, offset, data)
-                    .map_err(|_| FsError::NotFound),
-                StreamMode::Write => tmp
-                    .write_at(self.id, offset, data)
-                    .map_err(|_| FsError::NoSpace),
+                StreamMode::Read => self.read_at(tmp, offset, data),
+                StreamMode::Write => self.write_at(tmp, offset, data),
                 StreamMode::ReadWrite => Err(FsError::PermissionDenied),
             }
         })
@@ -199,7 +266,7 @@ impl TmpNode<'_, '_> {
 
     fn modify<T>(
         &self,
-        operation: impl FnOnce(&mut axon_vfsd::Tmpfs) -> Result<T, axon_vfsd::TmpfsError>,
+        operation: impl FnOnce(&mut axon_vfsd::Tmpfs) -> Result<T, FsError>,
     ) -> Owned<Result<T, FsError>> {
         let mut host = self.host.borrow_mut();
         let tmp = &mut host.files.tmp;
@@ -210,7 +277,7 @@ impl TmpNode<'_, '_> {
         if !self.permitted(file, &StreamMode::Write) {
             return plain(Err(FsError::PermissionDenied));
         }
-        plain(operation(tmp).map_err(|_| FsError::NoSpace))
+        plain(operation(tmp))
     }
 }
 
@@ -242,25 +309,25 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
             return plain(Err(FsError::PermissionDenied));
         }
         let mut bytes = vec![0; READ_LIMIT.min(len as usize)];
-        plain(
-            host.files
-                .tmp
-                .read_at(self.id, offset, &mut bytes)
-                .map(|n| {
-                    bytes.truncate(n);
-                    Bytes(bytes)
-                })
-                .map_err(|_| FsError::NotFound),
-        )
+        plain(self.read_at(&host.files.tmp, offset, &mut bytes).map(|n| {
+            bytes.truncate(n);
+            Bytes(bytes)
+        }))
     }
 
     async fn write(&self, request: Owned<WriteRequest>) -> Owned<WriteResponse> {
         let WriteRequest { offset, data } = request.body;
-        self.modify(|tmp| tmp.write_at(self.id, offset, &data.0).map(|n| n as u32))
+        self.modify(|tmp| self.write_at(tmp, offset, &data.0).map(|n| n as u32))
     }
 
-    async fn mmap(&self, _: Owned<MmapRequest>) -> Owned<MmapResponse> {
-        plain(Err(io(Status::NOT_SUPPORTED)))
+    async fn mmap(&self, request: Owned<MmapRequest>) -> Owned<MmapResponse> {
+        match self.view(request.body) {
+            Ok(view) => Packet {
+                body: Ok(HandleIndex(0)),
+                handles: vec![view],
+            },
+            Err(e) => plain(Err(e)),
+        }
     }
     async fn open_stream(&self, request: Owned<OpenStreamRequest>) -> Owned<OpenStreamResponse> {
         let host = self.host.borrow();
@@ -276,7 +343,14 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
     }
     async fn setattr(&self, request: Owned<SetattrRequest>) -> Owned<SetattrResponse> {
         let update = request.body.update;
-        self.modify(|tmp| tmp.setattr(self.id, update.size, update.mode, update.modified_ns))
+        self.modify(|tmp| {
+            // The exported window has a fixed size and grant until session close.
+            if self.pager.borrow().is_some() && (update.size.is_some() || update.mode.is_some()) {
+                return Err(io(Status::BAD_STATE));
+            }
+            tmp.setattr(self.id, update.size, update.mode, update.modified_ns)
+                .map_err(|_| FsError::NoSpace)
+        })
     }
 }
 
@@ -385,17 +459,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
         if writable {
             return Err(FsError::PermissionDenied);
         }
-        let invalid = || io(Status::INVALID_ARGS);
-        let end = offset.checked_add(length).ok_or_else(invalid)?;
-        if length == 0
-            || !offset.is_multiple_of(PAGE)
-            || end > self.file.size
-            || (end != self.file.size && !end.is_multiple_of(PAGE))
-        {
-            return Err(invalid());
-        }
-        // Round the end, not just the length, to catch overflow at nonzero offsets.
-        let rounded = end.checked_next_multiple_of(PAGE).ok_or_else(invalid)? - offset;
+        let rounded = view_span(offset, length, self.file.size)?;
         // SAFETY: no pointers; only the fresh view entry is transferred to the client.
         unsafe {
             let view = axon_sys::vmo_pager_view(self.source, offset, rounded).map_err(io)?;

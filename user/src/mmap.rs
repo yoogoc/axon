@@ -109,7 +109,11 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
             result = service => result,
         }
     };
-    runtime.block_on(reactor.timeout(wait, deadline()?))???;
+    let result = runtime.block_on(reactor.timeout(wait, deadline()?));
+    // The command may finish between ticks, including immediately after a
+    // store. Consume outstanding dirty packets before releasing the source.
+    session.sync_tmp()?;
+    result???;
     let mut frame = vec![0; MAX_FRAME];
     let report = ipc::reply_recv(client.endpoint.as_handle(), None, &mut frame, Instant(0))?;
     let header = MsgHeader {

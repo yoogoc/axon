@@ -76,6 +76,7 @@ struct DiskFile {
 }
 pub struct Session<'a> {
     stream: RefCell<FileStream>,
+    tmp_pager: RefCell<Option<crate::tmp_pager::TmpPager>>,
     group: Handle,
     host: RefCell<&'a mut Services>,
     pub filesystem: OwnedHandle,
@@ -96,6 +97,7 @@ impl<'a> Session<'a> {
         Ok(Self {
             group,
             stream: RefCell::default(),
+            tmp_pager: RefCell::default(),
             host: RefCell::new(host),
             filesystem,
             directory: Publication::new(group, dir::PROTOCOL_ID)?,
@@ -205,9 +207,18 @@ impl<'a> Session<'a> {
         self.disk()
             .map_or(0, |open| open.mapped.borrow().supplied())
     }
+    pub fn sync_tmp(&self) -> Result<(), Status> {
+        if let Some(pager) = self.tmp_pager.borrow_mut().as_mut() {
+            pager.sync(&mut self.host.borrow_mut().files.tmp)?;
+        }
+        Ok(())
+    }
     pub fn poll(&self) -> Result<Option<u64>, Status> {
         let mut host = self.host.borrow_mut();
         crate::ash::poll_services(&mut host)?;
+        if let Some(pager) = self.tmp_pager.borrow_mut().as_mut() {
+            pager.tick(&mut host.files.tmp)?;
+        }
         let Some(open) = self.disk() else {
             drop(host);
             if let Some(&Open::Tmp { id, read_only }) = self.open.get() {
@@ -262,6 +273,7 @@ impl<'a> Session<'a> {
             group: self.group,
             stream: &self.stream,
             host: &self.host,
+            pager: &self.tmp_pager,
             id,
             read_only,
         }
@@ -329,7 +341,9 @@ impl fs::FilesystemResourceServer<OwnedHandle> for Session<'_> {
         }))
     }
     async fn sync(&self, _: Owned<fs::SyncRequest>) -> Owned<fs::SyncResponse> {
-        plain(Ok(()))
+        plain(self.sync_tmp().map_err(|s| fs::FsError::Io {
+            code: s.as_raw().unsigned_abs() as u32,
+        }))
     }
 }
 
