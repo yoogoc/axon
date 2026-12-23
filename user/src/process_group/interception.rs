@@ -1,0 +1,265 @@
+use super::*;
+use crate::plugin_process::ProcessInterceptor;
+
+pub(super) struct Interceptor<'boot> {
+    id: u64,
+    parent: Handle,
+    package: Package<'boot>,
+    slot: OwnedHandle,
+    protocol: u32,
+    active: Option<ProcessInterceptor>,
+    enabled: bool,
+    generation: u64,
+    restarts: u64,
+    supervisor: Supervisor,
+}
+
+impl Interceptor<'_> {
+    pub(super) fn identity(&self) -> (u64, &str, u64, Vec<String>) {
+        (
+            self.id,
+            self.package.manifest.name.as_str(),
+            self.generation,
+            Vec::new(),
+        )
+    }
+    fn key(&self) -> &str {
+        &self.package.manifest.intercepts[0].key
+    }
+
+    pub(super) fn state(&self) -> (&str, &'static str, u64, u64) {
+        let state = if self.active.is_some() {
+            "attached"
+        } else if !self.enabled {
+            "detached"
+        } else {
+            "failed"
+        };
+        (
+            &self.package.manifest.name,
+            state,
+            self.generation,
+            self.restarts,
+        )
+    }
+
+    pub(super) fn report(&self, events: &mut Vec<Notification>) {
+        events.push(Notification::StateChanged(StateChanged {
+            instance: Instance {
+                id: self.id,
+                name: self.package.manifest.name.clone(),
+                state: if self.active.is_some() {
+                    InstanceState::Active
+                } else if self.enabled {
+                    InstanceState::Failed
+                } else {
+                    InstanceState::Pending
+                },
+            },
+            generation: self.generation,
+        }));
+    }
+
+    fn launch(&self, position: u64) -> Result<ProcessInterceptor, Status> {
+        let child = ProcessInterceptor::launch(
+            self.parent,
+            &self.package.image,
+            &self.package.manifest.name,
+            self.protocol,
+        )?;
+        if let Err(error) = child.attach(self.slot.as_handle(), position) {
+            let _ = child.dispose(self.slot.as_handle());
+            return Err(error);
+        }
+        Ok(child)
+    }
+
+    pub(super) fn stop(&mut self) -> Result<(), Status> {
+        if let Some(child) = self.active.take() {
+            child.dispose(self.slot.as_handle())?;
+        }
+        Ok(())
+    }
+
+    fn failed(&mut self, now: u64) {
+        let policy = match self.package.manifest.restart {
+            axon_realmd::manager::wire::RestartPolicy::Always => RestartPolicy::Always,
+            axon_realmd::manager::wire::RestartPolicy::OnFailure => RestartPolicy::OnFailure,
+            axon_realmd::manager::wire::RestartPolicy::Never => RestartPolicy::Never,
+        };
+        self.supervisor.report_exit(
+            true,
+            now,
+            RestartLimits {
+                policy,
+                max_retries: 3,
+                initial_delay: 10,
+                max_delay: 1000,
+            },
+        );
+    }
+}
+
+impl<'boot> Group<'boot> {
+    pub(super) fn register_interceptor(
+        &mut self,
+        parent: Handle,
+        package: Package<'boot>,
+        layers: &axon_realmd::patch::PatchLayers,
+    ) -> Result<(), Status> {
+        let target = &package.manifest.intercepts[0];
+        let slot = self
+            .instances
+            .iter()
+            .find_map(|item| item.slots.get(&target.key))
+            .ok_or(Status::NOT_FOUND)?;
+        let protocol = axon_plugin::process::protocol_id(&target.protocol)?;
+        if axon_rt::axi::protocol_id(slot)? != protocol {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let enabled = layers.interception(&package.manifest.name, &target.key);
+        let position = self
+            .interceptors
+            .iter()
+            .filter(|item| item.key() == target.key && item.active.is_some())
+            .count() as u64;
+        let mut interceptor = Interceptor {
+            id: (3u64 << 62) | self.interceptors.len() as u64,
+            parent,
+            package,
+            slot: slot.try_clone()?,
+            protocol: protocol as u32,
+            active: None,
+            enabled,
+            generation: 0,
+            restarts: 0,
+            supervisor: Supervisor::default(),
+        };
+        if enabled {
+            interceptor.active = Some(interceptor.launch(position)?);
+            interceptor.generation = 1;
+        }
+        self.interceptors.push(interceptor);
+        Ok(())
+    }
+
+    pub fn interceptor_name(&self, id: u64, key: &str) -> Option<&str> {
+        self.interceptors
+            .iter()
+            .find(|item| item.id == id && item.key() == key)
+            .map(|item| item.package.manifest.name.as_str())
+    }
+
+    pub(crate) fn interceptor_endpoint(&self, name: &str) -> Result<(Handle, u32), Status> {
+        let child = self
+            .interceptors
+            .iter()
+            .find(|item| {
+                item.package.manifest.name == name && item.package.manifest.plugin == "demo-counter"
+            })
+            .and_then(|item| item.active.as_ref())
+            .ok_or(Status::NOT_FOUND)?;
+        Ok((child.endpoint(), child.protocol()))
+    }
+
+    pub fn interceptor_count(&self, name: &str) -> Result<u64, Status> {
+        let (endpoint, protocol) = self.interceptor_endpoint(name)?;
+        crate::counter::count(endpoint, protocol)
+    }
+
+    pub fn set_interceptor(
+        &mut self,
+        name: &str,
+        key: &str,
+        enabled: bool,
+        runtime: &mut Runtime,
+        events: &mut Vec<Notification>,
+        persist: impl FnOnce(&mut Runtime) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        let index = self
+            .interceptors
+            .iter()
+            .position(|item| item.package.manifest.name == name && item.key() == key)
+            .ok_or(Status::NOT_FOUND)?;
+        let (before, rest) = self.interceptors.split_at_mut(index);
+        let item = &mut rest[0];
+        if item.enabled == enabled {
+            return persist(runtime);
+        }
+        let provider = self
+            .instances
+            .iter_mut()
+            .find(|instance| instance.slots.contains_key(key))
+            .ok_or(Status::NOT_FOUND)?;
+        let live = provider.active.is_some();
+        if live && let Err(error) = provider.drain(runtime) {
+            provider.resume()?;
+            return Err(error);
+        }
+        let result = (|| {
+            if enabled {
+                let position = before
+                    .iter()
+                    .filter(|prior| prior.key() == key && prior.active.is_some())
+                    .count() as u64;
+                let child = item.launch(position)?;
+                if let Err(error) = persist(runtime) {
+                    child.dispose(item.slot.as_handle())?;
+                    return Err(error);
+                }
+                item.active = Some(child);
+                item.generation = item.generation.wrapping_add(1);
+            } else {
+                persist(runtime)?;
+                if let Err(error) = item.stop() {
+                    axon_rt::println!("realmd: interceptor {name} cleanup failed: {error:?}");
+                }
+            }
+            item.enabled = enabled;
+            item.supervisor = Supervisor::default();
+            item.report(events);
+            Ok(())
+        })();
+        if live && let Err(error) = provider.resume() {
+            axon_rt::println!("realmd: interceptor {name} resume failed: {error:?}");
+            provider.retry_generation(events);
+        }
+        result
+    }
+
+    pub(super) fn poll_interceptors(
+        &mut self,
+        events: &mut Vec<Notification>,
+    ) -> Result<(), Status> {
+        for index in 0..self.interceptors.len() {
+            let (before, rest) = self.interceptors.split_at_mut(index);
+            let item = &mut rest[0];
+            if !item.enabled {
+                continue;
+            }
+            let now = crate::devices::now_ms()? as u64;
+            if let Some(child) = &item.active {
+                if child.exception(axon_abi::Instant(0))?.is_none() {
+                    continue;
+                }
+                let cleanup = item.stop();
+                item.failed(now);
+                item.report(events);
+                cleanup?;
+            } else if item.supervisor.take_due(now).is_some() {
+                let position = before
+                    .iter()
+                    .filter(|prior| prior.key() == item.key() && prior.active.is_some())
+                    .count() as u64;
+                item.restarts += 1;
+                item.generation += 1;
+                match item.launch(position) {
+                    Ok(child) => item.active = Some(child),
+                    Err(_) => item.failed(now),
+                }
+                item.report(events);
+            }
+        }
+        Ok(())
+    }
+}

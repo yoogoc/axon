@@ -167,6 +167,7 @@ pub fn deadline() -> Result<Instant, Status> {
 }
 
 enum Startup<'a> {
+    Interceptor,
     Provider,
     Instance(
         alloc::vec::Vec<(alloc::string::String, OwnedHandle)>,
@@ -239,21 +240,26 @@ impl PluginProcess {
         protocol: u64,
         startup: Startup<'_>,
     ) -> Result<Self, Status> {
-        let needs_bootstrap = !matches!(startup, Startup::Provider);
+        let needs_bootstrap = !matches!(startup, Startup::Provider | Startup::Interceptor);
         let len = name.len() as u64;
         let name = name.as_ptr() as u64;
         // SAFETY: the child has a fresh address space. Adopt every new handle
         // once; closing the controller on early return disposes partial loads.
         unsafe {
             let pages = match startup {
-                Startup::Provider => 128,
+                Startup::Provider | Startup::Interceptor => 128,
                 Startup::Instance(..) => 256,
                 // Keep one page of the command's 256 in the Channel owner's
                 // Scope. The backing is charged there on first access by either end.
                 Startup::Client { .. } => 255,
             };
+            let (bytes, objects, handles) = if matches!(startup, Startup::Interceptor) {
+                (2 << 20, 32, 16)
+            } else {
+                (4 << 20, 64, 32)
+            };
             let (process, region, scope) =
-                axon_sys::proc_create(parent, 4 << 20, 64, 32, pages, name, len)?;
+                axon_sys::proc_create(parent, bytes, objects, handles, pages, name, len)?;
             let scope = OwnedHandle::from_raw(scope);
             let process = OwnedHandle::from_raw(process);
             let region = OwnedHandle::from_raw(region);
@@ -397,7 +403,13 @@ impl ProcessInterceptor {
         protocol: u32,
     ) -> Result<Self, Status> {
         Ok(Self {
-            process: PluginProcess::launch(parent, image, name, protocol)?,
+            process: PluginProcess::start(
+                parent,
+                image,
+                name,
+                protocol.into(),
+                Startup::Interceptor,
+            )?,
             protocol,
             binding: core::cell::Cell::new(None),
         })

@@ -201,6 +201,22 @@ impl Changes<'_> {
     ) -> Result<u64, RealmError> {
         let old = self.startup.resolve(self.patches.effective());
         let change = match command {
+            PatchCommand::InterceptProcess {
+                instance,
+                key,
+                enabled,
+            } => {
+                if !matches!(approval, Approval::Runtime) {
+                    return Err(RealmError::PermissionDenied);
+                }
+                let name = self
+                    .processes
+                    .interceptor_name(instance, &key)
+                    .ok_or(RealmError::InvalidPatch)?;
+                self.patches
+                    .intercept(name, &key, enabled)
+                    .map_err(|_| RealmError::InvalidPatch)?
+            }
             PatchCommand::ProcessBatch(operations) => {
                 use axon_realmd::patch::ProcessEdit;
                 if !matches!(approval, Approval::Runtime) {
@@ -337,6 +353,19 @@ impl Changes<'_> {
             );
             crate::durable::persist_patch(self.owner, runtime, &writer)
         };
+        if let Some((name, key, enabled)) = change.interception_target() {
+            self.processes
+                .set_interceptor(name, key, enabled, self.runtime, self.events, |runtime| {
+                    persist_with(runtime).map_err(|_| Status::BAD_STATE)
+                })
+                .map_err(|error| match error {
+                    Status::NOT_FOUND => RealmError::NotFound,
+                    Status::INVALID_ARGS | Status::NOT_SUPPORTED => RealmError::InvalidPatch,
+                    _ => RealmError::Busy,
+                })?;
+            change.commit();
+            return Ok(id);
+        }
         if let Some(targets) = change.batch_targets() {
             self.processes
                 .commit_batch(&targets, self.owner, self.runtime, self.events, |runtime| {

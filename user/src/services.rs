@@ -362,6 +362,14 @@ impl Services {
 
     pub fn inspect(&mut self, cmd: &str, args: &str) -> fmt::Result {
         if cmd == "realm"
+            && let Some(name) = args.strip_prefix("count ")
+        {
+            return match self.processes.interceptor_count(name) {
+                Ok(count) => write!(self.console, "{name} calls={count}\r\n"),
+                Err(error) => write!(self.console, "count: {error:?}\r\n"),
+            };
+        }
+        if cmd == "realm"
             && let Some((action @ ("add" | "remove"), name)) = args.split_once(' ')
         {
             return match self.process_membership(name, action == "add") {
