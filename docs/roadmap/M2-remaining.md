@@ -35,9 +35,9 @@
 ### T2.4 realmd
 
 1. **独立进程边界**：realmd 尚未成为独立、可监督的系统进程。服务 host 与进程组的权限、实例管理仍需统一。
-2. **成员变更**：`realm remove/add` 仅限当前会话。已审批的单操作 `Remove`、`Add` 支持 AP3 重放、撤销和持久化失败回滚。仍限于 profile 已启动的包，排除 logd 和硬件资源进程；尚缺新增包的授权和多操作事务。
+2. **成员变更**：`realm remove/add` 仅限当前会话。已审批的 `Remove`、`Add` 支持单操作 AP3 和多包 AP4 重放、撤销和持久化失败回滚。仍限于 profile 已启动的包，排除 logd 和硬件资源进程；尚缺新增包的授权。
 3. **其他补丁操作**：`realm replace` 已支持进程热替换，尚需统一 `Replace`、`Intercept`、`Unintercept` 的补丁语义。
-4. **配置**：单个已审批的 `Set` 支持替换重启或 `hot_config = true` 的原地 `reconfigure`、AP2 重放和撤销。多操作补丁仍需统一提交和回滚。
+4. **配置**：已审批的 `Set` 支持替换重启或 `hot_config = true` 的原地 `reconfigure`。AP4 支持不同进程包的 `Set`、`Add`、`Remove` 共用一次提交和撤销；尚不支持同包多操作、与内建操作混合或跨日志扇区的事务。
 5. **迁移与监督**：已验证在途调用排空、VMO 迁移、失败恢复、重启熔断与必选依赖恢复。资源提供者仍需验证资源回收、重新授权和依赖树恢复。
 6. **跨层差分**：profile、bundle、host、runtime journal、startup 层尚未形成对通用组合树的统一差分、动作排序、失败回滚和逆操作生成。
 

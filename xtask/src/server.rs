@@ -391,10 +391,48 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.check("patch revert 2", "patch committed id=2")?;
     term.exact(greet, original)?;
     term.check("patch ls", "active=[]")?;
+    let telemetry = states
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("instance/state telemetry-provider id=")?
+                .split_whitespace()
+                .next()
+        })
+        .ok_or("no telemetry identity")?
+        .parse::<u64>()?;
+    let batch = format!(
+        r#"realm apply_patch {{"realm":0,"patch":{{"layer":"runtime","operations":[{{"Set":{{"instance":{instance},"config":[1,0,0,0,0,0,0,0]}}}},{{"Remove":{{"instance":{telemetry}}}}}]}}}}"#
+    );
+    term.exact(&format!("call {batch}"), r#"{"Err":"PermissionDenied"}"#)?;
+    term.exact(
+        &format!(
+            "call --approve {}",
+            batch.replace(&telemetry.to_string(), &instance.to_string())
+        ),
+        r#"{"Err":"InvalidPatch"}"#,
+    )?;
+    term.exact(
+        &format!("call --approve {}", batch.replace("[1,", "[2,")),
+        r#"{"Err":"InvalidPatch"}"#,
+    )?;
+    term.exact(greet, original)?;
+    term.exact("call telemetry.stats total {}", "1")?;
+    term.exact(&format!("call --approve {batch}"), r#"{"Ok":4}"#)?;
+    term.exact(greet, updated)?;
+    term.check("realm ls", "/telemetry-provider removed")?;
+    shutdown(term, child)?;
+    let (mut term, child, _) = open_terminal(&options, false, None)?;
+    term.check("patch ls", "active=[4]")?;
+    term.exact(greet, updated)?;
+    term.check("realm ls", "/telemetry-provider removed generation=0")?;
+    term.check("patch revert 4", "patch committed id=4")?;
+    term.exact(greet, original)?;
+    term.exact("call telemetry.stats total {}", "0")?;
+    term.check("patch ls", "active=[]")?;
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!(
-        "PLUGIN PASS: discovery, handoff, approved configuration and membership, replay and durable revert"
+        "PLUGIN PASS: discovery, handoff, approved configuration, membership, AP4 batch replay and revert"
     );
     Ok(())
 }

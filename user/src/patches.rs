@@ -201,6 +201,39 @@ impl Changes<'_> {
     ) -> Result<u64, RealmError> {
         let old = self.startup.resolve(self.patches.effective());
         let change = match command {
+            PatchCommand::ProcessBatch(operations) => {
+                use axon_realmd::patch::ProcessEdit;
+                if !matches!(approval, Approval::Runtime) {
+                    return Err(RealmError::PermissionDenied);
+                }
+                let mut edits = Vec::with_capacity(operations.len());
+                for operation in operations {
+                    let name = |id| {
+                        self.processes
+                            .process_name(id)
+                            .map(alloc::string::String::from)
+                            .ok_or(RealmError::NotFound)
+                    };
+                    edits.push(match operation {
+                        Operation::Add { manifest } => {
+                            self.processes
+                                .validate_add(&manifest)
+                                .map_err(|_| RealmError::InvalidPatch)?;
+                            ProcessEdit::Membership(manifest.name, true)
+                        }
+                        Operation::Remove { instance } => {
+                            ProcessEdit::Membership(name(instance)?, false)
+                        }
+                        Operation::Set { instance, config } => {
+                            ProcessEdit::Config(name(instance)?, Some(config.0))
+                        }
+                        _ => return Err(RealmError::InvalidPatch),
+                    });
+                }
+                self.patches
+                    .batch(edits)
+                    .map_err(|_| RealmError::InvalidPatch)?
+            }
             PatchCommand::AddProcess(manifest) => {
                 if !matches!(approval, Approval::Runtime) {
                     return Err(RealmError::PermissionDenied);
@@ -293,6 +326,19 @@ impl Changes<'_> {
             );
             crate::durable::persist_patch(self.owner, runtime, &writer)
         };
+        if let Some(targets) = change.batch_targets() {
+            self.processes
+                .commit_batch(&targets, self.owner, self.runtime, self.events, |runtime| {
+                    persist_with(runtime).map_err(|_| Status::BAD_STATE)
+                })
+                .map_err(|error| match error {
+                    Status::NOT_FOUND => RealmError::NotFound,
+                    Status::INVALID_ARGS | Status::NOT_SUPPORTED => RealmError::InvalidPatch,
+                    _ => RealmError::Busy,
+                })?;
+            change.commit();
+            return Ok(id);
+        }
         if let Some((name, present)) = change.membership_target() {
             let mut persisted = false;
             let result = self.processes.commit_membership(

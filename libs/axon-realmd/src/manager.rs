@@ -27,6 +27,7 @@ impl ChildBackend for crate::PlanOnly {
 #[derive(Debug, PartialEq)]
 pub enum PatchCommand {
     Apply(crate::builtin::Overrides),
+    ProcessBatch(Vec<wire::Operation>),
     AddProcess(alloc::boxed::Box<wire::Manifest>),
     RemoveProcess(u64),
     SetProcess {
@@ -217,6 +218,22 @@ impl<B: ChildBackend> ManagerServer for Manager<'_, B> {
         self.patch(request.realm, |tree| {
             if request.patch.layer != "runtime" {
                 return Err(RealmError::InvalidPatch);
+            }
+            if request.patch.operations.len() > 1
+                && request
+                    .patch
+                    .operations
+                    .iter()
+                    .all(|operation| match operation {
+                        wire::Operation::Add { .. } => true,
+                        wire::Operation::Remove { instance }
+                        | wire::Operation::Set { instance, .. } => {
+                            instance & (1 << 63) != 0 && *instance != crate::builtin::FS_COUNTER
+                        }
+                        _ => false,
+                    })
+            {
+                return Ok(PatchCommand::ProcessBatch(request.patch.operations));
             }
             match request.patch.operations.as_slice() {
                 [wire::Operation::Add { manifest }] => {
