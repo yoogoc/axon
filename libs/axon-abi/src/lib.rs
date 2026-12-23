@@ -6,6 +6,7 @@ extern crate self as axon_abi;
 
 pub mod bootstrap;
 pub mod channel;
+pub mod debuglog;
 mod exception;
 mod handle;
 pub mod ipc;
