@@ -18,6 +18,7 @@ mod console_wire {
 pub(crate) struct LogOutputs {
     journal: OwnedHandle,
     console: OwnedHandle,
+    frame: Vec<u8>,
 }
 
 impl LogOutputs {
@@ -45,6 +46,7 @@ impl LogOutputs {
         Ok(Self {
             journal: publish("journal", axon_realmd::journal::wire::PROTOCOL_ID)?,
             console: publish("dev.console.0", console_wire::PROTOCOL_ID)?,
+            frame: alloc::vec![0; axon_abi::ipc::MAX_FRAME],
         })
     }
 
@@ -106,6 +108,32 @@ impl LogOutputs {
             .map(|_| data.len() as u32)
             .map_err(|_| console_wire::DeviceError::NotReady);
         response.encode().map_err(|_| Status::BAD_STATE)
+    }
+
+    fn poll(
+        &mut self,
+        reactor: &axon_rt::executor::Reactor,
+        volume: &RefCell<Volume<JournalDisk>>,
+        scope: u64,
+        console: &mut Console,
+    ) -> Result<(), Status> {
+        for (handle, journal) in [(&self.journal, true), (&self.console, false)] {
+            let endpoint = Endpoint::new(reactor, handle, 1)?;
+            let (request, reply) = match endpoint.try_receive(&mut self.frame) {
+                Err(Status::TIMED_OUT | Status::CANCELED) => continue,
+                result => result?,
+            };
+            let header = request.header;
+            let response = if journal {
+                Self::append(request, volume, scope)
+            } else {
+                Self::display(request, console)
+            };
+            if let (Ok(body), Some(reply)) = (response, reply) {
+                reply.send(header, crate::call::plain(body))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn call(
@@ -335,6 +363,14 @@ impl Services {
     }
 
     pub fn poll_logs(&mut self) -> Result<(), Status> {
+        if let Some(outputs) = self.processes.log_outputs.as_mut() {
+            outputs.poll(
+                &self.runtime.reactor(),
+                &self.journal,
+                self.log_scope,
+                &mut self.console,
+            )?;
+        }
         let time = now()?;
         if time >= self.kernel_log.next_poll {
             self.kernel_log.next_poll = time.saturating_add(10_000_000);

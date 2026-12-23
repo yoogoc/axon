@@ -95,29 +95,31 @@ impl<'a> Endpoint<'a> {
         })
     }
 
+    pub fn try_receive(
+        &self,
+        buffer: &mut [u8],
+    ) -> Result<(Request, Option<DeferredReply>), Status> {
+        let mut frame = ipc::reply_recv(self.handle.as_handle(), None, buffer, Instant(0))?;
+        let reply = if frame.header.flags & MsgHeader::ONEWAY != 0 {
+            None
+        } else {
+            Some(DeferredReply::take()?)
+        };
+        let request = Request {
+            header: frame.header,
+            badge: frame.badge,
+            payload: frame.payload.to_vec(),
+            handles: core::iter::from_fn(|| frame.take_handle()).collect(),
+        };
+        Ok((request, reply))
+    }
+
     async fn receive(&self, buffer: &mut [u8]) -> Result<(Request, Option<DeferredReply>), Status> {
         loop {
-            match ipc::reply_recv(self.handle.as_handle(), None, buffer, Instant(0)) {
-                Ok(mut frame) => {
-                    let reply = if frame.header.flags & MsgHeader::ONEWAY != 0 {
-                        None
-                    } else {
-                        match DeferredReply::take() {
-                            Ok(reply) => Some(reply),
-                            Err(Status::CANCELED) => continue,
-                            Err(error) => return Err(error),
-                        }
-                    };
-                    let request = Request {
-                        header: frame.header,
-                        badge: frame.badge,
-                        payload: frame.payload.to_vec(),
-                        handles: core::iter::from_fn(|| frame.take_handle()).collect(),
-                    };
-                    return Ok((request, reply));
-                }
+            match self.try_receive(buffer) {
+                Err(Status::CANCELED) => continue,
                 Err(Status::TIMED_OUT) => (),
-                Err(error) => return Err(error),
+                result => return result,
             }
             self.reactor
                 .wait_signals(self.handle, READABLE | PEER_CLOSED)
