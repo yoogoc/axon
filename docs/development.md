@@ -59,7 +59,10 @@ events service/added
 exit
 ```
 
-`cargo xtask test-plugins --release` 自动验证交互、错误参数和退出时的服务移除。
+`realm replace telemetry-provider` 用原包和原配置启动新进程，健康检查通过后换绑已有 Slot，再释放旧实例。
+用 `realm ls` 查看代数和重启次数，用 `events service/rebound` 查看换绑事件。此命令不写入补丁层，
+不迁移状态，不支持多 Slot 或声明硬件资源的进程。`realm replace net` 仍走网络服务专用路径。
+`cargo xtask test-plugins --release` 自动验证交互、热替换、错误参数和退出时的服务移除。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
 `user/Cargo.toml` 中注册二进制，使用 `#[axon_plugin::plugin]`、`axon_plugin::main!` 和
