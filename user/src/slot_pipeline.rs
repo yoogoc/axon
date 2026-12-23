@@ -23,10 +23,14 @@ pub fn run(scope: Handle, slot: OwnedHandle, line: &str) -> Result<Vec<u8>, Stat
         .map_err(|_| Status::BAD_STATE)
 }
 
-fn invoke(scope: Handle, mut slot: OwnedHandle, mut line: &str) -> Result<String, Status> {
-    let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.fs.axi"))
-        .map_err(|_| Status::BAD_STATE)?;
-    let mut runtime = Runtime::new(scope)?;
+// Validate every stage before allowing a create or write. This is not a
+// transaction: an actual I/O failure cannot undo a preceding successful RPC.
+fn plan<'a, 'b>(
+    doc: &'a axon_axi::Document,
+    mut line: &'b str,
+) -> Result<Vec<(MethodCodec<'a>, &'b str)>, Status> {
+    let mut steps = Vec::new();
+    let mut target = String::from("Filesystem");
     loop {
         let (name, input) = line.split_once(' ').ok_or(Status::INVALID_ARGS)?;
         let (json, rest) = split_json(input).map_err(|_| Status::INVALID_ARGS)?;
@@ -40,11 +44,10 @@ fn invoke(scope: Handle, mut slot: OwnedHandle, mut line: &str) -> Result<String
                     .ok_or(Status::INVALID_ARGS)?,
             )
         };
-        let id = axon_rt::axi::protocol_id(&slot)?;
         let protocol = doc
             .protocols
             .iter()
-            .find(|p| p.id == id)
+            .find(|p| p.name == target)
             .ok_or(Status::PROTOCOL_MISMATCH)?;
         let method = protocol
             .methods
@@ -56,8 +59,47 @@ fn invoke(scope: Handle, mut slot: OwnedHandle, mut line: &str) -> Result<String
         if method.annotations.contains(&Annotation::RequiresApproval) {
             return Err(Status::ACCESS_DENIED);
         }
-        let codec = MethodCodec::new(&doc, &[], &protocol.name, name)
+        let codec = MethodCodec::new(doc, &[], &protocol.name, name)
             .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        let wire = codec
+            .arguments()
+            .encode_with_handles(json, 0)
+            .map_err(|_| Status::INVALID_ARGS)?;
+        if wire.len() > IPC_BUFFER_BYTES {
+            return Err(Status::NO_RESOURCES);
+        }
+        steps.push((codec, json));
+        let Some(rest) = next else {
+            return Ok(steps);
+        };
+        let result = axon_axi::parse_type(method.result.as_deref().ok_or(Status::INVALID_ARGS)?)
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        let [ok, _] = result.arguments.as_slice() else {
+            return Err(Status::INVALID_ARGS);
+        };
+        let [child] = ok.arguments.as_slice() else {
+            return Err(Status::INVALID_ARGS);
+        };
+        if result.name != "Result"
+            || ok.name != "slot"
+            || ok.array_len.is_some()
+            || result.array_len.is_some()
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        target.clone_from(&child.name);
+        line = rest;
+    }
+}
+
+fn invoke(scope: Handle, mut slot: OwnedHandle, line: &str) -> Result<String, Status> {
+    let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.fs.axi"))
+        .map_err(|_| Status::BAD_STATE)?;
+    let mut steps = plan(&doc, line)?.into_iter();
+    let mut runtime = Runtime::new(scope)?;
+    loop {
+        let (codec, json) = steps.next().ok_or(Status::INVALID_ARGS)?;
+        // MethodCodec also checks the actual received Slot's full protocol ID.
         let target = Slot::new(runtime.reactor(), slot);
         let request = Packet {
             body: json,
@@ -72,7 +114,7 @@ fn invoke(scope: Handle, mut slot: OwnedHandle, mut line: &str) -> Result<String
                 CallError::Body(_) => Status::INVALID_ARGS,
                 CallError::AttachmentsRequired => Status::PROTOCOL_MISMATCH,
             })?;
-        let Some(next) = next else {
+        if steps.len() == 0 {
             return if reply.handles.is_empty() {
                 Ok(reply.body)
             } else {
@@ -90,6 +132,5 @@ fn invoke(scope: Handle, mut slot: OwnedHandle, mut line: &str) -> Result<String
         }
         let [child] = reply.handles.try_into().map_err(|_| Status::INVALID_ARGS)?;
         slot = child;
-        line = next;
     }
 }
