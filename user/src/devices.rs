@@ -13,6 +13,7 @@ use axon_virtio::{
 };
 
 pub struct Devices {
+    scope: Handle,
     memory: DriverMemory,
     dma_resource: axon_sys::OwnedHandle,
     irq_resource: axon_sys::OwnedHandle,
@@ -38,7 +39,10 @@ impl Devices {
     /// # Safety
     /// Called once with the initial process's kernel-only bootstrap endpoint.
     /// Its VMAR mappings must be retained while any driver is live.
-    pub unsafe fn receive(endpoint: Handle) -> Result<(Self, axon_sys::OwnedHandle), Status> {
+    pub unsafe fn receive(
+        endpoint: Handle,
+        scope: Handle,
+    ) -> Result<(Self, axon_sys::OwnedHandle), Status> {
         let mut buf = alloc::vec![0; MAX_FRAME];
         let record = axon_sys::ipc::reply_recv(endpoint, None, &mut buf, Instant(0))?;
         let (memory, layout, reader, dma_resource, irq_resource) =
@@ -85,6 +89,7 @@ impl Devices {
         let irq_resource = unsafe { axon_sys::OwnedHandle::from_raw(irq_resource) };
         Ok((
             Self {
+                scope,
                 memory,
                 dma_resource: _dma_resource,
                 irq_resource,
@@ -142,6 +147,12 @@ impl Devices {
         key: u64,
     ) -> Result<(), Status> {
         unsafe { axon_sys::irq_bind(device.1.as_handle(), port.as_handle(), key) }
+    }
+    pub fn irq_port(&self, device: &Device, key: u64) -> Result<axon_sys::OwnedHandle, Status> {
+        let port =
+            unsafe { axon_sys::OwnedHandle::from_raw(axon_sys::port_create(self.scope, 4)?) };
+        self.bind_irq(device, &port, key)?;
+        Ok(port)
     }
     pub fn queue(&mut self, device: &mut Device, index: u32) -> Result<Queue, Status> {
         self.queue_window(device, index, 1)
