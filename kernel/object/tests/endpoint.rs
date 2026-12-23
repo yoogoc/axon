@@ -213,6 +213,16 @@ fn slot_retains_only_in_flight_generations() {
         b.base().info().koid
     );
     assert_eq!(a.base().info().handles, 1);
+    slot.unbind().unwrap();
+    assert_eq!(slot.unbind(), Err(Status::NOT_FOUND));
+    assert_eq!(slot.route(5).err(), Some(Status::SHOULD_WAIT));
+    assert_eq!(b.base().info().handles, 0);
+    assert_eq!(route.endpoint().base().info().koid, a.base().info().koid);
+    assert_eq!(
+        Slot::rebind(&slot, &scope, b.clone()),
+        Err(Status::BAD_HANDLE)
+    );
+    assert_eq!(Slot::rebind(&slot, &scope, make(5)), Ok(4));
     drop(route);
     assert_eq!(a.base().info().handles, 0);
     drop((slot, a, b));
