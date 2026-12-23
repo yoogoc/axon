@@ -1,7 +1,7 @@
 //! The first process hosts the trusted MMIO drivers. Only realmd retains
 //! MANAGE rights to their stable slots and per-generation scope controllers.
 use crate::{console::Console, devices::Devices, disk::Disk, files::Files, network::Nic};
-use alloc::rc::Rc;
+use alloc::{collections::BTreeMap, rc::Rc};
 use axon_abi::{Handle, Instant, Status};
 use axon_netd::stack::Stack;
 pub use axon_realmd::builtin::schema;
@@ -28,6 +28,7 @@ pub struct Services {
     pub patches: axon_realmd::patch::PatchLayers,
     pub startup: axon_realmd::builtin::Overrides,
     pub inventory: axon_devmgr::DeviceTree,
+    pub resources: BTreeMap<alloc::string::String, OwnedHandle>,
     pub logger: axon_logd::Logger,
     pub kernel_log: crate::logging::KernelLog,
     pub log_scope: u64,
@@ -177,6 +178,9 @@ fn scope_info(scope: Handle) -> Result<axon_abi::scope_info::ScopeInfo, Status> 
 }
 
 impl Services {
+    pub fn resource(&self, key: &str) -> Option<&OwnedHandle> {
+        self.resources.get(key)
+    }
     pub fn start(
         scope: Handle,
         region: Handle,
@@ -307,6 +311,18 @@ impl Services {
             logger: axon_logd::Logger::new(16),
             kernel_log,
             log_scope: scope_info(scope)?.koid.as_raw(),
+            resources: [
+                (
+                    "resource.dma".into(),
+                    devices.resource_authority("resource.dma")?,
+                ),
+                (
+                    "resource.irq".into(),
+                    devices.resource_authority("resource.irq")?,
+                ),
+            ]
+            .into_iter()
+            .collect(),
             inventory: devices.finish_inventory(),
             rng: rng.ok_or(Status::BAD_STATE)?,
             broker,
