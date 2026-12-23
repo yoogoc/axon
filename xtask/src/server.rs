@@ -312,6 +312,9 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     if !boot.contains(&format!("journald: replayed {records} records")) {
         return Err("unexpected journal length".into());
     }
+    if records > 0 && !term.command("ls /tmp")?.is_empty() {
+        return Err("tmpfs data survived reboot".into());
+    }
     let event = "seq=1 event name=ash/checkpoint bytes=3 ";
     if records == 0 {
         check_server(&mut term, addr)?;
@@ -867,7 +870,201 @@ fn check_file_pager(term: &mut Terminal) -> Result<()> {
     );
     check_mmap(term)?;
     check_dentries(term)?;
-    check_file_calls(term)
+    check_file_calls(term)?;
+    check_tmpfs(term)
+}
+
+fn check_tmpfs(term: &mut Terminal) -> Result<()> {
+    use axon_realmd::patch::{Action, encode_patch};
+    let rw = r#"call fs mount {"device":"tmpfs","read_only":false}"#;
+    let ro = r#"call fs mount {"device":"tmpfs","read_only":true}"#;
+    let create = r#"create {"name":"note","kind":"File","mode":384}"#;
+    let file = format!(r#"{rw} | lookup {{"name":"note"}}"#);
+    let denied = r#"{"Err":"PermissionDenied"}"#;
+    let full = r#"{"Err":"NoSpace"}"#;
+    let patch = encode_patch(1, &[Action::SetFsCounter(true)]).map_err(|_| "encode AP1")?;
+    let baseline = term.command("realm scope")?;
+    let pager = term.command("pager")?;
+    term.check("mount", "tmpfs on /tmp type tmpfs (rw)")?;
+    term.check("ls /", "  tmp")?;
+    for (line, expected) in [
+        ("ls /tmp".to_owned(), ""),
+        (
+            r#"call fs mount {"device":"dev.blk.0","read_only":false}"#.into(),
+            denied,
+        ),
+        (format!("{ROOT_CALL} | {create}"), denied),
+        (format!("{ro} | {create}"), denied),
+        (
+            format!(r#"{rw} | lookup {{"name":"../etc/motd"}}"#),
+            r#"{"Err":"NotFound"}"#,
+        ),
+        (
+            format!(r#"{rw} | {create} | write {{"offset":0,"data":[256]}}"#),
+            "call: Status(-1)",
+        ),
+        (
+            format!(r#"{rw} | {create} | write {{"offset":0,"data":[65]}} | read {{}}"#),
+            "call: Status(-1)",
+        ),
+        (file.clone(), r#"{"Err":"NotFound"}"#),
+        (
+            format!(r#"{rw} | {create} | write {{"offset":0,"data":[65,120,111,110]}}"#),
+            r#"{"Ok":4}"#,
+        ),
+        (format!("{rw} | {create}"), r#"{"Err":"AlreadyExists"}"#),
+        ("cd /tmp".into(), ""),
+        ("pwd".into(), "/tmp"),
+        ("ls".into(), "       2  note"),
+        ("cat note".into(), "Axon"),
+        ("cat -o 2 note".into(), "on"),
+        ("cd ..".into(), ""),
+        ("pwd".into(), "/"),
+        (
+            format!(r#"{ro} | lookup {{"name":"note"}} | write {{"offset":0,"data":[0]}}"#),
+            denied,
+        ),
+        (
+            format!(r#"{file} | write {{"offset":6,"data":[255]}}"#),
+            r#"{"Ok":1}"#,
+        ),
+        (
+            format!(r#"{file} | write {{"offset":1,"data":[88]}}"#),
+            r#"{"Ok":1}"#,
+        ),
+        (
+            format!(r#"{file} | write {{"offset":18446744073709551615,"data":[0]}}"#),
+            full,
+        ),
+        (
+            format!("{file} | getattr {{}}"),
+            r#"{"Ok":{"inode":2,"kind":"File","size":7,"mode":384,"modified_ns":0}}"#,
+        ),
+        (
+            format!(r#"{ro} | lookup {{"name":"note"}} | read {{"offset":0,"len":64}}"#),
+            r#"{"Ok":[65,88,111,110,0,0,255]}"#,
+        ),
+        (
+            format!(r#"{file} | read {{"offset":7,"len":1}}"#),
+            r#"{"Ok":[]}"#,
+        ),
+        (
+            format!(
+                r#"{rw} | create {{"name":"copy.ap1","kind":"File","mode":384}} | write {{"offset":0,"data":{patch:?}}}"#
+            ),
+            r#"{"Ok":16}"#,
+        ),
+        (
+            "patch apply /tmp/copy.ap1".into(),
+            "patch: cannot read patch",
+        ),
+        (
+            format!(r#"{ro} | readdir {{"cookie":0,"limit":1}}"#),
+            r#"{"Ok":[{"name":"note","inode":2,"kind":"File","next_cookie":2}]}"#,
+        ),
+        (
+            format!(r#"{ro} | readdir {{"cookie":2,"limit":1}}"#),
+            r#"{"Ok":[{"name":"copy.ap1","inode":3,"kind":"File","next_cookie":3}]}"#,
+        ),
+        (
+            format!(r#"{ro} | readdir {{"cookie":3,"limit":1}}"#),
+            r#"{"Ok":[]}"#,
+        ),
+        (
+            format!(
+                r#"{rw} | create {{"name":"locked","kind":"File","mode":256}} | write {{"offset":0,"data":[1]}}"#
+            ),
+            denied,
+        ),
+        (
+            format!(r#"{rw} | unlink {{"name":"note"}}"#),
+            "call: Status(-3)",
+        ),
+    ] {
+        let actual = term.command(&line)?;
+        if actual != expected {
+            return Err(format!("{line}: expected {expected:?}, got {actual:?}").into());
+        }
+        if term.command("realm scope")? != baseline {
+            return Err(format!("Scope drift after {line}").into());
+        }
+    }
+    // First touch of the retained 16 KiB allocation may fault in init heap
+    // pages. Only page accounting may grow; compare the entire warmed Scope
+    // on every subsequent operation, including another identical write.
+    let extend = format!(r#"{file} | write {{"offset":16367,"data":[42]}}"#);
+    term.check(&extend, r#"{"Ok":1}"#)?;
+    let warm = term.command("realm scope")?;
+    let field = |name: &str| -> Result<u64> {
+        Ok(baseline
+            .split_once(name)
+            .ok_or("missing scope field")?
+            .1
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .ok_or("missing count")?
+            .parse()?)
+    };
+    let pages = field("phys_pages: ")?;
+    let pending = field("pending=")?;
+    let bytes = field("kernel_bytes: ")?;
+    // An unaligned allocation spans at most five pages. Each page adds
+    // two journal entries (256 bytes); no objects or delegations may change.
+    if !(0..=5).any(|n| {
+        baseline
+            .replacen(
+                &format!("phys_pages: {pages}"),
+                &format!("phys_pages: {}", pages + n),
+                1,
+            )
+            .replacen(
+                &format!("pending={pending}"),
+                &format!("pending={}", pending + 2 * n),
+                1,
+            )
+            .replacen(
+                &format!("kernel_bytes: {bytes}"),
+                &format!("kernel_bytes: {}", bytes + 256 * n),
+                1,
+            )
+            == warm
+    }) {
+        return Err(format!("unexpected tmpfs growth: {baseline} -> {warm}").into());
+    }
+    let mut verify = |line: &str, expected: &str| -> Result<()> {
+        let actual = term.command(line)?;
+        if actual != expected {
+            return Err(format!("{line}: expected {expected:?}, got {actual:?}").into());
+        }
+        if term.command("realm scope")? != warm {
+            return Err(format!("Scope drift after {line}").into());
+        }
+        Ok(())
+    };
+    verify(&extend, r#"{"Ok":1}"#)?;
+    verify(
+        &format!(r#"{file} | write {{"offset":16367,"data":[9,10]}}"#),
+        full,
+    )?;
+    // Compare every byte (including the sparse gap and rejected overwrite)
+    // against the host's expected image, below the dynamic value limit.
+    let mut expected = vec![0u8; 16368];
+    expected[..7].copy_from_slice(b"AXon\0\0\xff");
+    expected[16367] = 42;
+    for (index, chunk) in expected.chunks(480).enumerate() {
+        let offset = index * 480;
+        verify(
+            &format!(r#"{file} | read {{"offset":{offset},"len":480}}"#),
+            &format!(r#"{{"Ok":{chunk:?}}}"#).replace(' ', ""),
+        )?;
+    }
+    if term.command("pager")? != pager {
+        return Err("tmpfs used disk pager".into());
+    }
+    println!(
+        "TMPFS PASS: scoped AXI create/write/read, 16368 bytes verified, sparse quota, directory cookies and patch isolation"
+    );
+    Ok(())
 }
 
 const ROOT_CALL: &str = r#"call fs mount {"device":null,"read_only":true}"#;
