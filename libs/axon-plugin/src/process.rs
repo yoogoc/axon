@@ -205,6 +205,7 @@ pub unsafe fn enter<P: Plugin, S: State + Default>(
     }
     let mut runtime = Runtime::new(scope)?;
     let mut ctx = Ctx::new(&[]);
+    ctx.scope = Some(scope);
     for _ in 0..resource_count {
         ctx.resources
             .push(request.take_handle().ok_or(Status::BAD_HANDLE)?);

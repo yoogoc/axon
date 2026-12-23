@@ -43,6 +43,40 @@ struct Generation {
 }
 
 impl Generation {
+    fn transfer_to(&self, target: &Self, runtime: &mut Runtime) -> Result<(), Status> {
+        use axon_axi::rpc::Packet;
+        let work = async {
+            let exported = self
+                .client
+                .export_state_resources(Packet {
+                    body: ExportStateRequest {},
+                    handles: Vec::new(),
+                })
+                .await
+                .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+            let snapshot = exported.body.map_err(|error| match error {
+                LifecycleError::Unsupported => Status::NOT_SUPPORTED,
+                LifecycleError::Timeout => Status::TIMED_OUT,
+                _ => Status::BAD_STATE,
+            })?;
+            let imported = target
+                .client
+                .import_state_resources(Packet {
+                    body: ImportStateRequest { snapshot },
+                    handles: exported.handles,
+                })
+                .await
+                .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+            if imported.body != Ok(())
+                || target.client.health(HealthRequest {}).await != Ok(Health::Healthy)
+            {
+                return Err(Status::BAD_STATE);
+            }
+            Ok(())
+        };
+        runtime.block_on(runtime.reactor().timeout(work, deadline()?))??
+    }
+
     fn reclaim(self) -> Result<(), Status> {
         drop(self.client);
         self.process.dispose_unbound()
@@ -567,6 +601,7 @@ impl<'boot> Group<'boot> {
     pub fn replace(
         &mut self,
         name: &str,
+        handoff: bool,
         parent: Handle,
         runtime: &mut Runtime,
         events: &mut Vec<Notification>,
@@ -582,14 +617,25 @@ impl<'boot> Group<'boot> {
         if running.slots.len() > 1 || !running.package.manifest.resources.is_empty() {
             return Err(Status::NOT_SUPPORTED);
         }
-        if running.active.is_none() {
-            return Err(Status::BAD_STATE);
-        }
+        let current = running.active.as_ref().ok_or(Status::BAD_STATE)?;
         let candidate = running.prepare(parent, runtime, |key| {
             before.iter().find_map(|item| item.slots.get(key))
         })?;
-        if let Err(error) = running.publish(&candidate) {
+        let commit = (|| {
+            if handoff {
+                running.unbind()?;
+                current.transfer_to(&candidate, runtime)?;
+            }
+            running.publish(&candidate)
+        })();
+        if let Err(error) = commit {
+            let restore = if handoff {
+                running.publish(current)
+            } else {
+                Ok(())
+            };
             let _ = candidate.stop(runtime);
+            restore?;
             return Err(error);
         }
         let previous = running.active.replace(candidate).unwrap();

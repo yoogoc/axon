@@ -61,7 +61,10 @@ exit
 
 `realm replace telemetry-provider` 用原包和原配置启动新进程，健康检查通过后换绑已有 Slot，再释放旧实例。
 用 `realm ls` 查看代数和重启次数，用 `events service/rebound` 查看换绑事件。此命令不写入补丁层，
-不迁移状态，不支持多 Slot 或声明硬件资源的进程。`realm replace net` 仍走网络服务专用路径。
+默认不迁移状态，不支持多 Slot 或声明硬件资源的进程。`realm replace net` 仍走网络服务专用路径。
+`realm replace --handoff telemetry-provider` 暂时解绑 Slot，通过生命周期 RPC 将旧实例的 VMO 快照交给候选实例，
+导入和健康检查成功后再发布。用 `call telemetry calls {}` 比较替换前后的计数。迁移期间新调用可返回
+`SHOULD_WAIT`，尚不保证排空已在途的并发调用。若插件不支持迁移（例如 `hello-service`），恢复原绑定并返回错误。
 `cargo xtask test-plugins --release` 自动验证交互、热替换、错误参数和退出时的服务移除。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
