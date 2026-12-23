@@ -38,8 +38,7 @@ const ITEM: Record<'static> = Record {
 };
 const FIRST: u64 = IMAGE_SECTORS - 2 * (RECORDS_PER_FILE + 1);
 
-#[test]
-fn one_barrier_spans_two_real_64_mib_files() {
+fn before_boundary() -> Volume<Disk> {
     let mut v = Volume::create_segments(Disk::default()).unwrap();
     assert_eq!(RECORDS_PER_FILE, 131071);
     while v.count() + 256 < RECORDS_PER_FILE {
@@ -48,6 +47,12 @@ fn one_barrier_spans_two_real_64_mib_files() {
     while v.count() < RECORDS_PER_FILE - 1 {
         v.append(ITEM).unwrap();
     }
+    v
+}
+
+#[test]
+fn one_barrier_spans_two_real_64_mib_files() {
+    let mut v = before_boundary();
     v.enqueue(1, ITEM).unwrap();
     let last = Record {
         payload: b"new segment",
@@ -71,6 +76,101 @@ fn one_barrier_spans_two_real_64_mib_files() {
     disk = v.into_device();
     disk.0.get_mut(&second).unwrap()[508] ^= 1;
     assert!(matches!(Volume::open(disk), Err(Error::Corrupt)));
+}
+
+// Overlay only this transaction, sharing the checked 64 MiB history. Record
+// every attempted write/flush, including the one that reports failure.
+struct Interrupted<'a> {
+    base: &'a mut Disk,
+    changes: BTreeMap<u64, Sector>,
+    attempts: Vec<Option<u64>>,
+    fail: usize,
+    tear: bool,
+}
+
+impl Device for Interrupted<'_> {
+    fn sectors(&self) -> u64 {
+        self.base.sectors()
+    }
+    fn read(&mut self, sector: u64, out: &mut Sector) -> Result<(), Error> {
+        if let Some(row) = self.changes.get(&sector) {
+            *out = *row;
+            Ok(())
+        } else {
+            self.base.read(sector, out)
+        }
+    }
+    fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error> {
+        self.attempts.push(Some(sector));
+        if self.attempts.len() == self.fail {
+            if self.tear {
+                let mut old = [0; 512];
+                self.read(sector, &mut old)?;
+                old[..256].copy_from_slice(&data[..256]);
+                self.changes.insert(sector, old);
+            }
+            return Err(Error::Io);
+        }
+        self.changes.insert(sector, *data);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        self.attempts.push(None);
+        if self.attempts.len() == self.fail {
+            Err(Error::Io)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn interrupted_rollover_never_publishes_only_one_side_or_retries() {
+    let mut base = before_boundary().into_device();
+    let second = FIRST + RECORDS_PER_FILE + 1;
+    let expected = [Some(second - 1), Some(second + 1), None, Some(FIRST), None];
+    for fail in 1..=expected.len() {
+        for tear in [false, true] {
+            if tear && expected[fail - 1].is_none() {
+                continue;
+            }
+            let disk = Interrupted {
+                base: &mut base,
+                changes: BTreeMap::new(),
+                attempts: Vec::new(),
+                fail,
+                tear,
+            };
+            let mut v = Volume::open(disk).unwrap();
+            v.enqueue(1, ITEM).unwrap();
+            let last = Record {
+                kind: 3,
+                payload: b"checkpoint",
+                ..ITEM
+            };
+            assert_eq!(v.append(last), Err(Error::Io));
+            assert_eq!(v.committed_count(), Err(Error::Uncertain));
+            assert_eq!(v.flush(), Err(Error::Uncertain));
+            assert_eq!(v.append(last), Err(Error::Uncertain));
+            let disk = v.into_device();
+            assert_eq!(disk.attempts, expected[..fail]);
+            let cold = Volume::open(disk);
+            match fail {
+                1 if !tear => assert_eq!(cold.unwrap().count(), RECORDS_PER_FILE - 1),
+                5 => {
+                    // The final flush failed but the complete head reached media.
+                    let mut v = cold.unwrap();
+                    assert_eq!(v.count(), RECORDS_PER_FILE + 1);
+                    v.tail(2, |seq, row| {
+                        assert_eq!(row, if seq == RECORDS_PER_FILE { last } else { ITEM });
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                _ => assert!(matches!(cold, Err(Error::Corrupt))),
+            }
+        }
+    }
 }
 
 #[test]
