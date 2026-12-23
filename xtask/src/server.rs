@@ -429,6 +429,37 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.exact(greet, original)?;
     term.exact("call telemetry.stats total {}", "0")?;
     term.check("patch ls", "active=[]")?;
+    let replace = format!(
+        r#"realm apply_patch {{"realm":0,"patch":{{"layer":"runtime","operations":[{{"Replace":{{"instance":{instance},"manifest":{{"name":"bonjour-service","plugin":"bonjour-service","provides":[{{"key":"hello","protocol":"example.Hello@1"}}],"injects":[],"restart":"Never","config":[0,0,0,0,0,0,0,0],"intercepts":[],"resources":[]}}}}}}]}}}}"#
+    );
+    let bonjour = r#"{"message":"Bonjour, Axon!"}"#;
+    term.exact(&format!("call {replace}"), r#"{"Err":"PermissionDenied"}"#)?;
+    term.exact(
+        &format!("call --approve {}", replace.replace("Hello@1", "Hello@2")),
+        r#"{"Err":"InvalidPatch"}"#,
+    )?;
+    term.exact(
+        &format!("call --approve {}", replace.replace("[0,", "[1,")),
+        r#"{"Err":"InvalidPatch"}"#,
+    )?;
+    term.exact(greet, original)?;
+    term.exact(&format!("call --approve {replace}"), r#"{"Ok":5}"#)?;
+    term.exact(greet, bonjour)?;
+    term.check(
+        "realm ls",
+        "/hello-service    healthy generation=2 restarts=0",
+    )?;
+    shutdown(term, child)?;
+    let (mut term, child, _) = open_terminal(&options, false, None)?;
+    term.check("patch ls", "active=[5]")?;
+    term.exact(greet, bonjour)?;
+    term.check(
+        "realm ls",
+        "/hello-service    healthy generation=1 restarts=0",
+    )?;
+    term.exact("patch revert 5", "patch committed id=5")?;
+    term.exact(greet, original)?;
+    term.check("patch ls", "active=[]")?;
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!(

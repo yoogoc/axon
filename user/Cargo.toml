@@ -29,6 +29,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "bonjour-service"
+path = "src/bonjour_service.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "hello-service"
 path = "src/hello_service.rs"
 test = false

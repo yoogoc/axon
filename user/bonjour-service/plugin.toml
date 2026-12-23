@@ -1,0 +1,6 @@
+[plugin]
+name = "bonjour-service"
+form = "process"
+
+[provide]
+hello = "example.Hello@1"

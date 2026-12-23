@@ -274,6 +274,32 @@ fn publication(
         {
             return Err(Status::BAD_STATE);
         }
+        let replacement = [axon_realmd::patch::ProcessEdit::Replace(
+            "telemetry-provider".into(),
+            "telemetry-provider".into(),
+            Some(alloc::vec::Vec::new()),
+        )];
+        let current = group
+            .provider_endpoint("telemetry")
+            .ok_or(Status::NOT_FOUND)?;
+        let mut events = alloc::vec::Vec::new();
+        if group.commit_batch(&replacement, parent, runtime, &mut events, |_| {
+            Err(Status::CANCELED)
+        }) != Err(Status::CANCELED)
+            || !events.is_empty()
+            || group.provider_endpoint("telemetry") != Some(current)
+            || total(runtime)? != 34u64.to_le_bytes()
+        {
+            return Err(Status::BAD_STATE);
+        }
+        group.commit_batch(&replacement, parent, runtime, &mut events, |_| Ok(()))?;
+        if group.provider_endpoint("telemetry") == Some(current)
+            || group.instance_endpoint("lifecycle-probe") != Some(consumer)
+            || total(runtime)? != 34u64.to_le_bytes()
+            || !matches!(events.as_slice(), [axon_realmd::events::system::Notification::ServiceRebound(first), axon_realmd::events::system::Notification::ServiceRebound(second), axon_realmd::events::system::Notification::StateChanged(_)] if first.generation == 3 && second.generation == 3)
+        {
+            return Err(Status::BAD_STATE);
+        }
         drop(retained);
         drop(observer);
         group.stop(runtime)?;
@@ -293,6 +319,9 @@ fn publication(
         }
     }
     axon_rt::println!("realmd: 96 concurrent increments across 3 handoffs, Scope unchanged");
+    axon_rt::println!(
+        "realmd: AP4 Replace preserved VMO state and consumer on rollback and commit"
+    );
     Ok(())
 }
 
