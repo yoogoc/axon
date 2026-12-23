@@ -254,6 +254,14 @@ impl<'boot> Group<'boot> {
             }
             packages.push((package, axon_axi::message::Bytes(config)));
         }
+        let mut provided = BTreeMap::new();
+        for (package, _) in &packages {
+            for service in &package.manifest.provides {
+                if provided.insert(service.key.clone(), ()).is_some() {
+                    return Err(Status::ALREADY_EXISTS);
+                }
+            }
+        }
         let mut group = Self::default();
         if packages.is_empty() {
             return Ok(group);
