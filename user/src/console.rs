@@ -77,6 +77,10 @@ impl Console {
             }
             let (_, _, _, _, _, _, _) =
                 unsafe { axon_sys::port_wait(self.irq_port.as_handle(), Instant(deadline)) }?;
+            let status = self.device.0.interrupt_status();
+            if status != 0 {
+                self.device.0.acknowledge_interrupt(status);
+            }
             unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
         }
     }
