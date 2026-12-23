@@ -96,6 +96,28 @@ impl DeviceTree {
         Ok(())
     }
 
+    /// Atomically transfer one device binding to a replacement driver
+    /// instance. The old binding remains intact if validation fails.
+    pub fn rebind_driver(&mut self, path: &str, old: u64, new: u64) -> Result<(), Error> {
+        let index = self.index(path)?;
+        if old == 0 || new == 0 {
+            return Err(Error::InvalidInstance);
+        }
+        if self.devices[index].driver_instance != Some(old) {
+            return Err(Error::BindingMismatch);
+        }
+        if old != new
+            && self
+                .devices
+                .iter()
+                .any(|entry| entry.driver_instance == Some(new))
+        {
+            return Err(Error::Duplicate);
+        }
+        self.devices[index].driver_instance = Some(new);
+        Ok(())
+    }
+
     /// Remove every binding owned by an instance during driver teardown.
     pub fn unbind_instance(&mut self, instance: u64) -> Result<usize, Error> {
         if instance == 0 {
@@ -221,5 +243,19 @@ mod tests {
         assert_eq!(tree.unbind_instance(7), Ok(0));
         tree.bind_driver("a", 9).unwrap();
         assert_eq!(tree.bind_driver("b", 9), Err(Error::Duplicate));
+    }
+
+    #[test]
+    fn rebind_is_atomic_and_rejects_stale_or_duplicate_instances() {
+        let mut tree = DeviceTree::new(2);
+        tree.enumerate(Device { name: "a", compatible: "v", irq: None }).unwrap();
+        tree.enumerate(Device { name: "b", compatible: "v", irq: None }).unwrap();
+        tree.bind_driver("a", 7).unwrap();
+        tree.bind_driver("b", 8).unwrap();
+        assert_eq!(tree.rebind_driver("a", 6, 9), Err(Error::BindingMismatch));
+        assert_eq!(tree.rebind_driver("a", 7, 8), Err(Error::Duplicate));
+        assert_eq!(tree.rebind_driver("a", 7, 9), Ok(()));
+        assert_eq!(tree.rebind_driver("a", 7, 10), Err(Error::BindingMismatch));
+        assert_eq!(tree.rebind_driver("missing", 9, 10), Err(Error::NotFound));
     }
 }
