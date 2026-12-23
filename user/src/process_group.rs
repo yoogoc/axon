@@ -308,6 +308,7 @@ impl<'boot> Group<'boot> {
                 if service.key.is_empty() {
                     return Err(Status::INVALID_ARGS);
                 }
+                axon_plugin::process::protocol_id(&service.protocol)?;
                 if provided.insert(service.key.clone(), ()).is_some() {
                     return Err(Status::ALREADY_EXISTS);
                 }
