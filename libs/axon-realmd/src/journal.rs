@@ -58,6 +58,97 @@ fn checked_kind(record: Record<'_>) -> Result<EventKind, Error> {
     }
 }
 
+/// One subscription, pinned to the reader's Realm. Snapshot tails stop at the
+/// commit count observed when opened, not when the client submits its Range.
+pub struct Tail<D> {
+    reader: Reader<D>,
+    end: Option<u64>,
+    range: Option<Range>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Progress {
+    Entry(Entry),
+    Pending,
+    Finished,
+}
+
+impl<D: Device> Reader<D> {
+    pub fn subscribe(self, follow: bool) -> Result<Tail<D>, JournalError> {
+        let count = self
+            .volume
+            .try_borrow()
+            .map_err(|_| JournalError::Io)?
+            .committed_count()
+            .map_err(|_| JournalError::Io)?;
+        Ok(Tail {
+            reader: self,
+            end: (!follow).then_some(count),
+            range: None,
+        })
+    }
+}
+
+impl<D: Device> Tail<D> {
+    pub fn start(&mut self, range: Range) -> Result<(), JournalError> {
+        if range.limit == 0 || self.range.is_some() {
+            return Err(JournalError::OutOfRange);
+        }
+        self.range = Some(range);
+        Ok(())
+    }
+
+    /// Call only with completion space. Do not rescan unrelated Realms when a
+    /// follower is idle, and never count their entries against the client's limit.
+    pub fn poll(&mut self) -> Result<Progress, JournalError> {
+        let Some(range) = &mut self.range else {
+            return Ok(Progress::Pending);
+        };
+        if range.limit == 0 {
+            return Ok(Progress::Finished);
+        }
+        let mut volume = self
+            .reader
+            .volume
+            .try_borrow_mut()
+            .map_err(|_| JournalError::Io)?;
+        let realm = self.reader.realm.as_u64();
+        let count = volume.committed_count().map_err(|_| JournalError::Io)?;
+        let end = self.end.unwrap_or(count);
+        let mut found = None;
+        if range.first_seq < end {
+            volume
+                .scan(range.first_seq, |seq, record| {
+                    if record.realm.checked_sub(1) == Some(realm) {
+                        found = Some(project(seq, realm, record, checked_kind(record)?));
+                    }
+                    range.first_seq = seq + 1;
+                    Ok(found.is_none() && range.first_seq < end)
+                })
+                .map_err(|_| JournalError::Io)?;
+        }
+        if let Some(entry) = found {
+            range.limit -= 1;
+            Ok(Progress::Entry(entry))
+        } else if self.end.is_some() {
+            Ok(Progress::Finished)
+        } else {
+            Ok(Progress::Pending)
+        }
+    }
+}
+
+fn project(seq: u64, realm: u64, record: Record<'_>, kind: EventKind) -> Entry {
+    Entry {
+        seq,
+        time: record.time,
+        realm,
+        scope: record.scope,
+        kind,
+        payload: Bytes(record.payload.to_vec()),
+    }
+}
+
 impl<D: Device> JournalServer for Reader<D> {
     async fn append(&self, _: AppendRequest) -> AppendResponse {
         Err(JournalError::PermissionDenied)
@@ -98,14 +189,7 @@ impl<D: Device> JournalServer for Reader<D> {
                 if fixed.next_multiple_of(8) + tails > IPC_BUFFER_BYTES || values > MAX_VALUES {
                     return Ok(false);
                 }
-                page.push(Entry {
-                    seq,
-                    time: record.time,
-                    realm,
-                    scope: record.scope,
-                    kind,
-                    payload: Bytes(record.payload.to_vec()),
-                });
+                page.push(project(seq, realm, record, kind));
                 Ok(page.len() < range.limit as usize)
             })
             .map_err(|_| JournalError::Io)?;

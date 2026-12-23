@@ -205,6 +205,60 @@ fn query_filters_before_counting_matches_and_cannot_expand_realm_authority() {
 }
 
 #[test]
+fn snapshot_pins_the_open_boundary_and_follow_skips_other_realms() {
+    use axon_realmd::journal::Progress::*;
+    let (v, _) = volume(usize::MAX);
+    let sink = VolumeJournal::new(v.clone(), 51, || Ok(34));
+    let subscribe = |follow| Reader::new(v.clone(), ROOT).subscribe(follow).unwrap();
+    ready(sink.append(&event())).unwrap();
+    let mut snapshot = subscribe(false);
+    let mut follower = subscribe(true);
+    ready(sink.append(&event())).unwrap();
+    let page = ready(Reader::new(v.clone(), ROOT).query(query(0, 2))).unwrap();
+    assert_eq!(snapshot.poll(), Ok(Pending));
+    assert_eq!(
+        snapshot.start(query(0, 0).range),
+        Err(JournalError::OutOfRange)
+    );
+    snapshot.start(query(0, 2).range).unwrap();
+    assert_eq!(snapshot.poll(), Ok(Entry(page[0].clone())));
+    assert_eq!(snapshot.poll(), Ok(Finished));
+    follower.start(query(1, 2).range).unwrap();
+    assert_eq!(
+        follower.start(query(0, 1).range),
+        Err(JournalError::OutOfRange)
+    );
+    assert_eq!(follower.poll(), Ok(Entry(page[1].clone())));
+    assert_eq!(follower.poll(), Ok(Pending));
+    ready(sink.append(&bus::Event {
+        realm: 1,
+        ..event()
+    }))
+    .unwrap();
+    assert_eq!(follower.poll(), Ok(Pending));
+    ready(sink.append(&event())).unwrap();
+    assert!(
+        matches!(follower.poll(), Ok(Entry(e)) if e.seq == 3 && e.realm == 0 && e.payload.0 == event().encode().unwrap())
+    );
+    assert_eq!(follower.poll(), Ok(Finished));
+    assert_eq!(snapshot.poll(), Ok(Finished));
+}
+
+#[test]
+fn ambiguous_commit_is_neither_follow_data_nor_eof() {
+    let (v, _) = volume(2);
+    let mut follower = Reader::new(v.clone(), ROOT).subscribe(true).unwrap();
+    follower.start(query(0, 1).range).unwrap();
+    let sink = VolumeJournal::new(v.clone(), 51, || Ok(34));
+    assert!(ready(sink.append(&event())).is_err());
+    assert_eq!(follower.poll(), Err(JournalError::Io));
+    assert!(matches!(
+        Reader::new(v, ROOT).subscribe(false),
+        Err(JournalError::Io)
+    ));
+}
+
+#[test]
 fn query_pages_resume_without_loss_and_fit_dynamic_and_typed_clients() {
     use axon_axi::dynamic::{self, Part};
     let (volume, _) = volume(usize::MAX);

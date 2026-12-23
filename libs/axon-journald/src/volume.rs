@@ -134,6 +134,15 @@ impl<D: Device> Volume<D> {
     pub fn count(&self) -> u64 {
         self.count
     }
+    /// High-water mark for a reader. After an ambiguous commit even an empty
+    /// range must not be mistaken for a healthy end of the journal.
+    pub fn committed_count(&self) -> Result<u64, Error> {
+        if self.uncertain {
+            Err(Error::Uncertain)
+        } else {
+            Ok(self.count)
+        }
+    }
     pub fn into_device(self) -> D {
         self.device
     }
@@ -200,11 +209,9 @@ impl<D: Device> Volume<D> {
         first: u64,
         mut visit: impl FnMut(u64, Record<'_>) -> Result<bool, Error>,
     ) -> Result<(), Error> {
-        if self.uncertain {
-            return Err(Error::Uncertain);
-        }
+        let end = self.committed_count()?;
         let mut sector = [0; 512];
-        for seq in first..self.count {
+        for seq in first..end {
             self.device.read(seq + 1, &mut sector)?;
             if !visit(seq, decode(&sector, seq)?)? {
                 break;
