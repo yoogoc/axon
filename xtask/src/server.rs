@@ -135,6 +135,21 @@ pub fn run(release: bool) -> Result<()> {
     Ok(())
 }
 
+fn check_unchanged(path: &str, before: &[u8]) -> Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != before.len() as u64 {
+        return Err("journal size changed".into());
+    }
+    let mut buf = [0; 16384];
+    for chunk in before.chunks(buf.len()) {
+        file.read_exact(&mut buf[..chunk.len()])?;
+        if &buf[..chunk.len()] != chunk {
+            return Err("journal contents changed".into());
+        }
+    }
+    Ok(())
+}
+
 fn startup_override(options: &qemu::Options) -> Result<()> {
     let disk = options.journal.as_ref().ok_or("no test journal")?;
     let before = std::fs::read(disk)?;
@@ -165,9 +180,7 @@ fn startup_override(options: &qemu::Options) -> Result<()> {
         }
     }
     shutdown(term, child)?;
-    if before != std::fs::read(disk)? {
-        return Err("temporary layer modified durable journal".into());
-    }
+    check_unchanged(disk, &before)?;
     println!("STARTUP PASS: temporary overrides above 7 records, journal byte-identical");
     Ok(())
 }
@@ -234,7 +247,9 @@ pub fn test_rollover(release: bool) -> Result<()> {
 
 fn rollover(mut options: qemu::Options) -> Result<()> {
     let path = format!("target/test-rollover-{}.journal", std::process::id());
-    let first = crate::journal::near_boundary(&path)?;
+    // Only the guest writes the boundary batch and subsequent checkpoint.
+    let first = axon_journald::volume::RECORDS_PER_FILE - 1;
+    crate::journal::history(&path, first)?;
     options.journal = Some(path.clone());
     let (mut term, child, boot) = launch(&options)?;
     journal::backfill(&mut term, &boot, first, 10)?;
@@ -257,6 +272,32 @@ fn rollover(mut options: qemu::Options) -> Result<()> {
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!("SEGMENT PASS: guest backfill crossed 64 MiB, durable append and cold Channel replay");
+    full_segments(options)
+}
+
+fn full_segments(mut options: qemu::Options) -> Result<()> {
+    let path = format!("target/test-full-segments-{}.journal", std::process::id());
+    let capacity = 2 * axon_journald::volume::RECORDS_PER_FILE;
+    crate::journal::history(&path, capacity)?;
+    options.journal = Some(path.clone());
+    let before = std::fs::read(&path)?;
+    let (mut term, child, boot) = launch(&options)?;
+    if !boot.contains(&format!("journald: replayed {capacity} records"))
+        || !boot.contains("journald: volume full, 2 early logs in memory only")
+    {
+        return Err("full segmented history failed to recover".into());
+    }
+    term.check(
+        "journal tail",
+        &format!("seq={} log Info test.history: \"prior\"", capacity - 1),
+    )?;
+    term.check(r#"call events publish {"event":{"name":"ash/overflow","realm":0,"payload":[],"durable":true},"mode":"Emit"}"#, r#"{"Err":"Disconnected"}"#)?;
+    shutdown(term, child)?;
+    check_unchanged(&path, &before)?;
+    std::fs::remove_file(path)?;
+    println!(
+        "FULL SEGMENTS PASS: {capacity} records recovered and no writes beyond the final file"
+    );
     Ok(())
 }
 

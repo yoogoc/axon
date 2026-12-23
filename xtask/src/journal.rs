@@ -68,11 +68,10 @@ pub fn provision(path: &str, fresh: bool) -> io::Result<()> {
         .map_err(|e| io::Error::other(format!("journal {path}: {e:?}")))
 }
 
-/// Build a valid history ending one record before rollover. Only the guest
-/// writes the boundary batch and the subsequent durable checkpoint.
-pub fn near_boundary(path: &str) -> Result<u64, Box<dyn std::error::Error>> {
+/// Fill a fresh test volume to an exact watermark using valid AXI records.
+pub fn history(path: &str, target: u64) -> Result<(), Box<dyn std::error::Error>> {
     use axon_axi::dynamic::Codec;
-    use axon_journald::volume::{RECORDS_PER_FILE, Record};
+    use axon_journald::volume::Record;
     use axon_realmd::{events::durable::DISK_ROOT, journal::LOG};
     let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.log.axi"))
         .map_err(|_| "invalid log schema")?;
@@ -91,13 +90,12 @@ pub fn near_boundary(path: &str) -> Result<u64, Box<dyn std::error::Error>> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut v = Volume::open(Image(file)).map_err(|_| "cannot open new journal")?;
     let batch = [row; 512];
-    let target = RECORDS_PER_FILE - 1;
     while v.count() < target {
         let n = batch.len().min((target - v.count()) as usize);
         v.append_batch(&batch[..n])
             .map_err(|e| format!("history write: {e:?}"))?;
     }
-    Ok(target)
+    Ok(())
 }
 
 pub fn verify_boundary(path: &str) -> io::Result<()> {
