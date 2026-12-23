@@ -53,6 +53,14 @@ fn files_are_disjoint_and_only_the_expected_chains_can_mount() {
     files.file(1).unwrap().read(0, &mut out).unwrap();
     assert_eq!(out, [2; 512]);
     assert!(files.file(1).unwrap().read(u64::MAX, &mut out).is_err());
+    let mut file = files.file(0).unwrap();
+    let mut pair = [[7; 512]; 2];
+    for offset in [FILE_SECTORS - 1, FILE_SECTORS, u64::MAX] {
+        assert_eq!(file.read_many(offset, &mut pair), Err(Error::Invalid));
+        assert_eq!(pair, [[7; 512]; 2]);
+    }
+    file.read_many(FILE_SECTORS - 2, &mut pair).unwrap();
+    assert_eq!(pair, [[0; 512], [1; 512]]);
     let mut dirty = Disk::default();
     dirty.0.insert(SECTORS - 1, [3; 512]);
     assert!(matches!(Files::create(dirty), Err(Error::Invalid)));

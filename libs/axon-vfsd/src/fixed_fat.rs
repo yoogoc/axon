@@ -17,6 +17,13 @@ pub trait Media {
     type Error;
     fn sectors(&self) -> u64;
     fn read(&mut self, sector: u64, out: &mut Sector) -> Result<(), Self::Error>;
+    /// Called with a range already bounded by the file and device geometry.
+    fn read_many(&mut self, sector: u64, out: &mut [Sector]) -> Result<(), Self::Error> {
+        for (i, buf) in out.iter_mut().enumerate() {
+            self.read(sector + i as u64, buf)?;
+        }
+        Ok(())
+    }
     fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Self::Error>;
     fn sync(&mut self) -> Result<(), Self::Error>;
 }
@@ -137,11 +144,14 @@ pub struct File<'a, D> {
 }
 impl<D: Media> File<'_, D> {
     pub fn read(&mut self, sector: u64, out: &mut Sector) -> Result<(), Error<D::Error>> {
-        if sector >= FILE_SECTORS {
+        self.read_many(sector, core::slice::from_mut(out))
+    }
+    pub fn read_many(&mut self, sector: u64, out: &mut [Sector]) -> Result<(), Error<D::Error>> {
+        if sector >= FILE_SECTORS || out.len() as u64 > FILE_SECTORS - sector {
             return Err(Error::Invalid);
         }
         self.device
-            .read(self.start + sector, out)
+            .read_many(self.start + sector, out)
             .map_err(Error::Io)
     }
     pub fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error<D::Error>> {
