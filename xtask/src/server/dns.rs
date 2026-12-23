@@ -34,7 +34,8 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
             }
         }
     });
-    let (mut term, child, _) = launch_network(options, false, Some(addr.port()))?;
+    let (mut term, child, boot) = launch_network(options, false, Some(addr.port()))?;
+    super::journal::backfill(&mut term, &boot, 0, 14)?;
     term.check(
         "call net addresses {}",
         r#"[{"V4":{"octets":[192,0,2,10]}},{"V6":{"octets":[254,128,0,0,0,0,0,0,80,84,0,255,254,18,52,86]}}]"#,
