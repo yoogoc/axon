@@ -851,6 +851,7 @@ pub fn test_devices(release: bool) -> Result<()> {
         term.check("mmap /etc", "NotFile")?;
         term.check("mmap /etc/motd", "readonly=ok eof=ok stream=ok")?;
         if profile == qemu::Profile::Server {
+            check_log_write(&mut term, BOOT)?;
             check_kvd(&mut term, || Ok(()))?;
         }
         shutdown(term, child)?;
@@ -1280,26 +1281,13 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             term.check("patch revert 1", "patch committed id=1")?;
             term.check("patch revert 1", "not active")?;
             term.check("patch ls", base)?;
-            term.check("slot describe log", "axon.log.Sink@1")?;
-            let prior = term.command("journal query log")?;
-            term.check(r#"call log write {"record":{"level":"Error","target":"bad target","message":"skip","fields":{}}}"#, "call: Status(-1)")?;
-            term.check(r#"call log write {"record":{"level":"Warn","target":"kernel","message":"supervised EL0 exception: Breakpoint","fields":{"seq":"2"}}}"#, "call: Status(-1)")?;
-            if term.command("journal query log")? != prior {
-                return Err("invalid log was persisted".into());
-            }
-            journal::follow_log(&mut term)?;
-            term.check(
-                &format!("call log write {LOG_REQUEST}"),
-                r#"[Warn] driver.test: "retry" {"iface": "eth0", "reason": "late"}"#,
-            )?;
-            journal::wait_log(&mut term)?;
-            check_log(&mut term)?;
+            check_log_write(&mut term, DRIVER_LOG)?;
         }
         APPROVE => {
             if boot.contains("driver.test: ") {
                 return Err("re-emitted historical log".into());
             }
-            check_log(&mut term)?;
+            check_log(&mut term, DRIVER_LOG)?;
             term.check("patch ls", base)?;
             term.check("realm counter status", "fs counter off")?;
             for (filter, expected) in [
@@ -1371,7 +1359,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             )?;
             journal::replay(&mut term)?;
             term.check("realm counter status", "fs counter off")?;
-            check_log(&mut term)?;
+            check_log(&mut term, DRIVER_LOG)?;
         }
         _ => unreachable!(),
     }
@@ -1415,7 +1403,22 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
 
 const LOG_REQUEST: &str = r#"{"record":{"level":"Warn","target":"driver.test","message":"retry","fields":{"iface":"eth0","reason":"late"}}}"#;
 
-fn check_log(term: &mut Terminal) -> Result<()> {
+fn check_log_write(term: &mut Terminal, sequence: u64) -> Result<()> {
+    term.check("slot describe log", "axon.log.Sink@1")?;
+    let prior = term.command("journal query log")?;
+    term.exact(r#"call log write {"record":{"level":"Error","target":"bad target","message":"skip","fields":{}}}"#, "call: Status(-1)")?;
+    term.exact(r#"call log write {"record":{"level":"Warn","target":"kernel","message":"supervised EL0 exception: Breakpoint","fields":{"seq":"2"}}}"#, "call: Status(-1)")?;
+    term.exact("journal query log", &prior)?;
+    journal::follow_log(term, sequence)?;
+    term.check(
+        &format!("call log write {LOG_REQUEST}"),
+        r#"[Warn] driver.test: "retry" {"iface": "eth0", "reason": "late"}"#,
+    )?;
+    journal::wait_log(term, sequence)?;
+    check_log(term, sequence)
+}
+
+fn check_log(term: &mut Terminal, sequence: u64) -> Result<()> {
     use axon_axi::{
         Message,
         dynamic::{self, Part},
@@ -1425,7 +1428,7 @@ fn check_log(term: &mut Terminal) -> Result<()> {
         .map_err(|_| "bad log schema")?;
     let expected = dynamic::encode(&doc, "Sink", "write", Part::Arguments, LOG_REQUEST)
         .map_err(|_| "invalid sample log")?;
-    let rows = term.command(&format!(r#"call journal query {{"filter":{{"realm":0,"scope":null,"kind":"Log"}},"range":{{"first_seq":{DRIVER_LOG},"limit":1}}}}"#))?;
+    let rows = term.command(&format!(r#"call journal query {{"filter":{{"realm":0,"scope":null,"kind":"Log"}},"range":{{"first_seq":{sequence},"limit":1}}}}"#))?;
     let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.journal.axi"))
         .map_err(|_| "bad journal schema")?;
     let body = dynamic::encode(&doc, "Journal", "query", Part::Return, &rows)
@@ -1433,13 +1436,15 @@ fn check_log(term: &mut Terminal) -> Result<()> {
     let records = QueryResponse::decode(&body)
         .map_err(|_| "bad journal bytes")?
         .map_err(|_| "failed log query")?;
-    if !matches!(records.as_slice(), [entry] if entry.seq == DRIVER_LOG && entry.realm == 0 && entry.scope != 0 && entry.time != 0 && entry.kind == EventKind::Log && entry.payload.0 == expected)
+    if !matches!(records.as_slice(), [entry] if entry.seq == sequence && entry.realm == 0 && entry.scope != 0 && entry.time != 0 && entry.kind == EventKind::Log && entry.payload.0 == expected)
     {
         return Err(format!("bad persisted log: {rows}").into());
     }
     term.check(
         "journal query log",
-        &format!(r#"seq={DRIVER_LOG} log Warn driver.test: "retry" {{"iface": "eth0", "reason": "late"}}"#),
+        &format!(
+            r#"seq={sequence} log Warn driver.test: "retry" {{"iface": "eth0", "reason": "late"}}"#
+        ),
     )
 }
 
