@@ -480,6 +480,36 @@ fn logs_survive_cold_recovery_without_replaying_outputs_or_changing_patch_order(
 }
 
 #[test]
+fn cold_recovery_and_public_readers_enforce_the_durable_writer_boundary() {
+    use axon_realmd::events::{durable::open_and_recover, system};
+    let reject = |row: Record<'_>| {
+        let (v, flushes) = volume(usize::MAX);
+        v.borrow_mut().append(row).unwrap();
+        let reader = Reader::new(v.clone(), ROOT);
+        assert_eq!(ready(reader.query(query(0, 1))), Err(JournalError::Io));
+        let mut tail = reader.subscribe(false).unwrap();
+        tail.start(query(0, 1).range).unwrap();
+        assert_eq!(tail.poll(), Err(JournalError::Io));
+        drop(tail);
+        assert_eq!(recover(&mut v.borrow_mut()), Err(Error::Corrupt));
+        let disk = Rc::into_inner(v).unwrap().into_inner().into_device();
+        assert!(matches!(open_and_recover(disk), Err(Error::Corrupt)));
+        assert_eq!(flushes.get(), 2);
+    };
+    for &name in system::NAMES.iter().chain([&"net/pre-connect"]) {
+        let event = bus::Event {
+            name: name.into(),
+            ..event()
+        };
+        reject(record(DURABLE_EVENT, &event.encode().unwrap()));
+    }
+    reject(Record {
+        scope: 0,
+        ..record(DURABLE_EVENT, &event().encode().unwrap())
+    });
+}
+
+#[test]
 fn valid_sector_crc_does_not_authorize_bad_records() {
     let encoded = event().encode().unwrap();
     let invalid_name = bus::Event {

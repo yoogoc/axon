@@ -40,7 +40,7 @@ impl<D> VolumeJournal<D> {
 impl<D: Device> VolumeJournal<D> {
     fn commit(&self, event: &Event, bytes: &[u8]) -> Result<u64, BusError> {
         check_name(&event.name)?;
-        if event.name == super::PRE_CONNECT || super::system::NAMES.contains(&event.name.as_str()) {
+        if super::reserved(&event.name) {
             return Err(BusError::PermissionDenied);
         }
         if !event.durable || bytes.len() > MAX_PAYLOAD || self.scope == 0 {
@@ -140,11 +140,14 @@ impl<D: Device> wire::JournalServer for EventWriter<D> {
 }
 
 pub fn decode_event(record: Record<'_>) -> Result<Event, Error> {
-    if record.kind != DURABLE_EVENT || record.payload.len() > MAX_PAYLOAD {
+    if record.kind != DURABLE_EVENT || record.scope == 0 || record.payload.len() > MAX_PAYLOAD {
         return Err(Error::Corrupt);
     }
     let event = Event::decode_with_handles(record.payload, 0).map_err(|_| Error::Corrupt)?;
-    if !event.durable || event.realm.checked_add(1) != Some(record.realm) {
+    if !event.durable
+        || super::reserved(&event.name)
+        || event.realm.checked_add(1) != Some(record.realm)
+    {
         return Err(Error::Corrupt);
     }
     check_name(&event.name).map_err(|_| Error::Corrupt)?;

@@ -271,6 +271,10 @@ impl<T: Transport, J> Drop for Session<T, J> {
     }
 }
 
+fn reserved(name: &str) -> bool {
+    name == PRE_CONNECT || system::NAMES.contains(&name)
+}
+
 fn check_name(name: &str) -> Result<(), BusError> {
     if name.len() > MAX_NAME_BYTES
         || !name.split_once('/').is_some_and(|(domain, key)| {
@@ -542,10 +546,7 @@ impl<T: Transport, J: Journal> bus::BusResourceServer<T::Handle> for Session<T, 
         &self,
         request: Packet<bus::PublishRequest, T::Handle>,
     ) -> Packet<PublishResponse, T::Handle> {
-        if !request.handles.is_empty()
-            || request.body.event.name == PRE_CONNECT
-            || system::NAMES.contains(&request.body.event.name.as_str())
-        {
+        if !request.handles.is_empty() || reserved(&request.body.event.name) {
             return plain(Err(BusError::PermissionDenied));
         }
         plain(self.publish_event(request.body).await)
