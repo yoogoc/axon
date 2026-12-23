@@ -178,7 +178,7 @@ impl Running<'_> {
         } else if let Some(active) = self.active.as_ref() {
             let work = active.client.health(HealthRequest {});
             match runtime.block_on(runtime.reactor().timeout(work, deadline()?)) {
-                Ok(Ok(Ok(Health::Healthy | Health::Starting))) => false,
+                Ok(Ok(Ok(Health::Healthy))) => false,
                 Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => true,
             }
         } else {
