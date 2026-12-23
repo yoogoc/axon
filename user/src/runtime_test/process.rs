@@ -58,6 +58,9 @@ pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Stat
     }
     axon_rt::println!("realmd: loaded AXI Manifest for {}", manifest.name);
     let mut runtime = Runtime::new(parent)?;
+    if fs.get("lifecycle-probe.manifest").is_some() {
+        rollback(parent, fs, &mut runtime)?;
+    }
     generation(parent, &package, &mut runtime, 1)?;
     let baseline = super::scope_info(parent)?;
     for id in 2..=4 {
@@ -79,5 +82,30 @@ pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Stat
         return Err(Status::BAD_STATE);
     }
     axon_rt::println!("axon-plugin: main! launched 4 isolated generations, Scope unchanged");
+    Ok(())
+}
+
+fn rollback(
+    parent: Handle,
+    fs: &axon_boot::BootFs<'_>,
+    runtime: &mut Runtime,
+) -> Result<(), Status> {
+    use axon_realmd::manager::wire::Operation;
+    let mut first = Package::load(fs, "demo-instance")?.manifest;
+    first.config = Bytes(1u64.encode().map_err(|_| Status::INVALID_ARGS)?);
+    let mut second = Package::load(fs, "lifecycle-probe")?.manifest;
+    second.config = Bytes(0u8.encode().map_err(|_| Status::INVALID_ARGS)?);
+    let operations = alloc::vec![
+        Operation::Add { manifest: first },
+        Operation::Add { manifest: second },
+    ];
+    for _ in 0..3 {
+        let before = super::scope_info(parent)?;
+        let result = crate::process_group::Group::apply(parent, fs, operations.clone(), runtime);
+        if !matches!(result, Err(Status::BAD_STATE)) || super::scope_info(parent)? != before {
+            return Err(Status::BAD_STATE);
+        }
+    }
+    axon_rt::println!("realmd: 3 failed process group launches rolled back, Scope unchanged");
     Ok(())
 }

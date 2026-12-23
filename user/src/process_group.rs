@@ -28,9 +28,18 @@ impl Group {
         if patch.layer != profile.name() {
             return Err(Status::INVALID_ARGS);
         }
+        Self::apply(parent, fs, patch.operations, runtime)
+    }
+
+    pub(crate) fn apply(
+        parent: Handle,
+        fs: &BootFs<'_>,
+        operations: Vec<Operation>,
+        runtime: &mut Runtime,
+    ) -> Result<Self, Status> {
         let mut packages = Vec::new();
         let mut names = alloc::collections::BTreeSet::new();
-        for operation in patch.operations {
+        for operation in operations {
             let Operation::Add { mut manifest } = operation else {
                 return Err(Status::INVALID_ARGS);
             };

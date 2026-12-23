@@ -29,6 +29,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "process-probe"
+path = "src/process_probe.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "demo-instance"
 path = "src/demo_instance.rs"
 test = false

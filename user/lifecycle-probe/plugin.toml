@@ -1,0 +1,5 @@
+[plugin]
+name = "lifecycle-probe"
+version = "0.1.0"
+form = "process"
+binary = "process-probe"
