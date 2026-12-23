@@ -189,6 +189,42 @@ fn cancel_releases_sender_buffer_without_endpoint_disposal() {
 }
 
 #[test]
+fn batch_rebind_validates_all_providers_before_switching_any_route() {
+    use axon_object::slot::Slot;
+    use std::sync::Arc;
+    let scope = owner();
+    let first = Slot::new_with(&scope, 1, 0, |slot| Ok(slot.clone())).unwrap();
+    let second = Slot::new_with(&scope, 2, 0, |slot| Ok(slot.clone())).unwrap();
+    let old = Endpoint::new(&scope).unwrap();
+    let new = Endpoint::new(&scope).unwrap();
+    let wrong = Endpoint::with_protocol(&scope, 1, |endpoint| Ok(endpoint.clone())).unwrap();
+    let _lease = ObjectHandle::new(new.clone(), &scope).unwrap();
+    let switch = |entries: [_; 2]| Slot::rebind_batch(&scope, entries.into_iter().map(Ok));
+    switch([(first.clone(), old.clone()), (second.clone(), old.clone())]).unwrap();
+    let retained = first.route(0).unwrap();
+    assert_eq!(
+        switch([(first.clone(), new.clone()), (first.clone(), new.clone())]),
+        Err(Status::INVALID_ARGS)
+    );
+    assert_eq!(
+        switch([(first.clone(), new.clone()), (second.clone(), wrong)]),
+        Err(Status::PROTOCOL_MISMATCH)
+    );
+    for slot in [&first, &second] {
+        let route = slot.route(0).unwrap();
+        assert_eq!(route.generation, 1);
+        assert!(Arc::ptr_eq(route.endpoint(), &old));
+    }
+    switch([(second.clone(), new.clone()), (first.clone(), new.clone())]).unwrap();
+    for slot in [&first, &second] {
+        let route = slot.route(0).unwrap();
+        assert_eq!(route.generation, 2);
+        assert!(Arc::ptr_eq(route.endpoint(), &new));
+    }
+    assert!(Arc::ptr_eq(retained.endpoint(), &old));
+}
+
+#[test]
 fn quiesce_waits_for_canceled_server_work_and_resumes_without_rebinding() {
     use axon_object::slot::Slot;
     let scope = owner();
