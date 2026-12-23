@@ -103,7 +103,13 @@ pub const CATALOG: &[Schema] = &[
         "axon.net",
         "Interface"
     ),
-    schema!("net.socket", "netd", &["net"], "axon.net", "Socket"),
+    schema!(
+        "net.socket",
+        "netd",
+        &["net", "events", "dev.rng.0"],
+        "axon.net",
+        "Socket"
+    ),
     schema!(
         "net.resolver",
         "netd",

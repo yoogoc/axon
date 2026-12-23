@@ -34,6 +34,7 @@ pub struct Services {
     pub logger: axon_logd::Logger,
     pub console: Console,
     pub network: Option<Stack<Nic>>,
+    pub socket: crate::net_socket::SocketState,
     pub rng: crate::devices::Rng,
     pub sectors: u64,
     pub block_id: Result<alloc::string::String, Status>,
@@ -245,7 +246,7 @@ impl Services {
                 "realm" | "sysgraph" | "devmgr" | "log" => {}
                 "dev.net.0" => nic = Some(Nic::open(devices)?),
                 "net.resolver" if network.is_some() && rng.is_some() => {}
-                "net.socket" if network.is_some() => {}
+                "net.socket" if network.is_some() && bus.is_some() && rng.is_some() => {}
                 "net" => {
                     network = Some(
                         nic.take()
@@ -293,6 +294,7 @@ impl Services {
             startup: Default::default(),
             console: console.ok_or(Status::BAD_STATE)?,
             network,
+            socket: Default::default(),
             sectors,
             block_id,
             realm,

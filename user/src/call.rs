@@ -72,6 +72,9 @@ impl Services {
         if codec.protocol_id() != schema.protocol_id() {
             return Err(Status::PROTOCOL_MISMATCH);
         }
+        if key == "net.socket" {
+            return self.socket_call(&codec, json);
+        }
         // This colocated route has no attachment table. Reject indices before
         // submission, including in requests transformed by an interceptor.
         let args = codec.arguments();
@@ -192,8 +195,6 @@ impl Services {
     ) -> Result<alloc::vec::Vec<u8>, Status> {
         if key == "log" {
             self.log_request(header, body)
-        } else if key == "net.socket" {
-            self.socket_request(header, body)
         } else if key == "net.resolver" {
             self.resolver_request(header, body)
         } else if key == "dev.rng.0" {
