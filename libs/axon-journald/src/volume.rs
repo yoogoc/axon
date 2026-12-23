@@ -34,10 +34,16 @@ pub struct Record<'a> {
     pub payload: &'a [u8],
 }
 
+/// A page of encoded records at most. Deadlines use the host monotonic clock.
+pub const BUFFER_SECTORS: usize = 8;
+pub const FLUSH_NS: u64 = 100_000_000;
+
 pub struct Volume<D> {
     device: D,
     count: u64,
     uncertain: bool,
+    pending: alloc::vec::Vec<Sector>,
+    deadline: u64,
 }
 
 fn crc(bytes: &[u8]) -> u32 {
@@ -128,6 +134,8 @@ impl<D: Device> Volume<D> {
             device,
             count,
             uncertain: false,
+            pending: alloc::vec::Vec::new(),
+            deadline: 0,
         })
     }
 
@@ -143,26 +151,71 @@ impl<D: Device> Volume<D> {
             Ok(self.count)
         }
     }
+    /// Detach without I/O. Call flush before a clean shutdown; uncommitted
+    /// buffered records are intentionally absent on crash recovery.
     pub fn into_device(self) -> D {
         self.device
+    }
+
+    /// Enqueue a non-durable record. A successful return is not a disk ACK.
+    pub fn enqueue(&mut self, now: u64, record: Record<'_>) -> Result<(), Error> {
+        let seq = self.committed_count()? + self.pending.len() as u64;
+        if seq >= SECTORS - 1 {
+            return Err(Error::Full);
+        }
+        if record.payload.len() > MAX_PAYLOAD {
+            return Err(Error::Invalid);
+        }
+        if self.pending.is_empty() {
+            self.deadline = now.saturating_add(FLUSH_NS);
+        }
+        self.pending.push(Self::encode(seq, &record));
+        if self.pending.len() == BUFFER_SECTORS || seq == SECTORS - 2 || now >= self.deadline {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn flush_due(&mut self, now: u64) -> Result<(), Error> {
+        if !self.pending.is_empty() && now >= self.deadline {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<(), Error> {
+        if !self.pending.is_empty() {
+            self.commit(&[])?;
+        }
+        Ok(())
     }
 
     pub fn append(&mut self, record: Record<'_>) -> Result<u64, Error> {
         self.append_batch(core::slice::from_ref(&record))
     }
 
-    /// Commit a nonempty batch under one high-water mark and return its first
-    /// sequence. Validate the entire batch before dirtying any sector.
+    /// Commit earlier buffered records and this nonempty batch in order.
+    /// Return the first sequence of the supplied batch, not the buffered prefix.
     pub fn append_batch(&mut self, records: &[Record<'_>]) -> Result<u64, Error> {
-        let first = self.committed_count()?;
+        if records.is_empty() {
+            return Err(Error::Invalid);
+        }
+        self.commit(records)
+    }
+
+    fn commit(&mut self, records: &[Record<'_>]) -> Result<u64, Error> {
+        let first = self.committed_count()? + self.pending.len() as u64;
         if records.len() as u64 > SECTORS - 1 - first {
             return Err(Error::Full);
         }
-        if records.is_empty() || records.iter().any(|r| r.payload.len() > MAX_PAYLOAD) {
+        if records.iter().any(|r| r.payload.len() > MAX_PAYLOAD) {
             return Err(Error::Invalid);
         }
         let end = first + records.len() as u64;
         self.uncertain = true;
+        for (seq, sector) in (self.count..first).zip(&self.pending) {
+            self.device.write(seq + 1, sector)?;
+        }
         for (seq, record) in (first..end).zip(records) {
             self.device.write(seq + 1, &Self::encode(seq, record))?;
         }
@@ -170,6 +223,7 @@ impl<D: Device> Volume<D> {
         self.device.write(0, &header(end))?;
         self.device.flush()?;
         self.count = end;
+        self.pending.clear();
         self.uncertain = false;
         Ok(first)
     }

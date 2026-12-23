@@ -188,6 +188,62 @@ fn scans_stop_at_the_requested_match_and_propagate_visitor_errors() {
 }
 
 #[test]
+fn oldest_deadline_and_full_page_each_flush_without_exposing_pending_rows() {
+    let mut v = Volume::open_or_create(Disk::blank()).unwrap();
+    v.enqueue(9, ENTRY).unwrap();
+    v.enqueue(FLUSH_NS, ENTRY).unwrap();
+    v.flush_due(FLUSH_NS + 8).unwrap();
+    assert_eq!(v.committed_count(), Ok(0));
+    v.scan(0, |_, _| panic!("early publication")).unwrap();
+    v.flush_due(FLUSH_NS + 9).unwrap();
+    assert_eq!(v.committed_count(), Ok(2));
+    for _ in 1..BUFFER_SECTORS {
+        v.enqueue(FLUSH_NS + 10, ENTRY).unwrap();
+        assert_eq!(v.count(), 2);
+    }
+    v.enqueue(FLUSH_NS + 10, ENTRY).unwrap();
+    let count = 2 + BUFFER_SECTORS as u64;
+    assert_eq!(v.committed_count(), Ok(count));
+    v.enqueue(FLUSH_NS + 11, ENTRY).unwrap();
+    assert_eq!(Volume::open(v.into_device()).unwrap().count(), count);
+}
+
+#[test]
+fn buffered_prefix_survives_validation_failure_and_reserves_remaining_space() {
+    let mut v = Volume::open_or_create(Disk::blank()).unwrap();
+    for _ in 0..SECTORS - 3 {
+        v.append(ENTRY).unwrap();
+    }
+    v.enqueue(0, ENTRY).unwrap();
+    assert_eq!(v.append_batch(&[ENTRY; 2]), Err(Error::Full));
+    assert_eq!(
+        v.append(Record {
+            payload: &[0; MAX_PAYLOAD + 1],
+            ..ENTRY
+        }),
+        Err(Error::Invalid)
+    );
+    assert_eq!(v.count(), SECTORS - 3);
+    v.enqueue(1, ENTRY).unwrap();
+    assert_eq!(v.count(), SECTORS - 1);
+    assert_eq!(v.enqueue(2, ENTRY), Err(Error::Full));
+    assert_eq!(Volume::open(v.into_device()).unwrap().count(), SECTORS - 1);
+}
+
+#[test]
+fn failed_buffered_commit_is_not_retried() {
+    let mut disk = Volume::open_or_create(Disk::blank()).unwrap().into_device();
+    disk.writes_left = 3;
+    let mut v = Volume::open(disk).unwrap();
+    v.enqueue(0, ENTRY).unwrap();
+    assert_eq!(v.flush_due(FLUSH_NS), Err(Error::Io));
+    assert_eq!(v.flush(), Err(Error::Uncertain));
+    assert_eq!(v.enqueue(1, ENTRY), Err(Error::Uncertain));
+    assert_eq!(v.append(ENTRY), Err(Error::Uncertain));
+    assert_eq!(Volume::open(v.into_device()).unwrap().count(), 1);
+}
+
+#[test]
 fn full_log_cannot_overwrite_committed_records() {
     let mut v = Volume::open_or_create(Disk::blank()).unwrap();
     assert_eq!(

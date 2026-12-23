@@ -295,6 +295,48 @@ fn private_event_writer_stamps_metadata_and_cannot_write_other_record_kinds() {
 }
 
 #[test]
+fn durable_ack_commits_prior_buffered_logs_in_order_without_extending_snapshots() {
+    use axon_logd::sink::wire::{Level, Record as Log};
+    use axon_realmd::{
+        events::durable::append_request,
+        journal::{LOG, Progress},
+    };
+    let (v, flushes) = volume(usize::MAX);
+    let bytes = Log {
+        level: Level::Info,
+        target: "boot".into(),
+        message: "ready".into(),
+        fields: Default::default(),
+    }
+    .encode()
+    .unwrap();
+    v.borrow_mut().enqueue(0, record(LOG, &bytes)).unwrap();
+    let subscribe = |follow| {
+        let mut cursor = Reader::new(v.clone(), ROOT).subscribe(follow).unwrap();
+        cursor.start(query(0, 2).range).unwrap();
+        cursor
+    };
+    let mut snapshot = subscribe(false);
+    let mut follower = subscribe(true);
+    assert_eq!(follower.poll(), Ok(Progress::Pending));
+    assert_eq!(flushes.get(), 0);
+    let writer = VolumeJournal::new(v, 37, || Ok(56)).writer(ROOT);
+    assert_eq!(
+        ready(writer.append(append_request(&event()).unwrap())),
+        Ok(1)
+    );
+    assert_eq!(flushes.get(), 2);
+    assert_eq!(snapshot.poll(), Ok(Progress::Finished));
+    assert!(
+        matches!(follower.poll(), Ok(Progress::Entry(e)) if e.seq == 0 && e.kind == EventKind::Log && e.payload.0 == bytes)
+    );
+    assert!(
+        matches!(follower.poll(), Ok(Progress::Entry(e)) if e.seq == 1 && e.kind == EventKind::DurableEvent)
+    );
+    assert_eq!(follower.poll(), Ok(Progress::Finished));
+}
+
+#[test]
 fn snapshot_pins_the_open_boundary_and_follow_skips_other_realms() {
     use axon_realmd::journal::Progress::*;
     let (v, _) = volume(usize::MAX);
