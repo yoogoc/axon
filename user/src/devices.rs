@@ -292,7 +292,8 @@ pub fn wait_irq(
         }
         match unsafe { axon_sys::port_wait(port.as_handle(), axon_abi::Instant(deadline)) } {
             Ok(_) => {
-                let _ = unsafe { axon_sys::irq_ack(irq.as_handle()) };
+                let status = unsafe { axon_sys::irq_ack(irq.as_handle()) }?;
+                let _ = status;
             }
             Err(Status::TIMED_OUT) => return Err(Status::TIMED_OUT),
             Err(error) => return Err(error),
