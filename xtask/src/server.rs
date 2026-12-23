@@ -566,7 +566,7 @@ pub fn test_builtin_interceptors(release: bool) -> Result<()> {
         return Err(format!("missing builtin patch: {revert}").into());
     }
     term.exact(
-        "call --approve realm patch_revert {\"id\":1}",
+        "call --approve realm revert_patch {\"id\":1}",
         r#"{"Ok":null}"#,
     )?;
     term.check(
