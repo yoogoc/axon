@@ -1,5 +1,7 @@
 //! Polled Ethernet networking for a single userspace NIC.
 
+mod lookup;
+pub use lookup::Lookup;
 #[cfg(test)]
 mod tests;
 
@@ -134,6 +136,7 @@ pub struct Stack<D> {
     sockets: SocketSet<'static>,
     dhcp: SocketHandle,
     echo: SocketHandle,
+    dns: lookup::Dns,
 }
 
 impl<D: Ethernet> Stack<D> {
@@ -152,10 +155,12 @@ impl<D: Ethernet> Stack<D> {
         config.random_seed = seed;
         let mut adapter = Adapter::new(device);
         let iface = Interface::new(config, &mut adapter, Instant::from_millis(now_ms));
-        let mut sockets = SocketSet::new(Vec::with_capacity(2));
+        let mut sockets = SocketSet::new(Vec::with_capacity(3));
         let dhcp = sockets.add(dhcpv4::Socket::new());
         let echo = sockets.add(echo_socket());
+        let dns = lookup::Dns::new(&mut sockets);
         Self {
+            dns,
             adapter,
             iface,
             gateway: None,
@@ -196,6 +201,9 @@ impl<D: Ethernet> Stack<D> {
         let now = Instant::from_millis(now_ms);
         // Avoid touching queues without carrier, but still drive lease expiry.
         self.adapter.io_enabled = self.link_up() == Some(true);
+        if !self.adapter.io_enabled {
+            self.dns.invalidate(&mut self.sockets);
+        }
         // Keep timers and the caller making progress even under continuous RX.
         for _ in 0..RX_BUDGET {
             if self
@@ -244,11 +252,17 @@ impl<D: Ethernet> Stack<D> {
     }
 
     fn update_dhcp(&mut self) {
-        let (address, router) = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
-            Some(dhcpv4::Event::Configured(config)) => (Some(config.address), config.router),
-            Some(dhcpv4::Event::Deconfigured) => (None, None),
-            None => return,
-        };
+        let (address, router, servers) =
+            match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
+                Some(dhcpv4::Event::Configured(config)) => {
+                    (Some(config.address), config.router, config.dns_servers)
+                }
+                Some(dhcpv4::Event::Deconfigured) => (None, None, Default::default()),
+                None => return,
+            };
+        let changed = self.iface.ip_addrs().first().copied() != address.map(IpCidr::Ipv4)
+            || self.gateway != router.map(|ip| ip.octets());
+        self.dns.configure(&mut self.sockets, &servers, changed);
         self.iface.update_ip_addrs(|addrs| {
             addrs.clear();
             if let Some(cidr) = address {

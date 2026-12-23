@@ -87,6 +87,8 @@ fn reply(message: DhcpMessageType, xid: u32) -> Vec<u8> {
     dhcp.extend_from_slice(&SERVER.octets());
     dhcp.extend_from_slice(&[1, 4, 255, 255, 255, 0, 3, 4]);
     dhcp.extend_from_slice(&SERVER.octets());
+    dhcp.extend_from_slice(&[6, 4]);
+    dhcp.extend_from_slice(&SERVER.octets());
     dhcp.extend_from_slice(&[51, 4, 0, 0, 0, 60, 255]);
 
     let eth = EthernetRepr {
@@ -210,7 +212,7 @@ fn dhcp_installs_address_and_route_then_restarts_after_expiry() {
     take_dhcp(&mut stack.adapter.device, DhcpMessageType::Discover);
 }
 
-fn tcp_peer() -> (Adapter<Nic>, Interface) {
+fn ethernet_peer() -> (Adapter<Nic>, Interface) {
     let mut peer = Adapter::new(Nic::new(SERVER_MAC));
     let mut iface = Interface::new(Config::new(SERVER_MAC.into()), &mut peer, Instant::ZERO);
     iface.update_ip_addrs(|addrs| {
@@ -220,10 +222,109 @@ fn tcp_peer() -> (Adapter<Nic>, Interface) {
 }
 
 #[test]
+fn dns_uses_dhcp_udp_and_discards_unrelated_replies_before_caching() {
+    use crate::dns::Answer;
+    use smoltcp::socket::udp;
+    let mut stack = acquire_lease();
+    let (mut peer, mut iface) = ethernet_peer();
+    let mut sockets = SocketSet::new(Vec::new());
+    let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 1024]);
+    let mut listen = |port| {
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        socket.bind((SERVER, port)).unwrap();
+        sockets.add(socket)
+    };
+    let wrong = listen(54);
+    let server = listen(53);
+    let mut queries = 0;
+    let mut exchange = |stack: &mut Stack<Nic>, start, random| {
+        let mut query = stack.lookup("Host.test.", start, random).unwrap();
+        for ms in start..start + 100 {
+            if let Some(result) = query.poll(ms) {
+                return result.unwrap();
+            }
+            peer.device.rx.append(&mut query.stack.adapter.device.tx);
+            iface.poll(Instant::from_millis(ms), &mut peer, &mut sockets);
+            query.stack.adapter.device.rx.append(&mut peer.device.tx);
+            if let Ok((packet, meta)) = sockets.get_mut::<udp::Socket>(server).recv() {
+                queries += 1;
+                assert_eq!(
+                    meta.endpoint,
+                    (CLIENT, 49152 | (random >> 16) as u16).into()
+                );
+                assert_eq!(&packet[..2], &(random as u16).to_be_bytes());
+                assert_eq!(&packet[12..], b"\x04host\x04test\0\0\x01\0\x01");
+                let mut reply = packet.to_vec();
+                reply[2] = 0x81;
+                reply[7] = 1;
+                reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 3, 0, 4, 192, 0, 2, 99]);
+                sockets
+                    .get_mut::<udp::Socket>(wrong)
+                    .send_slice(&reply, meta.endpoint)
+                    .unwrap();
+                *reply.last_mut().unwrap() = queries;
+                sockets
+                    .get_mut::<udp::Socket>(server)
+                    .send_slice(&reply, meta.endpoint)
+                    .unwrap();
+            }
+        }
+        panic!("DNS did not complete")
+    };
+    assert_eq!(
+        exchange(&mut stack, 10, 0x12345678),
+        Answer {
+            addresses: vec![[192, 0, 2, 1]],
+            ttl_seconds: 3
+        }
+    );
+    stack.commit_replacement(stack.prepare_replacement());
+    assert_eq!(
+        exchange(&mut stack, 1200, 0x8888),
+        Answer {
+            addresses: vec![[192, 0, 2, 1]],
+            ttl_seconds: 1
+        }
+    );
+    assert_eq!(
+        exchange(&mut stack, 3200, 0x9999).addresses,
+        [[192, 0, 2, 2]]
+    );
+    stack.adapter.device.carrier = Some(false);
+    stack.poll(3300);
+    stack.adapter.device.carrier = Some(true);
+    assert_eq!(
+        exchange(&mut stack, 3400, 0xaaaa).addresses,
+        [[192, 0, 2, 3]]
+    );
+    assert_eq!(queries, 3);
+}
+
+#[test]
+fn dns_cancellation_timeout_and_lease_loss_close_the_socket() {
+    use crate::dns::LookupError;
+    let mut stack = acquire_lease();
+    drop(stack.lookup("drop.test", 4, 12).unwrap());
+    stack.poll(5);
+    assert!(stack.adapter.device.tx.is_empty());
+    let mut query = stack.lookup("timeout.test", 6, 45).unwrap();
+    assert_eq!(query.poll(6), None);
+    assert_eq!(query.poll(806), Some(Err(LookupError::TimedOut)));
+    drop(query);
+    let mut query = stack.lookup("lost.test", 59999, 56).unwrap();
+    assert_eq!(query.poll(60003), Some(Err(LookupError::Unreachable)));
+    drop(query);
+    assert_eq!(
+        stack.lookup("lost.test", 60004, 57).err(),
+        Some(LookupError::Unreachable)
+    );
+}
+
+#[test]
 fn replacement_keeps_the_live_lease_and_accepts_a_new_client() {
     let mut stack = acquire_lease();
     let routes = stack.routes();
-    let (mut peer, mut iface) = tcp_peer();
+    let (mut peer, mut iface) = ethernet_peer();
     let mut ms = 4;
     let mut exchange = |stack: &mut Stack<Nic>, port, payload: &[u8]| {
         let mut sockets = SocketSet::new(Vec::new());
@@ -308,7 +409,7 @@ fn replacement_does_not_restore_an_expired_lease() {
 #[test]
 fn echo_survives_backpressure_and_relistens_after_fin() {
     let mut stack = acquire_lease();
-    let (mut peer, mut iface) = tcp_peer();
+    let (mut peer, mut iface) = ethernet_peer();
     let mut sockets = SocketSet::new(Vec::new());
     let data: Vec<u8> = (0..(3 * TCP_BUFFER_LEN + 37)).map(|i| i as u8).collect();
     let mut client = tcp::Socket::new(
