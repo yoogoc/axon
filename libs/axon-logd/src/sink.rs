@@ -1,7 +1,8 @@
 //! Single-executor adapter for `axon.log.Sink@1`. The wire reply is unit,
 //! not a delivery acknowledgement. Check [`Sink::take_result`] after dispatch.
 use crate::{Level, Logger, Record};
-use alloc::vec::Vec;
+use alloc::{string::ToString, vec::Vec};
+use axon_abi::debuglog;
 use axon_axi::Message;
 use axon_journald::volume::MAX_PAYLOAD;
 use core::cell::{Cell, RefCell};
@@ -35,6 +36,56 @@ pub enum Error<E> {
     Output(E),
 }
 
+/// Per-reader cursor, independent of the Logger and Journal sequence spaces.
+#[derive(Default)]
+pub struct KernelCursor(u64);
+
+impl KernelCursor {
+    pub fn first(&self) -> u64 {
+        self.0
+    }
+
+    /// Called only on snapshots from the host's private read grant. As with
+    /// regular writes, an output error after retention must not cause a retry.
+    pub fn merge<B: Backend>(
+        &mut self,
+        sink: &Sink<'_, B>,
+        bytes: &[u8; debuglog::SIZE],
+    ) -> Result<u64, Error<B::Error>> {
+        use debuglog::Level;
+        let row = debuglog::decode(bytes).map_err(|_| Error::InvalidRecord)?;
+        let lost = row.seq.checked_sub(self.0).ok_or(Error::InvalidRecord)?;
+        let mut fields = alloc::collections::BTreeMap::new();
+        fields.insert("seq".into(), row.seq.to_string());
+        if lost != 0 {
+            fields.insert("lost".into(), lost.to_string());
+        }
+        if row.truncated {
+            fields.insert("truncated".into(), "true".into());
+        }
+        let level = match row.level {
+            Level::Error => wire::Level::Error,
+            Level::Warn => wire::Level::Warn,
+            Level::Info => wire::Level::Info,
+            Level::Debug => wire::Level::Debug,
+            Level::Trace => wire::Level::Trace,
+        };
+        let result = sink.retain(
+            wire::Record {
+                level,
+                target: "kernel".into(),
+                message: row.message.into(),
+                fields,
+            },
+            Some(row.time),
+        );
+        if matches!(result, Ok(_) | Err(Error::Output(_))) {
+            self.0 = row.seq + 1;
+        }
+        result
+    }
+}
+
 pub struct Sink<'a, B: Backend> {
     state: RefCell<(&'a mut Logger, &'a mut B)>,
     result: Cell<Option<Result<u64, Error<B::Error>>>>,
@@ -57,13 +108,23 @@ impl<'a, B: Backend> Sink<'a, B> {
     /// Trusted producers before IPC startup share validation, clock sampling
     /// and retention with the generated Sink server.
     pub fn route(&self, record: wire::Record) -> Result<u64, Error<B::Error>> {
+        if record.target == "kernel" {
+            return Err(Error::InvalidRecord);
+        }
+        self.retain(record, None)
+    }
+
+    fn retain(&self, record: wire::Record, time: Option<u64>) -> Result<u64, Error<B::Error>> {
         let mut state = self.state.try_borrow_mut().map_err(|_| Error::Busy)?;
         let (logger, backend) = &mut *state;
         if logger.capacity == 0 {
             return Err(Error::Disabled);
         }
         let payload = validated_payload(&record).ok_or(Error::InvalidRecord)?;
-        let timestamp = backend.now().map_err(Error::Clock)?;
+        let timestamp = match time {
+            Some(time) => time,
+            None => backend.now().map_err(Error::Clock)?,
+        };
         let level = match record.level {
             wire::Level::Trace => Level::Trace,
             wire::Level::Debug => Level::Debug,

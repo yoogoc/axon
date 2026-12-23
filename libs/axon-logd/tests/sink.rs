@@ -108,6 +108,55 @@ fn generated_dispatch_shares_history_and_fans_out_the_same_record() {
 }
 
 #[test]
+fn kernel_snapshots_share_history_but_not_authority_clocks_or_cursors() {
+    use axon_abi::debuglog;
+    use axon_logd::sink::{KernelCursor, decode_payload};
+    let mut logger = Logger::new(4);
+    let mut output = Output::default();
+    let mut cursor = KernelCursor::default();
+    let server = Sink::new(&mut logger, &mut output);
+    let snapshot = debuglog::Record {
+        seq: u64::MAX - 2,
+        time: 1 << 53,
+        level: debuglog::Level::Warn,
+        message: &"温".repeat(debuglog::TEXT / 3),
+        truncated: true,
+    };
+    let bytes = snapshot.encode().unwrap();
+    assert_eq!(write(&server, sample()), Ok(0));
+    let mut invalid = bytes;
+    invalid[19] = 1;
+    assert_eq!(cursor.merge(&server, &invalid), Err(Error::InvalidRecord));
+    assert_eq!(cursor.first(), 0);
+    assert_eq!(cursor.merge(&server, &bytes), Ok(1));
+    assert_eq!(cursor.first(), snapshot.seq + 1);
+    assert_eq!(cursor.merge(&server, &bytes), Err(Error::InvalidRecord));
+    assert_eq!(write(&server, sample()), Ok(2));
+    let saved = &logger.records()[1];
+    assert_eq!((saved.timestamp, saved.level), (snapshot.time, Level::Warn));
+    assert_eq!(saved.fields["lost"], snapshot.seq.to_string());
+    assert_eq!(saved.fields["seq"], snapshot.seq.to_string());
+    assert_eq!(saved.fields["truncated"], "true");
+    assert_eq!(output.ticks, 2);
+    assert_eq!(output.console, logger.records());
+    let forged = decode_payload(&output.journal[1]).unwrap();
+    assert_eq!(forged.target, "kernel");
+    assert_eq!(forged.message, snapshot.message);
+    output.fail_journal = true;
+    let server = Sink::new(&mut logger, &mut output);
+    assert_eq!(write(&server, forged), Err(Error::InvalidRecord));
+    let last = debuglog::Record {
+        seq: snapshot.seq + 1,
+        ..snapshot
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(cursor.merge(&server, &last), Err(Error::Output("full")));
+    assert_eq!(cursor.first(), u64::MAX);
+    assert!(!logger.records()[3].fields.contains_key("lost"));
+}
+
+#[test]
 fn recovery_revalidates_log_payload_even_with_well_formed_wire_bytes() {
     use axon_logd::sink::decode_payload;
     let original = sample();
