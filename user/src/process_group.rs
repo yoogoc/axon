@@ -180,7 +180,15 @@ impl Running<'_> {
             .is_some()
         {
             self.generation = self.generation.wrapping_add(1);
-            self.launch(parent, runtime, resolve)?;
+            if let Err(error) = self.launch(parent, runtime, resolve) {
+                axon_rt::println!(
+                    "realmd: process {} launch failed: {:?}",
+                    self.package.manifest.name,
+                    error
+                );
+                self.supervisor
+                    .report_exit(true, crate::devices::now_ms()? as u64, limits);
+            }
         }
         Ok(())
     }
