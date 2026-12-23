@@ -13,18 +13,20 @@ use syn::{Error, ItemStruct, LitStr, Token, bracketed, parse::Parser, parse_macr
 
 /// Check a plugin struct against `plugin.toml` relative to its Cargo package.
 /// `manifest` selects another package-relative path for multi-plugin packages.
-/// The generated `PLUGIN_NAME`, `INJECT` and `PROVIDE` constants preserve the
-/// attribute order and realmd's `?key` spelling for optional dependencies.
+/// The generated `PLUGIN_NAME`, `INJECT`, `PROVIDE` and `INTERCEPT` constants
+/// preserve the attribute order and realmd's `?key` spelling for optional dependencies.
 /// Omitted lists mean empty, not unchecked. Protocols are specified in TOML.
 ///
 /// ```
 /// use axon_plugin_macros::plugin;
 /// #[plugin(name = "netd", manifest = "tests/netd/plugin.toml",
-///          inject = ["dev.net", "?telemetry"], provide = ["net.socket"])]
+///          inject = ["dev.net", "?telemetry"], provide = ["net.socket"],
+///          intercept = ["fs"])]
 /// struct Net;
 /// assert_eq!(Net::PLUGIN_NAME, "netd");
 /// assert_eq!(Net::INJECT, &["dev.net", "?telemetry"]);
 /// assert_eq!(Net::PROVIDE, &["net.socket"]);
+/// assert_eq!(Net::INTERCEPT, &["fs"]);
 /// ```
 ///
 /// An optional dependency cannot silently become required.
@@ -56,7 +58,7 @@ fn expand(
 ) -> syn::Result<proc_macro2::TokenStream> {
     let mut name: Option<LitStr> = None;
     let mut manifest: Option<LitStr> = None;
-    let (mut inject, mut provide) = (Vec::new(), Vec::new());
+    let (mut inject, mut provide, mut intercept) = (Vec::new(), Vec::new(), Vec::new());
     let mut seen = BTreeSet::new();
     syn::meta::parser(|meta| {
         let Some(arg) = meta.path.get_ident() else {
@@ -68,19 +70,19 @@ fn expand(
         match arg.to_string().as_str() {
             "name" => name = Some(meta.value()?.parse()?),
             "manifest" => manifest = Some(meta.value()?.parse()?),
-            "inject" | "provide" => {
+            "inject" | "provide" | "intercept" => {
                 let content;
                 let value = meta.value()?;
                 bracketed!(content in value);
                 let keys = content.parse_terminated(|input| input.parse::<LitStr>(), Token![,])?;
-                let list = if arg == "inject" {
-                    &mut inject
-                } else {
-                    &mut provide
+                let list = match arg.to_string().as_str() {
+                    "inject" => &mut inject,
+                    "provide" => &mut provide,
+                    _ => &mut intercept,
                 };
                 list.extend(keys);
             }
-            _ => return Err(meta.error("expected name, manifest, inject or provide")),
+            _ => return Err(meta.error("expected name, manifest, inject, provide or intercept")),
         }
         Ok(())
     })
@@ -114,6 +116,7 @@ fn expand(
     }
     check("inject", &inject, data.inject, &manifest)?;
     check("provide", &provide, data.provide, &manifest)?;
+    check("intercept", &intercept, data.intercept, &manifest)?;
 
     let ident = &item.ident;
     let (generics, ty, bounds) = item.generics.split_for_impl();
@@ -126,6 +129,7 @@ fn expand(
             pub const PLUGIN_NAME: &'static str = #name;
             pub const INJECT: &'static [&'static str] = &[#(#inject),*];
             pub const PROVIDE: &'static [&'static str] = &[#(#provide),*];
+            pub const INTERCEPT: &'static [&'static str] = &[#(#intercept),*];
         }
     })
 }
@@ -137,6 +141,8 @@ struct Manifest {
     inject: BTreeMap<String, Service>,
     #[serde(default)]
     provide: BTreeMap<String, Service>,
+    #[serde(default)]
+    intercept: BTreeMap<String, Service>,
 }
 
 #[derive(Deserialize)]
@@ -192,7 +198,7 @@ fn check(
             Service::Protocol(protocol) => (protocol, None),
             Service::Details { protocol, optional } => (protocol, optional),
         };
-        if section == "provide" && flag.is_some() {
+        if matches!(section, "provide" | "intercept") && flag.is_some() {
             return Err(error("only injections may specify optional"));
         }
         if flag.unwrap_or(false) != optional {
@@ -285,7 +291,7 @@ mod tests {
         );
         reject(
             quote!(#base, provides = []),
-            "expected name, manifest, inject or provide",
+            "expected name, manifest, inject, provide or intercept",
         );
         reject(
             quote!(name = "wrong", manifest = "tests/netd/plugin.toml"),

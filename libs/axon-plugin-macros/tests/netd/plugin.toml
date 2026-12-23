@@ -9,5 +9,8 @@ telemetry = { protocol = "axon.telemetry.Sink@1", optional = true }
 [provide]
 "net.socket" = "axon.net.Socket@1"
 
+[intercept]
+fs = "axon.fs.Filesystem@1"
+
 [resources]
 handles = 4096

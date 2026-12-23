@@ -97,6 +97,47 @@ fn refuses_ambiguous_contracts_and_never_invents_capabilities() {
 }
 
 #[test]
+fn appended_fields_require_explicit_transcoding_before_typed_decode() {
+    let old = parse_and_validate(
+        "package axon.realm; enum RestartPolicy { Never } \
+         struct Service { key:string, protocol:string } \
+         struct Manifest { name:string, plugin:string, provides:vec<Service>, \
+         injects:vec<Service>, restart:RestartPolicy, config:bytes } \
+         protocol Manager { apply(manifest:Manifest); }",
+    )
+    .unwrap();
+    let new = parse_and_validate(
+        "package axon.realm; enum RestartPolicy { Never } \
+         struct Service { key:string, protocol:string } \
+         struct Manifest { name:string, plugin:string, provides:vec<Service>, \
+         injects:vec<Service>, restart:RestartPolicy, config:bytes, \
+         intercepts:vec<Service> } \
+         protocol Manager { apply(manifest:Manifest); }",
+    )
+    .unwrap();
+    let old_codec = Codec::new(&old, &[], "Manager", "apply", Part::Arguments).unwrap();
+    let body = old_codec
+        .encode(
+            r#"{"manifest":{"name":"net","plugin":"p","provides":[],"injects":[],"restart":"Never","config":[]}}"#,
+        )
+        .unwrap();
+    let new_codec = Codec::new(&new, &[], "Manager", "apply", Part::Arguments).unwrap();
+    assert!(new_codec.decode(&body).is_err());
+    let transcoder = Transcoder::new(
+        (&old).into(),
+        (&new).into(),
+        "Manager",
+        "apply",
+        Part::Arguments,
+    )
+    .unwrap();
+    assert_eq!(
+        transcoder.decode(&body).unwrap(),
+        r#"{"manifest":{"name":"net","plugin":"p","provides":[],"injects":[],"restart":"Never","config":[],"intercepts":[]}}"#
+    );
+}
+
+#[test]
 fn resolves_each_sides_imports_and_rejects_incompatible_imported_layouts() {
     let api =
         parse_and_validate("package api; import dep @1; protocol S { get() -> dep.Row; }").unwrap();

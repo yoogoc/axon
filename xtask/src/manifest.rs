@@ -1,6 +1,6 @@
 //! Host-only compilation of process plugin.toml into an axon.realm.Manifest@1 body.
-//! Reject sections the wire type cannot express (e.g. intercept and resources)
-//! rather than silently dropping restrictions or synthesizing capabilities.
+//! Reject sections the wire type cannot express (e.g. resources) rather than
+//! silently dropping restrictions or synthesizing capabilities.
 
 use axon_axi::{Message, message::Bytes};
 use axon_realmd::manager::wire;
@@ -18,6 +18,8 @@ struct Manifest {
     inject: BTreeMap<String, Service>,
     #[serde(default)]
     provide: BTreeMap<String, Service>,
+    #[serde(default)]
+    intercept: BTreeMap<String, Service>,
     lifecycle: Option<Lifecycle>,
 }
 
@@ -79,8 +81,10 @@ impl Service {
         {
             return Err(format!("[{section}] {key:?}: invalid service key").into());
         }
-        if section == "provide" && optional.is_some() {
-            return Err(format!("[provide] {key:?}: only injections may specify optional").into());
+        if matches!(section, "provide" | "intercept") && optional.is_some() {
+            return Err(
+                format!("[{section}] {key:?}: only injections may specify optional").into(),
+            );
         }
         if !valid_protocol(&protocol) {
             return Err(format!("[{section}] {key:?}: invalid AXI protocol {protocol:?}").into());
@@ -140,6 +144,10 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     for (key, entry) in data.provide {
         provides.push(entry.check("provide", key)?.service);
     }
+    let mut intercepts = Vec::new();
+    for (key, entry) in data.intercept {
+        intercepts.push(entry.check("intercept", key)?.service);
+    }
     wire::Manifest {
         name,
         plugin,
@@ -147,6 +155,7 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
         injects,
         restart,
         config: Bytes(Vec::new()),
+        intercepts,
     }
     .encode_with_handles(0)
     .map_err(|e| format!("cannot encode axon.realm.Manifest@1: {e:?}").into())
@@ -194,6 +203,9 @@ mod tests {
         assert_eq!(manifest.provides.len(), 1);
         assert_eq!(manifest.provides[0].key, "net.socket");
         assert_eq!(manifest.provides[0].protocol, "axon.net.Socket@1");
+        assert_eq!(manifest.intercepts.len(), 1);
+        assert_eq!(manifest.intercepts[0].key, "fs");
+        assert_eq!(manifest.intercepts[0].protocol, "axon.fs.Filesystem@1");
         let reordered = r#"
             [plugin]
             name = 'netd'
@@ -203,6 +215,8 @@ mod tests {
             [inject]
             'dev.net' = { protocol = 'axon.dev.NetDevice@1', optional = false }
             telemetry = { optional = true, protocol = 'axon.telemetry.Sink@1' }
+            [intercept]
+            fs = 'axon.fs.Filesystem@1'
         "#;
         assert_eq!(compile(reordered).unwrap(), bytes);
     }
@@ -235,7 +249,6 @@ mod tests {
     fn unrepresentable_or_ambiguous_declarations_fail_closed() {
         assert!(compile(NETD).unwrap_err().to_string().contains("resources"));
         for suffix in [
-            "[intercept]\nfs='p.S@1'",
             "[permissions]\nadmin=true",
             "[config]\nschema='axi/foo.axi#Config'",
             "[lifecycle]\nrestart={policy='sometimes'}",
