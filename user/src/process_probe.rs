@@ -20,7 +20,7 @@ impl Plugin for Probe {
             let protocol = axon_axi::protocol_id("example", "Telemetry", 1);
             let body = 41u64.encode().map_err(|_| Error::InvalidConfig)?;
             let reply = slot
-                .call(protocol as u32, 1, &body)
+                .call(protocol as u32, 0, &body)
                 .await
                 .map_err(|_| Error::ProtocolMismatch)?;
             if u64::decode(&reply) != Ok(42) || ctx.get("fs") != Err(Error::NotFound) {

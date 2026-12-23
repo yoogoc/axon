@@ -107,7 +107,7 @@ fn injection(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
         Endpoint::new(&reactor, &endpoint, 1)?
             .serve(|request| async move {
                 if request.header.protocol != protocol as u32
-                    || request.header.method != 1
+                    || request.header.method != 0
                     || !request.handles.is_empty()
                 {
                     return Err(Status::PROTOCOL_MISMATCH);

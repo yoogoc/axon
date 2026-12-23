@@ -3,9 +3,13 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use axon_abi::Status;
-use axon_axi::Message;
 use axon_plugin::{Ctx, Error, Plugin};
 use axon_rt::executor::Request;
+
+#[allow(dead_code)]
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/example_telemetry.rs"));
+}
 
 #[axon_plugin::plugin(
     name = "telemetry-provider",
@@ -14,18 +18,24 @@ use axon_rt::executor::Request;
 )]
 struct Telemetry;
 
+impl wire::TelemetryServer for Telemetry {
+    async fn increment(&self, request: wire::IncrementRequest) -> wire::IncrementResponse {
+        request.value.wrapping_add(1)
+    }
+}
+
 async fn increment(request: Request) -> Result<Vec<u8>, Status> {
-    if request.header.protocol != axon_axi::protocol_id("example", "Telemetry", 1) as u32
-        || request.header.method != 1
-        || !request.handles.is_empty()
-    {
+    if !request.handles.is_empty() {
         return Err(Status::PROTOCOL_MISMATCH);
     }
-    let value = u64::decode(&request.payload).map_err(|_| Status::INVALID_ARGS)?;
-    value
-        .wrapping_add(1)
-        .encode()
-        .map_err(|_| Status::BAD_STATE)
+    wire::dispatch(
+        &Telemetry,
+        request.header.protocol,
+        request.header.method,
+        &request.payload,
+    )
+    .await
+    .map_err(|_| Status::PROTOCOL_MISMATCH)
 }
 
 impl Plugin for Telemetry {
