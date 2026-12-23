@@ -16,6 +16,8 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const MINIMAL_BUILTINS: usize = 9;
+const SERVER_BUILTINS: usize = 13;
 
 struct Terminal {
     input: ChildStdin,
@@ -881,7 +883,9 @@ fn minimal(release: bool) -> Result<()> {
     options.journal = Some(path.clone());
     let (mut term, child, boot) = launch(&options)?;
     if !boot.contains("init: profile minimal")
-        || !boot.contains("realmd: AXI profile planned 10 services")
+        || !boot.contains(&format!(
+            "realmd: AXI profile planned {MINIMAL_BUILTINS} services"
+        ))
         || boot.contains("netd: DHCPv4 lease ")
     {
         return Err("wrong minimal composition".into());
@@ -894,7 +898,7 @@ fn minimal(release: bool) -> Result<()> {
     term.check("slot describe dev.net.0", "slot: not found")?;
     term.check("call net addresses {}", "call: Status(-10)")?;
     term.check(r#"call realm list {"parent":0}"#, r#"{"Ok":[]}"#)?;
-    journal::backfill(&mut term, &boot, 0, 10)?;
+    journal::backfill(&mut term, &boot, 0, MINIMAL_BUILTINS)?;
     journal::fill(&mut term)?;
     shutdown(term, child)?;
     crate::journal::verify_full(&path)?;
@@ -936,7 +940,7 @@ fn rollover(mut options: qemu::Options) -> Result<()> {
     crate::journal::history(&path, first)?;
     options.journal = Some(path.clone());
     let (mut term, child, boot) = launch(&options)?;
-    journal::backfill(&mut term, &boot, first, 10)?;
+    journal::backfill(&mut term, &boot, first, MINIMAL_BUILTINS)?;
     term.check(r#"call events publish {"event":{"name":"ash/rollover","realm":0,"payload":[0,255,7],"durable":true},"mode":"Emit"}"#, r#"{"Ok":[]}"#)?;
     let page = journal::range(&mut term, first, 6)?;
     if page.len() != 5 || page[4].kind != axon_realmd::journal::wire::EventKind::DurableEvent {
@@ -945,7 +949,7 @@ fn rollover(mut options: qemu::Options) -> Result<()> {
     shutdown(term, child)?;
     crate::journal::verify_boundary(&path)?;
     let (mut term, child, boot) = launch(&options)?;
-    journal::backfill(&mut term, &boot, first + 5, 10)?;
+    journal::backfill(&mut term, &boot, first + 5, MINIMAL_BUILTINS)?;
     if journal::range(&mut term, first, 5)? != page {
         return Err("rollover history changed after reboot".into());
     }
@@ -1061,7 +1065,11 @@ fn check_startup(
         return Err("invalid root switch or nonempty public tmpfs".into());
     }
     let network = options.profile == qemu::Profile::Server;
-    let expected = if network { 14 } else { 10 };
+    let expected = if network {
+        SERVER_BUILTINS + 1
+    } else {
+        MINIMAL_BUILTINS
+    };
     let events = term.command("events")?;
     let mut lines: Vec<_> = events.lines().collect();
     if counter && lines.pop() != Some(counter_event(1, "Active").as_str()) {
@@ -1089,13 +1097,14 @@ fn check_startup(
         let body = pair[0]
             .strip_prefix("service/added ")
             .ok_or("missing addition")?;
-        if pair[1] != format!("instance/state {body} Active")
-            || !seen.insert(body.split_once(' ').ok_or("missing instance")?.0)
-        {
+        let (key, identity) = body.split_once(' ').ok_or("missing instance")?;
+        let provider = if key == "log" { "logd" } else { key };
+        if pair[1] != format!("instance/state {provider} {identity} Active") || !seen.insert(key) {
             return Err(format!("wrong activation: {pair:?}").into());
         }
     }
-    if seen.contains("net") != network
+    if seen.contains("log") != network
+        || seen.contains("net") != network
         || seen.contains("net.resolver") != network
         || seen.contains("net.socket") != network
         || !seen.contains("fs")
@@ -1179,7 +1188,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     }
     for marker in [
         "init: profile server",
-        "realmd: AXI profile planned 14 services",
+        &format!("realmd: AXI profile planned {SERVER_BUILTINS} services"),
         "(ext4, ro), /etc/motd verified",
         "netd: DHCPv4 lease ",
     ] {
@@ -1190,7 +1199,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     if !boot.contains(&format!("journald: replayed {records} records")) {
         return Err("unexpected journal length".into());
     }
-    journal::backfill(&mut term, &boot, records, 14)?;
+    journal::backfill(&mut term, &boot, records, SERVER_BUILTINS)?;
     let event = &format!("seq={} event name=ash/checkpoint bytes=3 ", FIRST_PATCH + 1);
     if records == BOOT {
         check_server(&mut term, addr)?;
