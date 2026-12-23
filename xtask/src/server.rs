@@ -184,6 +184,7 @@ fn minimal(release: bool) -> Result<()> {
     check_file_pager(&mut term)?;
     check_devices(&mut term, &boot, false)?;
     term.check("slot describe net", "slot: not found")?;
+    term.check("slot describe net.resolver", "slot: not found")?;
     term.check("slot describe dev.net.0", "slot: not found")?;
     term.check("call net addresses {}", "call: Status(-10)")?;
     term.check(r#"call realm list {"parent":0}"#, r#"{"Ok":[]}"#)?;
@@ -237,7 +238,7 @@ fn launch_with_monitor(
         return Err("invalid root switch or nonempty public tmpfs".into());
     }
     let network = options.profile == qemu::Profile::Server;
-    let expected = if network { 12 } else { 10 };
+    let expected = if network { 13 } else { 10 };
     let events = term.command("events")?;
     let lines: Vec<_> = events.lines().collect();
     if lines.len() != expected * 2 + 2 + usize::from(network)
@@ -259,6 +260,7 @@ fn launch_with_monitor(
         }
     }
     if seen.contains("net") != network
+        || seen.contains("net.resolver") != network
         || !seen.contains("fs")
         || !seen.contains("dev.rng.0")
         || !boot.contains("(ext4, ro), /etc/motd verified via PageRequest")
@@ -282,6 +284,12 @@ fn check_carrier(term: &mut Terminal) -> Result<()> {
         }
         term.input.write_all(b"\x01c\x01c\r")?;
         term.expect("ash> ", TIMEOUT)?;
+        if mode == "off" {
+            term.check(
+                r#"call net.resolver lookup {"name":"offline.test"}"#,
+                r#"{"Err":"Unreachable"}"#,
+            )?;
+        }
         for key in ["dev.net.0", "net"] {
             let actual = term.command(&format!("call {key} link_up {{}}"))?;
             if actual != state {
@@ -310,7 +318,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     }
     for marker in [
         "init: profile server",
-        "realmd: AXI profile planned 12 services",
+        "realmd: AXI profile planned 13 services",
         "(ext4, ro), /etc/motd verified",
         "netd: DHCPv4 lease ",
     ] {
@@ -698,7 +706,7 @@ fn check_realms(term: &mut Terminal) -> Result<()> {
     term.check("slot describe realm", "axon.realm.Manager@1")?;
     let describe = r#"call realm describe {"realm":0}"#;
     let root = term.command(describe)?;
-    for key in ["fs", "journal", "events", "realm", "net"] {
+    for key in ["fs", "journal", "events", "realm", "net", "net.resolver"] {
         if !root.contains(&format!(r#""name":"{key}","state":"Active""#)) {
             return Err(format!("missing active {key}: {root}").into());
         }
@@ -1412,6 +1420,11 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
     )?;
     term.check("call dev.blk.0 get_id {}", r#""AXON-ROOT-01""#)?;
     term.check("call dev.net.0 link_up {}", "true")?;
+    term.check("slot describe net.resolver", "axon.net.Resolver@1")?;
+    term.check(
+        r#"call net.resolver lookup {"name":"bad..test"}"#,
+        r#"{"Err":"InvalidOption"}"#,
+    )?;
     term.check(
         r#"call dev.console.0 write {"data":[65,88,73]}"#,
         r#"AXI{"Ok":3}"#,

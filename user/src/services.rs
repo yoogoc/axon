@@ -244,6 +244,7 @@ impl Services {
                 }
                 "realm" | "sysgraph" | "devmgr" | "log" => {}
                 "dev.net.0" => nic = Some(Nic::open(devices)?),
+                "net.resolver" if network.is_some() && rng.is_some() => {}
                 "net" => {
                     network = Some(
                         nic.take()

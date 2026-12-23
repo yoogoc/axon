@@ -192,6 +192,8 @@ impl Services {
     ) -> Result<alloc::vec::Vec<u8>, Status> {
         if key == "log" {
             self.log_request(header, body)
+        } else if key == "net.resolver" {
+            self.resolver_request(header, body)
         } else if key == "dev.rng.0" {
             use axon_devmgr::entropy::{Entropy, wire};
             let server = Entropy::new(|bytes| {

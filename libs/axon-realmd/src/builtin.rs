@@ -104,6 +104,13 @@ pub const CATALOG: &[Schema] = &[
         "Interface"
     ),
     schema!(
+        "net.resolver",
+        "netd",
+        &["net", "dev.rng.0"],
+        "axon.net",
+        "Resolver"
+    ),
+    schema!(
         "dev.net.0",
         "virtio-net",
         &["devmgr"],
@@ -239,7 +246,9 @@ pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {
                 }
             }
             _ if profile == Profile::Boot => return Err(Error::WrongProfile),
-            "dev.net.0" | "net" if profile != Profile::Server => return Err(Error::WrongProfile),
+            "dev.net.0" | "net" | "net.resolver" if profile != Profile::Server => {
+                return Err(Error::WrongProfile);
+            }
             _ => services.push(item.service),
         }
     }
@@ -250,7 +259,7 @@ pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {
             && ["fs", "dev.console.0", "events", "realm"]
                 .iter()
                 .any(|&key| !has(key)))
-        || (profile == Profile::Server && !has("net"))
+        || (profile == Profile::Server && (!has("net") || !has("net.resolver")))
     {
         return Err(Error::Missing);
     }

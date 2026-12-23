@@ -22,6 +22,7 @@ mod network;
 mod notifications;
 mod patches;
 mod plugin_process;
+mod resolver;
 mod runtime_test;
 mod services;
 mod tmp_pager;
