@@ -1,5 +1,5 @@
 bundles: [base]
-packages: [demo-instance, demo-counter, lifecycle-probe, telemetry-provider]
+packages: [demo-instance, demo-counter, lifecycle-probe, telemetry-provider, hello-service]
 launch:
   - {package: demo-instance, config: [1, 0, 0, 0, 0, 0, 0, 0]}
   - {package: telemetry-provider}

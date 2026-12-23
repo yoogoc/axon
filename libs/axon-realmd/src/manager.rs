@@ -27,6 +27,10 @@ impl ChildBackend for crate::PlanOnly {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PatchCommand {
     Apply(crate::builtin::Overrides),
+    SetProcess {
+        instance: u64,
+        config: axon_axi::message::Bytes,
+    },
     Revert(u64),
 }
 
@@ -211,6 +215,15 @@ impl<B: ChildBackend> ManagerServer for Manager<'_, B> {
         self.patch(request.realm, |tree| {
             if request.patch.layer != "runtime" {
                 return Err(RealmError::InvalidPatch);
+            }
+            if let [wire::Operation::Set { instance, config }] = request.patch.operations.as_slice()
+                && instance & (1 << 63) != 0
+                && *instance != crate::builtin::FS_COUNTER
+            {
+                return Ok(PatchCommand::SetProcess {
+                    instance: *instance,
+                    config: config.clone(),
+                });
             }
             crate::builtin::Overrides::validate(&request.patch, |key| {
                 tree.declaration_id(self.root, key)

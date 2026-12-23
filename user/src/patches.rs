@@ -51,6 +51,8 @@ impl Services {
         let revoke = |id| self.broker.close_realm(id);
         let scope = self.scope_info()?.koid.as_raw();
         let mut changes = Changes {
+            processes: &mut self.processes,
+            events: &mut self.process_events,
             scope,
             owner: self.scope,
             runtime: &mut self.runtime,
@@ -61,7 +63,7 @@ impl Services {
             journal: &self.journal,
         };
         let mut commit = |tree: &mut Realm<Host>, command| {
-            let apply = matches!(command, PatchCommand::Apply(_));
+            let apply = !matches!(command, PatchCommand::Revert(_));
             let before = tree.get("net");
             let id = changes.commit(tree, command, &approval)?;
             self.committed = Some((apply.then_some(id), tree.get("net") != before));
@@ -178,6 +180,8 @@ pub enum Approval {
 }
 
 struct Changes<'a> {
+    processes: &'a mut crate::process_group::Group<'static>,
+    events: &'a mut Vec<axon_realmd::events::system::Notification>,
     scope: u64,
     owner: axon_abi::Handle,
     runtime: &'a mut axon_rt::executor::Runtime,
@@ -197,6 +201,18 @@ impl Changes<'_> {
     ) -> Result<u64, RealmError> {
         let old = self.startup.resolve(self.patches.effective());
         let change = match command {
+            PatchCommand::SetProcess { instance, config } => {
+                if !matches!(approval, Approval::Runtime) {
+                    return Err(RealmError::PermissionDenied);
+                }
+                let name = self
+                    .processes
+                    .process_name(instance)
+                    .ok_or(RealmError::NotFound)?;
+                self.patches
+                    .set_process(name, &config.0)
+                    .map_err(|_| RealmError::InvalidPatch)?
+            }
             PatchCommand::Apply(ops) => {
                 let id = match approval {
                     Approval::File(id) => *id,
@@ -224,9 +240,6 @@ impl Changes<'_> {
         };
         let next = self.startup.resolve(change.next());
         let id = change.id();
-        if change.process_target().is_some() {
-            return Err(RealmError::InvalidPatch);
-        }
         let replacement = if next.net != old.net {
             Some(
                 self.network
@@ -239,7 +252,7 @@ impl Changes<'_> {
         };
         // Keep both publications behind the same admission gate. On failure
         // restore network routes before retiring the staged interceptor.
-        let mut persist = || {
+        let persist_with = |runtime: &mut axon_rt::executor::Runtime| {
             let writer = axon_realmd::journal::PatchWriter::new(
                 self.journal,
                 self.scope,
@@ -251,8 +264,27 @@ impl Changes<'_> {
                 },
                 &change,
             );
-            crate::durable::persist_patch(self.owner, self.runtime, &writer)
+            crate::durable::persist_patch(self.owner, runtime, &writer)
         };
+        if let Some((name, config)) = change.process_target() {
+            self.processes
+                .configure(
+                    name,
+                    config,
+                    self.owner,
+                    self.runtime,
+                    self.events,
+                    |runtime| persist_with(runtime).map_err(|_| Status::BAD_STATE),
+                )
+                .map_err(|error| match error {
+                    Status::NOT_FOUND => RealmError::NotFound,
+                    Status::INVALID_ARGS | Status::NOT_SUPPORTED => RealmError::InvalidPatch,
+                    _ => RealmError::Busy,
+                })?;
+            change.commit();
+            return Ok(id);
+        }
+        let mut persist = || persist_with(self.runtime);
         let commit = || {
             if replacement.is_some() {
                 realm.replace_group_in(RealmId::ROOT, axon_realmd::builtin::NETD, persist)

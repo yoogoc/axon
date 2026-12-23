@@ -102,6 +102,7 @@ impl Generation {
 struct Running<'boot> {
     id: u64,
     package: Package<'boot>,
+    base_config: axon_axi::message::Bytes,
     config: axon_axi::message::Bytes,
     slots: BTreeMap<String, OwnedHandle>,
     external: BTreeMap<String, OwnedHandle>,
@@ -167,7 +168,7 @@ impl Running<'_> {
         if self.active.is_some() {
             return Err(Status::BAD_STATE);
         }
-        let candidate = self.prepare(parent, runtime, resolve)?;
+        let candidate = self.prepare(parent, runtime, self.config.clone(), resolve)?;
         if let Err(error) = self.publish(&candidate) {
             let unbind = self.unbind();
             let stop = candidate.stop(runtime);
@@ -182,6 +183,7 @@ impl Running<'_> {
         &self,
         parent: Handle,
         runtime: &mut Runtime,
+        config: axon_axi::message::Bytes,
         resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
     ) -> Result<Generation, Status> {
         let expires = deadline()?;
@@ -199,9 +201,11 @@ impl Running<'_> {
         let client = InstanceClient {
             slot: Slot::new(reactor.clone(), slot),
         };
-        let config = self.config.clone();
         let work = async {
             let applied = client.apply(ApplyRequest { config }).await;
+            if applied == Ok(Err(LifecycleError::InvalidConfig)) {
+                return Err(Status::INVALID_ARGS);
+            }
             let health = client.health(HealthRequest {}).await;
             if applied != Ok(Ok(())) || health != Ok(Health::Healthy) {
                 return Err(Status::BAD_STATE);
@@ -408,6 +412,7 @@ impl<'boot> Group<'boot> {
         parent: Handle,
         fs: &BootFs<'boot>,
         profile: axon_realmd::Profile,
+        layers: &axon_realmd::patch::PatchLayers,
         runtime: &mut Runtime,
         resolve: impl Fn(&str) -> Option<&'slot axon_sys::OwnedHandle>,
     ) -> Result<Self, Status> {
@@ -416,7 +421,7 @@ impl<'boot> Group<'boot> {
         if patch.layer != profile.name() {
             return Err(Status::INVALID_ARGS);
         }
-        Self::apply(parent, fs, patch.operations, runtime, resolve)
+        Self::apply_layers(parent, fs, patch.operations, runtime, resolve, layers)
     }
 
     pub(crate) fn apply<'slot>(
@@ -425,6 +430,24 @@ impl<'boot> Group<'boot> {
         operations: Vec<Operation>,
         runtime: &mut Runtime,
         resolve: impl Fn(&str) -> Option<&'slot axon_sys::OwnedHandle>,
+    ) -> Result<Self, Status> {
+        Self::apply_layers(
+            parent,
+            fs,
+            operations,
+            runtime,
+            resolve,
+            &Default::default(),
+        )
+    }
+
+    fn apply_layers<'slot>(
+        parent: Handle,
+        fs: &BootFs<'boot>,
+        operations: Vec<Operation>,
+        runtime: &mut Runtime,
+        resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
+        layers: &axon_realmd::patch::PatchLayers,
     ) -> Result<Self, Status> {
         let mut packages = Vec::new();
         let ordered = axon_realmd::process_plan::order(operations, |key| {
@@ -536,9 +559,15 @@ impl<'boot> Group<'boot> {
                     };
                     slots.insert(service.key.clone(), slot);
                 }
+                let base_config = config;
+                let config = match layers.process_config(&package.manifest.name) {
+                    Some(bytes) => axon_axi::message::Bytes(bytes.to_vec()),
+                    None => base_config.clone(),
+                };
                 let mut running = Running {
                     id: (1u64 << 63) | group.instances.len() as u64,
                     package,
+                    base_config,
                     config,
                     slots,
                     external,
@@ -639,6 +668,56 @@ impl<'boot> Group<'boot> {
         runtime: &mut Runtime,
         events: &mut Vec<Notification>,
     ) -> Result<u64, Status> {
+        self.replace_config(name, handoff, None, parent, runtime, events, |_| Ok(()))
+    }
+
+    pub fn process_name(&self, id: u64) -> Option<&str> {
+        self.instances
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.package.manifest.name.as_str())
+    }
+
+    pub fn configure(
+        &mut self,
+        name: &str,
+        config: Option<&[u8]>,
+        parent: Handle,
+        runtime: &mut Runtime,
+        events: &mut Vec<Notification>,
+        persist: impl FnOnce(&mut Runtime) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        let running = self
+            .instances
+            .iter()
+            .find(|item| item.package.manifest.name == name)
+            .ok_or(Status::NOT_FOUND)?;
+        let bytes = config.unwrap_or(&running.base_config.0);
+        if bytes == running.config.0 {
+            return persist(runtime);
+        }
+        self.replace_config(
+            name,
+            false,
+            Some(axon_axi::message::Bytes(bytes.to_vec())),
+            parent,
+            runtime,
+            events,
+            persist,
+        )
+        .map(|_| ())
+    }
+
+    fn replace_config(
+        &mut self,
+        name: &str,
+        handoff: bool,
+        config: Option<axon_axi::message::Bytes>,
+        parent: Handle,
+        runtime: &mut Runtime,
+        events: &mut Vec<Notification>,
+        persist: impl FnOnce(&mut Runtime) -> Result<(), Status>,
+    ) -> Result<u64, Status> {
         let parent = self.owner.as_ref().map_or(parent, OwnedHandle::as_handle);
         let index = self
             .instances
@@ -652,7 +731,8 @@ impl<'boot> Group<'boot> {
         }
         let current = running.active.as_ref().ok_or(Status::BAD_STATE)?;
         let handoff = handoff || running.package.handoff;
-        let candidate = running.prepare(parent, runtime, |key| {
+        let config = config.unwrap_or_else(|| running.config.clone());
+        let candidate = running.prepare(parent, runtime, config.clone(), |key| {
             before.iter().find_map(|item| item.slots.get(key))
         })?;
         let commit = (|| {
@@ -660,7 +740,12 @@ impl<'boot> Group<'boot> {
             if handoff {
                 current.transfer_to(&candidate, runtime)?;
             }
-            running.publish(&candidate)
+            running.publish(&candidate)?;
+            if let Err(error) = persist(runtime) {
+                running.publish(current)?;
+                return Err(error);
+            }
+            Ok(())
         })();
         if let Err(error) = commit {
             let restore = running.resume();
@@ -669,6 +754,7 @@ impl<'boot> Group<'boot> {
             return Err(error);
         }
         let previous = running.active.replace(candidate).unwrap();
+        running.config = config;
         running.generation = running.generation.wrapping_add(1);
         running.supervisor = Supervisor::default();
         running.report(events);

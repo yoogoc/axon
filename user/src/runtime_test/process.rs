@@ -58,6 +58,9 @@ pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Stat
     }
     axon_rt::println!("realmd: loaded AXI Manifest for {}", manifest.name);
     let mut runtime = Runtime::new(parent)?;
+    if fs.get("hello-service.manifest").is_some() {
+        config_rollback(parent, fs, &mut runtime)?;
+    }
     if fs.get("lifecycle-probe.manifest").is_some() {
         injection(parent, fs)?;
         if fs.get("telemetry-provider.manifest").is_some() {
@@ -245,7 +248,7 @@ fn publication(
         drop(retained);
         drop(observer);
         group.stop(runtime)?;
-        let after = super::scope_info(parent)?;
+        let after = settled_scope(parent, runtime, before)?;
         if group.slot("telemetry").is_some() || after != before {
             for info in [before, after] {
                 axon_rt::println!(
@@ -281,6 +284,21 @@ fn fault(endpoint: Handle, protocol: u32) -> Result<(), Status> {
     Ok(())
 }
 
+fn settled_scope(
+    parent: Handle,
+    runtime: &mut Runtime,
+    before: axon_abi::scope_info::ScopeInfo,
+) -> Result<axon_abi::scope_info::ScopeInfo, Status> {
+    let expires = deadline()?;
+    loop {
+        let after = super::scope_info(parent)?;
+        if after == before || unsafe { axon_sys::clock_get()? } >= expires {
+            return Ok(after);
+        }
+        runtime.block_on(runtime.reactor().sleep(1_000_000))??;
+    }
+}
+
 fn supervision(
     parent: Handle,
     fs: &axon_boot::BootFs<'_>,
@@ -288,12 +306,8 @@ fn supervision(
 ) -> Result<(), Status> {
     let before = super::scope_info(parent)?;
     restart_provider(parent, fs, runtime)?;
-    let expires = deadline()?;
-    while super::scope_info(parent)? != before {
-        if unsafe { axon_sys::clock_get()? } >= expires {
-            return Err(Status::BAD_STATE);
-        }
-        runtime.block_on(runtime.reactor().sleep(1_000_000))??;
+    if settled_scope(parent, runtime, before)? != before {
+        return Err(Status::BAD_STATE);
     }
     axon_rt::println!("realmd: telemetry Slot rebound 3 times, circuit open, Scope unchanged");
     Ok(())
@@ -378,6 +392,58 @@ fn restart_provider(
     group.stop(runtime)
 }
 
+fn config_rollback(
+    parent: Handle,
+    fs: &axon_boot::BootFs<'_>,
+    runtime: &mut Runtime,
+) -> Result<(), Status> {
+    use axon_axi::rpc::Slot as _;
+    use axon_realmd::manager::wire::Operation;
+    let mut manifest = Package::load(fs, "hello-service")?.manifest;
+    manifest.config = Bytes(0u64.to_le_bytes().to_vec());
+    let mut group = crate::process_group::Group::apply(
+        parent,
+        fs,
+        alloc::vec![Operation::Add { manifest }],
+        runtime,
+        |_| None,
+    )?;
+    let endpoint = group.provider_endpoint("hello").ok_or(Status::NOT_FOUND)?;
+    let slot = group.slot("hello").ok_or(Status::NOT_FOUND)?;
+    let protocol = axon_rt::axi::protocol_id(slot)? as u32;
+    let reactor = runtime.reactor();
+    let client = Slot::new(
+        reactor.clone(),
+        slot.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT)?,
+    );
+    let mut events = alloc::vec::Vec::new();
+    let failed = group.configure(
+        "hello-service",
+        Some(&1u64.to_le_bytes()),
+        parent,
+        runtime,
+        &mut events,
+        |_| Err(Status::CANCELED),
+    );
+    let payload = alloc::string::String::from("Axon")
+        .encode()
+        .map_err(|_| Status::INVALID_ARGS)?;
+    let reply =
+        runtime.block_on(reactor.timeout(client.call(protocol, 0, &payload), deadline()?))???;
+    if failed != Err(Status::CANCELED)
+        || !events.is_empty()
+        || group.provider_endpoint("hello") != Some(endpoint)
+        || group.process_states().next() != Some(("hello-service", "healthy", 1, 0))
+        || alloc::string::String::decode(&reply).as_deref() != Ok("Hello, Axon!")
+    {
+        return Err(Status::BAD_STATE);
+    }
+    drop(client);
+    group.stop(runtime)?;
+    axon_rt::println!("realmd: rejected journal commit restored original process and Slot");
+    Ok(())
+}
+
 fn rollback(
     parent: Handle,
     fs: &axon_boot::BootFs<'_>,
@@ -397,7 +463,7 @@ fn rollback(
         let result =
             crate::process_group::Group::apply(parent, fs, operations.clone(), runtime, |_| None);
         let after = super::scope_info(parent)?;
-        if !matches!(result, Err(Status::BAD_STATE)) || after != before {
+        if !matches!(result, Err(Status::INVALID_ARGS)) || after != before {
             axon_rt::println!(
                 "rollback: {:?}, before={:?} after={:?} children={} pending={}",
                 result.err(),
