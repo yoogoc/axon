@@ -1520,6 +1520,9 @@
 - **T2.6 / T2.9 共享写映射**：`d7b28d1`、`d532469`、`50656d3`。系统调用 67–70 单独创建共享源、导出有界写视图、开始及确认回写。宿主覆盖跨地址空间切片、页表失效并发等待、Port 满、失败重试和旧完成不清新写。原 CoW 源不能升级为共享源。
 - **T2.9 / T2.12 tmpfs 实测**：`31bc8fa`、`1eb2471`、`84d53d1`。`call fs mount {"device":"tmpfs","read_only":false} | lookup {"name":"note"} | mmap {"offset":0,"length":16368,"writable":true} | write {"offset":4094,"data":[77,65,80,33]} | read {"offset":4093,"len":6}` 跨页写入 `MAP!`，单独只读视图、Node 和后续命令均能读回；另验非零窗口、EOF、只读拒绝和截断重扩展。回写由会话定时轮询、sync 和命令结束驱动，并非独立线程；首次导出后会话内固定文件大小及模式，不能跨命令保留映射。
 - **回归 `84d53d1`**：工作区 891 通过、0 忽略；严格 Clippy、格式、架构 68 文件和 AXI 对 main 检查通过。QEMU 内核 debug、release、SMP4 各 75/75，注入 76/1 仅预期失败，退出码 1 且后继通过；boot 单核和四核 UTEST 通过。minimal 和七次 server 均正常退出，两个服务 profile 均 SHARED MAP PASS，供页缓冲区首触后重复相同请求并逐条验证完整 Scope。
+- **T2.10 DNS**：`8060767`、`f4aa71c`、`9fb8f74`、`0378966`、`1edeb4c`。Server 的 `net.resolver` 通过 DHCP option 6 获取服务器，使用独立 UDP socket 查询 IN A，按 CNAME 链和地址集最短 TTL 缓存。隔离 QEMU 以太网对端核对查询次数：大小写及末尾点命中，过期后地址从 192.0.2.1 变为 .2，零 TTL 每次查询，NXDOMAIN 返回 NotFound，无响应重试一次。未覆盖 AAAA 或 DNS TCP 回退。
+- **T2.10 UDP**：`3340382`、`24a4a17`、`2d96eb2`。root ash 在 `net.socket` 保留一个应用绑定。QEMU 对端仅收到一次四字节报文；五字节超限被拒。二进制回复跨 DNS 查询保留，短接收不消费报文，半关闭后可读，完全关闭后可重绑。此处不含通用 TCP Stream。
+- **回归 `2d96eb2`**：工作区 897 通过、0 忽略，格式、严格 Clippy、架构 68 文件和本地 AXI 对 main 通过。minimal 10 个服务、server 14 个服务；minimal 一次和 server 八次均正常退出，包括独立网段的 DNS PASS 和 UDP PASS。
 - **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、通用资源型动态调用、独立驱动 DMA 授权与停机回收、长期多文件服务与多路并发 Stream、独立回写线程、其余文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
