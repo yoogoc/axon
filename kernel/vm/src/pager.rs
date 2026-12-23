@@ -1,6 +1,6 @@
-//! Immutable supplied pages shared by a Paged VMO and its CoW descendants.
-//! Per-VMO shadow layers contain only private writes. Missing backing pages
-//! always request the original pager, including through sliced/collapsed clones.
+//! Ordinary sources have an immutable baseline and private CoW shadows.
+//! Shared file sources instead track writes to the supplied frames themselves.
+mod shared;
 use crate::{radix::Radix, vmo::PageRef};
 use axon_abi::{Koid, PacketKind, PortPacket, Status};
 use axon_hal::{
@@ -13,6 +13,7 @@ use axon_object::{
     scope::{Scope, ScopeAllocator, ScopeBudget, ScopedArc},
     wait::{WaitQueue, WaitRegistration, Waiter, WakeBatch},
 };
+use shared::Shared;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
@@ -21,6 +22,7 @@ enum Slot {
 }
 struct State<A: BlockAllocator, F: Frame> {
     pages: Radix<PageRef<A, F>, A>,
+    shared: Option<Shared<A>>,
     requests: Radix<Slot, A>,
     next_request: u64,
     closed: bool,
@@ -57,6 +59,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
         port: ScopedArc<Port<A>, A>,
         vmo: Koid,
         key: u64,
+        shared: bool,
     ) -> Result<ScopedArc<Self, A>, Status> {
         if port.port_info().closed {
             return Err(Status::PEER_CLOSED);
@@ -64,6 +67,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
         owner.allocate_arc(Self {
             state: SpinLock::new(State {
                 pages: Radix::new(owner.allocator()),
+                shared: shared.then(|| Shared::new(owner)),
                 requests: Radix::new(owner.allocator()),
                 next_request: 1,
                 closed: false,
@@ -170,25 +174,38 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
         *slot = Slot::Failed;
         Ok(self.waiters.take_all())
     }
-    pub fn resolved(&self, index: u64) -> bool {
+    fn interest(state: &State<A, F>, index: u64, write: bool) -> Option<Interest> {
+        if state.pages.get(index).is_some() {
+            return state
+                .shared
+                .as_ref()
+                .filter(|_| write)
+                .and_then(|s| s.interest(index));
+        }
+        match state.requests.get(index) {
+            Some(Slot::Failed) => None,
+            Some(Slot::Pending(_)) => Some(Interest::Closed),
+            None => Some(Interest::Writable),
+        }
+    }
+    pub fn resolved(&self, index: u64, write: bool) -> bool {
         let state = self.state.lock();
-        state.pages.get(index).is_some() || state.requests.get(index) == Some(&Slot::Failed)
+        state.closed || Self::interest(&state, index, write).is_none()
     }
     /// Called with the VMO condition lock held. The backing lock covers supply
     /// readiness and subscription; the Port separately serializes its condition.
-    pub fn arm(&self, index: u64, waiter: &ScopedArc<Waiter<A>, A>) -> Result<Arm<A>, Status> {
+    pub fn arm(
+        &self,
+        index: u64,
+        write: bool,
+        waiter: &ScopedArc<Waiter<A>, A>,
+    ) -> Result<Arm<A>, Status> {
         let state = self.state.lock();
-        if state.pages.get(index).is_some()
-            || state.closed
-            || self.budget.check_active().is_err()
-            || waiter.notified()
-        {
+        if state.closed || self.budget.check_active().is_err() || waiter.notified() {
             return Ok(Arm::Ready);
         }
-        let interest = match state.requests.get(index) {
-            Some(Slot::Failed) => return Ok(Arm::Ready),
-            Some(Slot::Pending(_)) => Interest::Closed,
-            None => Interest::Writable,
+        let Some(interest) = Self::interest(&state, index, write) else {
+            return Ok(Arm::Ready);
         };
         let port = match Port::arm_waiter(&self.port, interest, waiter)? {
             ArmResult::Ready => return Ok(Arm::Ready),
@@ -212,6 +229,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, F: Frame> Pager<A, F> {
             (pending, self.waiters.close())
         };
         drop(pending);
+        self.revoke_aliases();
         wake.wake();
     }
 }

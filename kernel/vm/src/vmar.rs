@@ -767,7 +767,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         {
             return Err(Status::INVALID_ARGS);
         }
-        let ceiling = if vmo.is_dma() {
+        let ceiling = if vmo.is_dma() || vmo.is_shared_pager() {
             rights.without(Rights::EXEC)
         } else {
             rights
@@ -910,9 +910,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         let table = table.as_mut().ok_or(Status::BAD_STATE)?;
         let index = (va - mapping.info.range.start) / PAGE_SIZE as u64;
         view.vmo
-            .with_fault_page(offset, &prepared, write, |page, private| {
+            .with_fault_page(offset, &prepared, write, |page, writable| {
                 let flags = MapFlags {
-                    writable: info.flags.writable && private,
+                    writable: info.flags.writable && writable,
                     ..info.flags
                 };
                 let result = FaultInfo {
@@ -1025,7 +1025,8 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
         check_access(view.info.flags, access)?;
         let offset =
             view.info.vmo_offset + (address & !(PAGE_SIZE as u64 - 1)) - view.info.range.start;
-        if view.vmo.fault_retryable(offset) {
+        let write = access == FaultAccess::Write;
+        if view.vmo.fault_retryable(offset, write) {
             return Ok(FaultArm::Ready);
         }
         drop(view);
@@ -1049,7 +1050,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource, P: PageTable + S
             let registration = WaitQueue::subscribe(&mapping.waiters, &waiter)?;
             (mapping.vmo.clone(), offset, registration)
         };
-        match vmo.arm_fault(owner, offset, target)? {
+        match vmo.arm_access(owner, offset, write, target)? {
             VmoArm::Ready => Ok(FaultArm::Ready),
             VmoArm::Pending(vmo) => Ok(FaultArm::Pending(FaultWait {
                 mapping: mapping_wait,
