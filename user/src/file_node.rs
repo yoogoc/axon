@@ -141,6 +141,24 @@ pub struct TmpNode<'a, 'b> {
     pub read_only: bool,
 }
 
+impl TmpNode<'_, '_> {
+    fn modify<T>(
+        &self,
+        operation: impl FnOnce(&mut axon_vfsd::Tmpfs) -> Result<T, axon_vfsd::TmpfsError>,
+    ) -> Owned<Result<T, FsError>> {
+        let mut host = self.host.borrow_mut();
+        let tmp = &mut host.files.tmp;
+        let Ok(file) = tmp.file(self.id) else {
+            return plain(Err(FsError::NotFound));
+        };
+        // Check the old mode, not the permissions proposed in an update.
+        if self.read_only || file.mode & 0o200 == 0 {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        plain(operation(tmp).map_err(|_| FsError::NoSpace))
+    }
+}
+
 impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
     async fn getattr(&self, _: Owned<GetattrRequest>) -> Owned<GetattrResponse> {
         let host = self.host.borrow();
@@ -153,7 +171,7 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
                     kind: NodeKind::File,
                     size: f.data.len() as u64,
                     mode: f.mode,
-                    modified_ns: 0,
+                    modified_ns: f.modified_ns,
                 })
                 .map_err(|_| FsError::NotFound),
         )
@@ -182,20 +200,8 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
     }
 
     async fn write(&self, request: Owned<WriteRequest>) -> Owned<WriteResponse> {
-        let mut host = self.host.borrow_mut();
-        let tmp = &mut host.files.tmp;
-        let Ok(file) = tmp.file(self.id) else {
-            return plain(Err(FsError::NotFound));
-        };
-        if self.read_only || file.mode & 0o200 == 0 {
-            return plain(Err(FsError::PermissionDenied));
-        }
         let WriteRequest { offset, data } = request.body;
-        plain(
-            tmp.write_at(self.id, offset, &data.0)
-                .map(|n| n as u32)
-                .map_err(|_| FsError::NoSpace),
-        )
+        self.modify(|tmp| tmp.write_at(self.id, offset, &data.0).map(|n| n as u32))
     }
 
     async fn mmap(&self, _: Owned<MmapRequest>) -> Owned<MmapResponse> {
@@ -204,8 +210,9 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
     async fn open_stream(&self, _: Owned<OpenStreamRequest>) -> Owned<OpenStreamResponse> {
         plain(Err(io(Status::NOT_SUPPORTED)))
     }
-    async fn setattr(&self, _: Owned<SetattrRequest>) -> Owned<SetattrResponse> {
-        plain(Err(FsError::PermissionDenied))
+    async fn setattr(&self, request: Owned<SetattrRequest>) -> Owned<SetattrResponse> {
+        let update = request.body.update;
+        self.modify(|tmp| tmp.setattr(self.id, update.size, update.mode, update.modified_ns))
     }
 }
 
