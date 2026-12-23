@@ -73,6 +73,12 @@ impl Ctx {
             .map(|grant| &grant.slot)
             .ok_or(crate::Error::NotFound)
     }
+
+    pub fn remote_slot_clone(&self, key: &str) -> Result<axon_rt::axi::Slot, crate::Error> {
+        self.remote_slot(key)?
+            .try_clone()
+            .map_err(|_| crate::Error::Busy)
+    }
 }
 
 pub fn protocol_id(protocol: &str) -> Result<u64, Status> {

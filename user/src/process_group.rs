@@ -90,15 +90,26 @@ impl Running<'_> {
             return Err(Status::BAD_STATE);
         }
         let process = self.package.launch_instance(parent, resolve)?;
+        axon_rt::println!("realmd: process {} spawned", self.package.manifest.name);
         let reactor = runtime.reactor();
         let client = InstanceClient {
             slot: Slot::new(reactor.clone(), process.instance_slot()?),
         };
         let config = self.config.clone();
         let work = async {
-            if client.apply(ApplyRequest { config }).await != Ok(Ok(()))
-                || client.health(HealthRequest {}).await != Ok(Health::Healthy)
-            {
+            let applied = client.apply(ApplyRequest { config }).await;
+            axon_rt::println!(
+                "realmd: process {} apply reply: {:?}",
+                self.package.manifest.name,
+                applied
+            );
+            let health = client.health(HealthRequest {}).await;
+            axon_rt::println!(
+                "realmd: process {} health reply: {:?}",
+                self.package.manifest.name,
+                health
+            );
+            if applied != Ok(Ok(())) || health != Ok(Health::Healthy) {
                 return Err(Status::BAD_STATE);
             }
             Ok(())
@@ -108,6 +119,10 @@ impl Running<'_> {
             .flatten()
             .flatten();
         if let Err(error) = applied {
+            axon_rt::println!(
+                "realmd: process {} apply failed: {error:?}",
+                self.package.manifest.name
+            );
             let dispose = (|| {
                 let expires = deadline()?;
                 let request = DisposeRequest {

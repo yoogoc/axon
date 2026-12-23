@@ -24,6 +24,14 @@ impl Slot {
         }
     }
 
+    pub fn try_clone(&self) -> Result<Self, Status> {
+        Ok(Self {
+            reactor: self.reactor.clone(),
+            handle: self.handle.try_clone()?,
+            wait_for_admission: self.wait_for_admission,
+        })
+    }
+
     /// For byte-only calls behind a caller-supplied timeout. Wait for a busy
     /// Endpoint to admit the request; never retry after a successful submission.
     pub fn wait_for_admission(mut self) -> Self {
