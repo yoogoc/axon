@@ -45,6 +45,14 @@ pub fn run(report: Handle) -> Result<(), Status> {
     let mut runtime = Runtime::new(scope)?;
     let reactor = runtime.reactor();
     runtime.block_on(events::run(scope, bus, reactor))??;
+    // Only init may change the route. An invalid provider cannot replace it
+    // even if the bootstrap accidentally granted MANAGE.
+    if slot.try_clone().err() != Some(Status::ACCESS_DENIED)
+        || unsafe { axon_sys::slot_rebind(slot.as_handle(), Handle::INVALID) }
+            != Err(Status::ACCESS_DENIED)
+    {
+        return Err(Status::BAD_STATE);
+    }
     let client = InstanceClient {
         slot: axon_rt::axi::Slot::new(runtime.reactor(), slot),
     };

@@ -1,5 +1,5 @@
-//! Boot-only Instance provider. The other end of this Slot is utest-runner,
-//! so request and reply transfers must cross two distinct handle tables.
+//! Boot-only Instance provider. Both directions cross three handle tables:
+//! utest-runner, the isolated counter and init.
 use alloc::{boxed::Box, rc::Rc, vec};
 use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME, signals};
 use axon_axi::message::HandleIndex;
@@ -68,6 +68,17 @@ impl State for Provider {
     }
 }
 
+// Remove the route before releasing the process controller, including on
+// bootstrap failure, early report or timeout.
+struct Binding(OwnedHandle, u64);
+impl Drop for Binding {
+    fn drop(&mut self) {
+        // SAFETY: init retains the only admin capability for this Slot.
+        unsafe { axon_sys::slot_detach(self.0.as_handle(), self.1) }
+            .expect("detach handoff counter");
+    }
+}
+
 pub(crate) fn serve(
     parent: Handle,
     child: Handle,
@@ -75,6 +86,7 @@ pub(crate) fn serve(
     report: Handle,
     deadline: Instant,
     mut pair: super::colocated::Pair,
+    counter_image: &[u8],
 ) -> Result<(), Status> {
     let mut runtime = Runtime::new(parent)?;
     let reactor = runtime.reactor();
@@ -89,7 +101,15 @@ pub(crate) fn serve(
     let session = Broker::new(reactor.clone(), ())
         .session(RealmId::ROOT)
         .map_err(|_| Status::BAD_STATE)?;
-    let (endpoint, events, completion, bootstrap) = unsafe {
+    let image = axon_boot::elf::Elf::parse(counter_image, 183, 0x6000_0000)
+        .map_err(|_| Status::INVALID_ARGS)?;
+    let counter = crate::plugin_process::PluginProcess::launch(
+        parent,
+        &image,
+        "handoff-counter",
+        PROTOCOL_ID as u32,
+    )?;
+    let (endpoint, events, completion, admin, bootstrap) = unsafe {
         let events = OwnedHandle::from_raw(axon_sys::endpoint_create(
             parent,
             bus::PROTOCOL_ID as u32 as u64,
@@ -102,6 +122,8 @@ pub(crate) fn serve(
         )?);
         let slot = OwnedHandle::from_raw(axon_sys::slot_create(parent, 79, PROTOCOL_ID)?);
         axon_sys::slot_rebind(slot.as_handle(), endpoint.as_handle())?;
+        use axon_abi::Rights;
+        let client = slot.restrict(Rights::WRITE | Rights::INSPECT | Rights::TRANSFER)?;
         let completion = OwnedHandle::from_raw(axon_sys::handle_dup(report)?);
         let heap = OwnedHandle::from_raw(axon_sys::scope_create(child, 1 << 20, 32, 24, 80)?);
         let vmar = OwnedHandle::from_raw(axon_sys::handle_dup(region)?);
@@ -109,16 +131,20 @@ pub(crate) fn serve(
             endpoint,
             events,
             completion,
+            slot,
             [
                 heap,
                 vmar,
-                slot,
+                client,
                 pair.first.controller().try_clone()?,
                 pair.second.controller().try_clone()?,
                 bus,
             ],
         )
     };
+    let id =
+        unsafe { axon_sys::slot_intercept(admin.as_handle(), counter.endpoint.as_handle(), 0)? };
+    let binding = Binding(admin, id);
     let mut frame = vec![0; MAX_FRAME];
     let ack = ipc::call_with_handles(
         report,
@@ -214,6 +240,17 @@ pub(crate) fn serve(
         }
         return Err(Status::BAD_STATE);
     }
+    // Six setup calls, two sibling health probes, sixteen import/export pairs,
+    // and three disposal checks. No retries or out-of-band Instance calls.
+    let calls = crate::counter::count(counter.endpoint.as_handle(), PROTOCOL_ID as u32)?;
+    drop(binding);
+    counter.dispose_unbound()?;
+    if calls != 6 + 2 + 16 * 2 + 3 {
+        return Err(Status::BAD_STATE);
+    }
+    axon_rt::println!(
+        "axon-plugin: {calls} intercepted Instance calls, two-way VMO transfers passed"
+    );
     axon_rt::println!("axon-plugin: Instance apply, health, VMO handoff and async dispose passed");
     Ok(())
 }

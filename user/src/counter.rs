@@ -24,24 +24,22 @@ struct Process {
 
 impl Process {
     fn count(&self) -> Result<u64, Status> {
-        let header = MsgHeader {
-            protocol: self.protocol,
-            method: u16::MAX,
-            ..Default::default()
-        };
-        let mut output = [0; MAX_FRAME];
-        let reply = axon_rt::ipc::call(
-            self.process.endpoint.as_handle(),
-            header,
-            &[],
-            &mut output,
-            deadline()?,
-        )?;
-        if reply.header != (MsgHeader { len: 8, ..header }) {
-            return Err(Status::PROTOCOL_MISMATCH);
-        }
-        Ok(u64::from_le_bytes(reply.payload.try_into().unwrap()))
+        count(self.process.endpoint.as_handle(), self.protocol)
     }
+}
+
+pub(crate) fn count(endpoint: Handle, protocol: u32) -> Result<u64, Status> {
+    let header = MsgHeader {
+        protocol,
+        method: u16::MAX,
+        ..Default::default()
+    };
+    let mut output = alloc::vec![0; MAX_FRAME];
+    let reply = axon_rt::ipc::call(endpoint, header, &[], &mut output, deadline()?)?;
+    if reply.header != (MsgHeader { len: 8, ..header }) {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    Ok(u64::from_le_bytes(reply.payload.try_into().unwrap()))
 }
 
 struct Backend {
