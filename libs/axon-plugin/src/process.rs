@@ -112,10 +112,12 @@ pub fn bootstrap(
     service: OwnedHandle,
     imports: Vec<(String, OwnedHandle)>,
     exports: Vec<(String, OwnedHandle)>,
+    resources: Vec<OwnedHandle>,
     deadline: Instant,
 ) -> Result<(), Status> {
     let (keys, slots): (Vec<_>, Vec<_>) = imports.into_iter().chain(exports).unzip();
     let mut payload = PROTOCOL_ID.to_le_bytes().to_vec();
+    payload.extend((resources.len() as u64).to_le_bytes());
     if !keys.is_empty() {
         payload.extend(keys.encode().map_err(|_| Status::INVALID_ARGS)?);
     }
@@ -128,7 +130,10 @@ pub fn bootstrap(
         endpoint.as_handle(),
         header,
         &payload,
-        [budget, region, service].into_iter().chain(slots),
+        [budget, region, service]
+            .into_iter()
+            .chain(resources)
+            .chain(slots),
         &mut buffer,
         deadline,
     )?;
@@ -175,15 +180,25 @@ pub unsafe fn enter<P: Plugin, S: State + Default>(
     let service = request.take_handle().ok_or(Status::BAD_HANDLE)?;
     // SAFETY: both entries belong to the process for the lifetime of the heap.
     unsafe { heap.init(scope, region)? };
-    let keys = match &request.payload[8..] {
+    if request.payload.len() < 16 {
+        return Err(Status::INVALID_ARGS);
+    }
+    let resource_count = u64::from_le_bytes(request.payload[8..16].try_into().unwrap()) as usize;
+    let keys = match &request.payload[16..] {
         [] => Vec::new(),
         bytes => Vec::<String>::decode(bytes).map_err(|_| Status::INVALID_ARGS)?,
     };
-    if keys.len() + 3 != request.header.handles as usize || keys.len() < exports.len() {
+    if keys.len() + 3 + resource_count != request.header.handles as usize
+        || keys.len() < exports.len()
+    {
         return Err(Status::INVALID_ARGS);
     }
     let mut runtime = Runtime::new(scope)?;
     let mut ctx = Ctx::new(&[]);
+    for _ in 0..resource_count {
+        ctx.resources
+            .push(request.take_handle().ok_or(Status::BAD_HANDLE)?);
+    }
     let (import_keys, export_keys) = keys.split_at(keys.len() - exports.len());
     for (key, protocol) in match_imports(imports, import_keys)? {
         let slot = request.take_handle().ok_or(Status::BAD_HANDLE)?;

@@ -243,6 +243,7 @@ impl PluginProcess {
                         endpoint.try_clone()?,
                         imports,
                         providers,
+                        Vec::new(),
                         deadline()?,
                     )?;
                 }
