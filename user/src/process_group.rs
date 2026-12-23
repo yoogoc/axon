@@ -247,6 +247,13 @@ impl<'boot> Group<'boot> {
             .map(|item| item.supervisor.status())
     }
 
+    pub fn available(&self, key: &str) -> bool {
+        self.instances
+            .iter()
+            .find(|item| item.slots.contains_key(key))
+            .is_some_and(|item| item.active.is_some())
+    }
+
     pub fn start<'slot>(
         parent: Handle,
         fs: &BootFs<'boot>,
