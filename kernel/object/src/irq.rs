@@ -58,12 +58,16 @@ impl<A: BlockAllocator + Send + Sync + 'static> Irq<A> {
         Ok(())
     }
 
-    pub fn unbind(&self) -> Result<(), Status> {
-        self.binding
-            .lock()
-            .take()
-            .map(|_| ())
-            .ok_or(Status::NOT_FOUND)
+    pub fn ack(&self) -> Result<(), Status> {
+        let state = self.binding.lock();
+        let Some((binding, _)) = state.as_ref() else {
+            return Err(Status::NOT_FOUND);
+        };
+        if binding.active.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(Status::PEER_CLOSED)
+        }
     }
 
     pub fn trigger(&self) -> Result<(), Status> {

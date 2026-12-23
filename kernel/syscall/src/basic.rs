@@ -572,7 +572,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             now,
             axon_abi::Rights::SIGNAL,
         )?;
-        irq.unbind()
+        irq.ack()
     }
     fn proc_bind_exception_port(&mut self, _: Handle, _: Handle) -> Result<(), Status> {
         Err(Status::BAD_STATE)
