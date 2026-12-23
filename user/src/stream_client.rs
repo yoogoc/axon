@@ -1,4 +1,4 @@
-//! Cross-process checks for the read-only Node's FIFO Channel.
+//! FIFO stream operations and cross-process checks for file Nodes.
 use crate::{
     file_stream::{self, DATA, ENTRIES, Entry, HEADER, decode, encode},
     node::{FsError, IoDone, IoOp, NodeClient, OpenStreamRequest, StreamMode},
@@ -34,6 +34,10 @@ async fn open(
         .handles
         .try_into()
         .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    map(region, end).map(Some)
+}
+
+fn map(region: Handle, end: axon_sys::OwnedHandle) -> Result<MappedChannel, Status> {
     if end.try_clone().err() != Some(Status::ACCESS_DENIED)
         || unsafe { axon_sys::obj_koid(end.as_handle()) } != Err(Status::ACCESS_DENIED)
     {
@@ -41,7 +45,132 @@ async fn open(
     }
     // SAFETY: region is the process-lifetime root VMAR. No other aliases here;
     // both the node and this client use the atomic ring implementation.
-    unsafe { MappedChannel::map(region, end, file_stream::layout()?, Side::B).map(Some) }
+    unsafe { MappedChannel::map(region, end, file_stream::layout()?, Side::B) }
+}
+
+/// One prevalidated batch. Every operation has its own completion, even if
+/// an earlier one failed. Keep the byte range inside the local ring entry.
+pub enum Operation {
+    Read(crate::node::ReadRequest),
+    Write(crate::node::WriteRequest),
+}
+
+impl Operation {
+    pub fn parse(name: &str, wire: &[u8]) -> Result<Self, Status> {
+        use axon_axi::Message;
+        let invalid = |_| Status::INVALID_ARGS;
+        let op = match name {
+            "read" => {
+                Self::Read(crate::node::ReadRequest::decode_with_handles(wire, 0).map_err(invalid)?)
+            }
+            "write" => Self::Write(
+                crate::node::WriteRequest::decode_with_handles(wire, 0).map_err(invalid)?,
+            ),
+            _ => return Err(Status::INVALID_ARGS),
+        };
+        if op.len() > DATA {
+            return Err(Status::INVALID_ARGS);
+        }
+        Ok(op)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Read(r) => r.len as usize,
+            Self::Write(w) => w.data.0.len(),
+        }
+    }
+
+    fn start(&self) -> usize {
+        DATA - self.len()
+    }
+
+    fn submit(&self, channel: &mut MappedChannel) -> Result<(), Status> {
+        let mut entry = [0xa5; size_of::<Entry>()];
+        let (op, offset) = match self {
+            Self::Read(r) => (StreamMode::Read, r.offset),
+            Self::Write(w) => {
+                entry[HEADER + self.start()..].copy_from_slice(&w.data.0);
+                (StreamMode::Write, w.offset)
+            }
+        };
+        encode(
+            &mut entry,
+            &IoOp {
+                op,
+                offset,
+                length: self.len() as u32,
+                buffer_offset: self.start() as u32,
+            },
+        )?;
+        channel.ring_buffer()?.push(&entry)
+    }
+
+    fn completion(&self, entry: &Entry) -> Result<Vec<u8>, Status> {
+        use axon_axi::{Message, message::Bytes};
+        let done = decode::<IoDone>(entry)?;
+        let n = done.transferred as usize;
+        let start = HEADER + self.start();
+        let end = if matches!(self, Self::Read(_)) {
+            start + n
+        } else {
+            start
+        };
+        if n > self.len()
+            || (done.error.is_some() && n != 0)
+            || entry[HEADER..start]
+                .iter()
+                .chain(&entry[end..])
+                .any(|&b| b != 0)
+        {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        match self {
+            Self::Read(_) => done
+                .error
+                .map_or_else(|| Ok(Bytes(entry[start..end].to_vec())), Err)
+                .encode_with_handles(0),
+            Self::Write(_) => done
+                .error
+                .map_or(Ok(done.transferred), Err)
+                .encode_with_handles(0),
+        }
+        .map_err(|_| Status::PROTOCOL_MISMATCH)
+    }
+}
+
+pub async fn batch(
+    reactor: Reactor,
+    region: Handle,
+    end: axon_sys::OwnedHandle,
+    ops: &[(axon_axi::dynamic::MethodCodec<'_>, Operation)],
+) -> Result<alloc::string::String, Status> {
+    let mut channel = map(region, end)?;
+    for (_, op) in ops {
+        op.submit(&mut channel)?;
+    }
+    channel.notify()?;
+    let mut output = alloc::string::String::from("[");
+    let mut entry = [0; size_of::<Entry>()];
+    for (i, (codec, op)) in ops.iter().enumerate() {
+        loop {
+            match channel.ring_buffer()?.pop(&mut entry) {
+                Ok(()) => break,
+                Err(Status::SHOULD_WAIT) => wait(&reactor, &channel).await?,
+                Err(e) => return Err(e),
+            }
+        }
+        let body = codec
+            .result()
+            .decode_with_handles(&op.completion(&entry)?, 0)
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        if i != 0 {
+            output.push(',');
+        }
+        output.push_str(&body);
+    }
+    output.push(']');
+    Ok(output)
 }
 
 async fn wait(reactor: &Reactor, end: &MappedChannel) -> Result<(), Status> {

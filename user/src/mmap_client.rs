@@ -107,7 +107,7 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
         return Err(Status::BAD_STATE);
     }
     if protocol == file_call::PROTOCOL {
-        let body = slot_pipeline::run(scope, slot, &path)?;
+        let body = slot_pipeline::run(scope, region, slot, &path)?;
         return send(report, protocol, &body);
     }
     let (count, checksum) = exercise(scope, region, slot, offset, path)

@@ -11,8 +11,13 @@ use axon_axi::{
 use axon_rt::{axi::Slot, executor::Runtime};
 use axon_sys::OwnedHandle;
 
-pub fn run(scope: Handle, slot: OwnedHandle, line: &str) -> Result<Vec<u8>, Status> {
-    let result = invoke(scope, slot, line).map_err(Status::as_raw);
+pub fn run(
+    scope: Handle,
+    region: Handle,
+    slot: OwnedHandle,
+    line: &str,
+) -> Result<Vec<u8>, Status> {
+    let result = invoke(scope, region, slot, line).map_err(Status::as_raw);
     if let Ok(body) = result.encode_with_handles(0)
         && body.len() <= IPC_BUFFER_BYTES
     {
@@ -23,13 +28,20 @@ pub fn run(scope: Handle, slot: OwnedHandle, line: &str) -> Result<Vec<u8>, Stat
         .map_err(|_| Status::BAD_STATE)
 }
 
+struct Plan<'a, 'b> {
+    calls: Vec<(MethodCodec<'a>, &'b str)>,
+    batch: Vec<(MethodCodec<'a>, crate::stream_client::Operation)>,
+}
+
 // Validate every stage before allowing a create or write. This is not a
 // transaction: an actual I/O failure cannot undo a preceding successful RPC.
-fn plan<'a, 'b>(
-    doc: &'a axon_axi::Document,
-    mut line: &'b str,
-) -> Result<Vec<(MethodCodec<'a>, &'b str)>, Status> {
-    let mut steps = Vec::new();
+fn plan<'a, 'b>(doc: &'a axon_axi::Document, mut line: &'b str) -> Result<Plan<'a, 'b>, Status> {
+    let mut plan = Plan {
+        calls: Vec::new(),
+        batch: Vec::new(),
+    };
+    let mut streaming = false;
+    let mut read_bytes = 0;
     let mut target = String::from("Filesystem");
     loop {
         let (name, input) = line.split_once(' ').ok_or(Status::INVALID_ARGS)?;
@@ -68,10 +80,32 @@ fn plan<'a, 'b>(
         if wire.len() > IPC_BUFFER_BYTES {
             return Err(Status::NO_RESOURCES);
         }
-        steps.push((codec, json));
+        if streaming {
+            use crate::stream_client::Operation;
+            let op = Operation::parse(name, &wire)?;
+            if let Operation::Read(r) = &op {
+                read_bytes += r.len as usize;
+            }
+            // Reserve space for the report header, result tags and errors.
+            if plan.batch.len() == crate::file_stream::ENTRIES
+                || read_bytes * 4 + 256 > IPC_BUFFER_BYTES
+            {
+                return Err(Status::NO_RESOURCES);
+            }
+            plan.batch.push((codec, op));
+        } else {
+            plan.calls.push((codec, json));
+        }
         let Some(rest) = next else {
-            return Ok(steps);
+            return Ok(plan);
         };
+        if streaming || (target == "Node" && name == "open_stream") {
+            // Stream operations use the Node read/write JSON schemas but
+            // travel over the returned Channel, never as further Slot calls.
+            streaming = true;
+            line = rest;
+            continue;
+        }
         let result = axon_axi::parse_type(method.result.as_deref().ok_or(Status::INVALID_ARGS)?)
             .map_err(|_| Status::PROTOCOL_MISMATCH)?;
         let [ok, _] = result.arguments.as_slice() else {
@@ -92,10 +126,16 @@ fn plan<'a, 'b>(
     }
 }
 
-fn invoke(scope: Handle, mut slot: OwnedHandle, line: &str) -> Result<String, Status> {
+fn invoke(
+    scope: Handle,
+    region: Handle,
+    mut slot: OwnedHandle,
+    line: &str,
+) -> Result<String, Status> {
     let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.fs.axi"))
         .map_err(|_| Status::BAD_STATE)?;
-    let mut steps = plan(&doc, line)?.into_iter();
+    let Plan { calls, batch } = plan(&doc, line)?;
+    let mut steps = calls.into_iter();
     let mut runtime = Runtime::new(scope)?;
     loop {
         let (codec, json) = steps.next().ok_or(Status::INVALID_ARGS)?;
@@ -115,6 +155,18 @@ fn invoke(scope: Handle, mut slot: OwnedHandle, line: &str) -> Result<String, St
                 CallError::AttachmentsRequired => Status::PROTOCOL_MISMATCH,
             })?;
         if steps.len() == 0 {
+            if !batch.is_empty() && !reply.handles.is_empty() {
+                let [end] = reply
+                    .handles
+                    .try_into()
+                    .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+                return runtime.block_on(crate::stream_client::batch(
+                    runtime.reactor(),
+                    region,
+                    end,
+                    &batch,
+                ))?;
+            }
             return if reply.handles.is_empty() {
                 Ok(reply.body)
             } else {
