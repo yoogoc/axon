@@ -86,7 +86,6 @@ impl<P: Plugin, S: State> Instance<P, S> {
         let _applying = Applying(self);
         let mut host = Host::<P>::start(ctx, config, Ok(snapshot));
         if let Err(error) = host.take_apply_future().unwrap().await {
-            axon_rt::println!("plugin apply error: {:?}", error);
             return Err(match error {
                 Error::InvalidConfig => LifecycleError::InvalidConfig,
                 Error::Unsupported => LifecycleError::Unsupported,
