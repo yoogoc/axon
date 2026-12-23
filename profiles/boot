@@ -1,2 +1,4 @@
 bundles: [base]
 packages: [demo-instance, demo-counter]
+launch:
+  - {package: demo-instance, config: [1, 0, 0, 0, 0, 0, 0, 0]}

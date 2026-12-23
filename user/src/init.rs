@@ -25,6 +25,7 @@ mod network;
 mod notifications;
 mod patches;
 mod plugin_process;
+mod process_group;
 mod resolver;
 mod runtime_test;
 mod services;
@@ -143,6 +144,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             kernel_log,
         )?;
         host.replay_patches(startup)?;
+        host.processes = process_group::Group::start(scope, &fs, profile, &mut host.runtime)?;
         host.announce();
         axon_rt::println!(
             "journald: replayed {} records",
@@ -163,6 +165,10 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     drop(kernel_log);
     devices::Rng::open(&mut devices)?.seed()?;
     runtime_test::run(scope)?;
+    {
+        let mut runtime = axon_rt::executor::Runtime::new(scope)?;
+        process_group::Group::start(scope, &fs, profile, &mut runtime)?.stop(&mut runtime)?;
+    }
     runtime_test::process::run(scope, &fs)?;
     axon_rt::println!("axon-rt: shared Port, timeout cancellation and join passed");
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)

@@ -23,6 +23,7 @@ pub fn package_source(package: &str, version: u16) -> Option<&'static str> {
 }
 
 pub struct Services {
+    pub processes: crate::process_group::Group,
     pub runtime: axon_rt::executor::Runtime,
     pub files: Files<Disk, crate::file_pager::FilePager>,
     pub journal: Rc<RefCell<axon_journald::volume::Volume<crate::disk::JournalDisk>>>,
@@ -316,6 +317,7 @@ impl Services {
             inventory: devices.finish_inventory(),
             rng: rng.ok_or(Status::BAD_STATE)?,
             broker,
+            processes: Default::default(),
             runtime,
             scope,
             region,
