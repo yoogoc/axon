@@ -173,7 +173,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     }
     // The self-test profile has no persistent driver host.
     drop(kernel_log);
-    devices::Rng::open(&mut devices)?.seed()?;
+    devices::Rng::open(&mut devices, record.region)?.seed()?;
     runtime_test::run(scope)?;
     {
         let mut runtime = axon_rt::executor::Runtime::new(scope)?;

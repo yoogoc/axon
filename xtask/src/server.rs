@@ -860,6 +860,19 @@ fn prepare_minimal(release: bool) -> Result<qemu::Options> {
     Ok(options)
 }
 
+pub fn test_devices(release: bool) -> Result<()> {
+    crate::build(release)?;
+    let mut options = prepare_minimal(release)?;
+    let path = format!("target/test-devices-{}.journal", std::process::id());
+    crate::journal::provision(&path, true)?;
+    options.journal = Some(path);
+    let (mut term, child, boot) = open_terminal(&options, false, None)?;
+    check_devices(&mut term, &boot, false)?;
+    shutdown(term, child)?;
+    println!("DEVICES PASS");
+    Ok(())
+}
+
 fn minimal(release: bool) -> Result<()> {
     let mut options = prepare_minimal(release)?;
     let path = format!("target/test-minimal-{}.journal", std::process::id());

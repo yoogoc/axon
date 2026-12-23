@@ -407,7 +407,16 @@ impl<H: Handler> Handler for Running<'_, H> {
             .map_err(|_| Status::BAD_STATE)
     }
     fn irq_ack(&mut self, irq: Handle) -> Result<(), Status> {
-        self.basic.irq_ack(irq)
+        let object = self
+            .table
+            .lookup_object::<axon_object::irq::Irq<SlabAllocator>>(
+                irq,
+                crate::time::now(),
+                axon_abi::Rights::SIGNAL,
+            )?;
+        object.ack()?;
+        crate::irq::enable_user(axon_hal::interrupt::IrqNum(object.number()))
+            .map_err(|_| Status::BAD_STATE)
     }
     fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
         self.basic.endpoint_create(scope, protocol_id)
