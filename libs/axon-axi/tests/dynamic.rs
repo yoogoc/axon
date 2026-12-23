@@ -117,7 +117,7 @@ fn nested_arguments_and_replies_match_real_services() {
         &patch,
         concat!(
             r#"{"realm":1,"patch":{"layer":"site","operations":[{"Remove":{"instance":3}},"#,
-            r#"{"Add":{"manifest":{"name":"net","plugin":"p","provides":[],"injects":[],"restart":"Never","config":[1,2],"intercepts":[]}}}]}}"#,
+            r#"{"Add":{"manifest":{"name":"net","plugin":"p","provides":[],"injects":[],"restart":"Never","config":[1,2],"intercepts":[],"resources":[]}}}]}}"#,
         ),
     );
     let log = schema(include_str!("../../../axi/axon.log.axi"));
