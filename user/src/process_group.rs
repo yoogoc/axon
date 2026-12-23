@@ -415,6 +415,23 @@ impl<'boot> Group<'boot> {
             })
     }
 
+    pub fn startup_events(&self) -> Vec<Notification> {
+        let mut events = Vec::new();
+        for item in &self.instances {
+            if item.active.is_some() {
+                for key in item.slots.keys() {
+                    events.push(Notification::ServiceAdded(ServiceAdded {
+                        key: key.clone(),
+                        instance: item.id,
+                        generation: item.generation,
+                    }));
+                }
+            }
+            item.report_state(&mut events);
+        }
+        events
+    }
+
     pub fn slots(&self) -> impl Iterator<Item = (&str, &axon_sys::OwnedHandle)> {
         self.instances
             .iter()
@@ -488,7 +505,7 @@ impl<'boot> Group<'boot> {
         )
     }
 
-    fn apply_layers<'slot>(
+    pub(crate) fn apply_layers<'slot>(
         parent: Handle,
         fs: &BootFs<'boot>,
         operations: Vec<Operation>,
@@ -629,8 +646,24 @@ impl<'boot> Group<'boot> {
                     restarts: 0,
                     supervisor: Supervisor::default(),
                 };
+                running.removed = !layers.process_present(&running.package.manifest.name);
+                running.pending = !running.removed && !running.ready(&group.instances);
+                if running.removed || running.pending {
+                    if !running.package.manifest.resources.is_empty()
+                        || running.package.manifest.name == "logd"
+                    {
+                        return Err(Status::NOT_SUPPORTED);
+                    }
+                    running.generation = 0;
+                    group.instances.push(running);
+                    return Ok(());
+                }
                 let launch = running.launch(parent, runtime, |key| {
-                    group.slot(key).or_else(|| resolve(key))
+                    group
+                        .instances
+                        .iter()
+                        .find_map(|item| item.slots.get(key))
+                        .or_else(|| resolve(key))
                 });
                 if let Err(error) = launch {
                     let unbind = running.unbind();
@@ -678,6 +711,24 @@ impl<'boot> Group<'boot> {
         Ok(group)
     }
 
+    pub fn validate_add(
+        &self,
+        manifest: &axon_realmd::manager::wire::Manifest,
+    ) -> Result<(), Status> {
+        let item = self
+            .instances
+            .iter()
+            .find(|item| item.package.manifest.name == manifest.name)
+            .ok_or(Status::NOT_FOUND)?;
+        if item.package.manifest != *manifest {
+            return Err(Status::INVALID_ARGS);
+        }
+        if !item.removed {
+            return Err(Status::ALREADY_EXISTS);
+        }
+        Ok(())
+    }
+
     pub fn membership(
         &mut self,
         name: &str,
@@ -685,6 +736,25 @@ impl<'boot> Group<'boot> {
         parent: Handle,
         runtime: &mut Runtime,
         events: &mut Vec<Notification>,
+    ) -> Result<(), Status> {
+        self.commit_membership(
+            name,
+            add,
+            parent,
+            runtime,
+            events,
+            None::<fn(&mut Runtime) -> Result<(), Status>>,
+        )
+    }
+
+    pub fn commit_membership(
+        &mut self,
+        name: &str,
+        add: bool,
+        parent: Handle,
+        runtime: &mut Runtime,
+        events: &mut Vec<Notification>,
+        persist: Option<impl FnOnce(&mut Runtime) -> Result<(), Status>>,
     ) -> Result<(), Status> {
         let index = self
             .instances
@@ -697,6 +767,9 @@ impl<'boot> Group<'boot> {
             return Err(Status::NOT_SUPPORTED);
         }
         if target.removed != add {
+            if let Some(persist) = persist {
+                return persist(runtime);
+            }
             return Err(if add {
                 Status::ALREADY_EXISTS
             } else {
@@ -711,6 +784,14 @@ impl<'boot> Group<'boot> {
             target.launch(owner, runtime, |key| {
                 before.iter().find_map(|item| item.slots.get(key))
             })?;
+            if let Some(persist) = persist
+                && let Err(error) = persist(runtime)
+            {
+                let unbind = target.unbind();
+                let stop = target.active.take().ok_or(Status::BAD_STATE)?.stop(runtime);
+                unbind.and(stop)?;
+                return Err(error);
+            }
             target.removed = false;
             target.generation = target.generation.wrapping_add(1);
             for key in target.slots.keys() {
@@ -735,7 +816,9 @@ impl<'boot> Group<'boot> {
                         })
                 })
             {
-                if !item.package.manifest.resources.is_empty() {
+                if !item.package.manifest.resources.is_empty()
+                    || item.package.manifest.name == "logd"
+                {
                     return Err(Status::NOT_SUPPORTED);
                 }
                 affected.push(offset);
@@ -751,6 +834,16 @@ impl<'boot> Group<'boot> {
                 }
                 return Err(error);
             }
+        }
+        if let Some(persist) = persist
+            && let Err(error) = persist(runtime)
+        {
+            for &offset in &affected {
+                if self.instances[offset].active.is_some() {
+                    let _ = self.instances[offset].resume();
+                }
+            }
+            return Err(error);
         }
         let mut result = Ok(());
         for offset in affected.into_iter().rev() {
@@ -839,23 +932,24 @@ impl<'boot> Group<'boot> {
     ) -> Result<(), Status> {
         let running = self
             .instances
-            .iter()
+            .iter_mut()
             .find(|item| item.package.manifest.name == name)
             .ok_or(Status::NOT_FOUND)?;
         let bytes = config.unwrap_or(&running.base_config.0);
         if bytes == running.config.0 {
             return persist(runtime);
         }
-        self.replace_config(
-            name,
-            false,
-            Some(axon_axi::message::Bytes(bytes.to_vec())),
-            parent,
-            runtime,
-            events,
-            persist,
-        )
-        .map(|_| ())
+        let next = axon_axi::message::Bytes(bytes.to_vec());
+        if running.removed || running.pending {
+            if !running.removed && config.is_some() {
+                return Err(Status::SHOULD_WAIT);
+            }
+            persist(runtime)?;
+            running.config = next;
+            return Ok(());
+        }
+        self.replace_config(name, false, Some(next), parent, runtime, events, persist)
+            .map(|_| ())
     }
 
     fn replace_config(

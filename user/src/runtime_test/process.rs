@@ -325,10 +325,43 @@ fn dependency_recovery(
     let mut optional = Package::load(fs, "lifecycle-probe")?.manifest;
     optional.config = Bytes(43u8.encode().map_err(|_| Status::INVALID_ARGS)?);
     let required = Package::load(fs, "stats-probe")?.manifest;
-    let operations = [optional, required, provider]
+    let operations: alloc::vec::Vec<_> = [optional, required, provider]
         .into_iter()
         .map(|manifest| Operation::Add { manifest })
         .collect();
+    let mut layers = axon_realmd::patch::PatchLayers::default();
+    layers
+        .set_membership("telemetry-provider", false)
+        .map_err(|_| Status::BAD_STATE)?
+        .commit();
+    let mut recovered = crate::process_group::Group::apply_layers(
+        parent,
+        fs,
+        operations.clone(),
+        runtime,
+        |_| None,
+        &layers,
+    )?;
+    let retained = recovered
+        .instance_endpoint("lifecycle-probe")
+        .ok_or(Status::BAD_STATE)?;
+    let mut startup = recovered.startup_events();
+    if recovered.slot("telemetry").is_some()
+        || recovered.slot_state("stats.snapshot") != "pending"
+        || !startup.iter().any(|event| matches!(event, Notification::StateChanged(state) if state.instance.name == "stats-probe" && state.instance.state == InstanceState::Pending))
+    {
+        return Err(Status::BAD_STATE);
+    }
+    recovered.membership("telemetry-provider", true, parent, runtime, &mut startup)?;
+    if recovered.slot_state("stats.snapshot") != "healthy"
+        || recovered.instance_endpoint("lifecycle-probe") != Some(retained)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    recovered.stop(runtime)?;
+    axon_rt::println!(
+        "realmd: AP3 replay held required consumer pending and preserved optional consumer"
+    );
     let mut group = crate::process_group::Group::apply(parent, fs, operations, runtime, |_| None)?;
     let optional = group
         .instance_endpoint("lifecycle-probe")
@@ -377,6 +410,19 @@ fn dependency_recovery(
         return Err(Status::BAD_STATE);
     }
     events.clear();
+    if group.commit_membership(
+        "telemetry-provider",
+        false,
+        parent,
+        runtime,
+        &mut events,
+        Some(|_: &mut Runtime| Err(Status::BAD_STATE)),
+    ) != Err(Status::BAD_STATE)
+        || !events.is_empty()
+        || snapshot(runtime).is_err()
+    {
+        return Err(Status::BAD_STATE);
+    }
     group.membership("telemetry-provider", false, parent, runtime, &mut events)?;
     group.poll(parent, runtime, &mut events)?;
     if group.slot("telemetry").is_some()
@@ -389,6 +435,20 @@ fn dependency_recovery(
         return Err(Status::BAD_STATE);
     }
     events.clear();
+    if group.commit_membership(
+        "telemetry-provider",
+        true,
+        parent,
+        runtime,
+        &mut events,
+        Some(|_: &mut Runtime| Err(Status::BAD_STATE)),
+    ) != Err(Status::BAD_STATE)
+        || !events.is_empty()
+        || group.slot("telemetry").is_some()
+        || snapshot(runtime) != Err(Status::SHOULD_WAIT)
+    {
+        return Err(Status::BAD_STATE);
+    }
     group.membership("telemetry-provider", true, parent, runtime, &mut events)?;
     if snapshot(runtime)? != 0u64.to_le_bytes()
         || group.instance_endpoint("lifecycle-probe") != Some(optional)

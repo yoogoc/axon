@@ -357,13 +357,37 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.exact("patch revert 1", "patch committed id=1")?;
     term.exact(greet, original)?;
     term.check("journal query revert", "revert id=1 ")?;
+    let remove = format!(
+        r#"realm apply_patch {{"realm":0,"patch":{{"layer":"runtime","operations":[{{"Remove":{{"instance":{instance}}}}}]}}}}"#
+    );
+    term.exact(&format!("call {remove}"), r#"{"Err":"PermissionDenied"}"#)?;
+    term.exact(&format!("call --approve {remove}"), r#"{"Ok":2}"#)?;
+    term.check("realm ls", "/hello-service    removed")?;
     shutdown(term, child)?;
     let (mut term, child, _) = open_terminal(&options, false, None)?;
+    term.check("realm ls", "/hello-service    removed generation=0")?;
+    let add = r#"realm apply_patch {"realm":0,"patch":{"layer":"runtime","operations":[{"Add":{"manifest":{"name":"hello-service","plugin":"hello-service","provides":[{"key":"hello","protocol":"example.Hello@1"}],"injects":[],"restart":"Never","config":[],"intercepts":[],"resources":[]}}}]}}"#;
+    term.exact(&format!("call {add}"), r#"{"Err":"PermissionDenied"}"#)?;
+    term.exact(
+        &format!("call --approve {}", add.replace("Hello@1", "Hello@2")),
+        r#"{"Err":"InvalidPatch"}"#,
+    )?;
+    term.check(&format!("call --approve {add}"), r#"{"Ok":3}"#)?;
+    term.exact(greet, original)?;
+    shutdown(term, child)?;
+    let (mut term, child, _) = open_terminal(&options, false, None)?;
+    term.check("patch ls", "active=[2,3]")?;
+    term.exact(greet, original)?;
+    term.check("patch revert 3", "patch committed id=3")?;
+    term.check("realm ls", "/hello-service    removed")?;
+    term.check("patch revert 2", "patch committed id=2")?;
     term.exact(greet, original)?;
     term.check("patch ls", "active=[]")?;
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
-    println!("PLUGIN PASS: discovery, handoff, approved configuration, replay and durable revert");
+    println!(
+        "PLUGIN PASS: discovery, handoff, approved configuration and membership, replay and durable revert"
+    );
     Ok(())
 }
 

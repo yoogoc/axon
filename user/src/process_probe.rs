@@ -24,11 +24,15 @@ impl Plugin for Probe {
             let client = wire::TelemetryClient {
                 slot: ctx.remote_slot("telemetry")?,
             };
-            let reply = client
-                .increment(wire::IncrementRequest { value: 41 })
-                .await
-                .map_err(|_| Error::ProtocolMismatch)?;
-            if reply != 42 || ctx.get("fs") != Err(Error::NotFound) {
+            let reply = client.increment(wire::IncrementRequest { value: 41 }).await;
+            if !matches!(
+                reply,
+                Ok(42)
+                    | Err(axon_axi::rpc::CallError::Transport(
+                        axon_abi::Status::SHOULD_WAIT
+                    ))
+            ) || ctx.get("fs") != Err(Error::NotFound)
+            {
                 return Err(Error::ProtocolMismatch);
             }
             return Ok(());
