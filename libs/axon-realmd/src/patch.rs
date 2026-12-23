@@ -223,7 +223,13 @@ impl Layer {
         let mut size = PATCH_LEN;
         for (index, edit) in edits.iter().enumerate() {
             Self::validate_package(id, edit.name())?;
-            if edits[..index].iter().any(|old| old.name() == edit.name()) {
+            if edits[..index].iter().any(|old| match (old, edit) {
+                (
+                    ProcessEdit::Intercept(left, first, _),
+                    ProcessEdit::Intercept(right, second, _),
+                ) => left == right && first == second,
+                _ => old.name() == edit.name(),
+            }) {
                 return Err(Error::Duplicate);
             }
             size += 4 + edit.name().len();
@@ -700,6 +706,26 @@ impl Change<'_> {
 mod tests {
     use super::Action::*;
     use super::*;
+
+    #[test]
+    fn one_interceptor_can_edit_distinct_targets_but_not_repeat_one() {
+        use ProcessEdit::Intercept;
+        let mut layers = PatchLayers::default();
+        let first = Intercept("audit".into(), "hello".into(), true);
+        let second = Intercept("audit".into(), "stats".into(), true);
+        assert!(
+            layers
+                .batch(alloc::vec![first.clone(), first.clone()])
+                .is_err()
+        );
+        let (_, bytes) = layers.batch(alloc::vec![first, second]).unwrap().record();
+        layers.replay(APPLY, &bytes).unwrap();
+        layers.intercept("audit", "hello", false).unwrap().commit();
+        assert!(!layers.interception("audit", "hello"));
+        assert!(layers.interception("audit", "stats"));
+        layers.revert(1).unwrap().commit();
+        assert!(!layers.interception("audit", "stats"));
+    }
 
     #[test]
     fn mixed_interception_resolves_across_single_and_batch_layers() {
