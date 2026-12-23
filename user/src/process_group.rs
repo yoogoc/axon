@@ -169,7 +169,7 @@ impl Running<'_> {
         {
             self.unbind()?;
             if let Some(active) = self.active.take() {
-                let _ = active.stop(runtime);
+                active.stop(runtime)?;
             }
             self.supervisor
                 .report_exit(true, crate::devices::now_ms()? as u64, limits);
