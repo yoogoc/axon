@@ -184,14 +184,20 @@ impl Devices {
 pub struct Rng {
     device: Device,
     queue: Queue,
+    irq_port: axon_sys::OwnedHandle,
 }
 
 impl Rng {
     pub fn open(devices: &mut Devices) -> Result<Self, Status> {
         let mut device = devices.take(RNG_DEVICE_ID, 0, 0)?;
+        let irq_port = devices.irq_port(&device, 1)?;
         let queue = devices.queue(&mut device, 0)?;
         device.0.driver_ready().map_err(driver_error)?;
-        Ok(Self { device, queue })
+        Ok(Self {
+            device,
+            queue,
+            irq_port,
+        })
     }
 
     pub fn seed(&mut self) -> Result<u64, Status> {
@@ -204,11 +210,18 @@ impl Rng {
     pub fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Status> {
         // Leave time for the IPC reply before the two-second client deadline.
         let deadline = now_ms()? + 1000;
-        rng::fill(
+        rng::fill_with_wait(
             &mut self.device.0,
             &mut self.queue,
             bytes,
             || !matches!(now_ms(), Ok(now) if now < deadline),
+            || {
+                let deadline = unsafe { axon_sys::clock_get() }
+                    .map(|now| Instant(now.0.saturating_add(1_000_000)));
+                if let Ok(deadline) = deadline {
+                    let _ = unsafe { axon_sys::port_wait(self.irq_port.as_handle(), deadline) };
+                }
+            },
         )
         .map_err(|error| match error {
             ReadError::Timeout => Status::TIMED_OUT,

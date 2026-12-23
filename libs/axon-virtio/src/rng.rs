@@ -17,8 +17,18 @@ pub enum ReadError {
 pub fn fill<R: RegisterIo>(
     device: &mut Transport<R>,
     queue: &mut Queue,
+    out: &mut [u8],
+    expired: impl FnMut() -> bool,
+) -> Result<(), ReadError> {
+    fill_with_wait(device, queue, out, expired, || {})
+}
+
+pub fn fill_with_wait<R: RegisterIo>(
+    device: &mut Transport<R>,
+    queue: &mut Queue,
     mut out: &mut [u8],
     mut expired: impl FnMut() -> bool,
+    mut wait: impl FnMut(),
 ) -> Result<(), ReadError> {
     use ReadError::Device;
     if device.info().device_id != RNG_DEVICE_ID || out.len() > CAPACITY {
@@ -38,6 +48,7 @@ pub fn fill<R: RegisterIo>(
             if let Some(n) = queue.poll().map_err(Device)? {
                 break n;
             }
+            wait();
             if expired() {
                 return Err(ReadError::Timeout);
             }
