@@ -212,6 +212,38 @@ pub fn test_mounts(release: bool) -> Result<()> {
     mount_profiles(release)
 }
 
+pub fn test_plugins(release: bool) -> Result<()> {
+    crate::build(release)?;
+    let mut options = minimal_options(release)?;
+    let source = include_str!("../../examples/process-profile.yml");
+    crate::image::prepare_composition(release, &options.cmdline, options.profile, source, None)?;
+    let path = format!("target/test-plugins-{}.journal", std::process::id());
+    crate::journal::provision(&path, true)?;
+    options.journal = Some(path.clone());
+    let (mut term, child, boot) = open_terminal(&options, false, None)?;
+    if !boot.contains("realmd: process telemetry-provider healthy")
+        || !boot.contains("realmd: process lifecycle-probe healthy")
+    {
+        return Err("missing healthy process instances".into());
+    }
+    term.check("events service/added", "service/added telemetry id=")?;
+    term.check(
+        "events instance/state",
+        "instance/state telemetry-provider id=",
+    )?;
+    term.check("slot ls", "example.Telemetry@1")?;
+    term.check("slot describe telemetry", "increment(value: u64) -> u64")?;
+    term.exact(r#"call telemetry increment {"value":41}"#, "42")?;
+    term.exact("call telemetry increment {}", "call: Status(-1)")?;
+    term.exact("call telemetry unknown {}", "call: Status(-10)")?;
+    term.exact(r#"call telemetry increment {"value":6}"#, "7")?;
+    term.check("cat /etc/motd", "Welcome to Axon")?;
+    shutdown(term, child)?;
+    std::fs::remove_file(path)?;
+    println!("PLUGIN PASS: discovery, AXI calls, rejection, events and clean shutdown");
+    Ok(())
+}
+
 fn mount_profiles(release: bool) -> Result<()> {
     let mut options = minimal_options(release)?;
     let path = format!("target/test-mounts-{}.journal", std::process::id());
@@ -626,6 +658,16 @@ fn launch_with_mounts(
     counter: bool,
     tmp_read_only: Option<bool>,
 ) -> Result<(Terminal, ChildGuard, String)> {
+    let (mut term, child, boot) = open_terminal(options, monitor, peer)?;
+    check_startup(&mut term, &boot, options, counter, tmp_read_only)?;
+    Ok((term, child, boot))
+}
+
+fn open_terminal(
+    options: &qemu::Options,
+    monitor: bool,
+    peer: Option<u16>,
+) -> Result<(Terminal, ChildGuard, String)> {
     let mut command = qemu::command_with_peer(options, peer)?;
     if monitor {
         // Test-only HMP on the private stdio mux, never a listening network socket.
@@ -653,6 +695,16 @@ fn launch_with_mounts(
         pending: Vec::new(),
     };
     let boot = term.expect("ash> ", Duration::from_secs(90))?;
+    Ok((term, child, boot))
+}
+
+fn check_startup(
+    term: &mut Terminal,
+    boot: &str,
+    options: &qemu::Options,
+    counter: bool,
+    tmp_read_only: Option<bool>,
+) -> Result<()> {
     let (_, after_tmpfs) = boot
         .split_once("vfsd: loaded /profile from early tmpfs root")
         .ok_or("missing early tmpfs")?;
@@ -707,7 +759,7 @@ fn launch_with_mounts(
     {
         return Err("wrong service announcement set".into());
     }
-    Ok((term, child, boot))
+    Ok(())
 }
 
 fn counter_event(generation: u64, state: &str) -> String {
