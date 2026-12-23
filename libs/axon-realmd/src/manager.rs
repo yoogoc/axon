@@ -32,11 +32,16 @@ pub enum PatchCommand {
 
 type Commit<'a, B> = dyn FnMut(&mut Realm<B>, PatchCommand) -> Result<u64, RealmError> + 'a;
 
+enum Approval<'a, B: LifecycleBackend> {
+    Patch(&'a mut Commit<'a, B>),
+    Dispose(u64),
+}
+
 pub struct Manager<'a, B: LifecycleBackend> {
     tree: RefCell<&'a mut Realm<B>>,
     root: RealmId,
     revoke: &'a dyn Fn(RealmId),
-    commit: core::cell::Cell<Option<&'a mut Commit<'a, B>>>,
+    approval: core::cell::Cell<Option<Approval<'a, B>>>,
 }
 
 impl<'a, B: LifecycleBackend> Manager<'a, B> {
@@ -45,14 +50,21 @@ impl<'a, B: LifecycleBackend> Manager<'a, B> {
             tree: RefCell::new(tree),
             root,
             revoke,
-            commit: Default::default(),
+            approval: Default::default(),
         }
     }
 
     /// Bind a single approved dispatch, never a permission in the wire body.
     /// A rejected patch also consumes the approval.
     pub fn approve_once(self, commit: &'a mut Commit<'a, B>) -> Self {
-        self.commit.set(Some(commit));
+        self.approval.set(Some(Approval::Patch(commit)));
+        self
+    }
+
+    /// The trusted host selects the exact subtree. This cannot authorize a
+    /// patch or bypass the management root, even for one dispatch.
+    pub fn approve_disposal_once(self, realm: u64) -> Self {
+        self.approval.set(Some(Approval::Dispose(realm)));
         self
     }
 
@@ -61,7 +73,9 @@ impl<'a, B: LifecycleBackend> Manager<'a, B> {
         realm: u64,
         validate: impl FnOnce(&Realm<B>) -> Result<PatchCommand, RealmError>,
     ) -> Result<u64, RealmError> {
-        let commit = self.commit.take().ok_or(RealmError::PermissionDenied)?;
+        let Some(Approval::Patch(commit)) = self.approval.take() else {
+            return Err(RealmError::PermissionDenied);
+        };
         if self.root != RealmId::ROOT || realm != self.root.as_u64() {
             return Err(RealmError::PermissionDenied);
         }
@@ -177,6 +191,9 @@ impl<B: ChildBackend> ManagerServer for Manager<'_, B> {
         &self,
         request: wire::DisposeRealmRequest,
     ) -> wire::DisposeRealmResponse {
+        if !matches!(self.approval.take(), Some(Approval::Dispose(id)) if id == request.realm) {
+            return Err(RealmError::PermissionDenied);
+        }
         let mut tree = self.tree.try_borrow_mut().map_err(|_| RealmError::Busy)?;
         let id = visible(&tree, self.root, request.realm)?;
         if id == self.root {

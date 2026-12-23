@@ -39,9 +39,9 @@ fn subtree_authority_hides_ancestors_and_siblings_and_revokes_descendants_first(
     let sibling = tree.create_child_realm(ROOT, SERVICES, PlanOnly).unwrap();
     let revoked = RefCell::new(Vec::new());
     let revoke = |id: RealmId| revoked.borrow_mut().push(id.as_u64());
-    let manager = Manager::new(&mut tree, branch, &revoke);
     let root = branch.as_u64();
     for realm in [0, sibling.as_u64(), u64::MAX] {
+        let manager = Manager::new(&mut tree, branch, &revoke).approve_disposal_once(realm);
         assert_eq!(
             ready(manager.describe(wire::DescribeRequest { realm })),
             Err(RealmError::NotFound)
@@ -55,6 +55,7 @@ fn subtree_authority_hides_ancestors_and_siblings_and_revokes_descendants_first(
             Err(RealmError::NotFound)
         );
     }
+    let manager = Manager::new(&mut tree, branch, &revoke).approve_disposal_once(root);
     let view = ready(manager.describe(wire::DescribeRequest { realm: root })).unwrap();
     assert_eq!(view.parent, None);
     assert_eq!(view.instances[0].state, wire::InstanceState::Pending);
@@ -78,7 +79,12 @@ fn subtree_authority_hides_ancestors_and_siblings_and_revokes_descendants_first(
     assert_eq!(items.len(), 1);
     assert_eq!((items[0].id, items[0].parent), (child, Some(root)));
     assert!(revoked.borrow().is_empty());
+    let manager = manager.approve_disposal_once(child);
     ready(manager.dispose_realm(wire::DisposeRealmRequest { realm: child })).unwrap();
+    assert_eq!(
+        ready(manager.dispose_realm(wire::DisposeRealmRequest { realm: child })),
+        Err(RealmError::PermissionDenied)
+    );
     assert_eq!(*revoked.borrow(), [leaf, child]);
     assert_eq!(
         ready(manager.describe(wire::DescribeRequest { realm: leaf })),
@@ -86,6 +92,73 @@ fn subtree_authority_hides_ancestors_and_siblings_and_revokes_descendants_first(
     );
     assert!(ready(manager.create_child_realm(create(root, "worker"))).unwrap() > leaf);
     assert!(tree.get_in(sibling, "fs").is_some());
+}
+
+#[test]
+fn unapproved_disposal_never_revokes_a_visible_child() {
+    let mut tree = Realm::from_plan(&RealmPlan::build(SERVICES).unwrap());
+    let child = tree.create_child_realm(ROOT, SERVICES, PlanOnly).unwrap();
+    let revoked = RefCell::new(Vec::new());
+    let revoke = |id| revoked.borrow_mut().push(id);
+    let request = wire::DisposeRealmRequest {
+        realm: child.as_u64(),
+    };
+    let mut reject = |_: &mut Realm, _| panic!("unexpected patch");
+    for approved_patch in [false, true] {
+        let manager = Manager::new(&mut tree, ROOT, &revoke);
+        let manager = if approved_patch {
+            manager.approve_once(&mut reject)
+        } else {
+            manager
+        };
+        let reply = ready(wire::dispatch(
+            &manager,
+            wire::PROTOCOL_ID as u32,
+            5,
+            &request.encode().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            wire::DisposeRealmResponse::decode(&reply).unwrap(),
+            Err(RealmError::PermissionDenied)
+        );
+        assert_eq!(
+            ready(manager.revert_patch(wire::RevertPatchRequest {
+                realm: 0,
+                patch_id: 1
+            })),
+            Err(RealmError::PermissionDenied)
+        );
+        assert!(revoked.borrow().is_empty());
+        assert!(tree.get_in(child, "fs").is_some());
+    }
+    let other = tree.create_child_realm(ROOT, SERVICES, PlanOnly).unwrap();
+    let manager = Manager::new(&mut tree, ROOT, &revoke).approve_disposal_once(child.as_u64());
+    assert_eq!(
+        ready(manager.dispose_realm(wire::DisposeRealmRequest {
+            realm: other.as_u64()
+        })),
+        Err(RealmError::PermissionDenied)
+    );
+    assert_eq!(
+        ready(manager.dispose_realm(request.clone())),
+        Err(RealmError::PermissionDenied)
+    );
+    let manager = manager.approve_disposal_once(child.as_u64());
+    assert_eq!(
+        ready(manager.revert_patch(wire::RevertPatchRequest {
+            realm: 0,
+            patch_id: 1
+        })),
+        Err(RealmError::PermissionDenied)
+    );
+    assert_eq!(
+        ready(manager.dispose_realm(request)),
+        Err(RealmError::PermissionDenied)
+    );
+    assert!(revoked.borrow().is_empty());
+    assert!(tree.get_in(child, "fs").is_some());
+    assert!(tree.get_in(other, "fs").is_some());
 }
 
 #[test]
@@ -233,6 +306,7 @@ fn maximum_named_child_list_fits_one_reply_and_reuses_capacity_not_ids() {
         ready(server.create_child_realm(create(0, "another"))),
         Err(RealmError::Busy)
     );
+    let server = server.approve_disposal_once(1);
     ready(server.dispose_realm(wire::DisposeRealmRequest { realm: 1 })).unwrap();
     assert_eq!(
         ready(server.create_child_realm(create(0, "another"))),
