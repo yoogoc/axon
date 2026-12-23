@@ -1,4 +1,4 @@
-//! Durable root layers: AP1 built-ins, AP2 configuration, AP3 membership and AP4 batches.
+//! Durable root layers: AP1 built-ins, AP2 configuration, AP3 membership, AP4 batches, AP5 interception.
 use alloc::{string::String, vec::Vec};
 
 /// AP1: magic (3), target flags (1), nonzero id (8), CRC-32 (4), little endian.
@@ -141,6 +141,12 @@ impl ProcessEdit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Layer {
     Builtin(PatchFile),
+    Intercept {
+        id: u64,
+        name: String,
+        key: String,
+        enabled: bool,
+    },
     Batch {
         id: u64,
         edits: Vec<ProcessEdit>,
@@ -161,6 +167,7 @@ impl Layer {
     fn id(&self) -> u64 {
         match self {
             Self::Builtin(file) => file.id,
+            Self::Intercept { id, .. } => *id,
             Self::Process { id, .. } | Self::Membership { id, .. } | Self::Batch { id, .. } => *id,
         }
     }
@@ -234,8 +241,30 @@ impl Layer {
         Ok(Self::Batch { id, edits })
     }
 
+    fn intercept(id: u64, name: &str, key: &str, enabled: bool) -> Result<Self, Error> {
+        Self::validate_package(id, name)?;
+        Self::validate_package(id, key)?;
+        if PATCH_LEN + name.len() + 1 + key.len() > axon_journald::volume::MAX_PAYLOAD {
+            return Err(Error::Full);
+        }
+        Ok(Self::Intercept {
+            id,
+            name: name.into(),
+            key: key.into(),
+            enabled,
+        })
+    }
+
     fn encode(&self) -> Vec<u8> {
+        let mut intercept = Vec::new();
         let (magic, name, payload) = match self {
+            Self::Intercept {
+                name, key, enabled, ..
+            } => {
+                intercept.push(u8::from(*enabled));
+                intercept.extend_from_slice(key.as_bytes());
+                (b"AP5", name, intercept.as_slice())
+            }
             Self::Batch { id, edits } => {
                 let mut bytes = b"AP4".to_vec();
                 bytes.push(edits.len() as u8);
@@ -320,6 +349,21 @@ impl Layer {
                 return Err(Error::InvalidData);
             }
             return Self::batch(id, edits);
+        }
+        if bytes.starts_with(b"AP5") {
+            let (id, len) = decode_header(bytes, b"AP5", bytes.len())?;
+            let (name, body) = bytes[12..bytes.len() - 4]
+                .split_at_checked(len as usize)
+                .ok_or(Error::InvalidData)?;
+            let [enabled @ 0..=1, key @ ..] = body else {
+                return Err(Error::InvalidData);
+            };
+            return Self::intercept(
+                id,
+                core::str::from_utf8(name).map_err(|_| Error::InvalidData)?,
+                core::str::from_utf8(key).map_err(|_| Error::InvalidData)?,
+                *enabled == 1,
+            );
         }
         let membership = bytes.starts_with(b"AP3");
         let (id, len) =
@@ -457,6 +501,27 @@ impl PatchLayers {
     pub fn set_membership(&mut self, name: &str, present: bool) -> Result<Change<'_>, Error> {
         self.stage(Layer::membership(self.next_id()?, name, present)?)
     }
+    pub fn intercept(&mut self, name: &str, key: &str, enabled: bool) -> Result<Change<'_>, Error> {
+        self.stage(Layer::intercept(self.next_id()?, name, key, enabled)?)
+    }
+    pub fn interception(&self, name: &str, key: &str) -> bool {
+        self.interception_except(name, key, None)
+    }
+    fn interception_except(&self, name: &str, key: &str, skip: Option<u64>) -> bool {
+        self.active
+            .iter()
+            .rev()
+            .find_map(|layer| match layer {
+                Layer::Intercept {
+                    id,
+                    name: package,
+                    key: target,
+                    enabled,
+                } if Some(*id) != skip && package == name && target == key => Some(*enabled),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
     pub fn batch(&mut self, edits: Vec<ProcessEdit>) -> Result<Change<'_>, Error> {
         self.stage(Layer::batch(self.next_id()?, edits)?)
     }
@@ -505,6 +570,23 @@ impl Change<'_> {
     }
     pub fn id(&self) -> u64 {
         self.patch.id()
+    }
+    pub fn interception_target(&self) -> Option<(&str, &str, bool)> {
+        let Layer::Intercept {
+            id,
+            name,
+            key,
+            enabled,
+        } = &self.patch
+        else {
+            return None;
+        };
+        let next = if self.remove.is_some() {
+            self.layers.interception_except(name, key, Some(*id))
+        } else {
+            *enabled
+        };
+        Some((name, key, next))
     }
     pub fn batch_targets(&self) -> Option<Vec<ProcessEdit>> {
         let Layer::Batch { id, edits } = &self.patch else {
@@ -587,6 +669,47 @@ impl Change<'_> {
 mod tests {
     use super::Action::*;
     use super::*;
+
+    #[test]
+    fn interceptor_layers_bind_package_and_key_and_replay_exact_reverts() {
+        let mut layers = PatchLayers::default();
+        let mut replay = PatchLayers::default();
+        for enabled in [true, false] {
+            let change = layers
+                .intercept("probe", "telemetry.stats", enabled)
+                .unwrap();
+            let (kind, bytes) = change.record();
+            assert_eq!(record_id(&bytes), Ok(change.id()));
+            change.commit();
+            replay.replay(kind, &bytes).unwrap();
+            assert_eq!(layers, replay);
+            assert_eq!(layers.interception("probe", "telemetry.stats"), enabled);
+            assert!(!layers.interception("other", "telemetry.stats"));
+            assert!(!layers.interception("probe", "telemetry"));
+        }
+        assert_eq!(
+            layers.revert(1).unwrap().interception_target(),
+            Some(("probe", "telemetry.stats", false))
+        );
+        let wrong = Layer::intercept(2, "probe", "other", false)
+            .unwrap()
+            .encode();
+        assert_eq!(replay.replay(REVERT, &wrong), Err(Error::InvalidData));
+        for id in [2, 1] {
+            let change = layers.revert(id).unwrap();
+            assert_eq!(
+                change.interception_target(),
+                Some(("probe", "telemetry.stats", id == 2))
+            );
+            let (kind, bytes) = change.record();
+            change.commit();
+            replay.replay(kind, &bytes).unwrap();
+            assert_eq!(layers, replay);
+        }
+        assert!(layers.intercept("probe", "", true).is_err());
+        assert!(layers.intercept("../probe", "hello", true).is_err());
+        assert_eq!(layers.next_id(), Ok(3));
+    }
 
     #[test]
     fn replacement_replay_and_revert_preserve_independent_overrides() {
