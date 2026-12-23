@@ -4,6 +4,9 @@ use axon_abi::{Handle, Rights, Status};
 use axon_axi::Message;
 use axon_boot::BootFs;
 use axon_plugin::lifecycle::wire::*;
+use axon_realmd::events::system::{
+    Instance, InstanceState, Notification, ServiceRebound, StateChanged,
+};
 use axon_realmd::manager::wire::{Operation, Patch};
 use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus, Supervisor};
 use axon_rt::{axi::Slot, executor::Runtime};
@@ -240,11 +243,12 @@ impl<'boot> Group<'boot> {
         })
     }
 
-    pub fn instances(&self) -> impl DoubleEndedIterator<Item = (u64, &str, Vec<String>)> {
+    pub fn instances(&self) -> impl DoubleEndedIterator<Item = (u64, &str, u64, Vec<String>)> {
         self.instances.iter().map(|item| {
             (
                 item.id,
                 item.package.manifest.name.as_str(),
+                item.generation,
                 item.slots.keys().cloned().collect(),
             )
         })
@@ -499,14 +503,46 @@ impl<'boot> Group<'boot> {
         result
     }
 
-    pub fn poll(&mut self, parent: Handle, runtime: &mut Runtime) -> Result<(), Status> {
+    pub fn poll(
+        &mut self,
+        parent: Handle,
+        runtime: &mut Runtime,
+        events: &mut Vec<Notification>,
+    ) -> Result<(), Status> {
         let parent = self.owner.as_ref().map_or(parent, OwnedHandle::as_handle);
         for index in 0..self.instances.len() {
             let (before, after) = self.instances.split_at_mut(index);
             let running = &mut after[0];
-            running.poll(parent, runtime, |key| {
+            let previous = (running.generation, running.active.is_some());
+            let result = running.poll(parent, runtime, |key| {
                 before.iter().find_map(|item| item.slots.get(key))
-            })?;
+            });
+            let generation = running.generation;
+            let active = running.active.is_some();
+            if previous != (generation, active) {
+                if active {
+                    for key in running.slots.keys() {
+                        events.push(Notification::ServiceRebound(ServiceRebound {
+                            key: key.clone(),
+                            instance: running.id,
+                            generation,
+                        }));
+                    }
+                }
+                events.push(Notification::StateChanged(StateChanged {
+                    instance: Instance {
+                        id: running.id,
+                        name: running.package.manifest.name.clone(),
+                        state: if active {
+                            InstanceState::Active
+                        } else {
+                            InstanceState::Failed
+                        },
+                    },
+                    generation,
+                }));
+            }
+            result?;
         }
         Ok(())
     }

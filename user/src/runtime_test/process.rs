@@ -141,7 +141,7 @@ fn injection(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
             return Err(Status::TIMED_OUT);
         }
         runtime.block_on(runtime.reactor().sleep(1_000_000))??;
-        group.poll(parent, &mut runtime)?;
+        group.poll(parent, &mut runtime, &mut alloc::vec::Vec::new())?;
     }
     if calls.get() != 2 || group.instance_endpoint("lifecycle-probe").is_none() {
         return Err(Status::BAD_STATE);
@@ -240,6 +240,9 @@ fn supervision(
             reactor.timeout(client.call(protocol, 0, &41u64.to_le_bytes()), deadline()?),
         )??
     };
+    use axon_realmd::events::system::{InstanceState, Notification};
+    let id = group.instances().next().ok_or(Status::NOT_FOUND)?.0;
+    let mut events = alloc::vec::Vec::new();
     for attempt in 0..=3 {
         if call(runtime)? != 42u64.to_le_bytes() {
             return Err(Status::PROTOCOL_MISMATCH);
@@ -256,15 +259,30 @@ fn supervision(
                 return Err(Status::TIMED_OUT);
             }
             runtime.block_on(reactor.sleep(1_000_000))??;
-            group.poll(parent, runtime)?;
+            group.poll(parent, runtime, &mut events)?;
         }
+        if !matches!(events.as_slice(), [Notification::StateChanged(change)]
+            if change.instance.id == id && change.instance.state == InstanceState::Failed
+            && change.generation == attempt + 1)
+        {
+            return Err(Status::BAD_STATE);
+        }
+        events.clear();
         if group.available("telemetry") || call(runtime) != Err(Status::SHOULD_WAIT) {
             return Err(Status::BAD_STATE);
         }
         match group.supervision("telemetry") {
             Some(RestartStatus::Waiting { deadline }) if attempt < 3 => {
                 runtime.block_on(reactor.sleep_until(Instant(deadline * 1_000_000)))??;
-                group.poll(parent, runtime)?;
+                group.poll(parent, runtime, &mut events)?;
+                if !matches!(events.as_slice(), [Notification::ServiceRebound(binding), Notification::StateChanged(change)]
+                    if binding.key == "telemetry" && binding.instance == id && binding.generation == attempt + 2
+                    && change.instance.id == id && change.instance.state == InstanceState::Active
+                    && change.generation == binding.generation)
+                {
+                    return Err(Status::BAD_STATE);
+                }
+                events.clear();
             }
             Some(RestartStatus::CircuitOpen) if attempt == 3 => (),
             _ => return Err(Status::BAD_STATE),

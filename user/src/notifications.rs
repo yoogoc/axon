@@ -104,6 +104,17 @@ impl<J> subscriber::SubscriberServer for Observer<J> {
 }
 
 impl Services {
+    pub fn poll_processes(&mut self) -> Result<(), Status> {
+        let mut events = alloc::vec::Vec::new();
+        let result = self
+            .processes
+            .poll(self.scope, &mut self.runtime, &mut events);
+        for event in events {
+            self.notify(event);
+        }
+        result
+    }
+
     fn notify(&mut self, event: Notification) {
         let reactor = self.runtime.reactor();
         let work = self
@@ -187,14 +198,16 @@ impl Services {
         let processes: alloc::vec::Vec<_> = self
             .processes
             .instances()
-            .map(|(id, name, keys)| (id, alloc::string::String::from(name), keys))
+            .map(|(id, name, generation, keys)| {
+                (id, alloc::string::String::from(name), generation, keys)
+            })
             .collect();
-        for (id, name, keys) in processes {
+        for (id, name, generation, keys) in processes {
             for key in keys {
                 self.notify(Notification::ServiceAdded(ServiceAdded {
                     key,
                     instance: id,
-                    generation: 1,
+                    generation,
                 }));
             }
             self.notify(Notification::StateChanged(StateChanged {
@@ -203,7 +216,7 @@ impl Services {
                     name,
                     state: InstanceState::Active,
                 },
-                generation: 1,
+                generation,
             }));
         }
         let mounts: alloc::vec::Vec<_> = self.files.namespace.mounts().copied().collect();
@@ -299,15 +312,17 @@ impl Services {
         let departing: alloc::vec::Vec<_> = processes
             .instances()
             .rev()
-            .map(|(id, name, keys)| (id, alloc::string::String::from(name), keys))
+            .map(|(id, name, generation, keys)| {
+                (id, alloc::string::String::from(name), generation, keys)
+            })
             .collect();
         processes.stop(&mut self.runtime)?;
-        for (id, name, keys) in departing {
+        for (id, name, generation, keys) in departing {
             for key in keys {
                 let event = ServiceRemoved {
                     key,
                     instance: id,
-                    generation: 1,
+                    generation,
                 };
                 self.notify(Notification::ServiceRemoved(event.clone()));
                 if matches!(self.observer.recent.borrow().back(), Some(Notification::ServiceRemoved(last)) if last == &event)
@@ -321,7 +336,7 @@ impl Services {
                     name,
                     state: InstanceState::Disposed,
                 },
-                generation: 1,
+                generation,
             }));
         }
         // Bypass the polling interval, but don't let new IRQs delay exit forever.
