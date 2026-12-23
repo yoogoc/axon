@@ -74,7 +74,7 @@ impl Name {
             return None;
         }
         if packet.flags().contains(DnsFlags::TRUNCATED) {
-            return Some(Err(LookupError::Unreachable));
+            return Some(Err(LookupError::Truncated));
         }
         match packet.rcode() {
             DnsRcode::NoError => (),
@@ -189,12 +189,23 @@ mod tests {
         msg[2] |= 2;
         assert_eq!(
             name.response(123, QueryType::A, &msg),
-            Some(Err(LookupError::Unreachable))
+            Some(Err(LookupError::Truncated))
         );
         msg[2] = 0x81;
         let start = msg.len() - A.len();
         msg[start + 1] = start as u8;
         assert_eq!(name.response(123, QueryType::A, &msg), None);
+    }
+
+    #[test]
+    fn requests_tcp_for_a_truncated_response() {
+        let name = Name::parse("ax.test").unwrap();
+        let mut msg = name.query(123, QueryType::A);
+        msg[2] = 0x83;
+        assert_eq!(
+            name.response(123, QueryType::A, &msg),
+            Some(Err(LookupError::Truncated))
+        );
     }
 
     #[test]

@@ -442,6 +442,84 @@ fn dns_uses_dhcp_udp_and_discards_unrelated_replies_before_caching() {
 }
 
 #[test]
+fn dns_truncation_falls_back_to_length_prefixed_tcp() {
+    use crate::dns::Answer;
+    use smoltcp::socket::{tcp, udp};
+    let mut stack = acquire_lease();
+    let (mut peer, mut iface) = ethernet_peer();
+    let mut sockets = SocketSet::new(Vec::new());
+    let udp_buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 1024]);
+    let mut dns = udp::Socket::new(udp_buffer(), udp_buffer());
+    dns.bind((SERVER, 53)).unwrap();
+    let dns_handle = sockets.add(dns);
+    let mut tcp = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 1024]),
+        tcp::SocketBuffer::new(vec![0; 1024]),
+    );
+    tcp.listen((SERVER, 53)).unwrap();
+    let tcp_handle = sockets.add(tcp);
+    let mut lookup = stack.lookup("tcp.test", 10, 0x12345678).unwrap();
+    let mut udp_queries = 0;
+    let mut tcp_queries = 0;
+    let mut tcp_request = Vec::new();
+    let mut tcp_replied = false;
+    for ms in 10..200 {
+        if let Some(result) = lookup.poll(ms) {
+            assert_eq!(
+                result,
+                Ok(Answer {
+                    addresses: vec![IpAddress::V4([192, 0, 2, 77])],
+                    ttl_seconds: 5,
+                })
+            );
+            assert_eq!(udp_queries, 1);
+            assert_eq!(tcp_queries, 1);
+            return;
+        }
+        peer.device.rx.append(&mut lookup.stack.adapter.device.tx);
+        iface.poll(Instant::from_millis(ms), &mut peer, &mut sockets);
+        if let Ok((packet, meta)) = sockets.get_mut::<udp::Socket>(dns_handle).recv() {
+            udp_queries += 1;
+            assert_eq!(meta.endpoint.addr, CLIENT.into());
+            let mut reply = packet.to_vec();
+            reply[2] = 0x83;
+            sockets
+                .get_mut::<udp::Socket>(dns_handle)
+                .send_slice(&reply, meta.endpoint)
+                .unwrap();
+        }
+        let tcp = sockets.get_mut::<tcp::Socket>(tcp_handle);
+        if tcp.can_recv() {
+            let mut bytes = [0; 514];
+            let n = tcp.recv_slice(&mut bytes).unwrap();
+            tcp_request.extend_from_slice(&bytes[..n]);
+            if tcp_request.len() >= 2 {
+                let length = usize::from(u16::from_be_bytes([tcp_request[0], tcp_request[1]]));
+                assert!(length <= 512);
+                if tcp_request.len() >= length + 2 && !tcp_replied {
+                    tcp_queries += 1;
+                    let mut reply = tcp_request[2..length + 2].to_vec();
+                    reply[2] = 0x81;
+                    reply[3] = 0x80;
+                    reply[7] = 1;
+                    reply.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4, 192, 0, 2, 77,
+                    ]);
+                    let mut framed = Vec::with_capacity(reply.len() + 2);
+                    framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                    framed.extend_from_slice(&reply);
+                    tcp.send_slice(&framed).unwrap();
+                    tcp_replied = true;
+                }
+            }
+        }
+        iface.poll(Instant::from_millis(ms), &mut peer, &mut sockets);
+        lookup.stack.adapter.device.rx.append(&mut peer.device.tx);
+    }
+    panic!("DNS TCP fallback did not complete")
+}
+
+#[test]
 fn dns_cancellation_timeout_and_lease_loss_close_the_socket() {
     use crate::dns::LookupError;
     let mut stack = acquire_lease();

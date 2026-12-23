@@ -188,7 +188,7 @@ impl<D: Ethernet> Stack<D> {
                 .push(link_local(adapter.device.mac()))
                 .expect("link-local slot")
         });
-        let mut sockets = SocketSet::new(Vec::with_capacity(4));
+        let mut sockets = SocketSet::new(Vec::with_capacity(5));
         let dhcp = sockets.add(dhcpv4::Socket::new());
         let echo = sockets.add(echo_socket());
         let dns = lookup::Dns::new(&mut sockets);

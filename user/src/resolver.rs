@@ -32,6 +32,7 @@ fn net_error(error: LookupError) -> NetError {
         LookupError::NotFound => NetError::NotFound,
         LookupError::Refused => NetError::Refused,
         LookupError::Unreachable => NetError::Unreachable,
+        LookupError::Truncated => NetError::Unreachable,
         LookupError::TimedOut => NetError::TimedOut,
     }
 }

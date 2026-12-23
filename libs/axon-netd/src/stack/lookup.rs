@@ -4,12 +4,22 @@ use super::{Ethernet, SocketHandle, SocketSet, Stack};
 use crate::dns::{Answer, Cache, LookupError, Name, QueryType};
 use alloc::{vec, vec::Vec};
 use smoltcp::{
-    socket::udp,
+    socket::{tcp, udp},
     wire::{IpEndpoint, Ipv4Address},
 };
 
+const MAX_DNS_MESSAGE: usize = 512;
+
+fn tcp_socket() -> tcp::Socket<'static> {
+    let buffer = |size| tcp::SocketBuffer::new(vec![0; size]);
+    let mut socket = tcp::Socket::new(buffer(MAX_DNS_MESSAGE + 2), buffer(MAX_DNS_MESSAGE + 2));
+    socket.set_timeout(Some(smoltcp::time::Duration::from_millis(800)));
+    socket
+}
+
 pub(super) struct Dns {
     socket: SocketHandle,
+    tcp_socket: SocketHandle,
     servers: Vec<Ipv4Address>,
     cache: Cache,
 }
@@ -23,8 +33,10 @@ impl Dns {
             )
         };
         let socket = sockets.add(udp::Socket::new(buffer(2), buffer(1)));
+        let tcp_socket = sockets.add(tcp_socket());
         Self {
             socket,
+            tcp_socket,
             servers: Vec::new(),
             cache: Cache::default(),
         }
@@ -36,6 +48,7 @@ impl Dns {
         if socket.is_open() {
             socket.close();
         }
+        sockets.get_mut::<tcp::Socket>(self.tcp_socket).abort();
     }
 
     pub(super) fn configure(
@@ -61,6 +74,11 @@ pub struct Lookup<'a, D> {
     server: usize,
     retry_ms: i64,
     expires_ms: i64,
+    tcp: bool,
+    tcp_port: u16,
+    tcp_offset: usize,
+    tcp_frame: Vec<u8>,
+    tcp_bytes: Vec<u8>,
 }
 
 impl<D: Ethernet> Stack<D> {
@@ -99,6 +117,11 @@ impl<D: Ethernet> Stack<D> {
             server: 0,
             retry_ms: now_ms.saturating_add(400),
             expires_ms: now_ms.saturating_add(800),
+            tcp: false,
+            tcp_port: 0,
+            tcp_offset: 0,
+            tcp_frame: Vec::new(),
+            tcp_bytes: Vec::new(),
         };
         if lookup.cached.is_none() {
             let mut port = 49152 | ((random >> 16) as u16 & 0x3fff);
@@ -130,10 +153,93 @@ impl<D> Lookup<'_, D> {
 
     fn send(&mut self) -> Result<(), LookupError> {
         let bytes = self.name.query(self.id, self.query_type);
+        self.tcp_frame.clear();
+        self.tcp_frame
+            .extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        self.tcp_frame.extend_from_slice(&bytes);
         let peer = self.peer();
         self.socket()
             .send_slice(&bytes, peer)
             .map_err(|_| LookupError::Unreachable)
+    }
+
+    fn tcp_socket(&mut self) -> &mut tcp::Socket<'static> {
+        self.stack.sockets.get_mut(self.stack.dns.tcp_socket)
+    }
+
+    fn start_tcp(&mut self) -> Result<(), LookupError> {
+        self.socket().close();
+        self.tcp = true;
+        self.tcp_offset = 0;
+        self.tcp_bytes.clear();
+        let bytes = self.name.query(self.id, self.query_type);
+        self.tcp_frame.clear();
+        self.tcp_frame
+            .extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        self.tcp_frame.extend_from_slice(&bytes);
+        let local = self
+            .stack
+            .iface
+            .ipv4_addr()
+            .ok_or(LookupError::Unreachable)?;
+        self.tcp_port = 49152 | (self.id.wrapping_add(self.server as u16) & 0x3fff);
+        let peer = (self.stack.dns.servers[self.server], 53);
+        let port = self.tcp_port;
+        let socket_handle = self.stack.dns.tcp_socket;
+        let context = self.stack.iface.context();
+        self.stack
+            .sockets
+            .get_mut::<tcp::Socket>(socket_handle)
+            .connect(context, peer, (local, port))
+            .map_err(|_| LookupError::Unreachable)
+    }
+
+    fn poll_tcp(&mut self, now_ms: i64) -> Option<Result<Answer, LookupError>> {
+        let offset = self.tcp_offset;
+        let frame_len = self.tcp_frame.len();
+        let frame = self.tcp_frame[offset..].to_vec();
+        let mut sent = 0;
+        let mut received = Vec::new();
+        {
+            let socket = self.tcp_socket();
+            if !socket.is_open() {
+                return Some(Err(LookupError::Unreachable));
+            }
+            if socket.can_send() && offset < frame_len {
+                sent = socket.send_slice(&frame).ok()?;
+            }
+            if socket.can_recv() {
+                let mut bytes = [0; MAX_DNS_MESSAGE + 2];
+                let n = socket.recv_slice(&mut bytes).ok()?;
+                received.extend_from_slice(&bytes[..n]);
+            }
+        }
+        self.tcp_offset += sent;
+        self.tcp_bytes.extend_from_slice(&received);
+        if self.tcp_bytes.len() >= 2 {
+            let len = usize::from(u16::from_be_bytes([self.tcp_bytes[0], self.tcp_bytes[1]]));
+            if !(1..=MAX_DNS_MESSAGE).contains(&len) {
+                return Some(Err(LookupError::Unreachable));
+            }
+            if self.tcp_bytes.len() >= len + 2 {
+                let response = self.tcp_bytes[2..len + 2].to_vec();
+                let result = self.name.response(self.id, self.query_type, &response);
+                return match result {
+                    Some(Ok(answer)) => {
+                        self.stack.dns.cache.insert(
+                            self.name.clone(),
+                            self.query_type,
+                            &answer,
+                            now_ms,
+                        );
+                        Some(Ok(answer))
+                    }
+                    Some(Err(error)) => Some(Err(error)),
+                    None => Some(Err(LookupError::Unreachable)),
+                };
+            }
+        }
+        None
     }
 }
 
@@ -148,6 +254,9 @@ impl<D: Ethernet> Lookup<'_, D> {
             return Some(Err(LookupError::TimedOut));
         }
         self.stack.poll(now_ms);
+        if self.tcp {
+            return self.poll_tcp(now_ms);
+        }
         if !self.socket().is_open() {
             return Some(Err(LookupError::Unreachable));
         }
@@ -162,6 +271,12 @@ impl<D: Ethernet> Lookup<'_, D> {
                 && meta.local_address == local
                 && let Some(result) = self.name.response(self.id, self.query_type, bytes)
             {
+                if result == Err(LookupError::Truncated) {
+                    return match self.start_tcp() {
+                        Ok(()) => None,
+                        Err(error) => Some(Err(error)),
+                    };
+                }
                 if let Ok(answer) = &result {
                     self.stack
                         .dns
@@ -186,5 +301,6 @@ impl<D> Drop for Lookup<'_, D> {
     fn drop(&mut self) {
         // Also flush queued datagrams when a caller cancels before egress.
         self.socket().close();
+        self.tcp_socket().abort();
     }
 }

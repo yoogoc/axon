@@ -26,6 +26,7 @@ pub enum IpAddress {
 pub enum LookupError {
     InvalidName,
     Unreachable,
+    Truncated,
     NotFound,
     Refused,
     TimedOut,

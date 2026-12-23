@@ -19,6 +19,8 @@ pub(super) struct Peer {
     device: Link,
     sockets: SocketSet<'static>,
     greeting_sent: bool,
+    dns_request: Vec<u8>,
+    dns_replied: bool,
 }
 
 fn socket() -> tcp::Socket<'static> {
@@ -26,9 +28,9 @@ fn socket() -> tcp::Socket<'static> {
     tcp::Socket::new(buffer(), buffer())
 }
 
-fn listener() -> tcp::Socket<'static> {
+fn listener(port: u16) -> tcp::Socket<'static> {
     let mut socket = socket();
-    socket.listen((SERVER, 19003)).expect("fresh listener");
+    socket.listen((SERVER, port)).expect("fresh listener");
     socket
 }
 
@@ -39,13 +41,16 @@ impl Peer {
             Interface::new(Config::new(HardwareAddress::Ip), &mut device, Instant::ZERO);
         iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(SERVER.into(), 24)).unwrap());
         let mut sockets = SocketSet::new(Vec::new());
-        sockets.add(listener());
+        sockets.add(listener(19003));
+        sockets.add(listener(53));
         Self {
             start: Clock::now(),
             iface,
             device,
             sockets,
             greeting_sent: false,
+            dns_request: Vec::new(),
+            dns_replied: false,
         }
     }
 
@@ -63,6 +68,10 @@ impl Peer {
             *counts.tcp_syn.entry(segment.dst_port()).or_default() += 1;
         }
         // Let smoltcp reset closed ports (including 19004), but black-hole 19005.
+        if segment.dst_port() == 53 && segment.syn() && !segment.ack() {
+            self.dns_request.clear();
+            self.dns_replied = false;
+        }
         if segment.dst_port() != 19005 {
             self.device.destination = eth.dst_addr;
             self.device.input = Some(ip.into_inner().to_vec());
@@ -95,13 +104,56 @@ impl Peer {
         self.iface
             .poll_ingress_single(now, &mut self.device, &mut self.sockets);
         let mut listening = false;
+        let mut dns_listening = false;
         let mut finished = Vec::new();
         for (handle, entry) in self.sockets.iter_mut() {
             let Socket::Tcp(socket) = entry else {
                 unreachable!()
             };
             if socket.is_listening() {
-                listening = true;
+                if socket.listen_endpoint().port == 53 {
+                    dns_listening = true;
+                } else {
+                    listening = true;
+                }
+            } else if socket
+                .local_endpoint()
+                .is_some_and(|endpoint| endpoint.port == 53)
+            {
+                if !self.dns_replied && socket.can_recv() {
+                    let mut bytes = [0; 514];
+                    let n = socket
+                        .recv_slice(&mut bytes)
+                        .map_err(|_| "DNS TCP receive failed")?;
+                    self.dns_request.extend_from_slice(&bytes[..n]);
+                    if self.dns_request.len() >= 2 {
+                        let length = usize::from(u16::from_be_bytes([
+                            self.dns_request[0],
+                            self.dns_request[1],
+                        ]));
+                        if !(1..=512).contains(&length) {
+                            return Err("invalid DNS TCP length".into());
+                        }
+                        if self.dns_request.len() >= length + 2 {
+                            let mut reply = self.dns_request[2..length + 2].to_vec();
+                            if reply.len() < 12 {
+                                return Err("short DNS TCP request".into());
+                            }
+                            reply[2] = 0x81;
+                            reply[3] = 0x80;
+                            reply[7] = 1;
+                            reply.extend_from_slice(&[
+                                0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4, 192, 0, 2, 77,
+                            ]);
+                            let mut framed = Vec::with_capacity(reply.len() + 2);
+                            framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                            framed.extend_from_slice(&reply);
+                            send(socket, &framed)?;
+                            self.dns_replied = true;
+                            counts.dns_tcp += 1;
+                        }
+                    }
+                }
             } else if !socket.is_open() {
                 finished.push(handle);
             } else if socket.may_send() {
@@ -111,6 +163,8 @@ impl Peer {
                         socket.close();
                         counts.tcp_exchanges += 1;
                     }
+                } else if socket.local_endpoint().unwrap().port == 53 {
+                    // DNS TCP payload is handled above once the socket has a remote endpoint.
                 } else {
                     if !self.greeting_sent {
                         send(socket, &[71, 0, 255])?;
@@ -132,8 +186,11 @@ impl Peer {
         for handle in finished {
             self.sockets.remove(handle);
         }
+        if !dns_listening {
+            self.sockets.add(listener(53));
+        }
         if !listening {
-            self.sockets.add(listener());
+            self.sockets.add(listener(19003));
         }
         Ok(std::mem::take(&mut self.device.output))
     }

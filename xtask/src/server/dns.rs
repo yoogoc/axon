@@ -81,6 +81,7 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
         &lookup("v6.test"),
         r#"{"Ok":[{"address":{"V6":{"octets":[32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1]}},"ttl_seconds":30}]}"#,
     )?;
+    term.check(&lookup("tcp.test"), &record(77, 5))?;
     let hit = term.command(&lookup("AXON.TEST."))?;
     if hit != record(1, 0) && hit != record(1, 1) {
         return Err(format!("expected cached answer, got {hit}").into());
@@ -123,7 +124,8 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
         || counts.tcp_syn.get(&19003) != Some(&3)
         || counts.tcp_syn.get(&19004) != Some(&1)
         || counts.tcp_syn.get(&19005) != Some(&1)
-        || counts.tcp_syn.len() != 3
+        || counts.tcp_syn.get(&53) != Some(&1)
+        || counts.tcp_syn.len() != 4
     {
         return Err(format!("unexpected TCP wire counts: {counts:?}").into());
     }
@@ -138,6 +140,7 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
     );
     if counts.positive != 2
         || counts.aaaa != 1
+        || counts.dns_tcp != 1
         || counts.zero != 2
         || counts.negative != 1
         || counts.silent != 4
@@ -146,7 +149,7 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
         return Err(format!("unexpected DNS wire counts: {counts:?}").into());
     }
     println!(
-        "DNS PASS: DHCP option 6, virtio UDP, AXI TTL expiry, cache hit, zero TTL, NXDOMAIN and retry"
+        "DNS PASS: DHCP option 6, virtio UDP/TCP fallback, AXI TTL expiry, cache hit, zero TTL, NXDOMAIN and retry"
     );
     Ok(())
 }
@@ -165,6 +168,7 @@ struct Counts {
     tcp_exchanges: usize,
     tcp_triggers: usize,
     tcp_accepts: usize,
+    dns_tcp: usize,
 }
 
 fn serve(mut stream: TcpStream) -> Result<Counts> {
@@ -392,6 +396,10 @@ fn dns_reply(query: &[u8], counts: &mut Counts) -> wire::Result<Option<Vec<u8>>>
         b"\x06silent" if query_type == b"\0\x01\0\x01" => {
             counts.silent += 1;
             return Ok(None);
+        }
+        b"\x03tcp" if query_type == b"\0\x01\0\x01" => {
+            reply[2] |= 2;
+            return Ok(Some(reply));
         }
         _ => return Err(wire::Error),
     };
