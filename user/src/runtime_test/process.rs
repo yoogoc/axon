@@ -622,9 +622,33 @@ fn config_rollback(
     {
         return Err(Status::BAD_STATE);
     }
+    for (config, expected) in [
+        (Some(1u64.to_le_bytes()), "Welcome, Axon!"),
+        (None, "Hello, Axon!"),
+    ] {
+        group.configure(
+            "hello-service",
+            config.as_ref().map(|bytes| bytes.as_slice()),
+            parent,
+            runtime,
+            &mut events,
+            |_| Ok(()),
+        )?;
+        let reply = runtime
+            .block_on(reactor.timeout(client.call(protocol, 0, &payload), deadline()?))???;
+        if !events.is_empty()
+            || group.provider_endpoint("hello") != Some(endpoint)
+            || group.process_states().next() != Some(("hello-service", "healthy", 1, 0))
+            || alloc::string::String::decode(&reply).as_deref() != Ok(expected)
+        {
+            return Err(Status::BAD_STATE);
+        }
+    }
     drop(client);
     group.stop(runtime)?;
-    axon_rt::println!("realmd: rejected journal commit restored original process and Slot");
+    axon_rt::println!(
+        "realmd: hot config, revert and failed journal commit preserved original process and Slot"
+    );
     Ok(())
 }
 

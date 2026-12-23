@@ -2,5 +2,8 @@
 name = "hello-service"
 form = "process"
 
+[lifecycle]
+hot_config = true
+
 [provide]
 hello = "example.Hello@1"

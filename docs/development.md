@@ -85,6 +85,14 @@ patch revert 1
 
 示例假设 `hello-service` 的 ID 如上、补丁返回 ID 1；实际以本次启动和提交结果为准。配置 1 将 `Hello` 改为 `Welcome`。
 AP2 日志按包名保存配置，撤销恢复上一层或 profile 默认值。重启只应用最终配置，不重放历史进程启动。
+
+`hello-service` 在 `[lifecycle]` 中声明 `hot_config = true`。打包器将此开关写入 BootFS 的
+`<name>.hot_config`，不改变 `Manifest@1`。realmd 排空服务调用后通过 `Instance.reconfigure`
+更新配置，持久化成功才恢复调用。若写盘失败，先传回旧配置；若无法恢复，则撤下该代，由监督器按已提交配置重新启动。
+正常更新和撤销不换进程、不改变代数。插件须在 `Plugin::reconfigure` 中先校验再更新，拒绝时保持原状态，
+并支持重新应用旧值；`Ctx::config` 仍是启动时的快照。未声明此开关时，`Set` 继续使用替换重启。
+该开关不适用于声明硬件资源或拦截器的包。
+
 与临时 `realm remove/add` 不同，审批后的单操作 `Remove` 和 `Add` 用 AP3 按包名保存成员状态。
 `Remove` 使用本次启动的实例 ID；`Add` 只接受与 BootFS 原始清单完全相同的已撤下成员，配置仍由 profile 和 AP2 决定。
 例如在上述组合中（先用 `events instance/state` 核对 ID）：
