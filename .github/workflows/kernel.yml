@@ -71,6 +71,7 @@ jobs:
             log="target/boot-smp${cpus}.log"
             timeout -k 10s 180s cargo xtask run --release --profile boot --accel tcg --smp "$cpus" 2>&1 | tee "$log"
             grep -Fq "init: $cpus CPUs," "$log"
+            grep -Fq 'vfsd: loaded /profile from early tmpfs root' "$log"
             grep -Fq 'axon-plugin: 45 intercepted Instance calls, two-way VMO transfers passed' "$log"
             grep -Fq 'axon-axi: three EL0 processes, 16 typed and 1 JSON Instance handoffs with two VMOs passed' "$log"
             grep -Fq 'init stage=9 status=0 exit=0' "$log"
