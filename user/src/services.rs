@@ -6,7 +6,10 @@ use axon_abi::{Handle, Instant, Status};
 use axon_netd::stack::Stack;
 pub use axon_realmd::builtin::schema;
 use axon_realmd::events::{Broker, Session, bus::BusError, durable::VolumeJournal};
-use axon_realmd::{Instance, LifecycleBackend, Realm, RealmPlan, builtin::CATALOG};
+use axon_realmd::{
+    Instance, LifecycleBackend, Realm,
+    builtin::{CATALOG, Composition},
+};
 use axon_sys::OwnedHandle;
 use axon_vfsd::BlockDevice;
 use core::cell::RefCell;
@@ -183,7 +186,7 @@ impl Services {
     pub fn start(
         scope: Handle,
         region: Handle,
-        plan: RealmPlan,
+        Composition { plan, mounts }: Composition,
         early: crate::files::EarlyRoot,
         devices: &mut Devices,
         counter_image: &'static [u8],
@@ -223,11 +226,11 @@ impl Services {
                     disk = Some(dev);
                 }
                 "fs" => {
-                    files = Some(
-                        disk.take()
-                            .ok_or(Status::BAD_STATE)?
-                            .mount(scope, early.take().ok_or(Status::BAD_STATE)?)?,
-                    )
+                    files = Some(disk.take().ok_or(Status::BAD_STATE)?.mount(
+                        scope,
+                        early.take().ok_or(Status::BAD_STATE)?,
+                        mounts.ok_or(Status::BAD_STATE)?,
+                    )?)
                 }
                 "dev.console.0" => console = Some(Console::open(devices)?),
                 "journal" => {

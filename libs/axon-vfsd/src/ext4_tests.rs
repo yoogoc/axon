@@ -157,6 +157,27 @@ fn namespace_follows_disk_links_from_the_realm_root_and_keeps_raw_names() {
 #[path = "../../../user/src/files.rs"]
 mod files;
 
+fn mounts(read_only: bool) -> crate::mounts::MountPlan {
+    use crate::mounts::{MountConfig, MountPlan, MountSpec};
+    MountPlan::try_from(&MountConfig {
+        mounts: alloc::vec![
+            MountSpec {
+                path: "/".into(),
+                fs: "ext4".into(),
+                dev: Some("dev.blk.0".into()),
+                read_only: true
+            },
+            MountSpec {
+                path: "/tmp".into(),
+                fs: "tmpfs".into(),
+                dev: None,
+                read_only
+            },
+        ],
+    })
+    .unwrap()
+}
+
 #[test]
 fn early_profile_is_private_and_does_not_follow_the_root_switch() {
     assert!(matches!(
@@ -173,8 +194,9 @@ fn early_profile_is_private_and_does_not_follow_the_root_switch() {
     assert_eq!(early.read("/profile").unwrap(), b"profile=minimal\n");
     let disk = directory();
     let mut fs = early
-        .switch(files::mount_root(disk.as_slice()).unwrap())
+        .switch(files::mount_root(disk.as_slice()).unwrap(), mounts(true))
         .unwrap();
+    assert!(fs.namespace.resolve("/tmp").unwrap().read_only);
     assert!(fs.tmp.is_empty());
     for path in ["/profile", "/tmp/profile"] {
         assert_eq!(
@@ -217,7 +239,7 @@ fn server_root_reuses_metadata_and_file_blocks() {
     assert_eq!(root.read_file("/file", 0, &mut out), Ok(3));
     let mut server = files::EarlyRoot::new(b"boot")
         .unwrap()
-        .switch(root)
+        .switch(root, mounts(false))
         .unwrap();
     for _ in 0..2 {
         out.fill(0);
@@ -313,7 +335,7 @@ fn server_reader_only_receives_resolved_root_inodes() {
     let root = files::mount_root(disk.as_slice()).unwrap();
     let mut server = files::EarlyRoot::new(b"boot")
         .unwrap()
-        .switch(root)
+        .switch(root, mounts(false))
         .unwrap();
     // Deliberately collide with the disk's /file inode.
     for id in 2..12 {
@@ -376,7 +398,7 @@ fn server_walks_links_and_bind_mounts_before_applying_dotdot() {
     disk[9 * B..9 * B + 3].copy_from_slice(b"abc");
     let mut files = files::EarlyRoot::new(b"boot")
         .unwrap()
-        .switch(Ext4Fs::mount(disk.as_slice()).unwrap())
+        .switch(Ext4Fs::mount(disk.as_slice()).unwrap(), mounts(false))
         .unwrap();
     let mut out = String::new();
     files.command("mount", "", &mut out).unwrap();

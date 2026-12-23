@@ -1,12 +1,12 @@
 //! ash's working directory in the server's mount namespace.
 use alloc::string::String;
 use axon_vfsd::{
-    BlockDevice, Ext4Error, Ext4Fs, Mount, Namespace, NodeKind, ResolveError, ResolvedPath, Tmpfs,
+    BlockDevice, Ext4Error, Ext4Fs, Namespace, NodeKind, ResolveError, ResolvedPath, Tmpfs,
+    mounts::MountPlan,
 };
 use core::{fmt::Write, ops::ControlFlow};
 
-pub(crate) const ROOT_DEVICE: &str = "dev.blk.0";
-pub(crate) const TMP_DEVICE: &str = "tmpfs";
+pub(crate) use axon_vfsd::mounts::{ROOT_DEVICE, TMP_DEVICE};
 
 pub fn filesystem_type(device: &str) -> &'static str {
     match device {
@@ -89,22 +89,17 @@ impl EarlyRoot {
     }
 
     /// Consume the old view only after a disk filesystem has mounted.
-    pub fn switch<D: BlockDevice>(mut self, root: Ext4Fs<D>) -> Result<Files<D>, axon_vfsd::Error> {
-        self.namespace.replace_mount(Mount {
-            path: "/",
-            filesystem: ROOT_DEVICE,
-            read_only: true,
-        })?;
-        self.namespace.mount(Mount {
-            path: "/tmp",
-            filesystem: TMP_DEVICE,
-            read_only: false,
-        })?;
+    pub fn switch<D: BlockDevice>(
+        self,
+        root: Ext4Fs<D>,
+        mounts: MountPlan,
+    ) -> Result<Files<D>, axon_vfsd::Error> {
+        let namespace = mounts.switch(self.namespace)?;
         Ok(Files {
             root,
             // Leave room for the block cache, pager and IPC on init's 256 KiB heap.
             tmp: Tmpfs::with_limits(16, 16 * 1024),
-            namespace: self.namespace,
+            namespace,
             reader: Direct,
             cwd: String::from("/"),
         })

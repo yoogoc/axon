@@ -50,6 +50,7 @@ impl Disk {
         self,
         scope: axon_abi::Handle,
         early: crate::files::EarlyRoot,
+        mounts: axon_vfsd::mounts::MountPlan,
     ) -> Result<Files<Self, FilePager>, Status> {
         // Only the stable read-only root gets an LRU. JournalDisk uses raw I/O.
         let root = crate::files::mount_root(self).map_err(|e| {
@@ -57,7 +58,7 @@ impl Disk {
             Status::BAD_STATE
         })?;
         let mut fs = early
-            .switch(root)
+            .switch(root, mounts)
             .map_err(|_| Status::BAD_STATE)?
             .with_reader(FilePager::new(scope)?);
         let mut data = [0xff; 64];

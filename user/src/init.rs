@@ -116,13 +116,14 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     logs.info("vfsd", "loaded /profile from early tmpfs root".into())?;
     axon_rt::println!("init: profile {}", profile.name());
     let layer = fs.get("realm.patch").ok_or(Status::NOT_FOUND)?;
-    let plan = axon_realmd::builtin::load(profile, layer).map_err(|e| {
+    let composition = axon_realmd::builtin::compose(profile, layer).map_err(|e| {
         axon_rt::println!("realmd: invalid profile layer: {e:?}");
         Status::INVALID_ARGS
     })?;
+    let plan = &composition.plan;
     let startup = fs
         .get("startup.patch")
-        .map(|bytes| axon_realmd::builtin::Overrides::startup(&plan, bytes))
+        .map(|bytes| axon_realmd::builtin::Overrides::startup(plan, bytes))
         .transpose()
         .map_err(|_| Status::INVALID_ARGS)?
         .unwrap_or_default();
@@ -135,7 +136,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         let mut host = services::Services::start(
             scope,
             record.region,
-            plan,
+            composition,
             early,
             &mut devices,
             counter,
