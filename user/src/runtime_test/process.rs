@@ -655,6 +655,7 @@ fn config_rollback(
     manifest.config = Bytes(0u64.to_le_bytes().to_vec());
     let telemetry = Package::load(fs, "telemetry-provider")?.manifest;
     let counter = Package::load(fs, "hello-counter")?.manifest;
+    let audit = Package::load(fs, "hello-audit")?.manifest;
     let mut group = crate::process_group::Group::apply(
         parent,
         fs,
@@ -663,7 +664,8 @@ fn config_rollback(
             Operation::Add {
                 manifest: telemetry
             },
-            Operation::Add { manifest: counter }
+            Operation::Add { manifest: counter },
+            Operation::Add { manifest: audit }
         ],
         runtime,
         |_| None,
@@ -841,6 +843,26 @@ fn config_rollback(
     }
     axon_rt::println!(
         "realmd: mixed interceptor and Set commit and rollback preserved live client"
+    );
+    group.set_interceptor("hello-audit", "hello", true, runtime, &mut events, |_| {
+        Ok(())
+    })?;
+    greet(runtime)?;
+    group.set_interceptor(name, "hello", true, runtime, &mut events, |_| Ok(()))?;
+    greet(runtime)?;
+    let first = runtime
+        .block_on(reactor.timeout(client.call(protocol, u16::MAX, &[]), deadline()?))???;
+    if first != 1u64.to_le_bytes() || group.interceptor_count("hello-audit")? != 2 {
+        return Err(Status::BAD_STATE);
+    }
+    group.set_interceptor(name, "hello", false, runtime, &mut events, |_| Ok(()))?;
+    let next = runtime
+        .block_on(reactor.timeout(client.call(protocol, u16::MAX, &[]), deadline()?))???;
+    if next != 2u64.to_le_bytes() {
+        return Err(Status::BAD_STATE);
+    }
+    axon_rt::println!(
+        "realmd: reverse attachment retained declared interceptor order and promoted next hop on detach"
     );
     drop(client);
     group.stop(runtime)?;

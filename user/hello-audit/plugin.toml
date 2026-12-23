@@ -1,0 +1,10 @@
+[plugin]
+name = "hello-audit"
+form = "process"
+binary = "demo-counter"
+
+[lifecycle]
+restart = { policy = "on-failure" }
+
+[intercept]
+hello = "example.Hello@1"
