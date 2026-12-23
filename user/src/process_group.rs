@@ -53,7 +53,14 @@ impl Generation {
             Ok(())
         })();
         drop(self.client);
-        dispose.and(self.process.dispose_unbound())
+        let reclaim = self.process.dispose_unbound();
+        match dispose {
+            Err(error) => {
+                let _ = reclaim;
+                Err(error)
+            }
+            Ok(()) => reclaim,
+        }
     }
 }
 
