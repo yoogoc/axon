@@ -46,14 +46,20 @@ impl Disk {
             })
     }
 
-    pub fn mount(self, scope: axon_abi::Handle) -> Result<Files<Self, FilePager>, Status> {
+    pub fn mount(
+        self,
+        scope: axon_abi::Handle,
+        early: crate::files::EarlyRoot,
+    ) -> Result<Files<Self, FilePager>, Status> {
         // Only the stable read-only root gets an LRU. JournalDisk uses raw I/O.
         let root = crate::files::mount_root(self).map_err(|e| {
             axon_rt::println!("vfsd: mount failed: {e:?}");
             Status::BAD_STATE
         })?;
-        let mut fs = Files::new(root).with_reader(FilePager::new(scope)?);
-        fs.mount_tmp().map_err(|_| Status::BAD_STATE)?;
+        let mut fs = early
+            .switch(root)
+            .map_err(|_| Status::BAD_STATE)?
+            .with_reader(FilePager::new(scope)?);
         let mut data = [0xff; 64];
         let n = fs.read_root_file("/etc/motd", 0, &mut data).map_err(|e| {
             axon_rt::println!("vfsd: motd read failed: {e:?}");

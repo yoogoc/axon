@@ -158,6 +158,34 @@ fn namespace_follows_disk_links_from_the_realm_root_and_keeps_raw_names() {
 mod files;
 
 #[test]
+fn early_profile_is_private_and_does_not_follow_the_root_switch() {
+    assert!(matches!(
+        files::EarlyRoot::new(&[0; 4097]),
+        Err(crate::TmpfsError::Full)
+    ));
+    let mut early = files::EarlyRoot::new(b"profile=minimal\n").unwrap();
+    assert_eq!(
+        early.read("/./profile"),
+        Ok(b"profile=minimal\n".as_slice())
+    );
+    assert!(early.read("/profile/..").is_err());
+    assert!(files::mount_root(&[][..]).is_err());
+    assert_eq!(early.read("/profile").unwrap(), b"profile=minimal\n");
+    let disk = directory();
+    let mut fs = early
+        .switch(files::mount_root(disk.as_slice()).unwrap())
+        .unwrap();
+    assert!(fs.tmp.is_empty());
+    for path in ["/profile", "/tmp/profile"] {
+        assert_eq!(
+            fs.read_file(path, 0, &mut [0; 16]),
+            Err(crate::ResolveError::NotFound)
+        );
+    }
+    assert_eq!(fs.open_regular("/tmp/../file").unwrap().number, 12);
+}
+
+#[test]
 fn server_root_reuses_metadata_and_file_blocks() {
     struct Disk<'a> {
         bytes: &'a [u8],
@@ -187,7 +215,10 @@ fn server_root_reuses_metadata_and_file_blocks() {
     // Match the boot-time verification followed by reads via the server adapter.
     let mut out = [0; 3];
     assert_eq!(root.read_file("/file", 0, &mut out), Ok(3));
-    let mut server = files::Files::new(root);
+    let mut server = files::EarlyRoot::new(b"boot")
+        .unwrap()
+        .switch(root)
+        .unwrap();
     for _ in 0..2 {
         out.fill(0);
         assert_eq!(server.read_file("/file", 0, &mut out), Ok(3));
@@ -280,8 +311,10 @@ fn server_reader_only_receives_resolved_root_inodes() {
     put32(&mut disk, link + 4, 9);
     disk[link + 40..link + 49].copy_from_slice(b"/tmp/file");
     let root = files::mount_root(disk.as_slice()).unwrap();
-    let mut server = files::Files::new(root);
-    server.mount_tmp().unwrap();
+    let mut server = files::EarlyRoot::new(b"boot")
+        .unwrap()
+        .switch(root)
+        .unwrap();
     // Deliberately collide with the disk's /file inode.
     for id in 2..12 {
         server.tmp.create(&alloc::format!("f{id}"), &[]).unwrap();
@@ -341,10 +374,16 @@ fn server_walks_links_and_bind_mounts_before_applying_dotdot() {
     put16(&mut disk, FILE + 42, 1);
     extent(&mut disk, FILE + 52, 0, 1, 9);
     disk[9 * B..9 * B + 3].copy_from_slice(b"abc");
-    let mut files = files::Files::new(Ext4Fs::mount(disk.as_slice()).unwrap());
+    let mut files = files::EarlyRoot::new(b"boot")
+        .unwrap()
+        .switch(Ext4Fs::mount(disk.as_slice()).unwrap())
+        .unwrap();
     let mut out = String::new();
     files.command("mount", "", &mut out).unwrap();
-    assert_eq!(out, "dev.blk.0 on / type ext4 (ro)\r\n");
+    assert_eq!(
+        out,
+        "dev.blk.0 on / type ext4 (ro)\r\ntmpfs on /tmp type tmpfs (rw)\r\n"
+    );
     // Cover /file, but not /outer/file. Lexical cancellation of jump/.. or
     // dropping the visible mount prefix from cwd would select the wrong node.
     for path in ["/outer", "/outer/inner", "/file"] {

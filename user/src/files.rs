@@ -53,18 +53,57 @@ pub struct Files<D, R = Direct> {
     cwd: String,
 }
 
-impl<D: BlockDevice> Files<D> {
-    pub fn new(root: Ext4Fs<D>) -> Self {
-        Self {
+/// Init's private root before any block-device grant is received. It is not
+/// the public /tmp: bootstrap files must never appear in that writable view.
+pub struct EarlyRoot {
+    namespace: Namespace,
+    ram: Tmpfs,
+}
+
+impl EarlyRoot {
+    pub fn new(manifest: &[u8]) -> Result<Self, axon_vfsd::TmpfsError> {
+        let mut ram = Tmpfs::with_limits(1, 4096);
+        ram.insert("profile", 0o400, manifest)?;
+        Ok(Self {
+            namespace: Namespace::with_root(TMP_DEVICE, false),
+            ram,
+        })
+    }
+
+    pub fn read(&mut self, path: &str) -> Result<&[u8], ResolveError> {
+        let resolved = self
+            .namespace
+            .resolve_path(path, &mut [(TMP_DEVICE, &mut self.ram)])?;
+        self.ram
+            .file(resolved.id)
+            .map(|f| f.data.as_slice())
+            .map_err(|_| ResolveError::NotFound)
+    }
+
+    /// Consume the old view only after a disk filesystem has mounted.
+    pub fn switch<D: BlockDevice>(mut self, root: Ext4Fs<D>) -> Result<Files<D>, axon_vfsd::Error> {
+        self.namespace.replace_mount(Mount {
+            path: "/",
+            filesystem: ROOT_DEVICE,
+            read_only: true,
+        })?;
+        self.namespace.mount(Mount {
+            path: "/tmp",
+            filesystem: TMP_DEVICE,
+            read_only: false,
+        })?;
+        Ok(Files {
             root,
             // Leave room for the block cache, pager and IPC on init's 256 KiB heap.
             tmp: Tmpfs::with_limits(16, 16 * 1024),
-            namespace: Namespace::with_root(ROOT_DEVICE, true),
+            namespace: self.namespace,
             reader: Direct,
             cwd: String::from("/"),
-        }
+        })
     }
+}
 
+impl<D: BlockDevice> Files<D> {
     pub fn with_reader<R: FileReader<D>>(self, reader: R) -> Files<D, R> {
         Files {
             root: self.root,
@@ -89,14 +128,6 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
         }
         path.push_str(arg);
         path
-    }
-
-    pub fn mount_tmp(&mut self) -> Result<(), axon_vfsd::Error> {
-        self.namespace.mount(Mount {
-            path: "/tmp",
-            filesystem: TMP_DEVICE,
-            read_only: false,
-        })
     }
 
     fn resolve(&mut self, arg: &str) -> Result<ResolvedPath, ResolveError> {

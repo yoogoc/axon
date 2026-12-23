@@ -176,6 +176,7 @@ impl Services {
         scope: Handle,
         region: Handle,
         plan: RealmPlan,
+        early: crate::files::EarlyRoot,
         devices: &mut Devices,
         counter_image: &'static [u8],
     ) -> Result<Self, Status> {
@@ -193,6 +194,7 @@ impl Services {
         let mut seed = None;
         let mut sectors = 0;
         let mut block_id = Err(Status::NOT_FOUND);
+        let mut early = Some(early);
         for &key in plan.iter() {
             match key {
                 "dev.rng.0" => {
@@ -211,7 +213,13 @@ impl Services {
                     };
                     disk = Some(dev);
                 }
-                "fs" => files = Some(disk.take().ok_or(Status::BAD_STATE)?.mount(scope)?),
+                "fs" => {
+                    files = Some(
+                        disk.take()
+                            .ok_or(Status::BAD_STATE)?
+                            .mount(scope, early.take().ok_or(Status::BAD_STATE)?)?,
+                    )
+                }
                 "dev.console.0" => console = Some(Console::open(devices)?),
                 "journal" => {
                     // The boot disk must have claimed the first block device.

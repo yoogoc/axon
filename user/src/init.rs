@@ -96,8 +96,11 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, len as usize) };
     *stage = 1;
     let fs = BootFs::parse(bytes).map_err(|_| Status::INVALID_ARGS)?;
-    let profile = fs.get("profile").ok_or(Status::BAD_STATE)?;
-    let profile = axon_realmd::Profile::from_manifest(profile).ok_or(Status::INVALID_ARGS)?;
+    let mut early = files::EarlyRoot::new(fs.get("profile").ok_or(Status::BAD_STATE)?)
+        .map_err(|_| Status::NO_RESOURCES)?;
+    let manifest = early.read("/profile").map_err(|_| Status::BAD_STATE)?;
+    let profile = axon_realmd::Profile::from_manifest(manifest).ok_or(Status::INVALID_ARGS)?;
+    axon_rt::println!("vfsd: loaded /profile from early tmpfs root");
     axon_rt::println!("init: profile {}", profile.name());
     let layer = fs.get("realm.patch").ok_or(Status::NOT_FOUND)?;
     let plan = axon_realmd::builtin::load(profile, layer).map_err(|e| {
@@ -116,7 +119,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
         let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
         let mut host =
-            services::Services::start(scope, record.region, plan, &mut devices, counter)?;
+            services::Services::start(scope, record.region, plan, early, &mut devices, counter)?;
         host.replay_patches(startup)?;
         host.announce();
         axon_rt::println!(

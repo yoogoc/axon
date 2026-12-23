@@ -228,6 +228,14 @@ fn launch_with_monitor(
         pending: Vec::new(),
     };
     let boot = term.expect("ash> ", Duration::from_secs(90))?;
+    let (_, after_tmpfs) = boot
+        .split_once("vfsd: loaded /profile from early tmpfs root")
+        .ok_or("missing early tmpfs")?;
+    if !after_tmpfs.contains("vfsd: mounted dev.blk.0 on / (ext4, ro)")
+        || !term.command("ls /tmp")?.is_empty()
+    {
+        return Err("invalid root switch or nonempty public tmpfs".into());
+    }
     let network = options.profile == qemu::Profile::Server;
     let expected = if network { 12 } else { 10 };
     let events = term.command("events")?;
@@ -311,9 +319,6 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     }
     if !boot.contains(&format!("journald: replayed {records} records")) {
         return Err("unexpected journal length".into());
-    }
-    if records > 0 && !term.command("ls /tmp")?.is_empty() {
-        return Err("tmpfs data survived reboot".into());
     }
     let event = "seq=1 event name=ash/checkpoint bytes=3 ";
     if records == 0 {
