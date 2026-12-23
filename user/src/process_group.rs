@@ -542,6 +542,13 @@ impl<'boot> Group<'boot> {
             )
     }
 
+    pub fn unavailable_instance_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.instances
+            .iter()
+            .filter(|item| item.state() != "healthy")
+            .map(|item| item.id)
+    }
+
     pub fn start<'slot>(
         parent: Handle,
         fs: &BootFs<'boot>,
