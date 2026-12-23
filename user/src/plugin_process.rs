@@ -4,6 +4,39 @@ use axon_abi::{Handle, Instant, Rights, Status};
 use axon_boot::elf::Elf;
 use axon_sys::OwnedHandle;
 
+pub struct Package<'boot> {
+    pub manifest: axon_realmd::manager::wire::Manifest,
+    pub image: Elf<'boot>,
+}
+
+impl<'boot> Package<'boot> {
+    pub fn load(fs: &axon_boot::BootFs<'boot>, name: &str) -> Result<Self, Status> {
+        use axon_axi::Message;
+        use axon_realmd::manager::wire::Manifest;
+        let body = fs
+            .get(&alloc::format!("{name}.manifest"))
+            .ok_or(Status::NOT_FOUND)?;
+        let manifest = Manifest::decode_with_handles(body, 0).map_err(|_| Status::INVALID_ARGS)?;
+        if manifest.name != name || name.is_empty() {
+            return Err(Status::INVALID_ARGS);
+        }
+        let bytes = fs.get(&manifest.plugin).ok_or(Status::NOT_FOUND)?;
+        let image = Elf::parse(bytes, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
+        Ok(Self { manifest, image })
+    }
+
+    pub fn launch_instance(&self, parent: Handle) -> Result<PluginProcess, Status> {
+        let manifest = &self.manifest;
+        if !manifest.injects.is_empty()
+            || !manifest.provides.is_empty()
+            || !manifest.intercepts.is_empty()
+        {
+            return Err(Status::ACCESS_DENIED);
+        }
+        PluginProcess::instance(parent, &self.image, &manifest.name)
+    }
+}
+
 pub fn deadline() -> Result<Instant, Status> {
     // SAFETY: no pointer arguments.
     Ok(Instant(

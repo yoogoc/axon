@@ -1,18 +1,17 @@
 //! Exercise the public main! entry from a separate ELF, not an in-process mock.
-use crate::plugin_process::{PluginProcess, deadline};
+use crate::plugin_process::{Package, deadline};
 use axon_abi::{Handle, Status};
 use axon_axi::{Message, message::Bytes};
-use axon_boot::elf::Elf;
 use axon_plugin::lifecycle::wire::*;
 use axon_rt::{axi::Slot, executor::Runtime};
 
 fn generation(
     parent: Handle,
-    image: &Elf<'_>,
+    package: &Package<'_>,
     runtime: &mut Runtime,
     generation: u64,
 ) -> Result<(), Status> {
-    let process = PluginProcess::instance(parent, image, "demo-instance")?;
+    let process = package.launch_instance(parent)?;
     let reactor = runtime.reactor();
     let slot = process.instance_slot()?;
     let client = InstanceClient {
@@ -49,28 +48,20 @@ fn generation(
 }
 
 pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
-    use axon_realmd::manager::wire::{Manifest, RestartPolicy};
-    let bytes = fs.get("demo-instance.manifest").ok_or(Status::NOT_FOUND)?;
-    let manifest = Manifest::decode_with_handles(bytes, 0).map_err(|_| Status::INVALID_ARGS)?;
-    // This fixture owns only a lifecycle endpoint. Do not silently accept a
-    // different executable or declarations the launcher cannot honor.
-    if manifest.name != "demo-instance"
-        || manifest.plugin != "demo-instance"
-        || !manifest.injects.is_empty()
-        || !manifest.provides.is_empty()
+    let package = Package::load(fs, "demo-instance")?;
+    let manifest = &package.manifest;
+    if manifest.plugin != "demo-instance"
         || !manifest.config.0.is_empty()
-        || manifest.restart != RestartPolicy::Never
+        || manifest.restart != axon_realmd::manager::wire::RestartPolicy::Never
     {
         return Err(Status::INVALID_ARGS);
     }
-    let bytes = fs.get(&manifest.plugin).ok_or(Status::NOT_FOUND)?;
-    let image = Elf::parse(bytes, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
     axon_rt::println!("realmd: loaded AXI Manifest for {}", manifest.name);
     let mut runtime = Runtime::new(parent)?;
-    generation(parent, &image, &mut runtime, 1)?;
+    generation(parent, &package, &mut runtime, 1)?;
     let baseline = super::scope_info(parent)?;
     for id in 2..=4 {
-        generation(parent, &image, &mut runtime, id)?;
+        generation(parent, &package, &mut runtime, id)?;
     }
     let after = super::scope_info(parent)?;
     if after != baseline {

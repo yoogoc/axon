@@ -189,8 +189,7 @@ impl Services {
         Composition { plan, mounts }: Composition,
         early: crate::files::EarlyRoot,
         devices: &mut Devices,
-        counter_image: &'static [u8],
-        counter_manifest: &'static [u8],
+        counter_package: crate::plugin_process::Package<'static>,
         kernel_log: crate::logging::KernelLog,
     ) -> Result<Self, Status> {
         let failure = |e| {
@@ -295,8 +294,7 @@ impl Services {
         let counter = crate::counter::Counter::new(
             scope,
             realm.slot("fs").ok_or(Status::NOT_FOUND)?,
-            counter_image,
-            counter_manifest,
+            counter_package,
         )?;
         let (journal, patches) = journal.ok_or(Status::BAD_STATE)?;
         let (broker, events) = bus.ok_or(Status::BAD_STATE)?;

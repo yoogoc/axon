@@ -6,7 +6,6 @@ use axon_abi::{
     ipc::{MAX_FRAME, RegisterMessage},
     syscall::number,
 };
-use axon_axi::Message;
 use axon_boot::elf::Elf;
 use axon_realmd::{Instance, Lifecycle, LifecycleBackend, Realm, RealmPlan, Service};
 use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus};
@@ -85,14 +84,12 @@ impl Counter {
     pub fn new(
         parent: Handle,
         fs: &OwnedHandle,
-        bytes: &'static [u8],
-        manifest: &'static [u8],
+        package: crate::plugin_process::Package<'static>,
     ) -> Result<Self, Status> {
-        let image = Elf::parse(bytes, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
-        let manifest = axon_realmd::manager::wire::Manifest::decode_with_handles(manifest, 0)
-            .map_err(|_| Status::INVALID_ARGS)?;
+        let crate::plugin_process::Package { image, manifest } = package;
         if manifest.name != NAME
             || manifest.plugin != NAME
+            || !manifest.config.0.is_empty()
             || manifest.provides.len() != 0
             || manifest.injects.len() != 0
             || manifest.intercepts.len() != 1
