@@ -1,6 +1,6 @@
 //! Single-port virtio console. Keep one receive buffer posted while ash is idle.
-use crate::devices::{Device, Devices, wait};
-use axon_abi::Status;
+use crate::devices::{Device, Devices};
+use axon_abi::{Instant, Status};
 use axon_virtio::{
     dma::{Buffer, CAPACITY, Queue},
     drivers::CONSOLE_DEVICE_ID,
@@ -18,17 +18,24 @@ pub struct Console {
     device: Device,
     rx: Queue,
     tx: Queue,
+    irq_port: axon_sys::OwnedHandle,
 }
 
 impl Console {
     pub fn open(devices: &mut Devices) -> Result<Self, Status> {
         let mut device = devices.take(CONSOLE_DEVICE_ID, 0, 0)?;
+        let irq_port = devices.irq_port(&device, 1)?;
         let mut rx = devices.queue(&mut device, 0)?;
         let tx = devices.queue(&mut device, 1)?;
         device.0.driver_ready().map_err(|_| Status::BAD_STATE)?;
         rx.submit(&mut device.0, &[RX])
             .map_err(|_| Status::BAD_STATE)?;
-        Ok(Self { device, rx, tx })
+        Ok(Self {
+            device,
+            rx,
+            tx,
+            irq_port,
+        })
     }
 
     pub fn read(&mut self, data: &mut [u8; INPUT]) -> Result<usize, Status> {
@@ -55,9 +62,23 @@ impl Console {
             self.tx
                 .submit(&mut self.device.0, &[buf])
                 .map_err(|_| Status::BAD_STATE)?;
-            wait(&mut self.tx)?;
+            self.wait_tx()?;
         }
         Ok(())
+    }
+
+    fn wait_tx(&mut self) -> Result<(), Status> {
+        let deadline = unsafe { axon_sys::clock_get()? }
+            .0
+            .saturating_add(2_000_000_000);
+        loop {
+            if self.tx.poll().map_err(|_| Status::BAD_STATE)?.is_some() {
+                return Ok(());
+            }
+            let (_, _, _, _, _, _, _) =
+                unsafe { axon_sys::port_wait(self.irq_port.as_handle(), Instant(deadline)) }?;
+            unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
+        }
     }
 }
 
