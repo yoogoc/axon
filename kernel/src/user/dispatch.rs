@@ -397,6 +397,35 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn vmo_create_paged(&mut self, pager: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.create_paged(self.owner, pager, size, RamFrames)
     }
+    fn vmo_create_shared_paged(&mut self, pager: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos
+            .create_shared_paged(self.owner, pager, size, RamFrames)
+    }
+    fn vmo_pager_write_view(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+    ) -> Result<Handle, Status> {
+        self.vmos.pager_write_view(self.owner, vmo, offset, len)
+    }
+    fn vmo_writeback_begin(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        generation: u64,
+    ) -> Result<u64, Status> {
+        self.vmos.writeback_begin(vmo, offset, generation)
+    }
+    fn vmo_writeback_end(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        attempt: u64,
+        success: u64,
+    ) -> Result<(), Status> {
+        self.vmos.writeback_end(vmo, offset, attempt, success)
+    }
     fn vmo_pager_view(&mut self, vmo: Handle, offset: u64, len: u64) -> Result<Handle, Status> {
         self.vmos.pager_view(self.owner, vmo, offset, len)
     }

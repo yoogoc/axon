@@ -98,6 +98,107 @@ fn only_local_pager_owners_can_publish_transferable_read_only_views() {
 }
 
 #[test]
+fn writable_views_share_data_but_never_supply_or_confirm_writeback() {
+    let f = RwFixture::new();
+    let calls = f.calls();
+    let handle = port(&f, Rights::ALL);
+    let queue = f
+        .table
+        .lookup_object::<Port<TestAllocator>>(handle, Instant(1), Rights::WAIT)
+        .unwrap();
+    let factory = calls.pager_create(&f.caller, handle).unwrap();
+    let immutable = calls
+        .create_paged(&f.caller, factory, 8192, f.source.clone())
+        .unwrap();
+    let export = |h| calls.pager_write_view(&f.caller, h, 4096, 4096);
+    assert_eq!(export(immutable), Err(Status::NOT_SUPPORTED));
+    f.table.close(immutable).unwrap();
+    let root = calls
+        .create_shared_paged(&f.caller, factory, 8192, f.source.clone())
+        .unwrap();
+    let restricted = f
+        .table
+        .attenuate(
+            &f.caller,
+            root,
+            grant(Rights::READ | Rights::MAP | Rights::MANAGE),
+            Instant(1),
+        )
+        .unwrap();
+    assert_eq!(export(restricted), Err(Status::ACCESS_DENIED));
+    assert_eq!(
+        calls.writeback_begin(restricted, 4096, 1),
+        Err(Status::ACCESS_DENIED)
+    );
+    f.table.close(restricted).unwrap();
+    let before = f.caller.info();
+    let rw = export(root).unwrap();
+    let ro = calls.pager_view(&f.caller, root, 4096, 4096).unwrap();
+    let rights = Rights::READ | Rights::MAP | Rights::WRITE | Rights::TRANSFER;
+    assert_eq!(
+        f.table
+            .lookup(rw, Instant(1), rights)
+            .unwrap()
+            .grant()
+            .rights,
+        rights
+    );
+    assert_eq!(export(rw), Err(Status::ACCESS_DENIED));
+    let mut mem = MockMemory::new(8192, 4096);
+    assert_eq!(
+        calls.write(ro, 0, 8192, 1, &mut mem),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        calls.write(rw, 0, 8192, 1, &mut mem),
+        Err(Status::SHOULD_WAIT)
+    );
+    let request = queue.try_recv().unwrap().data[3];
+    assert_eq!(calls.fail(rw, 0, request), Err(Status::ACCESS_DENIED));
+    assert_eq!(
+        calls.supply(rw, 0, request, 8192, &mut mem),
+        Err(Status::ACCESS_DENIED)
+    );
+    calls.supply(root, 4096, request, 8192, &mut mem).unwrap();
+    mem.data[0] = 42;
+    calls.write(rw, 0, 8192, 1, &mut mem).unwrap();
+    let dirty = queue.try_recv().unwrap();
+    assert_eq!(dirty.kind, PacketKind::PageDirty);
+    assert_eq!(dirty.data[1], 4096);
+    let gen_id = dirty.data[3];
+    assert_eq!(
+        calls.writeback_begin(rw, 0, gen_id),
+        Err(Status::ACCESS_DENIED)
+    );
+    let attempt = calls.writeback_begin(root, 4096, gen_id).unwrap();
+    assert_eq!(
+        calls.writeback_end(rw, 0, attempt, 1),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        calls.writeback_end(root, 4096, attempt, 2),
+        Err(Status::INVALID_ARGS)
+    );
+    mem.data[0] = 0;
+    calls.read(ro, 0, 8192, 1, &mut mem).unwrap();
+    assert_eq!(mem.data[0], 42);
+    calls.writeback_end(root, 4096, attempt, 1).unwrap();
+    f.table.close(root).unwrap();
+    assert_eq!(
+        calls.write(rw, 0, 8192, 1, &mut mem),
+        Err(Status::PEER_CLOSED)
+    );
+    f.table.close(rw).unwrap();
+    f.table.close(ro).unwrap();
+    assert_eq!(
+        f.caller.info().quota.used.phys_pages,
+        before.quota.used.phys_pages
+    );
+    drop(queue);
+    f.recovered();
+}
+
+#[test]
 fn speculative_input_needs_write_and_a_complete_page_before_publication() {
     let f = RwFixture::new();
     let calls = f.calls();

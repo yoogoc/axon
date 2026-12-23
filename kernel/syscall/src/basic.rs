@@ -442,6 +442,18 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn vmo_create_paged(&mut self, _: Handle, _: u64) -> Result<Handle, Status> {
         Err(Status::BAD_STATE)
     }
+    fn vmo_create_shared_paged(&mut self, _: Handle, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_pager_write_view(&mut self, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_writeback_begin(&mut self, _: Handle, _: u64, _: u64) -> Result<u64, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn vmo_writeback_end(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn vmo_pager_view(&mut self, _: Handle, _: u64, _: u64) -> Result<Handle, Status> {
         Err(Status::BAD_STATE)
     }

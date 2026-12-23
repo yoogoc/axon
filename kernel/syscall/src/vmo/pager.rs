@@ -56,6 +56,25 @@ where
         size: u64,
         source: S,
     ) -> Result<Handle, Status> {
+        self.paged_source(caller, pager, size, source, false)
+    }
+    pub fn create_shared_paged(
+        &self,
+        caller: &Scope<A>,
+        pager: Handle,
+        size: u64,
+        source: S,
+    ) -> Result<Handle, Status> {
+        self.paged_source(caller, pager, size, source, true)
+    }
+    fn paged_source(
+        &self,
+        caller: &Scope<A>,
+        pager: Handle,
+        size: u64,
+        source: S,
+        shared: bool,
+    ) -> Result<Handle, Status> {
         if caller.id() != self.table.info().scope {
             return Err(Status::INVALID_ARGS);
         }
@@ -64,28 +83,70 @@ where
             .lookup_object::<Pager<A>>(pager, self.now, Rights::MANAGE)?;
         // The factory KOID routes requests on shared Ports; data[0] selects
         // the original VMO. Only the local root may answer supply/fail.
-        Vmo::paged_with(
-            caller,
-            size,
-            source,
-            pager.port.clone(),
-            pager.koid().as_raw(),
-            |vmo| {
-                self.publish_local(
-                    caller,
-                    vmo.clone(),
-                    Rights::READ
-                        | Rights::WRITE
-                        | Rights::MAP
-                        | Rights::DUP
-                        | Rights::INSPECT
-                        | Rights::MANAGE,
-                )
-            },
-        )
+        let publish = |vmo: &ScopedArc<Vmo<A, S>, A>| {
+            self.publish_local(
+                caller,
+                vmo.clone(),
+                Rights::READ
+                    | Rights::WRITE
+                    | Rights::MAP
+                    | Rights::DUP
+                    | Rights::INSPECT
+                    | Rights::MANAGE,
+            )
+        };
+        let key = pager.koid().as_raw();
+        if shared {
+            Vmo::shared_paged_with(caller, size, source, pager.port.clone(), key, publish)
+        } else {
+            Vmo::paged_with(caller, size, source, pager.port.clone(), key, publish)
+        }
     }
 
-    /// Only a local pager owner may delegate its immutable backing. The
+    pub fn writeback_begin(
+        &self,
+        vmo: Handle,
+        offset: u64,
+        generation: u64,
+    ) -> Result<u64, Status> {
+        self.table
+            .lookup_object::<Vmo<A, S>>(vmo, self.now, Rights::MANAGE | Rights::WRITE)?
+            .writeback_begin(offset, generation)
+    }
+    pub fn writeback_end(
+        &self,
+        vmo: Handle,
+        offset: u64,
+        attempt: u64,
+        success: u64,
+    ) -> Result<(), Status> {
+        let source =
+            self.table
+                .lookup_object::<Vmo<A, S>>(vmo, self.now, Rights::MANAGE | Rights::WRITE)?;
+        if success > 1 {
+            return Err(Status::INVALID_ARGS);
+        }
+        source.writeback_end(offset, attempt, success == 1)
+    }
+    pub fn pager_write_view(
+        &self,
+        caller: &Scope<A>,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+    ) -> Result<Handle, Status>
+    where
+        S: Clone,
+    {
+        self.export_view(
+            caller,
+            vmo,
+            offset,
+            len,
+            Rights::READ | Rights::WRITE | Rights::MAP,
+        )
+    }
+    /// Only a local pager owner may delegate its backing. The
     /// transferable client view is a distinct object, never the source handle.
     pub fn pager_view(
         &self,
@@ -97,20 +158,34 @@ where
     where
         S: Clone,
     {
+        self.export_view(caller, vmo, offset, len, Rights::READ | Rights::MAP)
+    }
+    fn export_view(
+        &self,
+        caller: &Scope<A>,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+        rights: Rights,
+    ) -> Result<Handle, Status>
+    where
+        S: Clone,
+    {
         if caller.id() != self.table.info().scope {
             return Err(Status::INVALID_ARGS);
         }
-        let (source, grant) = self.table.lookup_granted::<Vmo<A, S>>(
-            vmo,
-            self.now,
-            Rights::MANAGE | Rights::READ | Rights::MAP,
-        )?;
+        let (source, grant) =
+            self.table
+                .lookup_granted::<Vmo<A, S>>(vmo, self.now, Rights::MANAGE | rights)?;
+        if rights.contains(Rights::WRITE) && !source.is_shared_pager() {
+            return Err(Status::NOT_SUPPORTED);
+        }
         source.pager_view_with(caller, offset, len, |view| {
             let cap = CapTree::new(
                 caller,
                 view.clone(),
                 Grant {
-                    rights: Rights::READ | Rights::MAP | Rights::TRANSFER,
+                    rights: rights | Rights::TRANSFER,
                     ..grant
                 },
                 self.now,

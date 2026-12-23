@@ -243,6 +243,40 @@ impl Handler for Backend {
         self.operation("vmo_create_paged", pager)
             .map(|_| Handle::from_raw(99))
     }
+    fn vmo_create_shared_paged(&mut self, pager: Handle, size: u64) -> Result<Handle, Status> {
+        self.vmos.push((pager, size));
+        self.operation("vmo_create_shared_paged", pager)
+            .map(|_| Handle::from_raw(101))
+    }
+    fn vmo_pager_write_view(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        len: u64,
+    ) -> Result<Handle, Status> {
+        self.vmo_ios.push(("write_view", vmo, offset, len, 0));
+        self.operation("vmo_pager_write_view", vmo)
+            .map(|_| Handle::from_raw(102))
+    }
+    fn vmo_writeback_begin(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        generation: u64,
+    ) -> Result<u64, Status> {
+        self.vmo_ios.push(("begin", vmo, offset, generation, 0));
+        self.operation("vmo_writeback_begin", vmo).map(|_| u64::MAX)
+    }
+    fn vmo_writeback_end(
+        &mut self,
+        vmo: Handle,
+        offset: u64,
+        attempt: u64,
+        success: u64,
+    ) -> Result<(), Status> {
+        self.vmo_ios.push(("end", vmo, offset, attempt, success));
+        self.operation("vmo_writeback_end", vmo)
+    }
     fn vmo_pager_view(&mut self, vmo: Handle, offset: u64, len: u64) -> Result<Handle, Status> {
         self.vmo_ios.push(("view", vmo, offset, len, 0));
         self.operation("vmo_pager_view", vmo)
@@ -734,14 +768,30 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::VMO_PREFETCH,
             number::VMO_PAGER_VIEW,
             number::HANDLE_RESTRICT,
+            number::VMO_CREATE_SHARED_PAGED,
+            number::VMO_PAGER_WRITE_VIEW,
+            number::VMO_WRITEBACK_BEGIN,
+            number::VMO_WRITEBACK_END,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
+            68, 69, 70
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 67);
+    assert_eq!(syscall::CALLS.len(), 71);
+    assert_eq!(syscall::CALLS[67].rights[0].rights, Rights::MANAGE);
+    assert_eq!(
+        syscall::CALLS[68].rights[0].rights,
+        Rights::MANAGE | Rights::READ | Rights::WRITE | Rights::MAP
+    );
+    for n in [69, 70] {
+        assert_eq!(
+            syscall::CALLS[n].rights[0].rights,
+            Rights::MANAGE | Rights::WRITE
+        );
+    }
     assert_eq!(syscall::CALLS[66].rights[0].rights, Rights::DUP);
     assert_eq!(
         syscall::CALLS[65].rights[0].rights,
@@ -959,6 +1009,50 @@ fn vmo_clone_preserves_handles_offset_len_and_validates_high_bits() {
         response::vmo_clone(Reply::success([1 << 32, 0, 0, 0, 0, 0, 0])),
         Err(Status::BAD_STATE)
     );
+}
+
+#[test]
+fn shared_pager_wire_preserves_offsets_generations_and_attempts() {
+    let mut backend = Backend::default();
+    let h = Handle::from_raw(101);
+    let offset = 1 << 54;
+    let generation = u64::MAX - 1;
+    let create = request::vmo_create_shared_paged(Handle::from_raw(98), u64::MAX);
+    let view = request::vmo_pager_write_view(h, offset, 4096);
+    let begin = request::vmo_writeback_begin(h, offset, generation);
+    let end = request::vmo_writeback_end(h, offset, u64::MAX, 1);
+    assert_eq!(
+        response::vmo_create_shared_paged(dispatch(&mut backend, create)),
+        Ok(h)
+    );
+    assert_eq!(
+        response::vmo_pager_write_view(dispatch(&mut backend, view)),
+        Ok(Handle::from_raw(102))
+    );
+    assert_eq!(
+        response::vmo_writeback_begin(dispatch(&mut backend, begin)),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        response::vmo_writeback_end(dispatch(&mut backend, end)),
+        Ok(())
+    );
+    assert_eq!(
+        backend.vmo_ios,
+        [
+            ("write_view", h, offset, 4096, 0),
+            ("begin", h, offset, generation, 0),
+            ("end", h, offset, u64::MAX, 1)
+        ]
+    );
+    for mut call in [create, view, begin, end] {
+        call.args[0] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.calls.len(), 4);
 }
 
 #[test]
