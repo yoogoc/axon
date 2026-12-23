@@ -1,6 +1,6 @@
 //! Per-generation process host. Only a duplicate of the server endpoint
 //! crosses proc_start. The supervisor owns the exception Port and controller.
-use axon_abi::{Handle, Instant, Rights, Status};
+use axon_abi::{ExceptionReport, Handle, Instant, PacketKind, PortPacket, Rights, Status};
 use axon_boot::elf::Elf;
 use axon_sys::OwnedHandle;
 
@@ -84,11 +84,27 @@ enum Startup<'a> {
 pub struct PluginProcess {
     pub exports: alloc::collections::BTreeMap<alloc::string::String, OwnedHandle>,
     pub endpoint: OwnedHandle,
-    pub exceptions: OwnedHandle,
+    exceptions: OwnedHandle,
     scope: OwnedHandle,
 }
 
 impl PluginProcess {
+    pub fn exception(&self, until: Instant) -> Result<Option<ExceptionReport>, Status> {
+        let packet = unsafe { axon_sys::port_wait(self.exceptions.as_handle(), until) };
+        let (key, kind, signals, first, second, third, fourth) = match packet {
+            Err(Status::TIMED_OUT) => return Ok(None),
+            result => result?,
+        };
+        ExceptionReport::from_packet(PortPacket {
+            key,
+            kind: PacketKind::from_raw(kind).ok_or(Status::BAD_STATE)?,
+            signals,
+            data: [first, second, third, fourth],
+        })
+        .map(Some)
+        .ok_or(Status::BAD_STATE)
+    }
+
     pub fn launch(
         parent: Handle,
         image: &Elf<'_>,
@@ -298,8 +314,8 @@ impl ProcessInterceptor {
         self.process.endpoint.as_handle()
     }
 
-    pub(crate) fn exceptions(&self) -> Handle {
-        self.process.exceptions.as_handle()
+    pub(crate) fn exception(&self, until: Instant) -> Result<Option<ExceptionReport>, Status> {
+        self.process.exception(until)
     }
 
     pub(crate) fn protocol(&self) -> u32 {

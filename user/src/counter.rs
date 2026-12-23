@@ -2,7 +2,7 @@
 //! crosses proc_start; the parent keeps the Slot and the disposal controller.
 use crate::services::schema;
 use axon_abi::{
-    ExceptionReport, Handle, Instant, MsgHeader, PacketKind, PortPacket, Status,
+    ExceptionReport, Handle, Instant, MsgHeader, Status,
     ipc::{MAX_FRAME, RegisterMessage},
     syscall::number,
 };
@@ -152,19 +152,9 @@ impl Counter {
         let Some(child) = self.0.provider_mut(NAME) else {
             return Ok(None);
         };
-        // SAFETY: the Port is live until we retire this provider below.
-        let packet = unsafe { axon_sys::port_wait(child.exceptions(), until) };
-        let (key, kind, signals, a, b, c, d) = match packet {
-            Err(Status::TIMED_OUT) => return Ok(None),
-            result => result?,
+        let Some(report) = child.exception(until)? else {
+            return Ok(None);
         };
-        let report = ExceptionReport::from_packet(PortPacket {
-            key,
-            kind: PacketKind::from_raw(kind).ok_or(Status::BAD_STATE)?,
-            signals,
-            data: [a, b, c, d],
-        })
-        .ok_or(Status::BAD_STATE)?;
         axon_rt::println!(
             "realmd: {NAME} generation={generation} {:?} pc={:#x}",
             report.kind,

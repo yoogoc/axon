@@ -94,10 +94,9 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
                 }
                 faults += 1;
             }
-            // SAFETY: the supervisor retains the child's exception Port.
-            match unsafe { axon_sys::port_wait(client.exceptions.as_handle(), Instant(0)) } {
-                Err(Status::TIMED_OUT | Status::BAD_HANDLE | Status::PEER_CLOSED) => (),
-                Ok(_) => return Err(Status::BAD_STATE),
+            match client.exception(Instant(0)) {
+                Ok(None) | Err(Status::BAD_HANDLE | Status::PEER_CLOSED) => (),
+                Ok(Some(_)) => return Err(Status::BAD_STATE),
                 Err(error) => return Err(error),
             }
             reactor.sleep(500_000).await?;
