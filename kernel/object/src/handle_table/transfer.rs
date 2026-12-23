@@ -92,14 +92,18 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTransfer<'_, A> {
         }
         let source = &first.source.inner;
         let destination = &first.destination.inner;
-        let (mut from, mut to) = if source.id < destination.id {
+        // A colocated IPC batch still moves to fresh hidden entries. Take the
+        // shared writer once, and never alias two mutable references to it.
+        let (mut from, mut to) = if Arc::ptr_eq(source, destination) {
+            (None, destination.write.lock())
+        } else if source.id < destination.id {
             let from = source.write.lock();
             let to = destination.write.lock();
-            (from, to)
+            (Some(from), to)
         } else {
             let to = destination.write.lock();
             let from = source.write.lock();
-            (from, to)
+            (Some(from), to)
         };
         if source.closed.load(Ordering::Acquire) || destination.closed.load(Ordering::Acquire) {
             return Err(Status::BAD_STATE);
@@ -128,7 +132,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTransfer<'_, A> {
             // both writers are held; cleanup remains owned by this outer guard.
             let removed = source.cell(from_parts).unwrap().take().unwrap();
             removed.live.store(false, Ordering::Release);
-            TableInner::release_slot(&mut from, from_parts.index);
+            TableInner::release_slot(from.as_deref_mut().unwrap_or(&mut to), from_parts.index);
             item.removed = Some(removed);
             assert_eq!(
                 to.pages[to_parts.page()][to_parts.slot()]
@@ -161,6 +165,9 @@ pub struct TransferBatch<'a, A: BlockAllocator + Send + Sync + 'static> {
     moves: Vec<HandleTransfer<'a, A>, ScopeAllocator<A>>,
 }
 impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
+    /// IPC attachments may have the same source and destination table. Even
+    /// then, reserve a distinct unpublished entry for every transferred grant:
+    /// copying a raw value would leave stale sender references usable.
     pub fn prepare_batch<'a>(
         &'a self,
         handles: &[Handle],
@@ -168,10 +175,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
         owner: &Scope<A>,
         now: Instant,
     ) -> Result<TransferBatch<'a, A>, Status> {
-        if handles.is_empty()
-            || handles.len() > axon_abi::ipc::MAX_HANDLES
-            || Arc::ptr_eq(&self.inner, &destination.inner)
-        {
+        if handles.is_empty() || handles.len() > axon_abi::ipc::MAX_HANDLES {
             return Err(Status::INVALID_ARGS);
         }
         destination.check_owner(owner)?;
