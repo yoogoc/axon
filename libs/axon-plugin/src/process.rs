@@ -14,6 +14,13 @@ use axon_sys::OwnedHandle;
 pub use axon_rt::heap::Heap;
 
 pub type Imports = &'static [(&'static str, &'static str, bool)];
+pub type Exports = &'static [(&'static str, &'static str)];
+
+pub(super) struct Provider {
+    key: &'static str,
+    endpoint: core::cell::RefCell<Option<OwnedHandle>>,
+    reactor: axon_rt::executor::Reactor,
+}
 
 pub(super) struct Import {
     pub(super) key: crate::ServiceKey<'static>,
@@ -21,6 +28,41 @@ pub(super) struct Import {
 }
 
 impl Ctx {
+    pub fn provide_remote<F>(
+        &self,
+        key: &str,
+        handler: impl FnMut(axon_rt::executor::Request) -> F + 'static,
+    ) -> Result<(), crate::Error>
+    where
+        F: core::future::Future<Output = Result<Vec<u8>, Status>> + 'static,
+    {
+        if self.is_disposed() {
+            return Err(crate::Error::Disposed);
+        }
+        let provider = self
+            .providers
+            .iter()
+            .find(|item| item.key == key)
+            .ok_or(crate::Error::NotFound)?;
+        let handle = provider
+            .endpoint
+            .borrow_mut()
+            .take()
+            .ok_or(crate::Error::AlreadyRegistered)?;
+        let reactor = provider.reactor.clone();
+        self.spawn(async move {
+            let endpoint =
+                axon_rt::executor::Endpoint::new(&reactor, &handle, 1).expect("provider endpoint");
+            endpoint.serve(handler).await.expect("provider stopped");
+        })
+    }
+
+    pub(super) fn providers_ready(&self) -> bool {
+        self.providers
+            .iter()
+            .all(|provider| provider.endpoint.borrow().is_none())
+    }
+
     pub fn remote_slot(&self, key: &str) -> Result<&axon_rt::axi::Slot, crate::Error> {
         let service = self.get(key)?;
         self.imports
@@ -75,9 +117,10 @@ pub fn bootstrap(
     region: OwnedHandle,
     service: OwnedHandle,
     imports: Vec<(String, OwnedHandle)>,
+    exports: Vec<(String, OwnedHandle)>,
     deadline: Instant,
 ) -> Result<(), Status> {
-    let (keys, slots): (Vec<_>, Vec<_>) = imports.into_iter().unzip();
+    let (keys, slots): (Vec<_>, Vec<_>) = imports.into_iter().chain(exports).unzip();
     let mut payload = PROTOCOL_ID.to_le_bytes().to_vec();
     if !keys.is_empty() {
         payload.extend(keys.encode().map_err(|_| Status::INVALID_ARGS)?);
@@ -111,6 +154,7 @@ pub unsafe fn enter<P: Plugin, S: State + Default>(
     raw: u64,
     heap: &'static Heap,
     imports: Imports,
+    exports: Exports,
 ) -> Result<(), Status> {
     if id != PROTOCOL_ID {
         return Err(Status::PROTOCOL_MISMATCH);
@@ -141,12 +185,13 @@ pub unsafe fn enter<P: Plugin, S: State + Default>(
         [] => Vec::new(),
         bytes => Vec::<String>::decode(bytes).map_err(|_| Status::INVALID_ARGS)?,
     };
-    if keys.len() + 3 != request.header.handles as usize {
+    if keys.len() + 3 != request.header.handles as usize || keys.len() < exports.len() {
         return Err(Status::INVALID_ARGS);
     }
     let mut runtime = Runtime::new(scope)?;
     let mut ctx = Ctx::new(&[]);
-    for (key, protocol) in match_imports(imports, &keys)? {
+    let (import_keys, export_keys) = keys.split_at(keys.len() - exports.len());
+    for (key, protocol) in match_imports(imports, import_keys)? {
         let slot = request.take_handle().ok_or(Status::BAD_HANDLE)?;
         if axon_rt::axi::protocol_id(&slot)? != protocol {
             return Err(Status::PROTOCOL_MISMATCH);
@@ -154,6 +199,18 @@ pub unsafe fn enter<P: Plugin, S: State + Default>(
         ctx.imports.push(Import {
             key: crate::ServiceKey::new(key),
             slot: axon_rt::axi::Slot::new(runtime.reactor(), slot),
+        });
+    }
+    for (&(key, protocol), binding) in exports.iter().zip(export_keys) {
+        if binding != &alloc::format!("{key}:{protocol}") {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        ctx.providers.push(Provider {
+            key,
+            endpoint: core::cell::RefCell::new(Some(
+                request.take_handle().ok_or(Status::BAD_HANDLE)?,
+            )),
+            reactor: runtime.reactor(),
         });
     }
     drop(request);
@@ -194,6 +251,7 @@ macro_rules! main {
                     handle,
                     &HEAP,
                     <$plugin>::IMPORTS,
+                    <$plugin>::EXPORTS,
                 )
             };
             core::panic!("Instance endpoint stopped")

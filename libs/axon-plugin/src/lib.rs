@@ -248,6 +248,7 @@ impl<P: ?Sized + 'static> Client<P> {
 /// registry is not permission to resolve every installed service.
 pub struct Ctx {
     imports: Vec<process::Import>,
+    providers: Vec<process::Provider>,
     services: &'static [ServiceKey<'static>],
     exports: &'static [ServiceKey<'static>],
     registry: Registry,
@@ -273,6 +274,7 @@ impl Ctx {
     ) -> Self {
         Self {
             imports: Vec::new(),
+            providers: Vec::new(),
             services,
             exports,
             registry,

@@ -17,6 +17,10 @@ struct Running {
 pub struct Group(Vec<Running>);
 
 impl Group {
+    pub fn slot(&self, key: &str) -> Option<&axon_sys::OwnedHandle> {
+        self.0.iter().find_map(|item| item.process.exports.get(key))
+    }
+
     pub fn start<'slot>(
         parent: Handle,
         fs: &BootFs<'_>,
@@ -58,7 +62,13 @@ impl Group {
         let mut group = Self::default();
         for (package, config) in packages {
             let result = (|| {
-                let process = package.launch_instance(parent, &resolve)?;
+                for service in &package.manifest.provides {
+                    if resolve(&service.key).is_some() || group.slot(&service.key).is_some() {
+                        return Err(Status::ALREADY_EXISTS);
+                    }
+                }
+                let process = package
+                    .launch_instance(parent, |key| group.slot(key).or_else(|| resolve(key)))?;
                 let reactor = runtime.reactor();
                 let client = InstanceClient {
                     slot: Slot::new(reactor.clone(), process.instance_slot()?),

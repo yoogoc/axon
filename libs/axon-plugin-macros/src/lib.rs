@@ -126,6 +126,16 @@ fn expand(
         })
         .collect::<Vec<_>>();
     check("inject", &inject, data.inject, &manifest)?;
+    let exports = data
+        .provide
+        .iter()
+        .map(|(key, service)| {
+            let protocol = match service {
+                Service::Protocol(protocol) | Service::Details { protocol, .. } => protocol,
+            };
+            quote! { (#key, #protocol) }
+        })
+        .collect::<Vec<_>>();
     check("provide", &provide, data.provide, &manifest)?;
     check("intercept", &intercept, data.intercept, &manifest)?;
 
@@ -141,6 +151,7 @@ fn expand(
             pub const INJECT: &'static [&'static str] = &[#(#inject),*];
             pub const IMPORTS: &'static [(&'static str, &'static str, bool)] = &[#(#imports),*];
             pub const PROVIDE: &'static [&'static str] = &[#(#provide),*];
+            pub const EXPORTS: &'static [(&'static str, &'static str)] = &[#(#exports),*];
             pub const INTERCEPT: &'static [&'static str] = &[#(#intercept),*];
         }
     })

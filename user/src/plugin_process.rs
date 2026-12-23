@@ -31,7 +31,7 @@ impl<'boot> Package<'boot> {
         resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
     ) -> Result<PluginProcess, Status> {
         let manifest = &self.manifest;
-        if !manifest.provides.is_empty() || !manifest.intercepts.is_empty() {
+        if !manifest.intercepts.is_empty() {
             return Err(Status::ACCESS_DENIED);
         }
         let mut imports = alloc::vec::Vec::new();
@@ -55,7 +55,7 @@ impl<'boot> Package<'boot> {
             &self.image,
             &manifest.name,
             axon_plugin::lifecycle::wire::PROTOCOL_ID,
-            Startup::Instance(imports),
+            Startup::Instance(imports, &manifest.provides),
         )
     }
 }
@@ -71,7 +71,10 @@ pub fn deadline() -> Result<Instant, Status> {
 
 enum Startup<'a> {
     Provider,
-    Instance(alloc::vec::Vec<(alloc::string::String, OwnedHandle)>),
+    Instance(
+        alloc::vec::Vec<(alloc::string::String, OwnedHandle)>,
+        &'a [axon_realmd::manager::wire::Service],
+    ),
     Client {
         slot: OwnedHandle,
         payload: &'a [u8],
@@ -79,6 +82,7 @@ enum Startup<'a> {
 }
 
 pub struct PluginProcess {
+    pub exports: alloc::collections::BTreeMap<alloc::string::String, OwnedHandle>,
     pub endpoint: OwnedHandle,
     pub exceptions: OwnedHandle,
     scope: OwnedHandle,
@@ -129,7 +133,7 @@ impl PluginProcess {
         unsafe {
             let pages = match startup {
                 Startup::Provider => 128,
-                Startup::Instance(_) => 256,
+                Startup::Instance(..) => 256,
                 // Keep one page of the command's 256 in the Channel owner's
                 // Scope. The backing is charged there on first access by either end.
                 Startup::Client { .. } => 255,
@@ -169,6 +173,7 @@ impl PluginProcess {
                 send.as_handle(),
             )?;
             let _ = send.into_raw();
+            let mut exports = alloc::collections::BTreeMap::new();
             if let Some(bootstrap) = bootstrap {
                 let budget = OwnedHandle::from_raw(axon_sys::scope_create(
                     scope.as_handle(),
@@ -201,18 +206,39 @@ impl PluginProcess {
                     if ack.header != (axon_abi::MsgHeader { len: 0, ..header }) {
                         return Err(Status::PROTOCOL_MISMATCH);
                     }
-                } else if let Startup::Instance(imports) = startup {
+                } else if let Startup::Instance(imports, declarations) = startup {
+                    let mut providers = alloc::vec::Vec::new();
+                    for declaration in declarations {
+                        let key = &declaration.key;
+                        let protocol = axon_plugin::process::protocol_id(&declaration.protocol)?;
+                        let service = OwnedHandle::from_raw(axon_sys::endpoint_create(
+                            scope.as_handle(),
+                            protocol as u32 as u64,
+                        )?);
+                        let slot = OwnedHandle::from_raw(axon_sys::slot_create(
+                            scope.as_handle(),
+                            axon_axi::protocol_id("service", key, 1),
+                            protocol,
+                        )?);
+                        axon_sys::slot_rebind(slot.as_handle(), service.as_handle())?;
+                        if exports.insert(key.clone(), slot).is_some() {
+                            return Err(Status::ALREADY_EXISTS);
+                        }
+                        providers.push((alloc::format!("{key}:{}", declaration.protocol), service));
+                    }
                     axon_plugin::process::bootstrap(
                         &bootstrap,
                         budget,
                         region,
                         endpoint.try_clone()?,
                         imports,
+                        providers,
                         deadline()?,
                     )?;
                 }
             }
             Ok(Self {
+                exports,
                 endpoint,
                 exceptions,
                 scope,
@@ -237,6 +263,7 @@ impl PluginProcess {
 
     /// Wait only after detaching/rebinding and releasing outstanding routes.
     pub fn dispose_unbound(self) -> Result<(), Status> {
+        drop(self.exports);
         drop(self.endpoint);
         drop(self.exceptions);
         // SAFETY: this process generation owns the child Scope controller.
