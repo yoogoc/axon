@@ -1,4 +1,4 @@
-use crate::devices::{Device, Devices, wait_irq};
+use crate::devices::{Device, Devices, wait};
 use crate::{file_pager::FilePager, files::Files};
 use alloc::string::String;
 use axon_abi::Status;
@@ -12,7 +12,6 @@ use axon_virtio::{
 pub struct Disk {
     device: Device,
     queue: Queue,
-    irq_port: axon_sys::OwnedHandle,
     sectors: u64,
 }
 
@@ -24,14 +23,12 @@ impl Disk {
 
     fn attach(devices: &mut Devices, required: u64, pages: usize) -> Result<Self, Status> {
         let mut device = devices.take(BLOCK_DEVICE_ID, required, 0)?;
-        let irq_port = devices.irq_port(&device, 1)?;
         let queue = devices.queue_window(&mut device, 0, pages)?;
         let sectors = u64::from(device.0.config32(0)) | (u64::from(device.0.config32(4)) << 32);
         device.0.driver_ready().map_err(|_| Status::BAD_STATE)?;
         Ok(Self {
             device,
             queue,
-            irq_port,
             sectors,
         })
     }
@@ -39,7 +36,7 @@ impl Disk {
     /// Query the immutable serial before handing the root queue to ext4.
     pub fn get_id(&mut self) -> Result<String, Status> {
         block::submit_get_id(&mut self.device.0, &mut self.queue).map_err(|_| Status::BAD_STATE)?;
-        let written = wait_irq(&mut self.queue, &self.irq_port, &self.device.1)?;
+        let written = wait(&mut self.queue)?;
         block::finish_get_id(&self.queue, written, &mut [0; block::ID_LEN])
             .map(String::from)
             .map_err(|error| match error {
@@ -111,8 +108,7 @@ impl Disk {
                 ],
             )
             .map_err(|_| BlockError::Io)?;
-        let written = wait_irq(&mut self.queue, &self.irq_port, &self.device.1)
-            .map_err(|_| BlockError::Io)?;
+        let written = wait(&mut self.queue).map_err(|_| BlockError::Io)?;
         let mut result = [0xff];
         self.queue
             .read(status, &mut result)
@@ -174,8 +170,7 @@ impl JournalDisk {
                 ],
             )
             .map_err(|_| Error::Io)?;
-        let written =
-            wait_irq(&mut disk.queue, &disk.irq_port, &disk.device.1).map_err(|_| Error::Io)?;
+        let written = wait(&mut disk.queue).map_err(|_| Error::Io)?;
         let mut status = [0xff];
         disk.queue.read(len, &mut status).map_err(|_| Error::Io)?;
         if written != 1 || status != [0] {
