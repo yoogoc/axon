@@ -1,5 +1,6 @@
 //! End-to-end checks: drive the same virtconsole and TCP backend as `run`.
 mod dns;
+mod journal;
 mod streams;
 use crate::{qemu, test::ChildGuard};
 use std::{
@@ -352,8 +353,11 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     match records {
         0 => {
             term.check("patch ls", base)?;
+            journal::follow(&mut term)?;
             term.check("patch apply /etc/motd", "invalid patch")?;
+            term.check("journal next", "pending")?;
             term.check("patch apply /etc/counter.ap1", "patch committed id=1")?;
+            journal::next(&mut term, 0)?;
             term.check("patch apply /etc/counter.ap1", "already applied")?;
             term.check("patch ls", counter)?;
             term.check("call fs sync {}", r#"{"Ok":null}"#)?;
@@ -376,7 +380,11 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
                 r#"{"Ok":[]}"#,
             )?;
             check_event(&mut term, event)?;
+            journal::next(&mut term, 1)?;
+            term.check("journal next", "pending")?;
             term.check("patch apply /etc/net.ap1", "patch committed id=2")?;
+            journal::next(&mut term, 2)?;
+            term.check("journal next", "eof")?;
             term.check("patch ls", both)?;
             term.check("realm counter status", "fs counter off")?;
             let tail = term.command("journal tail")?;
@@ -394,7 +402,9 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             term.check("patch ls", both)?;
             term.check("realm counter status", "fs counter off")?;
             term.check("realm ls", "Active generation=2 restarts=0")?;
+            journal::freeze(&mut term)?;
             term.check("patch revert 2", "patch committed id=2")?;
+            journal::drain_frozen(&mut term)?;
             term.check("patch ls", counter)?;
             term.check("realm counter status", "on calls=0 ")?;
             term.check("journal query revert", "seq=3 revert id=2 ")?;
@@ -473,6 +483,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
         8 => {
             term.check("patch ls", base)?;
             term.check("journal query revert", "seq=7 revert id=3 ")?;
+            journal::replay(&mut term)?;
             term.check("realm counter status", "fs counter off")?;
             check_log(&mut term)?;
         }
