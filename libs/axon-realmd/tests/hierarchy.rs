@@ -337,6 +337,77 @@ fn changes_follow_the_visible_slot_and_ignore_hidden_or_failed_publications() {
 }
 
 #[test]
+fn aborted_shadow_activation_preserves_inherited_routes_and_supervision() {
+    use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus};
+    let log = Rc::new(RefCell::new(Log::default()));
+    let host = |name| Host(name, log.clone());
+    let net = service("net", &[]);
+    let mut tree = Realm::with_backend(&RealmPlan::build(&[net]).unwrap(), host("root")).unwrap();
+    let child = tree
+        .create_child_realm(ROOT, &[net], host("child"))
+        .unwrap();
+    let leaf = tree
+        .create_child_realm(
+            child,
+            &[service("watch", &["?net"]), service("client", &["net"])],
+            host("leaf"),
+        )
+        .unwrap();
+    tree.start("net").unwrap();
+    tree.stop_in(child, "net").unwrap();
+    tree.start_in(leaf, "watch").unwrap();
+    tree.start_in(leaf, "client").unwrap();
+    let client = tree.get_in(leaf, "client");
+    let before = tree.get_in(child, "net");
+    log.borrow_mut().changes.clear();
+    assert_eq!(
+        tree.start_transactional_in(leaf, "net", || unreachable!()),
+        Err(Error::MissingDependency)
+    );
+    assert_eq!(
+        tree.start_transactional_in(child, "net", || Err(Error::Persistence)),
+        Err(Error::Persistence)
+    );
+    assert_eq!(tree.resolve(leaf, "net").unwrap().realm, ROOT);
+    assert_eq!(tree.get_in(child, "net"), before);
+    assert!(log.borrow().changes.is_empty());
+    assert_eq!(log.borrow().disposed, [("child", "net")]);
+    tree.start_transactional_in(child, "net", || Ok(()))
+        .unwrap();
+    assert_eq!(tree.resolve(leaf, "net").unwrap().realm, child);
+    assert_eq!(tree.get_in(leaf, "client"), client);
+    assert_eq!(
+        log.borrow().changes,
+        [
+            ("watch", "child", ServiceChange::Rebound),
+            ("client", "child", ServiceChange::Rebound),
+        ]
+    );
+    let limits = RestartLimits {
+        policy: RestartPolicy::OnFailure,
+        max_retries: 1,
+        initial_delay: 1,
+        max_delay: 1,
+    };
+    for (generation, status) in [
+        (1, RestartStatus::Waiting { deadline: 6 }),
+        (2, RestartStatus::CircuitOpen),
+    ] {
+        assert_eq!(
+            tree.report_exit_in(child, "net", generation, true, 5, limits),
+            Ok(status)
+        );
+        assert_eq!(
+            tree.start_transactional_in(child, "net", || unreachable!()),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(tree.restart_status_in(child, "net"), Ok(status));
+        assert!(tree.resolve(leaf, "net").is_none());
+        assert_eq!(tree.poll_restart_in(child, "net", 6), Ok(generation == 1));
+    }
+}
+
+#[test]
 fn subtree_disposal_retires_descendants_first_and_keeps_sibling_slots() {
     let log = Rc::new(RefCell::new(Log::default()));
     let host = |name| Host(name, log.clone());
