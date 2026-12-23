@@ -18,12 +18,12 @@ pub struct Disk {
 impl Disk {
     pub fn open(devices: &mut Devices) -> Result<Self, Status> {
         const READ_ONLY: u64 = 1 << 5;
-        Self::attach(devices, READ_ONLY)
+        Self::attach(devices, READ_ONLY, 1)
     }
 
-    fn attach(devices: &mut Devices, required: u64) -> Result<Self, Status> {
+    fn attach(devices: &mut Devices, required: u64, pages: usize) -> Result<Self, Status> {
         let mut device = devices.take(BLOCK_DEVICE_ID, required, 0)?;
-        let queue = devices.queue(&mut device, 0)?;
+        let queue = devices.queue_window(&mut device, 0, pages)?;
         let sectors = u64::from(device.0.config32(0)) | (u64::from(device.0.config32(4)) << 32);
         device.0.driver_ready().map_err(|_| Status::BAD_STATE)?;
         Ok(Self {
@@ -127,7 +127,11 @@ impl JournalDisk {
         devices: &mut Devices,
     ) -> Result<(volume::Volume<Self>, axon_realmd::patch::PatchLayers), Status> {
         const FLUSH: u64 = 1 << 9;
-        let disk = Disk::attach(devices, FLUSH)?;
+        let disk = Disk::attach(
+            devices,
+            FLUSH,
+            axon_abi::bootstrap::DriverMemory::JOURNAL_PAGES,
+        )?;
         axon_realmd::events::durable::open_and_recover(Self(disk)).map_err(|error| {
             axon_rt::println!("journald: cannot open volume: {error:?}");
             Status::BAD_STATE
@@ -206,8 +210,8 @@ impl BlockDevice for Disk {
         if sector > self.sectors || count > self.sectors - sector {
             return Err(BlockError::OutOfBounds);
         }
-        const MAX: usize = (axon_virtio::dma::CAPACITY - 17) / SECTOR_SIZE * SECTOR_SIZE;
-        for chunk in out.chunks_mut(MAX) {
+        let max = (self.queue.capacity() - 17) / SECTOR_SIZE * SECTOR_SIZE;
+        for chunk in out.chunks_mut(max) {
             self.read_chunk(sector, chunk)?;
             sector += (chunk.len() / SECTOR_SIZE) as u64;
         }

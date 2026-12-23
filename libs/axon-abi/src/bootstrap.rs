@@ -104,8 +104,9 @@ pub struct DriverMemory {
 impl DriverMemory {
     pub const MMIO_SIZE: u64 = 0x4000;
     pub const PAGE: u64 = 4096;
-    // Two disks, console RX/TX, network RX/TX and the persistent RNG.
-    pub const PAGES: usize = 7;
+    // One larger journal queue, root disk, console RX/TX, network RX/TX and RNG.
+    pub const JOURNAL_PAGES: usize = 4;
+    pub const PAGES: usize = Self::JOURNAL_PAGES + 6;
     pub const DMA_SIZE: u64 = Self::PAGES as u64 * Self::PAGE;
     const WORDS: usize = Self::PAGES + 2;
     const LEN: usize = Self::WORDS * 8;
@@ -152,9 +153,9 @@ pub struct VirtioLayout {
 impl VirtioLayout {
     pub const STRIDE: u64 = 512;
     pub const LEN: usize = 72;
-    /// Single buffered message. Method 2 carried only six DMA frames.
+    /// Methods 2 and 3 carried only six and seven DMA frames respectively.
     pub const HEADER: MsgHeader = MsgHeader {
-        method: 3,
+        method: 4,
         len: (DriverMemory::LEN + Self::LEN) as u32,
         ..Bootstrap::HEADER
     };
@@ -220,7 +221,9 @@ fn layout_requires_one_distinct_spi_per_transport() {
     let mem = DriverMemory {
         mmio: 0x10000,
         dma: 0x20000,
-        physical: [4096, 8192, 12288, 16384, 20480, 24576, 28672],
+        physical: [
+            4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864, 40960,
+        ],
     };
     let mut frame = [0; VirtioLayout::HEADER.len as usize];
     layout.pack(mem, &mut frame).unwrap();
@@ -234,6 +237,12 @@ fn layout_requires_one_distinct_spi_per_transport() {
         ..VirtioLayout::HEADER
     };
     assert!(VirtioLayout::unpack(old, &frame[..136]).is_err());
+    let seven = MsgHeader {
+        method: 3,
+        len: 144,
+        ..VirtioLayout::HEADER
+    };
+    assert!(VirtioLayout::unpack(seven, &frame[..144]).is_err());
     assert!(
         VirtioLayout::unpack(
             MsgHeader {
@@ -262,13 +271,15 @@ fn layout_requires_one_distinct_spi_per_transport() {
 #[test]
 fn driver_windows_cannot_alias_or_wrap() {
     let words = [
-        0x10000, 0x20000, 4096, 8192, 12288, 16384, 20480, 24576, 28672,
+        0x10000, 0x20000, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864, 40960,
     ];
     assert_eq!(DriverMemory::decode(words).unwrap().words(), words);
     for (i, value) in [
         (0, 0),
         (1, 0x11000),
-        (1, 0xa000), // only the seventh page overlaps MMIO
+        (1, 0x7000), // only the last page overlaps MMIO
+        (11, 4096),
+        (11, u64::MAX - 4095),
         (1, u64::MAX - 4095),
         (2, 1),
         (7, 4096),

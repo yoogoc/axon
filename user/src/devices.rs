@@ -117,13 +117,28 @@ impl Devices {
         Ok(Device(transport))
     }
     pub fn queue(&mut self, device: &mut Device, index: u32) -> Result<Queue, Status> {
+        self.queue_window(device, index, 1)
+    }
+    pub fn queue_window(
+        &mut self,
+        device: &mut Device,
+        index: u32,
+        pages: usize,
+    ) -> Result<Queue, Status> {
         let i = self.pages as usize;
-        let physical = *self.memory.physical.get(i).ok_or(Status::NO_RESOURCES)?;
-        self.pages += 1;
+        let end = i.checked_add(pages).ok_or(Status::NO_RESOURCES)?;
+        let physical = *self
+            .memory
+            .physical
+            .get(i..end)
+            .and_then(|p| p.first())
+            .ok_or(Status::NO_RESOURCES)?;
+        self.pages = end as u8;
         let page = self.memory.dma + i as u64 * DriverMemory::PAGE;
         // SAFETY: each zeroed root-owned frame is granted once and remains
         // pinned across all calls until the boot driver host terminates.
-        unsafe { Queue::attach(&mut device.0, index, page as usize, physical) }
+        // The receive path checked physical adjacency for the entire window.
+        unsafe { Queue::attach_window(&mut device.0, index, page as usize, physical, pages) }
             .map_err(driver_error)
     }
 }

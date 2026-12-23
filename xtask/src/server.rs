@@ -332,7 +332,7 @@ fn launch_network(
         || !seen.contains("fs")
         || !seen.contains("dev.rng.0")
         || !boot.contains("(ext4, ro), /etc/motd verified via PageRequest")
-        || !boot.contains("devmgr: 7 contiguous DMA pages, alignment 32768")
+        || !boot.contains("devmgr: 10 contiguous DMA pages, alignment 65536")
         || !boot.contains("devmgr: dev.rng.0 returned 16 bytes")
     {
         return Err("wrong service announcement set".into());
