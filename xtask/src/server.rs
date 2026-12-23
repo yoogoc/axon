@@ -850,6 +850,9 @@ pub fn test_devices(release: bool) -> Result<()> {
         check_devices(&mut term, &boot, profile == qemu::Profile::Server)?;
         term.check("mmap /etc", "NotFile")?;
         term.check("mmap /etc/motd", "readonly=ok eof=ok stream=ok")?;
+        if profile == qemu::Profile::Server {
+            check_kvd(&mut term, || Ok(()))?;
+        }
         shutdown(term, child)?;
         std::fs::remove_file(path)?;
     }
@@ -2428,17 +2431,7 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
     if !baseline.starts_with("children=") {
         return Err("missing Scope counters".into());
     }
-    term.input.write_all(b"realm kvd stress\r")?;
-    term.expect("realm kvd stress\r\n", TIMEOUT)?;
-    echo(addr)?;
-    let report = term.expect("ash> ", Duration::from_secs(90))?;
-    if !report.contains("demo-kvd upgrades=16 rollbacks=1 keys=512 errors=0") {
-        return Err(format!("demo-kvd handoff failed: {report}").into());
-    }
-    let after_kvd = term.command("realm scope")?;
-    if after_kvd != baseline {
-        return Err(format!("demo-kvd scope drift: {baseline} -> {after_kvd}").into());
-    }
+    check_kvd(term, || echo(addr))?;
     term.check("realm counter on", "fs counter on calls=0 generation=2")?;
     for attempt in 1..=3 {
         term.check(
@@ -2506,6 +2499,18 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn check_kvd(term: &mut Terminal, concurrent: impl FnOnce() -> Result<()>) -> Result<()> {
+    let baseline = term.command("realm scope")?;
+    term.input.write_all(b"realm kvd stress\r")?;
+    term.expect("realm kvd stress\r\n", TIMEOUT)?;
+    concurrent()?;
+    let report = term.expect("ash> ", Duration::from_secs(90))?;
+    if !report.contains("demo-kvd upgrades=16 rollbacks=1 keys=512 errors=0") {
+        return Err(format!("demo-kvd handoff failed: {report}").into());
+    }
+    term.exact("realm scope", &baseline)
 }
 
 fn shutdown(mut term: Terminal, mut child: ChildGuard) -> Result<()> {
