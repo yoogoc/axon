@@ -429,6 +429,40 @@ mod tests {
         assert_eq!(&*order.borrow(), &[2, 1]);
         assert_eq!(ctx.effect(|| {}), Err(Error::Disposed));
     }
+
+    #[test]
+    fn async_effect_resume_is_not_started_twice() {
+        use core::future::Future;
+        use core::task::{Context, Poll, Waker};
+        static EMPTY: [ServiceKey<'static>; 0] = [];
+        let ctx = Ctx::new(&EMPTY);
+        let started = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let ready = alloc::rc::Rc::new(core::cell::Cell::new(false));
+        let started_ref = started.clone();
+        let ready_ref = ready.clone();
+        ctx.effect_async(move || {
+            started_ref.set(started_ref.get() + 1);
+            async move {
+                core::future::poll_fn(|_| {
+                    if ready_ref.get() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+        })
+        .unwrap();
+        let mut dispose = alloc::boxed::Box::pin(ctx.dispose_async());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(dispose.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(started.get(), 1);
+        ready.set(true);
+        assert_eq!(dispose.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(started.get(), 1);
+    }
     #[test]
     fn host_takes_apply_future_and_disposes_context() {
         struct TestPlugin;
