@@ -33,6 +33,7 @@ pub fn package_source(package: &str, version: u16) -> Option<&'static str> {
 }
 
 struct Running {
+    id: u64,
     name: String,
     process: PluginProcess,
     client: InstanceClient<Slot>,
@@ -42,6 +43,16 @@ struct Running {
 pub struct Group(Vec<Running>);
 
 impl Group {
+    pub fn instances(&self) -> impl DoubleEndedIterator<Item = (u64, &str, Vec<String>)> {
+        self.0.iter().map(|item| {
+            (
+                item.id,
+                item.name.as_str(),
+                item.process.exports.keys().cloned().collect(),
+            )
+        })
+    }
+
     pub fn slots(&self) -> impl Iterator<Item = (&str, &axon_sys::OwnedHandle)> {
         self.0
             .iter()
@@ -107,6 +118,7 @@ impl Group {
                     slot: Slot::new(reactor.clone(), process.instance_slot()?),
                 };
                 group.0.push(Running {
+                    id: (1u64 << 63) | group.0.len() as u64,
                     name: package.manifest.name,
                     process,
                     client,
