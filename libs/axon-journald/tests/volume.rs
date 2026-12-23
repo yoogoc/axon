@@ -293,3 +293,39 @@ fn logical_retention_moves_the_visible_floor_without_rewriting_storage() {
         .unwrap();
     assert_eq!(all, [0, 1, 2, 3, 4]);
 }
+
+#[test]
+fn retention_does_not_expose_buffered_records_before_commit() {
+    let mut volume = Volume::open_or_create(Disk::blank()).unwrap();
+    for sequence in 0..3 {
+        volume
+            .append(Record {
+                time: sequence,
+                ..ENTRY
+            })
+            .unwrap();
+    }
+    volume.set_retention(Some(1));
+    volume
+        .enqueue(FLUSH_NS + 1, Record { time: 3, ..ENTRY })
+        .unwrap();
+    assert_eq!(volume.first_visible(), 2);
+    let mut seen = Vec::new();
+    volume
+        .scan(0, |sequence, _| {
+            seen.push(sequence);
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(seen, [2]);
+    volume.flush().unwrap();
+    assert_eq!(volume.first_visible(), 3);
+    let mut committed = Vec::new();
+    volume
+        .tail(8, |sequence, _| {
+            committed.push(sequence);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(committed, [3]);
+}
