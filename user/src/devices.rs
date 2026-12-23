@@ -295,6 +295,14 @@ pub fn wait_irq(
                 let _ = unsafe { axon_sys::irq_ack(irq.as_handle()) };
             }
             Err(Status::TIMED_OUT) => return Err(Status::TIMED_OUT),
+            Err(Status::BAD_STATE) => {
+                for _ in 0..128 {
+                    if let Some(n) = queue.poll().map_err(driver_error)? {
+                        return Ok(n);
+                    }
+                    core::hint::spin_loop();
+                }
+            }
             Err(error) => return Err(error),
         }
     }
