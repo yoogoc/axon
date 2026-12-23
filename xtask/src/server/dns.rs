@@ -77,15 +77,15 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
     };
     let query = lookup("axon.test");
     term.check(&query, &record(1, 1))?;
+    let hit = term.command(&lookup("AXON.TEST."))?;
+    if hit != record(1, 0) && hit != record(1, 1) {
+        return Err(format!("expected cached answer, got {hit}").into());
+    }
     term.check(
         &lookup("v6.test"),
         r#"{"Ok":[{"address":{"V6":{"octets":[32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1]}},"ttl_seconds":30}]}"#,
     )?;
     term.check(&lookup("tcp.test"), &record(77, 5))?;
-    let hit = term.command(&lookup("AXON.TEST."))?;
-    if hit != record(1, 0) && hit != record(1, 1) {
-        return Err(format!("expected cached answer, got {hit}").into());
-    }
     term.check(&lookup("missing.test"), r#"{"Err":"NotFound"}"#)?;
     term.check(&lookup("silent.test"), r#"{"Err":"TimedOut"}"#)?;
     // Use a second network timeout as guest monotonic time, not host sleep.
