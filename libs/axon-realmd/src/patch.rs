@@ -1,4 +1,4 @@
-//! Durable root layers: AP1 built-ins, AP2 configuration and AP3 membership.
+//! Durable root layers: AP1 built-ins, AP2 configuration, AP3 membership and AP4 batches.
 use alloc::{string::String, vec::Vec};
 
 /// AP1: magic (3), target flags (1), nonzero id (8), CRC-32 (4), little endian.
@@ -124,8 +124,26 @@ pub const APPLY: u16 = 0;
 pub const REVERT: u16 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcessEdit {
+    Config(String, Option<Vec<u8>>),
+    Membership(String, bool),
+}
+
+impl ProcessEdit {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Config(name, _) | Self::Membership(name, _) => name,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Layer {
     Builtin(PatchFile),
+    Batch {
+        id: u64,
+        edits: Vec<ProcessEdit>,
+    },
     Membership {
         id: u64,
         name: String,
@@ -142,7 +160,7 @@ impl Layer {
     fn id(&self) -> u64 {
         match self {
             Self::Builtin(file) => file.id,
-            Self::Process { id, .. } | Self::Membership { id, .. } => *id,
+            Self::Process { id, .. } | Self::Membership { id, .. } | Self::Batch { id, .. } => *id,
         }
     }
 
@@ -184,8 +202,51 @@ impl Layer {
         })
     }
 
+    fn batch(id: u64, edits: Vec<ProcessEdit>) -> Result<Self, Error> {
+        if !(2..=u8::MAX as usize).contains(&edits.len()) {
+            return Err(Error::InvalidOps);
+        }
+        let mut size = PATCH_LEN;
+        for (index, edit) in edits.iter().enumerate() {
+            Self::validate_package(id, edit.name())?;
+            if edits[..index].iter().any(|old| old.name() == edit.name()) {
+                return Err(Error::Duplicate);
+            }
+            size += 4 + edit.name().len();
+            match edit {
+                ProcessEdit::Config(_, Some(bytes)) if bytes.len().is_multiple_of(8) => {
+                    size += bytes.len()
+                }
+                ProcessEdit::Membership(..) => (),
+                _ => return Err(Error::InvalidOps),
+            }
+            if size > axon_journald::volume::MAX_PAYLOAD {
+                return Err(Error::Full);
+            }
+        }
+        Ok(Self::Batch { id, edits })
+    }
+
     fn encode(&self) -> Vec<u8> {
         let (magic, name, payload) = match self {
+            Self::Batch { id, edits } => {
+                let mut bytes = b"AP4".to_vec();
+                bytes.push(edits.len() as u8);
+                bytes.extend_from_slice(&id.to_le_bytes());
+                for edit in edits {
+                    let (tag, config): (u8, &[u8]) = match edit {
+                        ProcessEdit::Membership(_, present) => (u8::from(*present), &[]),
+                        ProcessEdit::Config(_, Some(config)) => (2, config),
+                        ProcessEdit::Config(_, None) => unreachable!(),
+                    };
+                    bytes.extend_from_slice(&[tag, edit.name().len() as u8]);
+                    bytes.extend_from_slice(&(config.len() as u16).to_le_bytes());
+                    bytes.extend_from_slice(edit.name().as_bytes());
+                    bytes.extend_from_slice(config);
+                }
+                bytes.extend_from_slice(&crc32(&bytes).to_le_bytes());
+                return bytes;
+            }
             Self::Builtin(file) => return file.encode().expect("validated patch").to_vec(),
             Self::Process { name, config, .. } => (b"AP2", name, config.as_slice()),
             Self::Membership { name, present, .. } => {
@@ -208,6 +269,32 @@ impl Layer {
         }
         if !(PATCH_LEN..=axon_journald::volume::MAX_PAYLOAD).contains(&bytes.len()) {
             return Err(Error::InvalidData);
+        }
+        if bytes.starts_with(b"AP4") {
+            let (id, count) = decode_header(bytes, b"AP4", bytes.len())?;
+            let mut rest = &bytes[12..bytes.len() - 4];
+            let mut edits = Vec::new();
+            for _ in 0..count {
+                let (header, body) = rest.split_at_checked(4).ok_or(Error::InvalidData)?;
+                let len = u16::from_le_bytes([header[2], header[3]]) as usize;
+                let (name, body) = body
+                    .split_at_checked(header[1] as usize)
+                    .ok_or(Error::InvalidData)?;
+                let name = core::str::from_utf8(name)
+                    .map_err(|_| Error::InvalidData)?
+                    .into();
+                let (config, tail) = body.split_at_checked(len).ok_or(Error::InvalidData)?;
+                edits.push(match header[0] {
+                    tag @ 0..=1 if len == 0 => ProcessEdit::Membership(name, tag == 1),
+                    2 => ProcessEdit::Config(name, Some(config.to_vec())),
+                    _ => return Err(Error::InvalidData),
+                });
+                rest = tail;
+            }
+            if !rest.is_empty() {
+                return Err(Error::InvalidData);
+            }
+            return Self::batch(id, edits);
         }
         let membership = bytes.starts_with(b"AP3");
         let (id, len) =
@@ -263,10 +350,21 @@ impl PatchLayers {
         Self::resolve(self.active.iter())
     }
     pub fn process_config(&self, package: &str) -> Option<&[u8]> {
-        self.active.iter().rev().find_map(|layer| match layer {
-            Layer::Process { name, config, .. } if name == package => Some(config.as_slice()),
-            _ => None,
-        })
+        self.config_except(package, None)
+    }
+    fn config_except(&self, package: &str, skip: Option<u64>) -> Option<&[u8]> {
+        self.active
+            .iter()
+            .rev()
+            .filter(|layer| Some(layer.id()) != skip)
+            .find_map(|layer| match layer {
+                Layer::Process { name, config, .. } if name == package => Some(config.as_slice()),
+                Layer::Batch { edits, .. } => edits.iter().find_map(|edit| match edit {
+                    ProcessEdit::Config(name, config) if name == package => config.as_deref(),
+                    _ => None,
+                }),
+                _ => None,
+            })
     }
     pub fn process_present(&self, package: &str) -> bool {
         self.present_except(package, None)
@@ -278,6 +376,12 @@ impl PatchLayers {
             .find_map(|layer| match layer {
                 Layer::Membership { id, name, present } if Some(*id) != skip && name == package => {
                     Some(*present)
+                }
+                Layer::Batch { id, edits } if Some(*id) != skip => {
+                    edits.iter().find_map(|edit| match edit {
+                        ProcessEdit::Membership(name, present) if name == package => Some(*present),
+                        _ => None,
+                    })
                 }
                 _ => None,
             })
@@ -306,6 +410,9 @@ impl PatchLayers {
     }
     pub fn set_membership(&mut self, name: &str, present: bool) -> Result<Change<'_>, Error> {
         self.stage(Layer::membership(self.next_id()?, name, present)?)
+    }
+    pub fn batch(&mut self, edits: Vec<ProcessEdit>) -> Result<Change<'_>, Error> {
+        self.stage(Layer::batch(self.next_id()?, edits)?)
     }
     fn stage(&mut self, patch: Layer) -> Result<Change<'_>, Error> {
         if self.ids().any(|id| id == patch.id()) {
@@ -353,6 +460,28 @@ impl Change<'_> {
     pub fn id(&self) -> u64 {
         self.patch.id()
     }
+    pub fn batch_targets(&self) -> Option<Vec<ProcessEdit>> {
+        let Layer::Batch { id, edits } = &self.patch else {
+            return None;
+        };
+        let mut targets = edits.clone();
+        if self.remove.is_some() {
+            for edit in &mut targets {
+                match edit {
+                    ProcessEdit::Config(name, config) => {
+                        *config = self
+                            .layers
+                            .config_except(name, Some(*id))
+                            .map(<[u8]>::to_vec)
+                    }
+                    ProcessEdit::Membership(name, present) => {
+                        *present = self.layers.present_except(name, Some(*id))
+                    }
+                }
+            }
+        }
+        Some(targets)
+    }
     pub fn membership_target(&self) -> Option<(&str, bool)> {
         let Layer::Membership { id, name, present } = &self.patch else {
             return None;
@@ -370,23 +499,10 @@ impl Change<'_> {
         let Layer::Process { name, config, .. } = &self.patch else {
             return None;
         };
-        let Some(remove) = self.remove else {
+        let Some(_) = self.remove else {
             return Some((name, Some(config)));
         };
-        let next =
-            self.layers
-                .active
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(index, layer)| match layer {
-                    Layer::Process {
-                        name: other,
-                        config,
-                        ..
-                    } if index != remove && other == name => Some(config.as_slice()),
-                    _ => None,
-                });
+        let next = self.layers.config_except(name, Some(self.id()));
         Some((name, next))
     }
     pub fn record(&self) -> (u16, Vec<u8>) {
@@ -407,6 +523,81 @@ impl Change<'_> {
 mod tests {
     use super::Action::*;
     use super::*;
+
+    #[test]
+    fn batch_replays_as_one_layer_and_resolves_overlapping_reverts() {
+        use ProcessEdit::*;
+        let mut layers = PatchLayers::default();
+        let mut replay = PatchLayers::default();
+        let edits = alloc::vec![
+            Config("hello".into(), Some(alloc::vec![1;8])),
+            Membership("probe".into(), false)
+        ];
+        let change = layers.batch(edits.clone()).unwrap();
+        assert_eq!(change.batch_targets(), Some(edits));
+        let (kind, record) = change.record();
+        assert_eq!(record_id(&record), Ok(1));
+        change.commit();
+        replay.replay(kind, &record).unwrap();
+        assert_eq!(replay, layers);
+        assert!(!layers.process_present("probe"));
+        assert_eq!(layers.process_config("hello"), Some(&[1; 8][..]));
+        layers.set_process("hello", &[2; 8]).unwrap().commit();
+        assert_eq!(
+            layers.revert(2).unwrap().process_target(),
+            Some(("hello", Some(&[1; 8][..])))
+        );
+        let revert = layers.revert(1).unwrap();
+        assert_eq!(
+            revert.batch_targets(),
+            Some(alloc::vec![
+                Config("hello".into(), Some(alloc::vec![2;8])),
+                Membership("probe".into(), true)
+            ])
+        );
+        revert.commit();
+        replay.replay(REVERT, &record).unwrap();
+        assert_eq!(replay.process_config("hello"), None);
+        assert!(replay.process_present("probe"));
+        assert_eq!(replay.next_id(), Ok(2));
+    }
+
+    #[test]
+    fn rejects_partial_duplicate_and_oversized_batches_before_commit() {
+        use ProcessEdit::*;
+        let mut layers = PatchLayers::default();
+        let first = Membership("worker".into(), true);
+        assert!(
+            layers
+                .batch(alloc::vec![
+                    first.clone(),
+                    Config("worker".into(), Some(Vec::new()))
+                ])
+                .is_err()
+        );
+        assert!(
+            layers
+                .batch(alloc::vec![
+                    first.clone(),
+                    Config("other".into(), Some(alloc::vec![0;464]))
+                ])
+                .is_err()
+        );
+        let bytes = layers
+            .batch(alloc::vec![first, Membership("other".into(), false)])
+            .unwrap()
+            .record()
+            .1;
+        for (index, value) in [(3, 1), (3, 3), (12, 9), (13, 255), (15, 1)] {
+            let mut corrupt = bytes.clone();
+            corrupt[index] = value;
+            let end = corrupt.len() - 4;
+            let checksum = crc32(&corrupt[..end]);
+            corrupt[end..].copy_from_slice(&checksum.to_le_bytes());
+            assert!(layers.replay(APPLY, &corrupt).is_err());
+        }
+        assert_eq!(layers, PatchLayers::default());
+    }
 
     #[test]
     fn membership_replay_is_independent_of_config_and_revert_order() {
