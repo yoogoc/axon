@@ -10,16 +10,21 @@ struct Stage<'boot> {
     config: Option<Bytes>,
     candidate: Option<Generation>,
     paused: bool,
+    route_change: bool,
     updated: bool,
 }
 
 impl<'boot> Group<'boot> {
     fn plan_batch(&self, edits: &[ProcessEdit]) -> Result<Vec<Stage<'boot>>, Status> {
         let mut stages: Vec<Stage<'boot>> = Vec::with_capacity(self.instances.len());
-        let mut matched = 0;
+        let mut matched = edits
+            .iter()
+            .filter(|edit| matches!(edit, ProcessEdit::Intercept(..)))
+            .count();
         for (index, item) in self.instances.iter().enumerate() {
             let manifest = &item.package.manifest;
             let mut stage = Stage {
+                route_change: edits.iter().any(|edit| matches!(edit, ProcessEdit::Intercept(_, key, _) if item.slots.contains_key(key))),
                 removed: item.removed,
                 pending: item.pending,
                 ..Stage::default()
@@ -28,6 +33,7 @@ impl<'boot> Group<'boot> {
             if let Some(edit) = edit {
                 matched += 1;
                 match edit {
+                    ProcessEdit::Intercept(..) => return Err(Status::INVALID_ARGS),
                     ProcessEdit::Replace(_, package, config) => {
                         let fs = self.bootfs.as_ref().ok_or(Status::BAD_STATE)?;
                         stage.replacement = Some(item.package.replacement(fs, package)?);
@@ -83,6 +89,7 @@ impl<'boot> Group<'boot> {
         events: &mut Vec<Notification>,
         persist: impl FnOnce(&mut Runtime) -> Result<(), Status>,
     ) -> Result<(), Status> {
+        let mut changes = self.plan_bindings(edits)?;
         let mut stages = self.plan_batch(edits)?;
         let owner = self.owner.as_ref().map_or(parent, OwnedHandle::as_handle);
         let mut bindings = Vec::new();
@@ -111,7 +118,10 @@ impl<'boot> Group<'boot> {
             }
             for (item, stage) in self.instances.iter().zip(&mut stages).rev() {
                 if item.active.is_some()
-                    && (stage.removed || stage.pending || stage.config.is_some())
+                    && (stage.removed
+                        || stage.pending
+                        || stage.config.is_some()
+                        || stage.route_change)
                 {
                     stage.paused = true;
                     item.drain(runtime)?;
@@ -130,9 +140,11 @@ impl<'boot> Group<'boot> {
                     result?;
                 }
             }
+            self.stage_bindings(&mut changes)?;
             persist(runtime)
         })();
         if let Err(error) = result {
+            self.finish_bindings(changes, false, events);
             for (item, stage) in self.instances.iter_mut().zip(&mut stages).rev() {
                 if stage.updated
                     && item
@@ -155,6 +167,7 @@ impl<'boot> Group<'boot> {
             }
             return Err(error);
         }
+        self.finish_bindings(changes, true, events);
         for (item, stage) in self.instances.iter_mut().zip(&stages).rev() {
             if !(stage.removed || stage.pending)
                 || (item.removed == stage.removed && item.pending == stage.pending)
@@ -219,7 +232,7 @@ impl<'boot> Group<'boot> {
                 {
                     axon_rt::println!("realmd: batch replacement cleanup failed: {error:?}");
                 }
-            } else if stage.updated && item.resume().is_err() {
+            } else if stage.paused && item.active.is_some() && item.resume().is_err() {
                 item.retry_generation(events);
             }
         }

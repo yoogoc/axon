@@ -1,5 +1,12 @@
 use super::*;
 use crate::plugin_process::ProcessInterceptor;
+use axon_realmd::patch::ProcessEdit;
+
+pub(super) struct BindingChange {
+    index: usize,
+    enabled: bool,
+    candidate: Option<ProcessInterceptor>,
+}
 
 pub(super) struct Interceptor<'boot> {
     id: u64,
@@ -101,6 +108,83 @@ impl Interceptor<'_> {
 }
 
 impl<'boot> Group<'boot> {
+    pub(super) fn plan_bindings(
+        &self,
+        edits: &[ProcessEdit],
+    ) -> Result<Vec<BindingChange>, Status> {
+        let mut changes = Vec::new();
+        for edit in edits {
+            let ProcessEdit::Intercept(name, key, enabled) = edit else {
+                continue;
+            };
+            let index = self
+                .interceptors
+                .iter()
+                .position(|item| item.package.manifest.name == *name && item.key() == key)
+                .ok_or(Status::NOT_FOUND)?;
+            if self.interceptors[index].enabled != *enabled {
+                changes.push(BindingChange {
+                    index,
+                    enabled: *enabled,
+                    candidate: None,
+                });
+            }
+        }
+        changes.sort_unstable_by_key(|change| change.index);
+        Ok(changes)
+    }
+
+    pub(super) fn stage_bindings(&self, changes: &mut [BindingChange]) -> Result<(), Status> {
+        for index in 0..changes.len() {
+            let (prior, rest) = changes.split_at_mut(index);
+            let change = &mut rest[0];
+            if !change.enabled {
+                continue;
+            }
+            let item = &self.interceptors[change.index];
+            let existing = self.interceptors[..change.index]
+                .iter()
+                .filter(|other| other.key() == item.key() && other.active.is_some())
+                .count();
+            let staged = prior
+                .iter()
+                .filter(|other| {
+                    other.candidate.is_some() && self.interceptors[other.index].key() == item.key()
+                })
+                .count();
+            change.candidate = Some(item.launch((existing + staged) as u64)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_bindings(
+        &mut self,
+        changes: Vec<BindingChange>,
+        committed: bool,
+        events: &mut Vec<Notification>,
+    ) {
+        for change in changes.into_iter().rev() {
+            let item = &mut self.interceptors[change.index];
+            if !committed {
+                if let Some(child) = change.candidate
+                    && let Err(error) = child.dispose(item.slot.as_handle())
+                {
+                    axon_rt::println!("realmd: interceptor rollback failed: {error:?}");
+                }
+                continue;
+            }
+            if let Some(child) = change.candidate {
+                item.active = Some(child);
+                item.generation = item.generation.wrapping_add(1);
+            } else if let Err(error) = item.stop() {
+                axon_rt::println!("realmd: interceptor cleanup failed: {error:?}");
+            }
+            item.enabled = change.enabled;
+            item.supervisor = Supervisor::default();
+            item.report(events);
+        }
+    }
+
     pub(super) fn register_interceptor(
         &mut self,
         parent: Handle,
