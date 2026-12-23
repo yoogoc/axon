@@ -313,11 +313,12 @@ mod tests {
             [
                 "hello-service",
                 "bonjour-service",
+                "hello-counter",
                 "lifecycle-probe",
                 "telemetry-provider"
             ]
         );
-        assert_eq!(plan.launch.len(), 3);
+        assert_eq!(plan.launch.len(), 4);
         assert!(
             compose(
                 Profile::Minimal,

@@ -460,10 +460,51 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.exact("patch revert 5", "patch committed id=5")?;
     term.exact(greet, original)?;
     term.check("patch ls", "active=[]")?;
+    let counter = term
+        .command("events instance/state")?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("instance/state hello-counter id=")?
+                .split_whitespace()
+                .next()
+        })
+        .ok_or("no interceptor identity")?
+        .parse::<u64>()?;
+    let attach = format!(
+        r#"realm apply_patch {{"realm":0,"patch":{{"layer":"runtime","operations":[{{"Intercept":{{"key":"hello","instance":{counter}}}}}]}}}}"#
+    );
+    term.exact(&format!("call {attach}"), r#"{"Err":"PermissionDenied"}"#)?;
+    term.exact(
+        &format!("call --approve {}", attach.replace("hello", "telemetry")),
+        r#"{"Err":"InvalidPatch"}"#,
+    )?;
+    term.exact(&format!("call --approve {attach}"), r#"{"Ok":6}"#)?;
+    term.exact(greet, original)?;
+    term.exact("realm count hello-counter", "hello-counter calls=1")?;
+    shutdown(term, child)?;
+    let (mut term, child, _) = open_terminal(&options, false, None)?;
+    term.check("patch ls", "active=[6]")?;
+    term.exact(greet, original)?;
+    term.exact("realm count hello-counter", "hello-counter calls=1")?;
+    term.exact(
+        &format!(
+            "call --approve {}",
+            attach.replace("Intercept", "Unintercept")
+        ),
+        r#"{"Ok":7}"#,
+    )?;
+    term.exact(greet, original)?;
+    term.exact("realm count hello-counter", "count: Status(-10)")?;
+    term.exact("patch revert 7", "patch committed id=7")?;
+    term.exact(greet, original)?;
+    term.exact("realm count hello-counter", "hello-counter calls=1")?;
+    term.exact("patch revert 6", "patch committed id=6")?;
+    term.exact("realm count hello-counter", "count: Status(-10)")?;
+    term.check("patch ls", "active=[]")?;
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!(
-        "PLUGIN PASS: discovery, handoff, approved configuration, membership, AP4 batch replay and revert"
+        "PLUGIN PASS: discovery, handoff, configuration, membership, AP4 batches and AP5 interception replay and revert"
     );
     Ok(())
 }

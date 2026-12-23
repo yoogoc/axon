@@ -78,7 +78,11 @@ pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Stat
     axon_rt::println!("realmd: loaded AXI Manifest for {}", manifest.name);
     let mut runtime = Runtime::new(parent)?;
     if fs.get("hello-service.manifest").is_some() {
+        let before = super::scope_info(parent)?;
         config_rollback(parent, fs, &mut runtime)?;
+        if settled_scope(parent, &mut runtime, before)? != before {
+            return Err(Status::BAD_STATE);
+        }
     }
     if fs.get("lifecycle-probe.manifest").is_some() {
         injection(parent, fs)?;
@@ -650,6 +654,7 @@ fn config_rollback(
     let mut manifest = Package::load(fs, "hello-service")?.manifest;
     manifest.config = Bytes(0u64.to_le_bytes().to_vec());
     let telemetry = Package::load(fs, "telemetry-provider")?.manifest;
+    let counter = Package::load(fs, "hello-counter")?.manifest;
     let mut group = crate::process_group::Group::apply(
         parent,
         fs,
@@ -657,7 +662,8 @@ fn config_rollback(
             Operation::Add { manifest },
             Operation::Add {
                 manifest: telemetry
-            }
+            },
+            Operation::Add { manifest: counter }
         ],
         runtime,
         |_| None,
@@ -735,10 +741,58 @@ fn config_rollback(
     {
         return Err(Status::BAD_STATE);
     }
+    axon_rt::println!(
+        "realmd: hot config and AP4 persistence failure restored original processes and Slots"
+    );
+    let name = "hello-counter";
+    let greet = |runtime: &mut Runtime| {
+        runtime.block_on(reactor.timeout(client.call(protocol, 0, &payload), deadline()?))??
+    };
+    if group.set_interceptor(name, "hello", true, runtime, &mut events, |_| {
+        Err(Status::CANCELED)
+    }) != Err(Status::CANCELED)
+        || !events.is_empty()
+        || group.interceptor_count(name) != Err(Status::NOT_FOUND)
+        || greet(runtime).is_err()
+    {
+        return Err(Status::BAD_STATE);
+    }
+    group.set_interceptor(name, "hello", true, runtime, &mut events, |_| Ok(()))?;
+    events.clear();
+    if group.set_interceptor(name, "hello", false, runtime, &mut events, |_| {
+        Err(Status::CANCELED)
+    }) != Err(Status::CANCELED)
+        || !events.is_empty()
+        || greet(runtime).is_err()
+        || group.interceptor_count(name)? != 1
+    {
+        return Err(Status::BAD_STATE);
+    }
+    let (child, protocol) = group.interceptor_endpoint(name)?;
+    fault(child, protocol)?;
+    let expires = deadline()?;
+    while !group
+        .process_states()
+        .any(|state| state == (name, "attached", 2, 1))
+    {
+        if unsafe { axon_sys::clock_get()? } >= expires {
+            return Err(Status::TIMED_OUT);
+        }
+        runtime.block_on(reactor.sleep(1_000_000))??;
+        group.poll(parent, runtime, &mut events)?;
+    }
+    if greet(runtime).is_err()
+        || group.interceptor_count(name)? != 1
+        || group.provider_endpoint("hello") != Some(endpoint)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    group.set_interceptor(name, "hello", false, runtime, &mut events, |_| Ok(()))?;
+    greet(runtime)?;
     drop(client);
     group.stop(runtime)?;
     axon_rt::println!(
-        "realmd: hot config and AP4 persistence failure restored original processes and Slots"
+        "realmd: AP5 attach and detach rollback, interceptor crash recovery and retained client passed"
     );
     Ok(())
 }
