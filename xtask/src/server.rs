@@ -864,13 +864,22 @@ fn prepare_minimal(release: bool) -> Result<qemu::Options> {
 
 pub fn test_devices(release: bool) -> Result<()> {
     crate::build(release)?;
-    let mut options = prepare_minimal(release)?;
-    let path = format!("target/test-devices-{}.journal", std::process::id());
-    crate::journal::provision(&path, true)?;
-    options.journal = Some(path);
-    let (mut term, child, boot) = open_terminal(&options, false, None)?;
-    check_devices(&mut term, &boot, false)?;
-    shutdown(term, child)?;
+    for profile in [qemu::Profile::Minimal, qemu::Profile::Server] {
+        let mut options = minimal_options(release)?;
+        options.profile = profile;
+        crate::image::prepare(release, &options.cmdline, profile)?;
+        let path = format!(
+            "target/test-devices-{}-{}.journal",
+            profile.name(),
+            std::process::id()
+        );
+        crate::journal::provision(&path, true)?;
+        options.journal = Some(path.clone());
+        let (mut term, child, boot) = launch(&options)?;
+        check_devices(&mut term, &boot, profile == qemu::Profile::Server)?;
+        shutdown(term, child)?;
+        std::fs::remove_file(path)?;
+    }
     println!("DEVICES PASS");
     Ok(())
 }
