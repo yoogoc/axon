@@ -47,7 +47,8 @@ impl<'boot> Package<'boot> {
             if axon_rt::axi::protocol_id(slot)? != protocol {
                 return Err(Status::PROTOCOL_MISMATCH);
             }
-            let grant = slot.restrict(Rights::WRITE | Rights::INSPECT | Rights::TRANSFER)?;
+            let grant =
+                slot.restrict(Rights::WRITE | Rights::INSPECT | Rights::TRANSFER | Rights::DUP)?;
             imports.push((key.clone(), grant));
         }
         let mut resources = alloc::vec::Vec::new();
