@@ -323,6 +323,15 @@ pub(super) fn patch_cycles(term: &mut Terminal, first: u64) -> Result<()> {
             return Err(format!("patch cycle Scope drift: {baseline:?} -> {after}").into());
         }
     }
+    let states: Vec<_> = (1..=4)
+        .flat_map(|generation| {
+            [
+                super::counter_event(generation, "Active"),
+                super::counter_event(generation, "Disposed"),
+            ]
+        })
+        .collect();
+    super::check_counter_events(term, &states)?;
     let rows = range(term, first, 9)?;
     if rows.len() != 8
         || rows.iter().enumerate().any(|(i, e)| {
@@ -358,6 +367,10 @@ pub(super) fn reject_full_patch(term: &mut Terminal, capacity: u64) -> Result<()
         }
     }
     term.check("journal close", "closed")?;
+    super::check_counter_events(term, &[])?;
+    if !term.command("events patch/applied")?.is_empty() {
+        return Err("failed patch notified a subscriber".into());
+    }
     println!(
         "PATCH ABORT PASS: full journal rolled back staged interceptor, no follow entry or Scope drift"
     );

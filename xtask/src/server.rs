@@ -160,7 +160,7 @@ fn startup_override(options: &qemu::Options) -> Result<()> {
         options.profile,
         Some(std::path::Path::new("examples/patches/audit.yml")),
     )?;
-    let (mut term, child, boot) = launch(options)?;
+    let (mut term, child, boot) = launch_network(options, false, None, true)?;
     if !boot.contains(&format!("journald: replayed {BOTH} records")) {
         return Err("startup layer lost journal records".into());
     }
@@ -312,13 +312,14 @@ fn full_segments(mut options: qemu::Options) -> Result<()> {
 }
 
 fn launch(options: &qemu::Options) -> Result<(Terminal, ChildGuard, String)> {
-    launch_network(options, false, None)
+    launch_network(options, false, None, false)
 }
 
 fn launch_network(
     options: &qemu::Options,
     monitor: bool,
     peer: Option<u16>,
+    counter: bool,
 ) -> Result<(Terminal, ChildGuard, String)> {
     let mut command = qemu::command_with_peer(options, peer)?;
     if monitor {
@@ -358,7 +359,10 @@ fn launch_network(
     let network = options.profile == qemu::Profile::Server;
     let expected = if network { 14 } else { 10 };
     let events = term.command("events")?;
-    let lines: Vec<_> = events.lines().collect();
+    let mut lines: Vec<_> = events.lines().collect();
+    if counter && lines.pop() != Some(counter_event(1, "Active").as_str()) {
+        return Err(format!("missing restored interceptor: {events}").into());
+    }
     if lines.len() != expected * 2 + 2 + usize::from(network)
         || lines[expected * 2] != "fs/mounted / dev.blk.0 ext4 read_only=true"
         || lines[expected * 2 + 1] != "fs/mounted /tmp tmpfs tmpfs read_only=false"
@@ -389,6 +393,25 @@ fn launch_network(
         return Err("wrong service announcement set".into());
     }
     Ok((term, child, boot))
+}
+
+fn counter_event(generation: u64, state: &str) -> String {
+    format!(
+        "instance/state demo-counter id={} generation={generation} {state}",
+        axon_realmd::builtin::FS_COUNTER
+    )
+}
+
+fn check_counter_events(term: &mut Terminal, expected: &[String]) -> Result<()> {
+    let events = term.command("events instance/state")?;
+    let actual: Vec<_> = events
+        .lines()
+        .filter(|line| line.starts_with("instance/state demo-counter "))
+        .collect();
+    if actual != expected {
+        return Err(format!("counter lifecycle mismatch: {actual:?} vs {expected:?}").into());
+    }
+    Ok(())
 }
 
 fn check_carrier(term: &mut Terminal) -> Result<()> {
@@ -431,7 +454,12 @@ fn check_carrier(term: &mut Terminal) -> Result<()> {
 fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
     options.echo_port = std::num::NonZeroU16::new(addr.port());
-    let (mut term, child, boot) = launch_network(options, records == FINAL, None)?;
+    let (mut term, child, boot) = launch_network(
+        options,
+        records == FINAL,
+        None,
+        matches!(records, COUNTER | REVERT),
+    )?;
     if records == FINAL {
         check_carrier(&mut term)?;
     }
@@ -1716,6 +1744,16 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
         return Err(format!("scope drift: {baseline} -> {after}").into());
     }
     term.check("realm counter off", "fs counter off")?;
+    let mut states = vec![counter_event(1, "Active"), counter_event(1, "Disposed")];
+    for generation in 2..=5 {
+        states.push(counter_event(generation, "Active"));
+        states.push(counter_event(generation, "Failed"));
+    }
+    states.push(counter_event(5, "Disposed"));
+    check_counter_events(term, &states)?;
+    println!(
+        "SUPERVISION PASS: four failed generations, three restarts and disposal after circuit open"
+    );
     println!(
         "DISCOVERY PASS: fs mount attachments through NEXT, detach and three interceptor restarts"
     );
