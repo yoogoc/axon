@@ -55,6 +55,31 @@ fn irq_binding_is_revoked_with_scope_and_emits_port_packet() {
         std::thread::yield_now();
     }
 }
+
+#[test]
+fn irq_binding_rejects_duplicates_and_ack_fails_after_scope_disposal() {
+    let owner = Scope::root(
+        Quota {
+            kernel_bytes: 1 << 20,
+            objects: 32,
+            handles: 32,
+            phys_pages: 0,
+        },
+        TestAllocator::new(),
+    )
+    .unwrap();
+    let port = Port::new(&owner, 2).unwrap();
+    let irq = Irq::new(&owner, 7).unwrap();
+    Irq::bind(&irq, &owner, &port, 1).unwrap();
+    assert_eq!(Irq::bind(&irq, &owner, &port, 2), Err(Status::ALREADY_EXISTS));
+    assert_eq!(irq.ack(), Ok(()));
+    owner.begin_dispose();
+    assert_eq!(irq.ack(), Err(Status::NOT_FOUND));
+    drop((irq, port));
+    while owner.try_finish_dispose().is_err() {
+        std::thread::yield_now();
+    }
+}
 impl Trace {
     fn new(scope: &Arc<Owner>) -> Arc<Self> {
         Arc::new(Self {
