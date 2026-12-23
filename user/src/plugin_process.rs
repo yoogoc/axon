@@ -36,11 +36,17 @@ impl<'boot> Package<'boot> {
         }
         let mut declared = alloc::collections::BTreeSet::new();
         for dependency in &manifest.injects {
+            if dependency.service.key.is_empty() {
+                return Err(Status::INVALID_ARGS);
+            }
             if !declared.insert(dependency.service.key.clone()) {
                 return Err(Status::ALREADY_EXISTS);
             }
         }
         for key in &manifest.resources {
+            if key.is_empty() {
+                return Err(Status::INVALID_ARGS);
+            }
             if !declared.insert(key.clone()) {
                 return Err(Status::ALREADY_EXISTS);
             }

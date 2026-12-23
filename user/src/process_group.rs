@@ -257,6 +257,9 @@ impl<'boot> Group<'boot> {
         let mut provided = BTreeMap::new();
         for (package, _) in &packages {
             for service in &package.manifest.provides {
+                if service.key.is_empty() {
+                    return Err(Status::INVALID_ARGS);
+                }
                 if provided.insert(service.key.clone(), ()).is_some() {
                     return Err(Status::ALREADY_EXISTS);
                 }
