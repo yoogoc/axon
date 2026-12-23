@@ -231,13 +231,7 @@ impl PluginProcess {
                             scope.as_handle(),
                             protocol as u32 as u64,
                         )?);
-                        let slot = OwnedHandle::from_raw(axon_sys::slot_create(
-                            scope.as_handle(),
-                            axon_axi::protocol_id("service", key, 1),
-                            protocol,
-                        )?);
-                        axon_sys::slot_rebind(slot.as_handle(), service.as_handle())?;
-                        if exports.insert(key.clone(), slot).is_some() {
+                        if exports.insert(key.clone(), service.try_clone()?).is_some() {
                             return Err(Status::ALREADY_EXISTS);
                         }
                         providers.push((alloc::format!("{key}:{}", declaration.protocol), service));
@@ -283,7 +277,7 @@ impl PluginProcess {
         drop(self.endpoint);
         drop(self.exceptions);
         // SAFETY: this process generation owns the child Scope controller.
-        unsafe { axon_sys::scope_dispose(self.scope.as_handle(), Instant(0)) }
+        unsafe { axon_sys::scope_dispose(self.scope.as_handle(), deadline()?) }
     }
 }
 

@@ -16,7 +16,7 @@ use core::cell::RefCell;
 use core::fmt::{self, Write};
 
 pub struct Services {
-    pub processes: crate::process_group::Group,
+    pub processes: crate::process_group::Group<'static>,
     pub runtime: axon_rt::executor::Runtime,
     pub files: Files<Disk, crate::file_pager::FilePager>,
     pub journal: Rc<RefCell<axon_journald::volume::Volume<crate::disk::JournalDisk>>>,
