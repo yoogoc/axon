@@ -1523,6 +1523,11 @@
 - **T2.10 DNS**：`8060767`、`f4aa71c`、`9fb8f74`、`0378966`、`1edeb4c`。Server 的 `net.resolver` 通过 DHCP option 6 获取服务器，使用独立 UDP socket 查询 IN A，按 CNAME 链和地址集最短 TTL 缓存。隔离 QEMU 以太网对端核对查询次数：大小写及末尾点命中，过期后地址从 192.0.2.1 变为 .2，零 TTL 每次查询，NXDOMAIN 返回 NotFound，无响应重试一次。未覆盖 AAAA 或 DNS TCP 回退。
 - **T2.10 UDP**：`3340382`、`24a4a17`、`2d96eb2`。root ash 在 `net.socket` 保留一个应用绑定。QEMU 对端仅收到一次四字节报文；五字节超限被拒。二进制回复跨 DNS 查询保留，短接收不消费报文，半关闭后可读，完全关闭后可重绑。此处不含通用 TCP Stream。
 - **回归 `2d96eb2`**：工作区 897 通过、0 忽略，格式、严格 Clippy、架构 68 文件和本地 AXI 对 main 通过。minimal 10 个服务、server 14 个服务；minimal 一次和 server 八次均正常退出，包括独立网段的 DNS PASS 和 UDP PASS。
+- **T2.10 TCP**：`6001701`、`b2a0603`、`d235a91`、`4ef2146`。独立于固定 echo 的应用 TCP 支持 connect、listen、accept、短写、背压、半关闭和 FIN。最多四个活动或关闭中的流，backlog 1–2，单向缓冲最多 8192 字节。root ash 当前持有一个 TCP Channel，每方向 4 × 480 字节，单次数据最多 448 字节，客户端仅有 MAP、WAIT、SIGNAL、TRANSFER。
+- **T2.10 策略与 IPC**：`9908a3b`、`2b62482`、`1e4fbf4`、`a25e0de`、`7cb1226`。公开 Bus 不能控制 `net/pre-connect`，可信会话按 Realm 顺序改写地址，回调断开后拒绝连接。首次 QEMU 返回 Channel 时同表 IPC 报 `Status(-1)`；修复为单写锁下整批移动至新代数，不要求 DUP。隔离对端验证 TCP 出站交换三次、入站一次，19003/19004/19005 分别收到 3/1/1 个 SYN，临时 deny 或 redirect 的原端口 19009 收到零个，重复开关 Channel 后 Scope 一致。
+- **T2.10 IPv6**：`7fbf66d`、`0375d1c`、`800f4e9`。Interface 通过生成的 AXI 服务返回双栈地址及直连路由。宿主验证 IPv4 租约过期仍保留链路本地地址；QEMU 对端校验邻居通告、ICMPv6 校验和及二进制回显。未覆盖全局 IPv6、IPv6 应用套接字或 AAAA。
+- **T2.10 替换**：`b3bcff7`、`7b24899`、`31d5ab5`。单线程暂停接收请求期间一起替换 `net`、`net.socket`、`net.resolver`，包括补丁、回滚和启动重放。宿主注入 apply、末项 rebind 和持久化失败，旧路由及代数保持。QEMU 用 sysgraph 验证仅三个端点 Scope 更换，声明不变，已持有的受限 Slot 可立即新建 TCP 连接和查询未缓存域名。沿用同一 NIC 和协议栈，不是跨进程存量 TCP 状态迁移。
+- **回归 `31d5ab5`**：工作区 908 通过、0 忽略；格式、严格 Clippy、架构 68 文件、AXI 对 main 本地检查通过。QEMU minimal 一次、server 八次正常退出。内核 debug、release、SMP4 各 75/75；故障注入仅 `framework::injected_failure` 失败，后继通过，76/1、退出码 1。boot 单核及四核均 UTEST PASS，跨进程双 VMO 交付正常。
 - **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、通用资源型动态调用、独立驱动 DMA 授权与停机回收、长期多文件服务与多路并发 Stream、独立回写线程、其余文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
