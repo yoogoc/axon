@@ -15,6 +15,7 @@ use axon_sys::OwnedHandle;
 
 mod interception;
 mod transaction;
+use interception::Interceptor;
 
 pub struct Schema {
     pub id: u64,
@@ -515,6 +516,14 @@ impl<'boot> Group<'boot> {
             .map_or("unknown", Running::state)
     }
 
+    pub fn interceptor_binding(&self, key: &str) -> Vec<u64> {
+        self.interceptors
+            .iter()
+            .filter(|item| item.key() == key)
+            .filter_map(Interceptor::binding)
+            .collect()
+    }
+
     pub fn process_states(&self) -> impl Iterator<Item = (&str, &'static str, u64, u64)> {
         self.instances
             .iter()
@@ -822,7 +831,8 @@ impl<'boot> Group<'boot> {
             }
         }
         for (package, index, _) in interceptors {
-            if let Err(error) = group.register_interceptor(parent, package, index, layers) {
+            if let Err(error) = group.register_interceptor(parent, package, index, layers, &resolve)
+            {
                 let _ = group.stop(runtime);
                 return Err(error);
             }
