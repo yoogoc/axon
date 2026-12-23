@@ -60,7 +60,10 @@ impl PortAdapter {
             PacketKind::Reply => EventKind::Reply,
             PacketKind::Timer => EventKind::Timer,
             PacketKind::User => EventKind::User,
-            PacketKind::Irq | PacketKind::PageRequest | PacketKind::Exception => {
+            PacketKind::Irq
+            | PacketKind::PageRequest
+            | PacketKind::PageDirty
+            | PacketKind::Exception => {
                 return Err(Error::Unsupported);
             }
         };

@@ -11,6 +11,8 @@ pub enum PacketKind {
     Timer = 6,
     User = 7,
     Reply = 8,
+    /// [source VMO KOID, byte offset, page size, dirty generation].
+    PageDirty = 9,
 }
 impl PacketKind {
     pub const fn from_raw(raw: u64) -> Option<Self> {
@@ -23,6 +25,7 @@ impl PacketKind {
             6 => Self::Timer,
             7 => Self::User,
             8 => Self::Reply,
+            9 => Self::PageDirty,
             _ => return None,
         })
     }
@@ -67,10 +70,10 @@ mod tests {
         assert_eq!(offset_of!(PortPacket, signals), 16);
         assert_eq!(offset_of!(PortPacket, data), 24);
         assert_eq!(PortPacket::reply(7, [1; 4]).kind, PacketKind::Reply);
-        for raw in 1..=8 {
+        for raw in 1..=9 {
             assert_eq!(PacketKind::from_raw(raw).unwrap() as u64, raw);
         }
-        for raw in [0, 9, u64::MAX] {
+        for raw in [0, 10, u64::MAX] {
             assert_eq!(PacketKind::from_raw(raw), None);
         }
     }
