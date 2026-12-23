@@ -63,9 +63,8 @@ pub fn dispatch() {
                 .get(irq.0 as usize)
                 .and_then(|entry| entry.as_ref().and_then(ScopedWeak::upgrade));
             if let Some(user) = user {
-                if user.trigger().is_err() {
-                    chip.disable(irq).expect("disable stale IRQ");
-                }
+                chip.disable(irq).expect("mask user IRQ until acknowledgement");
+                let _ = user.trigger();
             } else {
                 chip.disable(irq).expect("unsupported interrupt");
                 log::warn!(target: "kernel.logd", "masked unhandled IRQ {}", irq.0);
