@@ -96,6 +96,21 @@ impl DeviceTree {
         Ok(())
     }
 
+    /// Remove every binding owned by an instance during driver teardown.
+    pub fn unbind_instance(&mut self, instance: u64) -> Result<usize, Error> {
+        if instance == 0 {
+            return Err(Error::InvalidInstance);
+        }
+        let mut removed = 0;
+        for entry in &mut self.devices {
+            if entry.driver_instance == Some(instance) {
+                entry.driver_instance = None;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn find_compatible(&self, compatible: &str) -> Option<Device<'_>> {
         let entry = self
             .devices
@@ -192,5 +207,19 @@ mod tests {
             }),
             Err(Error::Capacity)
         );
+    }
+
+    #[test]
+    fn unbind_instance_clears_only_owned_devices() {
+        let mut tree = DeviceTree::new(2);
+        tree.enumerate(Device { name: "a", compatible: "v", irq: None }).unwrap();
+        tree.enumerate(Device { name: "b", compatible: "v", irq: None }).unwrap();
+        tree.bind_driver("a", 7).unwrap();
+        tree.bind_driver("b", 8).unwrap();
+        assert_eq!(tree.unbind_instance(0), Err(Error::InvalidInstance));
+        assert_eq!(tree.unbind_instance(7), Ok(1));
+        assert_eq!(tree.unbind_instance(7), Ok(0));
+        tree.bind_driver("a", 9).unwrap();
+        assert_eq!(tree.bind_driver("b", 9), Err(Error::Duplicate));
     }
 }
