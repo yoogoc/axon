@@ -34,12 +34,13 @@ pub fn prepare_composition(
     source: &str,
     patch: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let realm_patch = crate::bundles::compile_source(profile, source)?;
+    let composition = crate::bundles::compose(profile, source)?;
+    let realm_patch = &composition.realm;
     let startup = patch
         .map(|path| {
             let source =
                 fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            crate::bundles::startup(profile, &realm_patch, &source)
+            crate::bundles::startup(profile, realm_patch, &source)
                 .map_err(|e| format!("{}: {e}", path.display()))
         })
         .transpose()?;
@@ -73,7 +74,7 @@ pub fn prepare_composition(
     let fuzz = fs::read(bin.join("fuzz"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
     let mmap_client = fs::read(bin.join("mmap-client"))?;
-    let packages = crate::bundles::packages(profile, source, &bin)?;
+    let packages = composition.package_files(&bin)?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
     for (name, bytes) in [
         ("init", &init),
@@ -96,7 +97,7 @@ pub fn prepare_composition(
         ("fuzz", &fuzz),
         ("demo-kvd", &kvd),
         ("profile", &profile_manifest),
-        ("realm.patch", &realm_patch),
+        ("realm.patch", realm_patch),
     ];
     entries.extend(
         packages

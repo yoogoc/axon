@@ -13,11 +13,21 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Selection {
     bundles: Vec<String>,
     #[serde(default)]
+    process_bundles: Vec<String>,
+    #[serde(default)]
     packages: Vec<String>,
     #[serde(default)]
     launch: Vec<Launch>,
     #[serde(default)]
     mount: serde_yaml_ng::Mapping,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessBundle {
+    packages: Vec<String>,
+    #[serde(default)]
+    launch: Vec<Launch>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +39,25 @@ struct Launch {
 }
 
 impl Selection {
+    fn parse(source: &str) -> Result<Self> {
+        let mut selection: Self = serde_yaml_ng::from_str(source)?;
+        crate::manifest::check_packages(&selection.process_bundles)?;
+        for name in &selection.process_bundles {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../bundles")
+                .join(name)
+                .join("processes.yml");
+            let body = std::fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let bundle: ProcessBundle = serde_yaml_ng::from_str(&body)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            selection.packages.extend(bundle.packages);
+            selection.launch.extend(bundle.launch);
+        }
+        selection.check_packages()?;
+        Ok(selection)
+    }
+
     fn check_packages(&self) -> Result<()> {
         crate::manifest::check_packages(&self.packages)?;
         let mut selected = std::collections::BTreeSet::new();
@@ -168,33 +197,39 @@ pub fn profile_source(profile: Profile) -> &'static str {
     }
 }
 
-pub fn packages(
+pub struct Composition {
+    pub realm: Vec<u8>,
     profile: Profile,
-    source: &str,
-    bin: &std::path::Path,
-) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
-    let selection: Selection = serde_yaml_ng::from_str(source)?;
-    selection.check_packages()?;
-    let mut files = crate::manifest::package_files(&selection.packages, bin)?;
-    let mut operations = Vec::new();
-    for item in selection.launch {
-        let body = &files[&format!("{}.manifest", item.package)];
-        let mut manifest = axon_realmd::manager::wire::Manifest::decode_with_handles(body, 0)
-            .map_err(|err| format!("invalid package: {err:?}"))?;
-        manifest.config.0 = item.config;
-        operations.push(Operation::Add { manifest });
+    packages: Vec<String>,
+    launch: Vec<Launch>,
+}
+
+impl Composition {
+    pub fn package_files(
+        &self,
+        bin: &std::path::Path,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
+        let mut files = crate::manifest::package_files(&self.packages, bin)?;
+        let mut operations = Vec::new();
+        for item in &self.launch {
+            let body = &files[&format!("{}.manifest", item.package)];
+            let mut manifest = axon_realmd::manager::wire::Manifest::decode_with_handles(body, 0)
+                .map_err(|err| format!("invalid package: {err:?}"))?;
+            manifest.config.0.clone_from(&item.config);
+            operations.push(Operation::Add { manifest });
+        }
+        let patch = Patch {
+            layer: self.profile.name().into(),
+            operations,
+        };
+        let bytes = patch
+            .encode_with_handles(0)
+            .map_err(|err| format!("process launch encoding: {err:?}"))?;
+        if files.insert("process.patch".into(), bytes).is_some() {
+            return Err("reserved process.patch name".into());
+        }
+        Ok(files)
     }
-    let patch = Patch {
-        layer: profile.name().into(),
-        operations,
-    };
-    let bytes = patch
-        .encode_with_handles(0)
-        .map_err(|err| format!("process launch encoding: {err:?}"))?;
-    if files.insert("process.patch".into(), bytes).is_some() {
-        return Err("reserved process.patch name".into());
-    }
-    Ok(files)
 }
 
 #[cfg(test)]
@@ -202,9 +237,13 @@ fn compile(profile: Profile) -> Result<Vec<u8>> {
     compile_source(profile, profile_source(profile))
 }
 
-pub fn compile_source(profile: Profile, source: &str) -> Result<Vec<u8>> {
-    let selection: Selection = serde_yaml_ng::from_str(source)?;
-    selection.check_packages()?;
+#[cfg(test)]
+fn compile_source(profile: Profile, source: &str) -> Result<Vec<u8>> {
+    Ok(compose(profile, source)?.realm)
+}
+
+pub fn compose(profile: Profile, source: &str) -> Result<Composition> {
+    let selection = Selection::parse(source)?;
     if selection
         .bundles
         .iter()
@@ -253,12 +292,34 @@ pub fn compile_source(profile: Profile, source: &str) -> Result<Vec<u8>> {
         .encode_with_handles(0)
         .map_err(|e| format!("profile encoding: {e:?}"))?;
     builtin::load(profile, &bytes).map_err(|e| format!("invalid composition: {e:?}"))?;
-    Ok(bytes)
+    Ok(Composition {
+        realm: bytes,
+        profile,
+        packages: selection.packages,
+        launch: selection.launch,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_bundle_composition_rejects_conflicts_and_paths() {
+        let source = include_str!("../../examples/process-profile.yml");
+        let plan = compose(Profile::Minimal, source).unwrap();
+        assert_eq!(plan.packages, ["lifecycle-probe", "telemetry-provider"]);
+        assert_eq!(plan.launch.len(), 2);
+        assert!(
+            compose(
+                Profile::Minimal,
+                &format!("{source}\npackages: [lifecycle-probe]")
+            )
+            .is_err()
+        );
+        assert!(Selection::parse("bundles: []\nprocess_bundles: [../outside]").is_err());
+        assert!(Selection::parse("bundles: []\nprocess_bundles: [probe, probe]").is_err());
+    }
 
     #[test]
     fn launch_requires_a_unique_packaged_process() {
