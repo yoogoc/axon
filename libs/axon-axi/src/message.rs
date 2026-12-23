@@ -40,14 +40,14 @@ pub struct Bytes(pub Vec<u8>);
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct HandleIndex(pub u32);
 
-enum Handles {
+pub(crate) enum Handles {
     Unchecked,
     // Each set bit is an attachment not yet referenced by the body.
     Remaining(u64),
 }
 
 impl Handles {
-    fn checked(count: usize) -> WireResult<Self> {
+    pub(crate) fn checked(count: usize) -> WireResult<Self> {
         match count {
             0..64 => Ok(Self::Remaining((1u64 << count) - 1)),
             64 => Ok(Self::Remaining(u64::MAX)),
@@ -55,7 +55,7 @@ impl Handles {
         }
     }
 
-    fn take(&mut self, index: u32) -> WireResult<()> {
+    pub(crate) fn take(&mut self, index: u32) -> WireResult<()> {
         if let Self::Remaining(mask) = self {
             let bit = 1u64.checked_shl(index).ok_or(Error::InvalidWire)?;
             if *mask & bit == 0 {
@@ -66,7 +66,7 @@ impl Handles {
         Ok(())
     }
 
-    fn finish(self) -> WireResult<()> {
+    pub(crate) fn finish(self) -> WireResult<()> {
         match self {
             Self::Unchecked | Self::Remaining(0) => Ok(()),
             Self::Remaining(_) => Err(Error::InvalidWire),

@@ -18,7 +18,9 @@
 //! options use the inner value. Bytes, vectors and arrays are arrays; maps
 //! require string keys. Enum cases are `"Case"` or `{"Case":{"field":value}}`;
 //! results are `{"Ok":value}` or `{"Err":value}`. Handles, slots, channels and
-//! resources are u32 table **indices**; the caller must check and transfer them.
+//! resources are u32 table **indices**. For IPC, use [`Codec::encode_with_handles`]
+//! and [`Codec::decode_with_handles`] with the actual attachment count. The
+//! transport owns the entries; the codec neither grants nor transfers rights.
 //!
 //! Wire: little-endian 8-byte scalar slots (zero-padded); records concatenate
 //! fields in declaration order. A union is a u32 tag then the largest payload
@@ -41,7 +43,7 @@ mod schema;
 mod wire;
 pub(crate) use json::quoted;
 
-use crate::Document;
+use crate::{Document, message::Handles};
 use alloc::{string::String, vec::Vec};
 use layout::Layout;
 
@@ -131,11 +133,23 @@ impl<'a> Codec<'a> {
 
     /// Validate one complete JSON value and encode it in schema field order.
     pub fn encode(&self, json: &str) -> Result<Vec<u8>> {
-        wire::encode(&self.0, &json::parse(json)?)
+        wire::encode(&self.0, &json::parse(json)?, Handles::Unchecked)
+    }
+
+    /// Require the active indices to reference every entry in `0..count`
+    /// exactly once, in any order. At most 64 attachments are allowed.
+    pub fn encode_with_handles(&self, json: &str, count: usize) -> Result<Vec<u8>> {
+        let handles = Handles::checked(count)?;
+        wire::encode(&self.0, &json::parse(json)?, handles)
     }
 
     /// Decode an exact wire body to compact JSON. Rejects trailing data.
     pub fn decode(&self, wire: &[u8]) -> Result<String> {
-        wire::decode(&self.0, wire)
+        wire::decode(&self.0, wire, Handles::Unchecked)
+    }
+
+    /// Decode with the same attachment checks as [`Self::encode_with_handles`].
+    pub fn decode_with_handles(&self, wire: &[u8], count: usize) -> Result<String> {
+        wire::decode(&self.0, wire, Handles::checked(count)?)
     }
 }

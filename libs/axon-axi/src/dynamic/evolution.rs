@@ -73,7 +73,7 @@ impl<'a> Transcoder<'a> {
         let mut value = json::parse(&text)?;
         let mut left = MAX_VALUES;
         project(&self.target.0, &mut value, &mut left)?;
-        wire::encode(&self.target.0, &value)
+        wire::encode(&self.target.0, &value, crate::message::Handles::Unchecked)
     }
 
     pub fn decode(&self, body: &[u8]) -> Result<String> {

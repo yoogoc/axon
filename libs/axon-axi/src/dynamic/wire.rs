@@ -4,7 +4,7 @@ use super::{
     json::{Json, Output},
     layout::{Kind, Layout},
 };
-use crate::TypeExpr;
+use crate::{TypeExpr, message::Handles};
 use alloc::{string::String, vec, vec::Vec};
 use core::fmt::Write;
 
@@ -14,27 +14,34 @@ fn aligned(size: usize) -> usize {
     (size + 7) & !7
 }
 
-pub(super) fn encode(layout: &Layout<'_>, json: &Json<'_>) -> Result<Vec<u8>> {
-    let mut wire = Encoder(vec![0; aligned(layout.width)]);
-    wire.value(layout, json, 0)?;
-    Ok(wire.0)
+pub(super) fn encode(layout: &Layout<'_>, json: &Json<'_>, handles: Handles) -> Result<Vec<u8>> {
+    let mut encoder = Encoder {
+        bytes: vec![0; aligned(layout.width)],
+        handles,
+    };
+    encoder.value(layout, json, 0)?;
+    encoder.handles.finish()?;
+    Ok(encoder.bytes)
 }
 
-struct Encoder(Vec<u8>);
+struct Encoder {
+    bytes: Vec<u8>,
+    handles: Handles,
+}
 
 impl Encoder {
     fn put(&mut self, at: usize, bytes: &[u8]) {
-        self.0[at..at + bytes.len()].copy_from_slice(bytes);
+        self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
     }
 
     fn reserve(&mut self, at: usize, len: usize) -> Result<usize> {
-        let offset = self.0.len();
+        let offset = self.bytes.len();
         if len > MAX_BYTES - offset {
             return Err(LimitExceeded);
         }
         self.put(at, &(offset as u32).to_le_bytes());
         self.put(at + 4, &(len as u32).to_le_bytes());
-        self.0.resize(offset + aligned(len), 0);
+        self.bytes.resize(offset + aligned(len), 0);
         Ok(offset)
     }
 
@@ -47,7 +54,7 @@ impl Encoder {
     fn value(&mut self, layout: &Layout<'_>, json: &Json<'_>, at: usize) -> Result<()> {
         match (&layout.kind, json) {
             (Kind::Unit, Json::Null) => (),
-            (Kind::Bool, Json::Bool(b)) => self.0[at] = u8::from(*b),
+            (Kind::Bool, Json::Bool(b)) => self.bytes[at] = u8::from(*b),
             (Kind::Unsigned(n), _) => {
                 let value = json.number::<u64>()?;
                 if value > u64::MAX >> (8 * (8 - n)) {
@@ -77,17 +84,21 @@ impl Encoder {
                 }
                 self.put(at, &value.to_le_bytes());
             }
-            (Kind::Index, _) => self.put(at, &TypeExpr::encode_handle_index(json.number()?)),
+            (Kind::Index, _) => {
+                let index = json.number()?;
+                self.handles.take(index)?;
+                self.put(at, &TypeExpr::encode_handle_index(index));
+            }
             (Kind::String, Json::String(text)) => self.string(at, text)?,
             (Kind::Bytes, Json::Array(bytes)) => {
                 let offset = self.reserve(at, bytes.len())?;
-                for (dst, byte) in self.0[offset..].iter_mut().zip(bytes) {
+                for (dst, byte) in self.bytes[offset..].iter_mut().zip(bytes) {
                     *dst = byte.number()?;
                 }
             }
             (Kind::Option(_), Json::Null) => (),
             (Kind::Option(inner), _) => {
-                self.0[at] = 1;
+                self.bytes[at] = 1;
                 self.value(inner, json, at + 4)?;
             }
             (Kind::Record(fields), Json::Object(members)) if fields.len() == members.len() => {
@@ -145,7 +156,7 @@ impl Encoder {
     }
 }
 
-pub(super) fn decode(layout: &Layout<'_>, wire: &[u8]) -> Result<String> {
+pub(super) fn decode(layout: &Layout<'_>, wire: &[u8], handles: Handles) -> Result<String> {
     if wire.len() > MAX_BYTES {
         return Err(LimitExceeded);
     }
@@ -154,12 +165,14 @@ pub(super) fn decode(layout: &Layout<'_>, wire: &[u8]) -> Result<String> {
         next: 0,
         out: Output::default(),
         left: MAX_VALUES,
+        handles,
     };
     let fixed = decoder.region(layout.width)?;
     decoder.value(layout, fixed)?;
     if decoder.next != wire.len() {
         return Err(InvalidWire);
     }
+    decoder.handles.finish()?;
     Ok(decoder.out.0)
 }
 
@@ -179,6 +192,7 @@ struct Decoder<'a> {
     next: usize,
     out: Output,
     left: usize,
+    handles: Handles,
 }
 
 impl<'a> Decoder<'a> {
@@ -270,6 +284,7 @@ impl<'a> Decoder<'a> {
             Kind::Index => {
                 zero(&fixed[4..])?;
                 let index = TypeExpr::decode_handle_index(&fixed[..4]).map_err(|_| InvalidWire)?;
+                self.handles.take(index)?;
                 write!(self.out, "{index}")?;
             }
             Kind::String => {

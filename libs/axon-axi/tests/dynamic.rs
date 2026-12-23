@@ -155,6 +155,9 @@ fn resources_handles_slots_and_channels_are_only_table_indices() {
         let codec = Codec::new(doc, &[], protocol, method, Return).unwrap();
         let wire = round_trip(&codec, r#"{"Ok":4294967295}"#);
         assert_eq!(&wire[4..8], &u32::MAX.to_le_bytes());
+        assert_eq!(codec.decode_with_handles(&wire, 1), Err(Error::InvalidWire));
+        check_table(&codec, r#"{"Ok":0}"#, 1, Ok(()));
+        check_table(&codec, r#"{"Ok":0}"#, 0, Err(Error::InvalidWire));
         assert!(codec.encode(r#"{"Ok":4294967296}"#).is_err());
     }
     let lifecycle = schema(include_str!("../../../axi/axon.lifecycle.axi"));
@@ -162,6 +165,75 @@ fn resources_handles_slots_and_channels_are_only_table_indices() {
     round_trip(
         &handoff,
         r#"{"snapshot":{"version":1,"state":[0,1],"handles":[2,7]}}"#,
+    );
+}
+
+fn check_table(codec: &Codec<'_>, json: &str, count: usize, expected: Result<(), Error>) {
+    let wire = round_trip(codec, json);
+    assert_eq!(
+        codec.encode_with_handles(json, count),
+        expected.map(|()| wire.clone())
+    );
+    assert_eq!(
+        codec.decode_with_handles(&wire, count),
+        expected.map(|()| json.to_owned())
+    );
+}
+
+#[test]
+fn checked_handoff_accepts_permutations_but_requires_the_exact_table() {
+    let doc = schema(include_str!("../../../axi/axon.lifecycle.axi"));
+    let codec = Codec::new(&doc, &[], "Instance", "import_state", Arguments).unwrap();
+    let check = |indices: &str, count, result| {
+        let json = format!(r#"{{"snapshot":{{"version":1,"state":[0,1],"handles":[{indices}]}}}}"#);
+        check_table(&codec, &json, count, result);
+    };
+    check("", 0, Ok(()));
+    check("1,0", 2, Ok(()));
+    for (indices, count) in [
+        ("0", 0),
+        ("1,1", 2),
+        ("0", 2),
+        ("2,0", 2),
+        ("64", 64),
+        ("4294967295", 1),
+    ] {
+        check(indices, count, Err(Error::InvalidWire));
+    }
+    let full = (0..64)
+        .rev()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    check(&full, 64, Ok(()));
+    check(&full, 65, Err(Error::LimitExceeded));
+}
+
+#[test]
+fn imported_nested_resources_share_one_table_across_active_cases_only() {
+    let doc = schema(
+        "package api; import transport; protocol P { open() -> Result<transport.Batch, u32>; }",
+    );
+    let transport = schema(
+        "package transport; resource Token; enum Item { Empty, Use(token: Token) } struct Batch { items: map<string, vec<Item>>, extra: option<handle<Vmo>> }",
+    );
+    let codec = Codec::new(&doc, &[&transport], "P", "open", Return).unwrap();
+    for (json, count) in [
+        (r#"{"Err":0}"#, 0),
+        (r#"{"Ok":{"items":{"a":["Empty"]},"extra":null}}"#, 0),
+        (
+            r#"{"Ok":{"items":{"a":[{"Use":{"token":1}},"Empty"]},"extra":0}}"#,
+            2,
+        ),
+    ] {
+        check_table(&codec, json, count, Ok(()));
+        check_table(&codec, json, count + 1, Err(Error::InvalidWire));
+    }
+    check_table(
+        &codec,
+        r#"{"Ok":{"items":{"a":[{"Use":{"token":0}}]},"extra":0}}"#,
+        2,
+        Err(Error::InvalidWire),
     );
 }
 
