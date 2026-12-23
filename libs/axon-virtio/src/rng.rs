@@ -6,8 +6,9 @@ use crate::{
 };
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum ReadError {
+pub enum ReadError<Wait = core::convert::Infallible> {
     Device(Error),
+    Wait(Wait),
     Timeout,
 }
 
@@ -20,16 +21,16 @@ pub fn fill<R: RegisterIo>(
     out: &mut [u8],
     expired: impl FnMut() -> bool,
 ) -> Result<(), ReadError> {
-    fill_with_wait(device, queue, out, expired, || {})
+    fill_with_wait(device, queue, out, expired, |_| Ok(()))
 }
 
-pub fn fill_with_wait<R: RegisterIo>(
+pub fn fill_with_wait<R: RegisterIo, Wait>(
     device: &mut Transport<R>,
     queue: &mut Queue,
     mut out: &mut [u8],
     mut expired: impl FnMut() -> bool,
-    mut wait: impl FnMut(),
-) -> Result<(), ReadError> {
+    mut wait: impl FnMut(&mut Transport<R>) -> Result<(), Wait>,
+) -> Result<(), ReadError<Wait>> {
     use ReadError::Device;
     if device.info().device_id != RNG_DEVICE_ID || out.len() > CAPACITY {
         return Err(Device(Error::InvalidBuffer));
@@ -45,10 +46,10 @@ pub fn fill_with_wait<R: RegisterIo>(
         };
         queue.submit(device, &[buffer]).map_err(Device)?;
         let len = loop {
+            wait(device).map_err(ReadError::Wait)?;
             if let Some(n) = queue.poll().map_err(Device)? {
                 break n;
             }
-            wait();
             if expired() {
                 return Err(ReadError::Timeout);
             }
@@ -109,6 +110,29 @@ mod tests {
         let offset = used + 8 + (index % 8) * 8;
         page.0[offset..offset + 4].copy_from_slice(&len.to_le_bytes());
         page.0[used + 2..used + 4].copy_from_slice(&(index as u16 + 1).to_le_bytes());
+    }
+
+    #[test]
+    fn failed_irq_wait_keeps_the_descriptor_owned_by_the_device() {
+        let mut page = Page([0; 4096]);
+        let (mut device, mut queue) = attach(&mut page);
+        let mut output = [42; 8];
+        let result = fill_with_wait(
+            &mut device,
+            &mut queue,
+            &mut output,
+            || false,
+            |transport| {
+                assert_eq!(transport.io.posts, 1);
+                Err("port closed")
+            },
+        );
+        assert_eq!(result, Err(ReadError::Wait("port closed")));
+        assert_eq!(output, [42; 8]);
+        assert_eq!(
+            fill(&mut device, &mut queue, &mut output, || false),
+            Err(ReadError::Device(Error::QueueUnavailable))
+        );
     }
 
     #[test]

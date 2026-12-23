@@ -308,22 +308,27 @@ impl Rng {
 
     pub fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Status> {
         // Leave time for the IPC reply before the two-second client deadline.
-        let deadline = now_ms()? + 1000;
-        rng::fill_with_wait(
+        let deadline = Instant(
+            unsafe { axon_sys::clock_get()? }
+                .0
+                .saturating_add(1_000_000_000),
+        );
+        let result = rng::fill_with_wait(
             &mut self.device.0,
             &mut self.queue,
             bytes,
-            || !matches!(now_ms(), Ok(now) if now < deadline),
-            || {
-                let deadline = unsafe { axon_sys::clock_get() }
-                    .map(|now| Instant(now.0.saturating_add(1_000_000)));
-                if let Ok(deadline) = deadline {
-                    let _ = unsafe { axon_sys::port_wait(self.irq_port.as_handle(), deadline) };
+            || !matches!(unsafe { axon_sys::clock_get() }, Ok(now) if now.0 < deadline.0),
+            |transport| {
+                unsafe { axon_sys::port_wait(self.irq_port.as_handle(), deadline)? };
+                let status = transport.interrupt_status();
+                if status != 0 {
+                    transport.acknowledge_interrupt(status);
                 }
-                let _ = unsafe { axon_sys::irq_ack(self.device.1.as_handle()) };
+                unsafe { axon_sys::irq_ack(self.device.1.as_handle()) }
             },
-        )
-        .map_err(|error| match error {
+        );
+        result.map_err(|error| match error {
+            ReadError::Wait(error) => error,
             ReadError::Timeout => Status::TIMED_OUT,
             ReadError::Device(Error::QueueUnavailable) => Status::SHOULD_WAIT,
             ReadError::Device(error) => driver_error(error),
