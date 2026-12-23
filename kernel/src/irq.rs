@@ -87,7 +87,11 @@ pub fn register_user(
         return Err("IRQ already registered");
     }
     *slot = Some(alloc::sync::Arc::downgrade(object));
-    chip.enable(irq).map_err(|_| "IRQ enable failed")
+    Ok(())
+}
+
+pub fn enable_user(irq: IrqNum) -> Result<(), &'static str> {
+    chip().enable(irq).map_err(|_| "IRQ enable failed")
 }
 fn sgi_probe() {
     SGI_COUNT.fetch_add(1, Ordering::Relaxed);

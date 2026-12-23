@@ -368,7 +368,16 @@ impl<H: Handler> Handler for Running<'_, H> {
         Ok(handle)
     }
     fn irq_bind(&mut self, irq: Handle, port: Handle, key: u64) -> Result<(), Status> {
-        self.basic.irq_bind(irq, port, key)
+        self.basic.irq_bind(irq, port, key)?;
+        let object = self
+            .table
+            .lookup_object::<axon_object::irq::Irq<SlabAllocator>>(
+                irq,
+                crate::time::now(),
+                axon_abi::Rights::MANAGE,
+            )?;
+        crate::irq::enable_user(axon_hal::interrupt::IrqNum(object.number()))
+            .map_err(|_| Status::BAD_STATE)
     }
     fn irq_ack(&mut self, irq: Handle) -> Result<(), Status> {
         self.basic.irq_ack(irq)

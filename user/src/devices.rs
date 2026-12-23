@@ -22,7 +22,7 @@ pub struct Devices {
     pending: Option<alloc::string::String>,
     pages: u8,
 }
-pub struct Device(pub Transport<Mmio>);
+pub struct Device(pub Transport<Mmio>, pub axon_sys::OwnedHandle);
 impl Drop for Device {
     fn drop(&mut self) {
         // Do not reclaim the driver's DMA pages while its queues are live.
@@ -121,12 +121,27 @@ impl Devices {
             .initialize(required, optional)
             .map_err(driver_error)?;
         let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
+        let irq = unsafe {
+            axon_sys::OwnedHandle::from_raw(axon_sys::irq_create(
+                self.irq_resource.as_handle(),
+                u64::from(self.layout.irqs[i]),
+            )?)
+        };
         self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
         axon_rt::println!(
             "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
             self.layout.irqs[i]
         );
-        Ok(Device(transport))
+        Ok(Device(transport, irq))
+    }
+
+    pub fn bind_irq(
+        &self,
+        device: &Device,
+        port: &axon_sys::OwnedHandle,
+        key: u64,
+    ) -> Result<(), Status> {
+        unsafe { axon_sys::irq_bind(device.1.as_handle(), port.as_handle(), key) }
     }
     pub fn queue(&mut self, device: &mut Device, index: u32) -> Result<Queue, Status> {
         self.queue_window(device, index, 1)
