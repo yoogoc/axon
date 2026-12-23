@@ -350,6 +350,15 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn dma_resource_restrict(&mut self, resource: Handle) -> Result<Handle, Status> {
         self.basic.dma_resource_restrict(resource)
     }
+    fn irq_create(&mut self, resource: Handle, number: u64) -> Result<Handle, Status> {
+        self.basic.irq_create(resource, number)
+    }
+    fn irq_bind(&mut self, irq: Handle, port: Handle, key: u64) -> Result<(), Status> {
+        self.basic.irq_bind(irq, port, key)
+    }
+    fn irq_ack(&mut self, irq: Handle) -> Result<(), Status> {
+        self.basic.irq_ack(irq)
+    }
     fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
         self.basic.endpoint_create(scope, protocol_id)
     }

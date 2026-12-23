@@ -540,6 +540,40 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         let restricted = object.restrict(self.owner, &authority, now)?;
         self.publish(self.owner, restricted, now)
     }
+    fn irq_create(&mut self, resource: Handle, number: u64) -> Result<Handle, Status> {
+        let number = u32::try_from(number).map_err(|_| Status::INVALID_ARGS)?;
+        let now = (self.clock)();
+        let authority = self.table.lookup(resource, now, axon_abi::Rights::MANAGE)?;
+        let object = (authority.object().as_ref() as &dyn core::any::Any)
+            .downcast_ref::<axon_object::resource::IrqResource<A>>()
+            .ok_or(Status::BAD_HANDLE)?;
+        object.authorize(&authority, now)?;
+        let irq = axon_object::irq::Irq::new(self.owner, number)?;
+        self.publish(self.owner, irq, now)
+    }
+    fn irq_bind(&mut self, irq: Handle, port: Handle, key: u64) -> Result<(), Status> {
+        let now = (self.clock)();
+        let irq = self.table.lookup_object::<axon_object::irq::Irq<A>>(
+            irq,
+            now,
+            axon_abi::Rights::MANAGE,
+        )?;
+        let port = self.table.lookup_object::<axon_object::port::Port<A>>(
+            port,
+            now,
+            axon_abi::Rights::WRITE,
+        )?;
+        axon_object::irq::Irq::bind(&irq, self.owner, &port, key)
+    }
+    fn irq_ack(&mut self, irq: Handle) -> Result<(), Status> {
+        let now = (self.clock)();
+        let irq = self.table.lookup_object::<axon_object::irq::Irq<A>>(
+            irq,
+            now,
+            axon_abi::Rights::SIGNAL,
+        )?;
+        irq.unbind()
+    }
     fn proc_bind_exception_port(&mut self, _: Handle, _: Handle) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
