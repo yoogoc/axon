@@ -1512,6 +1512,10 @@
 - **T2.2 动态附件**：`33c368b`、`f814b46` 实现动态编解码的附件一一核对和 `MethodCodec::invoke`。`6556918` 保留 16 轮类型化 handoff，再增加 1 轮 JSON 双 VMO 往返，因此 boot 计数改为 45；重复索引在 IPC 前被拒绝，两项均关闭。
 - **T2.12 ash 文件调用**：`df6964d`、`ee96de9`、`81c586e`、`408c6fb`。无附件路径拒绝 JSON 伪造索引；`call fs mount {"device":null,"read_only":true} | lookup {"name":"pages.txt"} | read {"offset":4094,"len":4}` 经独立 EL0 客户端返回 `{"Ok":[65,65,66,66]}`。每步检查实际 Slot 的完整协议号，只将上一步唯一的 Slot 用作下一步目标；末步若返回附件，输出 `result` 和 `closed`，不保留跨命令句柄。仅限 fs 文件会话，不能给任意服务传附件。管理审批不变。
 - **回归 `408c6fb`**：工作区 883 项、格式、工作区及 AArch64 两端严格 Clippy、架构 67 文件、AXI 对 main 检查通过。QEMU 内核 debug、release、SMP4 各 75/75；注入仅预期 1 项失败，76 通过，退出码 1，后继用例通过。单核与四核 boot 均 45 次拦截、UTEST PASS。minimal 和七次 server 均正常退出，两个服务 profile 均 FILE CALL PASS；跨页、EOF、写拒绝、JSON 大小上限、命令前后 Scope 一致。经截获的 mount → lookup → read 仅增加一次根 fs 调用。
+- **T2.9 可写 `/tmp`**：`89a0183`、`19a24f7`、`df025b2`、`eb93b60`。init 持有 16 个文件、合计 16 KiB 数据的扁平 tmpfs。ash 的 `mount`、`cd`、`ls`、`cat` 使用实际挂载视图；pager、启动校验和文件审批仅接受解析到只读根盘的文件。宿主覆盖同号 inode、符号链接和只读别名。`call fs mount {"device":"tmpfs","read_only":false} | create {"name":"note","kind":"File","mode":384} | write {"offset":0,"data":[65,120,111,110]}` 后另一次命令 `cat /tmp/note` 得到 `Axon`。Directory 视图与 Node ID 在单次会话内固定；`1d2b663` 预检完整管道的协议、权限注解、参数和附件，实际 RPC 失败不回滚此前已成功的调用。
+- **T2.9 启动切根 / T2.5 通知**：`f111263`、`380501d`、`ef11b74`。init 在接收驱动资源前从 BootFS 填充私有 tmpfs `/profile` 并经路径解析读取。minimal、server 在磁盘挂载成功后切到只读 ext4，另建空的公共 `/tmp`，恢复后从实际挂载表发布两条 `fs/mounted`。boot 自测未变成长驻插件组合。
+- **T2.9 截断与元数据**：`df3f1f1`、`cf3d029`、`bb94ae4`。tmpfs 的 `Node.setattr` 在旧权限允许时修改长度、权限位和显式时间戳；失败不改变元数据，截断释放配额，重新扩展填零。时间戳尚不自动更新。minimal、server 均逐字节核对 16,368 字节的稀疏文件，另 16 字节为有效 AP1 副本，拒绝从 `/tmp` 审批。验证跨文件归还和复用配额、只读拒绝、目录游标及重启清空。首次大扩容只允许有界的堆页与对应记账增长，其后逐条核对完整 Scope，ext4 pager 计数不变。
+- **回归 `bb94ae4`**：工作区 887 项通过、0 忽略；格式、严格 Clippy、架构 67 文件、AXI 对 main 检查通过。QEMU 内核 debug、release、SMP4 各 75/75，故障注入 76 通过、仅预期一项失败、退出码 1 且后继用例通过。单核、四核 boot 均通过早期 tmpfs、45 次拦截及 UTEST；minimal 和七次 server 正常退出，两个服务 profile 均 TMPFS PASS。
 - **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、通用资源型动态调用、独立驱动 DMA 授权与停机回收、长期多文件服务与可写 Stream、共享写映射和脏页写回、其余文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
