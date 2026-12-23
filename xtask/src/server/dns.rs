@@ -1,5 +1,6 @@
 //! Isolated Ethernet segment: QEMU frames travel over a loopback stream.
 //! No resolver configuration or test names are injected into the guest.
+mod tcp;
 use super::{Result, TIMEOUT, launch_network, qemu, shutdown};
 use smoltcp::{
     phy::ChecksumCapabilities,
@@ -123,39 +124,63 @@ struct Counts {
     zero: u8,
     negative: u8,
     silent: u8,
+    tcp_syn: std::collections::BTreeMap<u16, usize>,
+    tcp_exchanges: usize,
+    tcp_triggers: usize,
+    tcp_accepts: usize,
 }
 
 fn serve(mut stream: TcpStream) -> Result<Counts> {
-    stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+    const IDLE: Duration = Duration::from_secs(90);
     stream.set_write_timeout(Some(TIMEOUT))?;
     stream.set_nodelay(true)?;
     let mut counts = Counts::default();
+    let mut tcp = tcp::Peer::new();
     let mut frame = [0; 2048];
+    let mut last_frame = Instant::now();
     loop {
-        let mut length = [0; 4];
-        match stream.read_exact(&mut length) {
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
-                ) =>
-            {
-                return Ok(counts);
-            }
-            result => result?,
+        for out in tcp.poll(&mut counts)? {
+            write_frame(&mut stream, &out)?;
         }
+        // Wake up for TCP timers, but never discard a partial QEMU frame header.
+        let remaining = IDLE
+            .checked_sub(last_frame.elapsed())
+            .ok_or("idle Ethernet peer")?;
+        let wait = tcp.delay().unwrap_or(remaining).min(remaining);
+        stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        let mut length = [0; 4];
+        let n = match stream.read(&mut length) {
+            Ok(0) => return Ok(counts),
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(counts),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            result => result?,
+        };
+        stream.set_read_timeout(Some(IDLE))?;
+        stream.read_exact(&mut length[n..])?;
         let input = frame
             .get_mut(..u32::from_be_bytes(length) as usize)
             .ok_or("oversized Ethernet frame")?;
         stream.read_exact(input)?;
-        if let Some(out) = respond(input, &mut counts).map_err(|_| "bad Ethernet packet")? {
-            stream.write_all(&(out.len() as u32).to_be_bytes())?;
-            stream.write_all(&out)?;
+        last_frame = Instant::now();
+        if let Some(out) =
+            respond(input, &mut counts, &mut tcp).map_err(|_| "bad Ethernet packet")?
+        {
+            write_frame(&mut stream, &out)?;
         }
     }
 }
 
-fn respond(input: &[u8], counts: &mut Counts) -> wire::Result<Option<Vec<u8>>> {
+fn write_frame(stream: &mut TcpStream, out: &[u8]) -> Result<()> {
+    stream.write_all(&(out.len() as u32).to_be_bytes())?;
+    stream.write_all(out)?;
+    Ok(())
+}
+
+fn respond(
+    input: &[u8],
+    counts: &mut Counts,
+    tcp: &mut tcp::Peer,
+) -> wire::Result<Option<Vec<u8>>> {
     let frame = EthernetFrame::new_checked(input)?;
     let eth = EthernetRepr {
         src_addr: MAC,
@@ -189,6 +214,10 @@ fn respond(input: &[u8], counts: &mut Counts) -> wire::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let ip = Ipv4Packet::new_checked(frame.payload())?;
+    if ip.next_header() == IpProtocol::Tcp && ip.src_addr() == GUEST && ip.dst_addr() == SERVER {
+        tcp.receive(eth, ip, counts)?;
+        return Ok(None);
+    }
     if ip.next_header() != IpProtocol::Udp {
         return Ok(None);
     }
@@ -224,6 +253,14 @@ fn respond(input: &[u8], counts: &mut Counts) -> wire::Result<Option<Vec<u8>>> {
             }
             counts.application += 1;
             udp.payload().iter().rev().copied().collect()
+        }
+        (19001, 19006) if ip.src_addr() == GUEST && ip.dst_addr() == SERVER => {
+            if udp.payload() != [1] || counts.tcp_triggers != 0 {
+                return Err(wire::Error);
+            }
+            tcp.connect(eth)?;
+            counts.tcp_triggers += 1;
+            return Ok(None);
         }
         (49152.., 53) if ip.src_addr() == GUEST && ip.dst_addr() == SERVER => {
             let Some(reply) = dns_reply(udp.payload(), counts)? else {

@@ -11,7 +11,7 @@ axon-realmd = { path = "../libs/axon-realmd" }
 axon-boot = { path = "../libs/axon-boot" }
 axon-axi = { path = "../libs/axon-axi" }
 sha2 = "0.10.9"
-smoltcp = { version = "=0.12.0", default-features = false, features = ["medium-ethernet", "proto-dhcpv4", "socket-udp"] }
+smoltcp = { version = "=0.12.0", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-dhcpv4", "socket-udp", "socket-tcp"] }
 addr2line = "0.25.1"
 proc-macro2 = "1"
 serde = { version = "1", features = ["derive"] }
