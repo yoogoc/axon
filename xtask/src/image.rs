@@ -161,6 +161,7 @@ pub fn prepare_with_patch(
 fn prepare_root() -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new("target/axon-root");
     fs::create_dir_all(root.join("etc"))?;
+    fs::create_dir_all(root.join("tmp"))?;
     use axon_realmd::patch::{Action::*, encode_patch};
     for (name, id, ops) in [
         ("counter.ap1", 1, &[SetFsCounter(true)][..]),

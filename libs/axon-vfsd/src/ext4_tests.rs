@@ -272,10 +272,48 @@ fn server_reader_only_receives_resolved_root_inodes() {
             root.read_at(number, offset, out)
         }
     }
-    let disk = directory();
+    let mut disk = directory();
+    dirent(&mut disk, 7 * B, 13, 16, b"jump");
+    let link = FILE + 128;
+    put16(&mut disk, link, 0xa1ff);
+    put16(&mut disk, link + 26, 1);
+    put32(&mut disk, link + 4, 9);
+    disk[link + 40..link + 49].copy_from_slice(b"/tmp/file");
     let root = files::mount_root(disk.as_slice()).unwrap();
-    let mut server = files::Files::new(root).with_reader(Reads::default());
+    let mut server = files::Files::new(root);
+    server.mount_tmp().unwrap();
+    // Deliberately collide with the disk's /file inode.
+    for id in 2..12 {
+        server.tmp.create(&alloc::format!("f{id}"), &[]).unwrap();
+    }
+    assert_eq!(server.tmp.insert("file", 0o600, b"local"), Ok(12));
+    server
+        .namespace
+        .mount(crate::Mount {
+            path: "/alias",
+            filesystem: files::TMP_DEVICE,
+            read_only: true,
+        })
+        .unwrap();
+    let mut server = server.with_reader(Reads::default());
     let mut buf = [0; 8];
+    for path in ["/jump", "/tmp/file", "/alias/file", "/tmp/../alias/file"] {
+        assert_eq!(server.read_file(path, 0, &mut buf), Ok(5));
+        assert_eq!(&buf[..5], b"local");
+        assert!(server.read_root_file(path, 0, &mut buf).is_err());
+        assert!(server.open_regular(path).is_err());
+    }
+    let mut out = alloc::string::String::new();
+    server.command("mount", "", &mut out).unwrap();
+    assert!(out.contains("tmpfs on /tmp type tmpfs (rw)\r\n"));
+    out.clear();
+    server.command("cd", "/tmp", &mut out).unwrap();
+    server.command("cat", "-o 2 file", &mut out).unwrap();
+    server.command("ls", ".", &mut out).unwrap();
+    server.command("cd", "..", &mut out).unwrap();
+    server.command("pwd", "", &mut out).unwrap();
+    assert!(out.starts_with("cal\r\n"));
+    assert!(out.ends_with("      12  file\r\n/\r\n"));
     assert!(server.read_file("file/../file", 0, &mut buf).is_err());
     assert!(server.read_file("missing", 0, &mut buf).is_err());
     assert!(server.open_regular("/").is_err());

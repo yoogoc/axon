@@ -1,9 +1,12 @@
 //! ash's working directory in the server's mount namespace.
 use alloc::string::String;
-use axon_vfsd::{BlockDevice, Ext4Error, Ext4Fs, Namespace, NodeKind, ResolveError, ResolvedPath};
+use axon_vfsd::{
+    BlockDevice, Ext4Error, Ext4Fs, Mount, Namespace, NodeKind, ResolveError, ResolvedPath, Tmpfs,
+};
 use core::{fmt::Write, ops::ControlFlow};
 
 pub(crate) const ROOT_DEVICE: &str = "dev.blk.0";
+pub(crate) const TMP_DEVICE: &str = "tmpfs";
 
 pub fn offset_path(arg: &str) -> Option<(u64, &str)> {
     let Some(args) = arg.strip_prefix("-o ") else {
@@ -44,6 +47,7 @@ impl<D: BlockDevice> FileReader<D> for Direct {
 
 pub struct Files<D, R = Direct> {
     pub root: Ext4Fs<D>,
+    pub tmp: Tmpfs,
     pub namespace: Namespace,
     pub reader: R,
     cwd: String,
@@ -53,6 +57,8 @@ impl<D: BlockDevice> Files<D> {
     pub fn new(root: Ext4Fs<D>) -> Self {
         Self {
             root,
+            // Leave room for the block cache, pager and IPC on init's 256 KiB heap.
+            tmp: Tmpfs::with_limits(16, 16 * 1024),
             namespace: Namespace::with_root(ROOT_DEVICE, true),
             reader: Direct,
             cwd: String::from("/"),
@@ -62,6 +68,7 @@ impl<D: BlockDevice> Files<D> {
     pub fn with_reader<R: FileReader<D>>(self, reader: R) -> Files<D, R> {
         Files {
             root: self.root,
+            tmp: self.tmp,
             namespace: self.namespace,
             cwd: self.cwd,
             reader,
@@ -84,26 +91,58 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
         path
     }
 
-    fn resolve(&mut self, arg: &str) -> Result<ResolvedPath, ResolveError> {
-        let path = self.path(arg);
-        self.namespace
-            .resolve_path(path, &mut [(ROOT_DEVICE, &mut self.root)])
+    pub fn mount_tmp(&mut self) -> Result<(), axon_vfsd::Error> {
+        self.namespace.mount(Mount {
+            path: "/tmp",
+            filesystem: TMP_DEVICE,
+            read_only: false,
+        })
     }
 
-    // Only this disk is registered. Other source keys fail during traversal;
-    // bind mounts of this disk share its inode numbers.
-    fn inode(&mut self, arg: &str) -> Result<u32, ResolveError> {
-        let resolved = self.resolve(arg)?;
+    fn resolve(&mut self, arg: &str) -> Result<ResolvedPath, ResolveError> {
+        let path = self.path(arg);
+        self.namespace.resolve_path(
+            path,
+            &mut [(ROOT_DEVICE, &mut self.root), (TMP_DEVICE, &mut self.tmp)],
+        )
+    }
+
+    // A tmpfs ID may equal an ext4 inode, even through a read-only bind.
+    fn root_inode(resolved: &ResolvedPath) -> Result<u32, ResolveError> {
+        if resolved.mount.filesystem != ROOT_DEVICE || !resolved.mount.read_only {
+            return Err(ResolveError::InvalidPath);
+        }
         u32::try_from(resolved.id).map_err(|_| Ext4Error::InvalidInode.into())
     }
 
     pub fn open_regular(&mut self, arg: &str) -> Result<axon_vfsd::Inode, ResolveError> {
-        let number = self.inode(arg)?;
+        let number = Self::root_inode(&self.resolve(arg)?)?;
         let file = self.root.inode(number)?;
         if !file.is_file() {
             return Err(Ext4Error::NotFile.into());
         }
         Ok(file)
+    }
+
+    /// Boot verification and file-approved patches trust only the immutable disk.
+    pub fn read_root_file(
+        &mut self,
+        arg: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ResolveError> {
+        let path = self.resolve(arg)?;
+        self.read_disk(&path, offset, out)
+    }
+
+    fn read_disk(
+        &mut self,
+        path: &ResolvedPath,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ResolveError> {
+        let number = Self::root_inode(path)?;
+        Ok(self.reader.read(&mut self.root, number, offset, out)?)
     }
 
     pub fn read_file(
@@ -112,8 +151,17 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize, ResolveError> {
-        let number = self.inode(arg)?;
-        Ok(self.reader.read(&mut self.root, number, offset, out)?)
+        let path = self.resolve(arg)?;
+        if path.mount.filesystem == TMP_DEVICE {
+            if path.kind != NodeKind::File {
+                return Err(ResolveError::InvalidPath);
+            }
+            return self
+                .tmp
+                .read_at(path.id, offset, out)
+                .map_err(|_| ResolveError::NotFound);
+        }
+        self.read_disk(&path, offset, out)
     }
 
     fn cd(&mut self, arg: &str) -> Result<(), ResolveError> {
@@ -132,9 +180,14 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
             "mount" if arg.is_empty() => {
                 for mount in self.namespace.mounts() {
                     let mode = if mount.read_only { "ro" } else { "rw" };
+                    let kind = match mount.filesystem {
+                        ROOT_DEVICE => "ext4",
+                        TMP_DEVICE => "tmpfs",
+                        _ => "unknown",
+                    };
                     write!(
                         out,
-                        "{} on {} type ext4 ({mode})\r\n",
+                        "{} on {} type {kind} ({mode})\r\n",
                         mount.filesystem, mount.path
                     )?;
                 }
@@ -143,8 +196,21 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
             "cd" => self.cd(arg),
             "ls" => {
                 let mut output = Ok(());
-                let result = self.inode(arg).and_then(|number| {
-                    self.root.read_dir(number, |entry| {
+                let result = self.resolve(arg).and_then(|path| {
+                    if path.mount.filesystem == TMP_DEVICE {
+                        if path.kind != NodeKind::Directory {
+                            return Err(ResolveError::NotDirectory);
+                        }
+                        for file in self.tmp.entries() {
+                            output =
+                                write!(out, "{:>8}  {}\r\n", file.id, file.name.escape_debug());
+                            if output.is_err() {
+                                break;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    self.root.read_dir(Self::root_inode(&path)?, |entry| {
                         if !matches!(entry.name, b"." | b"..") {
                             let name = String::from_utf8_lossy(entry.name);
                             output = write!(out, "{:>8}  {}\r\n", entry.inode, name.escape_debug());

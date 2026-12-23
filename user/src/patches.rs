@@ -106,7 +106,7 @@ impl Services {
             let mut bytes = [0; PATCH_LEN + 1];
             let len = self
                 .files
-                .read_file(path.trim(), 0, &mut bytes)
+                .read_root_file(path.trim(), 0, &mut bytes)
                 .map_err(|_| "cannot read patch")?;
             let file = PatchFile::decode(&bytes[..len]).map_err(|_| "invalid patch")?;
             let mut operations = Vec::new();

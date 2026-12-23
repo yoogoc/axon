@@ -53,8 +53,9 @@ impl Disk {
             Status::BAD_STATE
         })?;
         let mut fs = Files::new(root).with_reader(FilePager::new(scope)?);
+        fs.mount_tmp().map_err(|_| Status::BAD_STATE)?;
         let mut data = [0xff; 64];
-        let n = fs.read_file("/etc/motd", 0, &mut data).map_err(|e| {
+        let n = fs.read_root_file("/etc/motd", 0, &mut data).map_err(|e| {
             axon_rt::println!("vfsd: motd read failed: {e:?}");
             Status::BAD_STATE
         })?;
