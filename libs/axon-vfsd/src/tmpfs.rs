@@ -17,6 +17,7 @@ pub struct File {
     pub id: u64,
     pub name: String,
     pub mode: u32,
+    pub modified_ns: u64,
     pub data: Vec<u8>,
 }
 pub struct Tmpfs {
@@ -67,6 +68,7 @@ impl Tmpfs {
             id,
             name: owned,
             mode: mode & 0o777,
+            modified_ns: 0,
             data: bytes,
         });
         self.next = next;
@@ -110,17 +112,56 @@ impl Tmpfs {
         }
         let start = usize::try_from(offset).map_err(|_| Error::Full)?;
         let end = start.checked_add(data.len()).ok_or(Error::Full)?;
-        let growth = end.saturating_sub(dst.len());
-        if growth > self.remaining {
-            return Err(Error::Full);
-        }
-        if growth != 0 {
-            dst.try_reserve_exact(growth).map_err(|_| Error::Full)?;
-            dst.resize(end, 0);
-            self.remaining -= growth;
+        if end > dst.len() {
+            Self::grow(dst, end, &mut self.remaining)?;
         }
         dst[start..end].copy_from_slice(data);
         Ok(data.len())
+    }
+    fn grow(dst: &mut Vec<u8>, end: usize, remaining: &mut usize) -> Result<(), Error> {
+        let growth = end - dst.len();
+        if growth > *remaining {
+            return Err(Error::Full);
+        }
+        dst.try_reserve_exact(growth).map_err(|_| Error::Full)?;
+        dst.resize(end, 0);
+        *remaining -= growth;
+        Ok(())
+    }
+    /// Apply metadata only once the size change has succeeded. Shrinking must
+    /// release storage, not leave each truncated file holding a full quota.
+    pub fn setattr(
+        &mut self,
+        id: u64,
+        size: Option<u64>,
+        mode: Option<u32>,
+        modified_ns: Option<u64>,
+    ) -> Result<(), Error> {
+        let file = self
+            .files
+            .iter_mut()
+            .find(|f| f.id == id)
+            .ok_or(Error::NotFound)?;
+        if let Some(size) = size {
+            let new = usize::try_from(size).map_err(|_| Error::Full)?;
+            let old = file.data.len();
+            if new < old {
+                let mut prefix = Vec::new();
+                prefix.try_reserve_exact(new).map_err(|_| Error::Full)?;
+                prefix.extend_from_slice(&file.data[..new]);
+                file.data = prefix;
+                self.remaining += old - new;
+            } else if new > old {
+                Self::grow(&mut file.data, new, &mut self.remaining)?;
+            }
+        }
+        if let Some(mode) = mode {
+            file.mode = mode & 0o777;
+        }
+        if let Some(time) = modified_ns {
+            file.modified_ns = time;
+        }
+        Ok(())
     }
     pub fn len(&self) -> usize {
         self.files.len()
@@ -185,6 +226,29 @@ mod tests {
         assert_ne!(a, new);
         assert_eq!(fs.write_at(a, 0, b"!"), Err(Error::NotFound));
         assert_eq!(fs.read("a").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn truncate_releases_storage_and_failed_updates_leave_all_attributes_intact() {
+        let mut fs = Tmpfs::with_limits(2, 8);
+        let id = fs.insert("log", 0o600, b"abcdefgh").unwrap();
+        fs.setattr(id, Some(2), Some(0o7400), Some(123)).unwrap();
+        fs.create("other", b"1234").unwrap();
+        for size in [5, u64::MAX] {
+            assert_eq!(
+                fs.setattr(id, Some(size), Some(0), Some(99)),
+                Err(Error::Full)
+            );
+            let file = fs.file(id).unwrap();
+            assert_eq!(file.data, b"ab");
+            assert_eq!((file.mode, file.modified_ns), (0o400, 123));
+        }
+        fs.setattr(id, Some(4), None, None).unwrap();
+        assert_eq!(fs.read("log").unwrap(), b"ab\0\0");
+        fs.setattr(id, Some(0), None, None).unwrap();
+        assert_eq!(fs.file(id).unwrap().data.capacity(), 0);
+        fs.unlink("log").unwrap();
+        assert_eq!(fs.setattr(id, None, None, None), Err(Error::NotFound));
     }
 
     #[test]
