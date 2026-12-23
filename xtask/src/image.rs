@@ -72,7 +72,7 @@ pub fn prepare_composition(
     let fuzz = fs::read(bin.join("fuzz"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
     let mmap_client = fs::read(bin.join("mmap-client"))?;
-    let packages = crate::manifest::package_files(&crate::bundles::packages(profile)?, &bin)?;
+    let packages = crate::bundles::packages(profile, &bin)?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
     for (name, bytes) in [
         ("init", &init),

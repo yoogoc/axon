@@ -15,7 +15,30 @@ struct Selection {
     #[serde(default)]
     packages: Vec<String>,
     #[serde(default)]
+    launch: Vec<Launch>,
+    #[serde(default)]
     mount: serde_yaml_ng::Mapping,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Launch {
+    package: String,
+    #[serde(default)]
+    config: Vec<u8>,
+}
+
+impl Selection {
+    fn check_packages(&self) -> Result<()> {
+        crate::manifest::check_packages(&self.packages)?;
+        let mut selected = std::collections::BTreeSet::new();
+        for item in &self.launch {
+            if !self.packages.contains(&item.package) || !selected.insert(&item.package) {
+                return Err(format!("missing or duplicate launch package {}", item.package).into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -142,8 +165,32 @@ fn profile_source(profile: Profile) -> &'static str {
     }
 }
 
-pub fn packages(profile: Profile) -> Result<Vec<String>> {
-    Ok(serde_yaml_ng::from_str::<Selection>(profile_source(profile))?.packages)
+pub fn packages(
+    profile: Profile,
+    bin: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
+    let selection: Selection = serde_yaml_ng::from_str(profile_source(profile))?;
+    selection.check_packages()?;
+    let mut files = crate::manifest::package_files(&selection.packages, bin)?;
+    let mut operations = Vec::new();
+    for item in selection.launch {
+        let body = &files[&format!("{}.manifest", item.package)];
+        let mut manifest = axon_realmd::manager::wire::Manifest::decode_with_handles(body, 0)
+            .map_err(|err| format!("invalid package: {err:?}"))?;
+        manifest.config.0 = item.config;
+        operations.push(Operation::Add { manifest });
+    }
+    let patch = Patch {
+        layer: profile.name().into(),
+        operations,
+    };
+    let bytes = patch
+        .encode_with_handles(0)
+        .map_err(|err| format!("process launch encoding: {err:?}"))?;
+    if files.insert("process.patch".into(), bytes).is_some() {
+        return Err("reserved process.patch name".into());
+    }
+    Ok(files)
 }
 
 pub fn compile(profile: Profile) -> Result<Vec<u8>> {
@@ -152,7 +199,7 @@ pub fn compile(profile: Profile) -> Result<Vec<u8>> {
 
 pub fn compile_source(profile: Profile, source: &str) -> Result<Vec<u8>> {
     let selection: Selection = serde_yaml_ng::from_str(source)?;
-    crate::manifest::check_packages(&selection.packages)?;
+    selection.check_packages()?;
     if selection
         .bundles
         .iter()
@@ -207,6 +254,15 @@ pub fn compile_source(profile: Profile, source: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_requires_a_unique_packaged_process() {
+        let base = "bundles: [base]\npackages: [worker]\nlaunch:\n";
+        let item = "  - {package: worker, config: [5, 0]}\n";
+        assert!(compile_source(Profile::Boot, &format!("{base}{item}")).is_ok());
+        assert!(compile_source(Profile::Boot, &format!("{base}{item}{item}")).is_err());
+        assert!(compile_source(Profile::Boot, &format!("{base}  - {{package: absent}}")).is_err());
+    }
 
     const ON: &str = "- intercept: {key: fs, plugin: '@axon/demo-counter'}";
     const OFF: &str = "- unintercept: {key: fs, plugin: '@axon/demo-counter'}";
