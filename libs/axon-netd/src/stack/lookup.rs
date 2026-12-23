@@ -89,7 +89,14 @@ impl<D: Ethernet> Stack<D> {
             expires_ms: now_ms.saturating_add(800),
         };
         if lookup.cached.is_none() {
-            let port = 49152 | ((random >> 16) as u16 & 0x3fff);
+            let mut port = 49152 | ((random >> 16) as u16 & 0x3fff);
+            if lookup
+                .stack
+                .udp_local()
+                .is_ok_and(|local| local.port == port)
+            {
+                port ^= 1;
+            }
             lookup
                 .socket()
                 .bind((local, port))

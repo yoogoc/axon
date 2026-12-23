@@ -1,5 +1,7 @@
 //! Polled Ethernet networking for a single userspace NIC.
 
+mod datagram;
+pub use datagram::DatagramError;
 mod lookup;
 pub use lookup::Lookup;
 #[cfg(test)]
@@ -137,6 +139,7 @@ pub struct Stack<D> {
     dhcp: SocketHandle,
     echo: SocketHandle,
     dns: lookup::Dns,
+    datagram: datagram::DatagramSocket,
 }
 
 impl<D: Ethernet> Stack<D> {
@@ -155,11 +158,12 @@ impl<D: Ethernet> Stack<D> {
         config.random_seed = seed;
         let mut adapter = Adapter::new(device);
         let iface = Interface::new(config, &mut adapter, Instant::from_millis(now_ms));
-        let mut sockets = SocketSet::new(Vec::with_capacity(3));
+        let mut sockets = SocketSet::new(Vec::with_capacity(4));
         let dhcp = sockets.add(dhcpv4::Socket::new());
         let echo = sockets.add(echo_socket());
         let dns = lookup::Dns::new(&mut sockets);
         Self {
+            datagram: datagram::DatagramSocket::default(),
             dns,
             adapter,
             iface,
@@ -203,6 +207,7 @@ impl<D: Ethernet> Stack<D> {
         self.adapter.io_enabled = self.link_up() == Some(true);
         if !self.adapter.io_enabled {
             self.dns.invalidate(&mut self.sockets);
+            self.datagram.close(&mut self.sockets);
         }
         // Keep timers and the caller making progress even under continuous RX.
         for _ in 0..RX_BUDGET {
@@ -221,6 +226,9 @@ impl<D: Ethernet> Stack<D> {
         let previous = self.iface.ipv4_addr();
         self.update_dhcp();
         let address = self.iface.ipv4_addr();
+        if previous != address {
+            self.datagram.close(&mut self.sockets);
+        }
         let echo = self.sockets.get_mut::<tcp::Socket>(self.echo);
         if previous != address {
             echo.abort();

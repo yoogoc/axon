@@ -222,6 +222,44 @@ fn ethernet_peer() -> (Adapter<Nic>, Interface) {
 }
 
 #[test]
+fn application_udp_binding_respects_limits_half_close_and_lease_loss() {
+    use crate::{Endpoint, Ipv4};
+    use DatagramError::*;
+    let mut stack = acquire_lease();
+    let mut local = Endpoint {
+        address: Ipv4 { octets: [0; 4] },
+        port: 68,
+    };
+    assert_eq!(stack.udp_bind(local), Err(AddressInUse));
+    local.port = 12345;
+    let remote = Endpoint {
+        address: Ipv4 {
+            octets: SERVER.octets(),
+        },
+        port: 23456,
+    };
+    assert_eq!(stack.udp_bind(remote), Err(Unreachable));
+    assert_eq!(stack.udp_buffers(Some(0), None), Err(InvalidOption));
+    stack.udp_buffers(Some(512), Some(4)).unwrap();
+    stack.udp_bind(local).unwrap();
+    assert_eq!(stack.udp_local().unwrap().address.octets, CLIENT.octets());
+    assert_eq!(stack.udp_bind(local), Err(AddressInUse));
+    assert_eq!(stack.udp_buffers(None, Some(1024)), Err(InvalidOption));
+    assert_eq!(stack.udp_send(remote, b"large"), Err(InvalidOption));
+    stack.udp_send(remote, b"four").unwrap();
+    assert_eq!(stack.udp_send(remote, b"x"), Err(TimedOut));
+    stack.udp_shutdown(false, true).unwrap();
+    assert_eq!(stack.udp_send(remote, b"x"), Err(Closed));
+    assert_eq!(stack.udp_recv(4), Err(TimedOut));
+    stack.udp_shutdown(true, false).unwrap();
+    assert_eq!(stack.udp_local(), Err(Closed));
+    stack.udp_bind(local).unwrap();
+    stack.poll(60003);
+    assert_eq!(stack.udp_local(), Err(Closed));
+    assert_eq!(stack.udp_bind(local), Err(Unreachable));
+}
+
+#[test]
 fn dns_uses_dhcp_udp_and_discards_unrelated_replies_before_caching() {
     use crate::dns::Answer;
     use smoltcp::socket::udp;
@@ -236,6 +274,14 @@ fn dns_uses_dhcp_udp_and_discards_unrelated_replies_before_caching() {
     };
     let wrong = listen(54);
     let server = listen(53);
+    // Occupy the first query's preferred ephemeral port. The resolver must
+    // choose a different one without taking over the application socket.
+    stack
+        .udp_bind(crate::Endpoint {
+            address: crate::Ipv4 { octets: [0; 4] },
+            port: 0xd234,
+        })
+        .unwrap();
     let mut queries = 0;
     let mut exchange = |stack: &mut Stack<Nic>, start, random| {
         let mut query = stack.lookup("Host.test.", start, random).unwrap();
@@ -250,7 +296,15 @@ fn dns_uses_dhcp_udp_and_discards_unrelated_replies_before_caching() {
                 queries += 1;
                 assert_eq!(
                     meta.endpoint,
-                    (CLIENT, 49152 | (random >> 16) as u16).into()
+                    (
+                        CLIENT,
+                        if queries == 1 {
+                            0xd235
+                        } else {
+                            49152 | (random >> 16) as u16
+                        }
+                    )
+                        .into()
                 );
                 assert_eq!(&packet[..2], &(random as u16).to_be_bytes());
                 assert_eq!(&packet[12..], b"\x04host\x04test\0\0\x01\0\x01");
