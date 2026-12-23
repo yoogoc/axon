@@ -317,6 +317,10 @@ impl Ctx {
         self.services.len() + self.imports.len()
     }
 
+    pub const fn resource_count(&self) -> usize {
+        self.resources.len()
+    }
+
     pub fn resource(&self, index: usize) -> Result<&axon_sys::OwnedHandle, Error> {
         if self.is_disposed() {
             return Err(Error::Disposed);
@@ -487,5 +491,15 @@ mod tests {
         assert!(!ctx.is_disposed());
         ctx.dispose();
         assert!(ctx.is_disposed());
+    }
+
+    #[test]
+    fn resource_access_is_bounded_and_disposal_guarded() {
+        let ctx = Ctx::new(&SERVICES);
+        assert_eq!(ctx.resource_count(), 0);
+        assert!(matches!(ctx.resource(0), Err(Error::NotFound)));
+        ctx.dispose();
+        assert_eq!(ctx.resource_count(), 0);
+        assert!(matches!(ctx.resource(0), Err(Error::Disposed)));
     }
 }
