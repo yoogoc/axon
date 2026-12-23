@@ -1,6 +1,6 @@
 //! Provision a separate journal for each storage profile. Server acceptance
 //! uses create_new exclusively and never opens the interactive journal.
-use axon_journald::volume::{Device, Error, SECTORS, Sector, Volume};
+use axon_journald::volume::{Device, Error, IMAGE_SECTORS, SECTORS, Sector, Volume};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -9,7 +9,10 @@ use std::{
 struct Image(File);
 impl Device for Image {
     fn sectors(&self) -> u64 {
-        SECTORS
+        match self.0.metadata().map(|m| m.len()) {
+            Ok(bytes) if bytes.is_multiple_of(512) => bytes / 512,
+            _ => 0,
+        }
     }
     fn read(&mut self, sector: u64, out: &mut Sector) -> Result<(), Error> {
         self.0
@@ -28,6 +31,18 @@ impl Device for Image {
     }
 }
 
+pub fn legacy_test_disk(path: &str) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.set_len(SECTORS * 512)?;
+    Volume::open_or_create(Image(file))
+        .map(drop)
+        .map_err(|e| io::Error::other(format!("legacy journal {path}: {e:?}")))
+}
+
 pub fn provision(path: &str, fresh: bool) -> io::Result<()> {
     let result = match OpenOptions::new()
         .create_new(true)
@@ -36,12 +51,12 @@ pub fn provision(path: &str, fresh: bool) -> io::Result<()> {
         .open(path)
     {
         Ok(file) => {
-            file.set_len(SECTORS * 512)?;
-            Volume::open_or_create(Image(file))
+            file.set_len(IMAGE_SECTORS * 512)?;
+            Volume::create_segments(Image(file))
         }
         Err(e) if !fresh && e.kind() == io::ErrorKind::AlreadyExists => {
             let meta = std::fs::symlink_metadata(path)?;
-            if !meta.is_file() || meta.len() != SECTORS * 512 {
+            if !meta.is_file() || ![SECTORS * 512, IMAGE_SECTORS * 512].contains(&meta.len()) {
                 return Err(io::Error::other(format!("invalid journal file: {path}")));
             }
             Volume::open(Image(File::open(path)?))
@@ -95,9 +110,45 @@ mod tests {
     use super::*;
     use axon_journald::volume::Record;
     #[test]
+    fn new_image_has_two_segment_files_and_never_reformats_a_damaged_fat() {
+        let path = format!("test-segments-{}.tmp", std::process::id());
+        provision(&path, true).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), IMAGE_SECTORS * 512);
+        provision(&path, false).unwrap();
+        let mut image = Image(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap(),
+        );
+        let mut root = [0; 512];
+        image.read(259, &mut root).unwrap();
+        for (slot, name) in root
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip([b"00000000AXJ", b"00000001AXJ"])
+        {
+            assert_eq!(&slot[..11], name);
+            assert_eq!(
+                u32::from_le_bytes(slot[28..32].try_into().unwrap()),
+                64 << 20
+            );
+        }
+        image.write(1, &[0; 512]).unwrap();
+        drop(image);
+        assert!(provision(&path, false).is_err());
+        let mut image = Image(File::open(&path).unwrap());
+        image.read(1, &mut root).unwrap();
+        assert_eq!(root, [0; 512]);
+        drop(image);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn reopen_and_preserve_corrupt_image() {
         let path = format!("test-journal-{}.tmp", std::process::id());
-        provision(&path, true).unwrap();
+        legacy_test_disk(&path).unwrap();
         assert!(provision(&path, true).is_err());
         let file = OpenOptions::new()
             .read(true)

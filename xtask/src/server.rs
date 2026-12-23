@@ -179,7 +179,8 @@ fn minimal(release: bool) -> Result<()> {
     options.cmdline = "log=info".into();
     crate::image::prepare(release, &options.cmdline, options.profile)?;
     let path = format!("target/test-minimal-{}.journal", std::process::id());
-    crate::journal::provision(&path, true)?;
+    // Also exercise compatibility, exhaustion and recovery of old boot disks.
+    crate::journal::legacy_test_disk(&path)?;
     options.journal = Some(path.clone());
     let (mut term, child, boot) = launch(&options)?;
     if !boot.contains("init: profile minimal")
