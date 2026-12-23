@@ -188,6 +188,20 @@ fn publication(
         let previous = group
             .provider_endpoint("telemetry")
             .ok_or(Status::NOT_FOUND)?;
+        let writer = Slot::new(
+            reactor.clone(),
+            slot.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT)?,
+        )
+        .wait_for_admission();
+        let writes = runtime.spawn_local(async move {
+            for value in 0..32u64 {
+                let reply = writer.call(protocol, 0, &value.to_le_bytes()).await?;
+                if reply != (value + 1).to_le_bytes() {
+                    return Err(Status::PROTOCOL_MISMATCH);
+                }
+            }
+            Ok::<(), Status>(())
+        })?;
         let generation = group.replace(
             "telemetry-provider",
             false,
@@ -195,9 +209,12 @@ fn publication(
             runtime,
             &mut alloc::vec::Vec::new(),
         )?;
+        runtime
+            .block_on(reactor.timeout(writes, deadline()?))??
+            .flatten()?;
         let calls = runtime
             .block_on(reactor.timeout(retained.call(protocol, 1, &[]), deadline()?))???;
-        if calls != 1u64.to_le_bytes() {
+        if calls != 33u64.to_le_bytes() {
             return Err(Status::BAD_STATE);
         }
         let reply = runtime.block_on(reactor.timeout(
@@ -228,7 +245,7 @@ fn publication(
             return Err(Status::BAD_STATE);
         }
     }
-    axon_rt::println!("realmd: 3 process-to-process RPC generations unpublished, Scope unchanged");
+    axon_rt::println!("realmd: 96 concurrent increments across 3 handoffs, Scope unchanged");
     Ok(())
 }
 

@@ -122,6 +122,31 @@ impl Running<'_> {
         }
     }
 
+    fn drain(&self, runtime: &mut Runtime) -> Result<(), Status> {
+        let expires = deadline()?;
+        for slot in self.slots.values() {
+            loop {
+                match unsafe { axon_sys::slot_quiesce(slot.as_handle(), 1) } {
+                    Ok(()) => break,
+                    Err(Status::SHOULD_WAIT) => {
+                        if unsafe { axon_sys::clock_get()? } >= expires {
+                            return Err(Status::TIMED_OUT);
+                        }
+                        runtime.block_on(runtime.reactor().sleep(100_000))??;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), Status> {
+        self.slots
+            .values()
+            .try_for_each(|slot| unsafe { axon_sys::slot_quiesce(slot.as_handle(), 0) })
+    }
+
     fn unbind(&self) -> Result<(), Status> {
         let mut result = Ok(());
         for slot in self.slots.values() {
@@ -623,18 +648,14 @@ impl<'boot> Group<'boot> {
             before.iter().find_map(|item| item.slots.get(key))
         })?;
         let commit = (|| {
+            running.drain(runtime)?;
             if handoff {
-                running.unbind()?;
                 current.transfer_to(&candidate, runtime)?;
             }
             running.publish(&candidate)
         })();
         if let Err(error) = commit {
-            let restore = if handoff {
-                running.publish(current)
-            } else {
-                Ok(())
-            };
+            let restore = running.resume();
             let _ = candidate.stop(runtime);
             restore?;
             return Err(error);
