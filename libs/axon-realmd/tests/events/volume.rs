@@ -296,6 +296,120 @@ fn private_event_writer_stamps_metadata_and_cannot_write_other_record_kinds() {
 }
 
 #[test]
+fn private_patch_writer_binds_one_exact_plan_and_stamps_the_commit() {
+    use axon_realmd::{journal::PatchWriter, patch::PatchLayers};
+    let (v, flushes) = volume(usize::MAX);
+    let mut layers = PatchLayers::default();
+    let bytes = encode_patch(11, &[Action::ReplaceNet]).unwrap();
+    let change = layers.apply(&bytes).unwrap();
+    let writer = || PatchWriter::new(&v, 37, || Ok(45), &change);
+    let request = writer().request();
+    let denied = Err(JournalError::PermissionDenied);
+    let different = encode_patch(11, &[Action::SetFsCounter(true)]).unwrap();
+    for entry in [
+        wire::Entry {
+            realm: 1,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            time: 1,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            scope: 37,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            seq: 1,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            kind: EventKind::PatchReverted,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            kind: EventKind::DurableEvent,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            kind: EventKind::Log,
+            ..request.entry.clone()
+        },
+        wire::Entry {
+            payload: Bytes(different.to_vec()),
+            ..request.entry.clone()
+        },
+    ] {
+        let w = writer();
+        assert_eq!(ready(w.append(wire::AppendRequest { entry })), denied);
+        assert_eq!(ready(w.append(request.clone())), denied);
+        assert_eq!(w.committed_seq(), None);
+    }
+    let w = PatchWriter::new(&v, 0, || Ok(45), &change);
+    assert_eq!(ready(w.append(request.clone())), denied);
+    let w = writer();
+    assert_eq!(
+        ready(w.query(query(0, 1))),
+        Err(JournalError::PermissionDenied)
+    );
+    assert_eq!(
+        ready(w.tail(wire::TailRequest { follow: true })),
+        Err(JournalError::PermissionDenied)
+    );
+    assert_eq!(flushes.get(), 0);
+    // Losing the encoded reply must not invalidate the local durable decision.
+    drop(
+        ready(wire::dispatch(
+            &w,
+            wire::PROTOCOL_ID as u32,
+            0,
+            &request.encode().unwrap(),
+        ))
+        .unwrap(),
+    );
+    assert_eq!(w.committed_seq(), Some(0));
+    assert_eq!(ready(w.append(request)), denied);
+    assert_eq!(flushes.get(), 2);
+    change.commit();
+    assert_eq!(recover(&mut v.borrow_mut()).unwrap(), layers);
+    let change = layers.revert(11).unwrap();
+    let w = PatchWriter::new(&v, 37, || Ok(45), &change);
+    assert_eq!(ready(w.append(w.request())), Ok(1));
+    assert_eq!(w.committed_seq(), Some(1));
+    change.commit();
+    assert_eq!(flushes.get(), 4);
+    v.borrow_mut()
+        .tail(2, |seq, row| {
+            assert_eq!(row, record(if seq == 0 { APPLY } else { REVERT }, &bytes));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(recover(&mut v.borrow_mut()).unwrap(), layers);
+}
+
+#[test]
+fn failed_patch_flush_never_sets_a_commit_witness_or_allows_retry() {
+    use axon_realmd::{journal::PatchWriter, patch::PatchLayers};
+    for fail in [1, 2] {
+        let (v, flushes) = volume(fail);
+        let mut layers = PatchLayers::default();
+        let change = layers
+            .apply(&encode_patch(12, &[Action::ReplaceNet]).unwrap())
+            .unwrap();
+        let w = PatchWriter::new(&v, 37, || Ok(45), &change);
+        assert_eq!(ready(w.append(w.request())), Err(JournalError::Io));
+        assert_eq!(w.committed_seq(), None);
+        assert_eq!(
+            ready(w.append(w.request())),
+            Err(JournalError::PermissionDenied)
+        );
+        assert_eq!(flushes.get(), fail);
+        assert_eq!(v.borrow().committed_count(), Err(Error::Uncertain));
+        assert_eq!(layers.effective(), Default::default());
+    }
+}
+
+#[test]
 fn durable_ack_commits_prior_buffered_logs_in_order_without_extending_snapshots() {
     use axon_logd::sink::wire::{Level, Record as Log};
     use axon_realmd::{

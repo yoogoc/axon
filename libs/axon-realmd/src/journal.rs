@@ -11,6 +11,9 @@ use axon_axi::{Message, dynamic::MAX_VALUES, message::Bytes};
 use axon_journald::volume::{Device, Error, Record, Volume};
 use core::cell::RefCell;
 
+mod patch_writer;
+pub use patch_writer::PatchWriter;
+
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/Journal.rs"));
 }
