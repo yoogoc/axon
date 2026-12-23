@@ -33,6 +33,38 @@ Limine 12.9.4 下载到 `target/limine`，每次使用前校验固定 SHA-256。
 ESP 在 `target/esp`。`xtask clean` 删除这两个目录，保留 Cargo 产物与日志。
 首次启动的下载与编译需要额外时间；固件的启动倒计时已关闭。
 
+## 进程插件组合
+
+```sh
+cargo xtask run --profile minimal --composition examples/process-profile.yml --release
+```
+
+`--profile` 选择虚拟设备，`--composition` 指定完整 YAML，基础 `bundles` 顺序必须与设备配置一致。
+自定义组合按配置文件内容摘要使用独立日志盘，不会重放默认 `minimal` 的补丁。
+`examples/process-profile.yml` 通过 `process_bundles: [probe]` 引入
+`bundles/probe/processes.yml`。其中 `packages` 选择要打包的 `user/<名称>/plugin.toml`，
+`launch` 指定启动项和按 8 字节对齐的 AXI 配置字节。两项也可直接写在组合文件中；
+重复包名、重复启动和未打包的启动项会导致构建失败。`binary` 必须是用户态构建产生的扁平文件名。
+
+示例先声明消费者，运行时先启动提供方。消费者通过 `Ctx::remote_slot` 调用 `telemetry`，
+检查 `41` 的结果为 `42`。在 `ash>` 下可继续验证：
+
+```text
+slot ls
+slot describe telemetry
+call telemetry increment {"value":41}
+events service/added
+exit
+```
+
+`cargo xtask test-plugins --release` 自动验证交互、错误参数和退出时的服务移除。
+`cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
+新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
+`user/Cargo.toml` 中注册二进制，使用 `#[axon_plugin::plugin]`、`axon_plugin::main!` 和
+`Ctx::provide_remote`。当前进程组仅接受 `restart = never`（默认），不接管专用拦截器。
+进程服务的 `ash` 调用只支持无附件、不需要审批的方法。向内建服务授予 Slot 不意味着
+所有同进程服务已具备常驻请求循环；示例使用的是独立提供方。
+
 固件依次从 Homebrew QEMU、`/usr/share/AAVMF/AAVMF_CODE.fd`、
 `/usr/share/qemu-efi-aarch64/QEMU_EFI.fd` 查找，也可通过 `AXON_EDK2` 指定。
 Linux CI 使用 Ubuntu 24.04 的 `qemu-system-arm` 与 `qemu-efi-aarch64` 包。
