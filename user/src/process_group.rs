@@ -618,6 +618,7 @@ impl<'boot> Group<'boot> {
             return Err(Status::NOT_SUPPORTED);
         }
         let current = running.active.as_ref().ok_or(Status::BAD_STATE)?;
+        let handoff = handoff || running.package.handoff;
         let candidate = running.prepare(parent, runtime, |key| {
             before.iter().find_map(|item| item.slots.get(key))
         })?;

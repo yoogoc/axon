@@ -190,7 +190,7 @@ fn publication(
             .ok_or(Status::NOT_FOUND)?;
         let generation = group.replace(
             "telemetry-provider",
-            true,
+            false,
             parent,
             runtime,
             &mut alloc::vec::Vec::new(),
