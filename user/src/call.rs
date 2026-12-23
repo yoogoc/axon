@@ -142,6 +142,9 @@ impl Services {
         if key == "journal" {
             return self.journal_call(&codec, json);
         }
+        if key == "events" {
+            return self.bus_call(&codec, json);
+        }
         // This colocated route has no attachment table. Reject indices before
         // submission, including in requests transformed by an interceptor.
         let args = codec.arguments();
@@ -162,6 +165,44 @@ impl Services {
         result
             .decode_with_handles(&reply, 0)
             .map_err(|_| Status::PROTOCOL_MISMATCH)
+    }
+
+    // Defer the outer Bus reply before the broker enters another IPC server.
+    fn bus_call(&mut self, codec: &MethodCodec<'_>, json: &str) -> Result<String, Status> {
+        use axon_realmd::events::bus;
+        let args = codec
+            .arguments()
+            .encode_with_handles(json, 0)
+            .map_err(|_| Status::INVALID_ARGS)?;
+        let rpc = ResourceCall {
+            codec,
+            protocol: bus::PROTOCOL_ID,
+            slot: &self.bus_client,
+            endpoint: &self
+                .realm
+                .provider_mut("events")
+                .ok_or(Status::BAD_STATE)?
+                .endpoint,
+        };
+        let session = &self.events;
+        let reply = rpc.run(
+            &mut self.runtime,
+            args,
+            crate::plugin_process::deadline()?,
+            |req| async move {
+                let packet = Packet {
+                    body: req.payload,
+                    handles: req.handles,
+                };
+                bus::dispatch_resources(session, req.header.protocol, req.header.method, packet)
+                    .await
+                    .map_err(|_| Status::PROTOCOL_MISMATCH)
+            },
+        )?;
+        if !reply.handles.is_empty() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        Ok(reply.body)
     }
 
     pub(super) fn exchange(
@@ -321,24 +362,6 @@ impl Services {
                 .and_then(|r| r.map_err(|_| Status::PROTOCOL_MISMATCH))
         } else if key == "realm" {
             self.manager_request(header, body, approval)
-        } else if key == "events" {
-            let packet = axon_axi::rpc::Packet {
-                body: body.to_vec(),
-                handles: vec![],
-            };
-            let dispatch = axon_realmd::events::bus::dispatch_resources(
-                &self.events,
-                header.protocol,
-                header.method,
-                packet,
-            );
-            self.runtime.block_on(dispatch).and_then(|reply| {
-                let reply = reply.map_err(|_| Status::PROTOCOL_MISMATCH)?;
-                if !reply.handles.is_empty() {
-                    return Err(Status::NOT_SUPPORTED);
-                }
-                Ok(reply.body)
-            })
         } else {
             self.dispatch(key, method, body)
                 .and_then(|json| result.encode(&json).map_err(|_| Status::PROTOCOL_MISMATCH))
