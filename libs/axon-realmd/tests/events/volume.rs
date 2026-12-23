@@ -388,6 +388,71 @@ fn private_patch_writer_binds_one_exact_plan_and_stamps_the_commit() {
 }
 
 #[test]
+fn patch_reply_names_the_patch_not_the_buffered_log_and_revert_is_bound_to_original_ops() {
+    use axon_logd::sink::wire::{Level, Record as Log};
+    use axon_realmd::{
+        journal::{LOG, PatchWriter, Progress},
+        patch::PatchLayers,
+    };
+    let (v, flushes) = volume(usize::MAX);
+    let log = Log {
+        level: Level::Info,
+        target: "net".into(),
+        message: "online".into(),
+        fields: Default::default(),
+    }
+    .encode()
+    .unwrap();
+    v.borrow_mut().enqueue(0, record(LOG, &log)).unwrap();
+    let mut follow = Reader::new(v.clone(), ROOT).subscribe(true).unwrap();
+    follow.start(query(0, 3).range).unwrap();
+    assert_eq!(follow.poll(), Ok(Progress::Pending));
+    let mut layers = PatchLayers::default();
+    let bytes = encode_patch(14, &[Action::ReplaceNet]).unwrap();
+    let change = layers.apply(&bytes).unwrap();
+    let w = PatchWriter::new(&v, 37, || Ok(46), &change);
+    let reply = ready(wire::dispatch(
+        &w,
+        wire::PROTOCOL_ID as u32,
+        0,
+        &w.request().encode().unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(wire::AppendResponse::decode(&reply).unwrap(), Ok(1));
+    assert_eq!(w.committed_seq(), Some(1));
+    change.commit();
+    assert_eq!(flushes.get(), 2);
+    let change = layers.revert(14).unwrap();
+    let w = PatchWriter::new(&v, 37, || Ok(47), &change);
+    let mut forged = w.request();
+    forged.entry.payload = Bytes(
+        encode_patch(14, &[Action::SetFsCounter(true)])
+            .unwrap()
+            .to_vec(),
+    );
+    assert_eq!(ready(w.append(forged)), Err(JournalError::PermissionDenied));
+    assert_eq!(w.committed_seq(), None);
+    assert_eq!(flushes.get(), 2);
+    let rows = ready(Reader::new(v.clone(), ROOT).query(query(0, 3))).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].kind.clone(), &rows[0].payload.0),
+        (EventKind::Log, &log)
+    );
+    assert_eq!(rows[1].kind, EventKind::PatchApplied);
+    assert_eq!(rows[1].payload.0, bytes);
+    for row in rows {
+        assert_eq!(follow.poll(), Ok(Progress::Entry(row)));
+    }
+    assert_eq!(follow.poll(), Ok(Progress::Pending));
+    drop(follow);
+    let disk = Rc::into_inner(v).unwrap().into_inner().into_device();
+    let (_, cold) = axon_realmd::events::durable::open_and_recover(disk).unwrap();
+    assert_eq!(cold, layers);
+    assert_eq!(cold.effective().net, Some(14));
+}
+
+#[test]
 fn failed_patch_flush_never_sets_a_commit_witness_or_allows_retry() {
     use axon_realmd::{journal::PatchWriter, patch::PatchLayers};
     for fail in [1, 2] {
