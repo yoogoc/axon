@@ -2,6 +2,26 @@ use super::*;
 use crate::plugin_process::ProcessInterceptor;
 use axon_realmd::patch::ProcessEdit;
 
+fn drain_builtin(slot: &OwnedHandle, runtime: &mut Runtime) -> Result<(), Status> {
+    let expires = deadline()?;
+    loop {
+        match unsafe { axon_sys::slot_quiesce(slot.as_handle(), 1) } {
+            Ok(()) => return Ok(()),
+            Err(Status::SHOULD_WAIT) => {
+                if unsafe { axon_sys::clock_get()? } >= expires {
+                    return Err(Status::TIMED_OUT);
+                }
+                runtime.block_on(runtime.reactor().sleep(100_000))??;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn resume_builtin(slot: &OwnedHandle) -> Result<(), Status> {
+    unsafe { axon_sys::slot_quiesce(slot.as_handle(), 0) }
+}
+
 pub(super) struct BindingChange {
     index: usize,
     enabled: bool,
@@ -286,15 +306,24 @@ impl<'boot> Group<'boot> {
         if item.enabled == enabled {
             return persist(runtime);
         }
-        let provider = self
+        let provider_index = self
             .instances
-            .iter_mut()
-            .find(|instance| instance.slots.contains_key(key))
-            .ok_or(Status::NOT_FOUND)?;
-        let live = provider.active.is_some();
-        if live && let Err(error) = provider.drain(runtime) {
-            provider.resume()?;
-            return Err(error);
+            .iter()
+            .position(|instance| instance.slots.contains_key(key));
+        let builtin = if provider_index.is_none() {
+            Some(item.slot.try_clone()?)
+        } else {
+            None
+        };
+        let live = provider_index.is_some_and(|index| self.instances[index].active.is_some())
+            || builtin.is_some();
+        if let Some(index) = provider_index {
+            if live && let Err(error) = self.instances[index].drain(runtime) {
+                self.instances[index].resume()?;
+                return Err(error);
+            }
+        } else if let Some(slot) = &builtin {
+            drain_builtin(slot, runtime)?;
         }
         let result = (|| {
             if enabled {
@@ -320,9 +349,15 @@ impl<'boot> Group<'boot> {
             item.report(events);
             Ok(())
         })();
-        if live && let Err(error) = provider.resume() {
-            axon_rt::println!("realmd: interceptor {name} resume failed: {error:?}");
-            provider.retry_generation(events);
+        if let Some(index) = provider_index {
+            if live && let Err(error) = self.instances[index].resume() {
+                axon_rt::println!("realmd: interceptor {name} resume failed: {error:?}");
+                self.instances[index].retry_generation(events);
+            }
+        } else if let Some(slot) = &builtin {
+            if let Err(error) = resume_builtin(slot) {
+                axon_rt::println!("realmd: interceptor {name} resume failed: {error:?}");
+            }
         }
         result
     }
@@ -361,5 +396,36 @@ impl<'boot> Group<'boot> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn builtin_interceptor_slots(
+        &self,
+        edits: &[ProcessEdit],
+    ) -> Result<Vec<OwnedHandle>, Status> {
+        let mut result = Vec::new();
+        for edit in edits {
+            let ProcessEdit::Intercept(name, key, _) = edit else {
+                continue;
+            };
+            if self
+                .instances
+                .iter()
+                .any(|item| item.slots.contains_key(key))
+            {
+                continue;
+            }
+            let item = self
+                .interceptors
+                .iter()
+                .find(|item| item.package.manifest.name == *name && item.key() == key)
+                .ok_or(Status::NOT_FOUND)?;
+            if !result
+                .iter()
+                .any(|slot: &OwnedHandle| slot.as_handle() == item.slot.as_handle())
+            {
+                result.push(item.slot.try_clone()?);
+            }
+        }
+        Ok(result)
     }
 }

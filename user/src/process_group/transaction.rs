@@ -91,9 +91,23 @@ impl<'boot> Group<'boot> {
     ) -> Result<(), Status> {
         let mut changes = self.plan_bindings(edits)?;
         let mut stages = self.plan_batch(edits)?;
+        let builtin_slots = self.builtin_interceptor_slots(edits)?;
         let owner = self.owner.as_ref().map_or(parent, OwnedHandle::as_handle);
         let mut bindings = Vec::new();
         let result = (|| {
+            for slot in &builtin_slots {
+                let expires = deadline()?;
+                loop {
+                    match unsafe { axon_sys::slot_quiesce(slot.as_handle(), 1) } {
+                        Ok(()) => break,
+                        Err(Status::SHOULD_WAIT) if unsafe { axon_sys::clock_get()? } < expires => {
+                            runtime.block_on(runtime.reactor().sleep(100_000))??;
+                        }
+                        Err(Status::SHOULD_WAIT) => return Err(Status::TIMED_OUT),
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
             for (index, (item, stage)) in self.instances.iter().zip(&mut stages).enumerate() {
                 if stage.removed
                     || stage.pending
@@ -144,6 +158,9 @@ impl<'boot> Group<'boot> {
             persist(runtime)
         })();
         if let Err(error) = result {
+            for slot in &builtin_slots {
+                let _ = unsafe { axon_sys::slot_quiesce(slot.as_handle(), 0) };
+            }
             self.finish_bindings(changes, false, events);
             for (item, stage) in self.instances.iter_mut().zip(&mut stages).rev() {
                 if stage.updated
@@ -168,6 +185,9 @@ impl<'boot> Group<'boot> {
             return Err(error);
         }
         self.finish_bindings(changes, true, events);
+        for slot in &builtin_slots {
+            let _ = unsafe { axon_sys::slot_quiesce(slot.as_handle(), 0) };
+        }
         for (item, stage) in self.instances.iter_mut().zip(&stages).rev() {
             if !(stage.removed || stage.pending)
                 || (item.removed == stage.removed && item.pending == stage.pending)
