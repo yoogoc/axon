@@ -23,7 +23,13 @@ pub struct Devices {
     pending: Option<alloc::string::String>,
     pages: u8,
 }
-pub struct Device(pub Transport<Mmio>, pub axon_sys::OwnedHandle);
+pub struct Device(pub Transport<Mmio>, pub axon_sys::OwnedHandle, pub usize);
+pub struct DeviceCaps {
+    pub mmio: u64,
+    pub irq: u16,
+    pub dma: axon_sys::OwnedHandle,
+    pub irq_handle: axon_sys::OwnedHandle,
+}
 impl Drop for Device {
     fn drop(&mut self) {
         // Do not reclaim the driver's DMA pages while its queues are live.
@@ -137,7 +143,7 @@ impl Devices {
             "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
             self.layout.irqs[i]
         );
-        Ok(Device(transport, irq))
+        Ok(Device(transport, irq, i))
     }
 
     pub fn bind_irq(
@@ -147,6 +153,20 @@ impl Devices {
         key: u64,
     ) -> Result<(), Status> {
         unsafe { axon_sys::irq_bind(device.1.as_handle(), port.as_handle(), key) }
+    }
+    pub fn capabilities(&self, device: &Device) -> Result<DeviceCaps, Status> {
+        let mmio = self
+            .layout
+            .base
+            .checked_add(device.2 as u64 * VirtioLayout::STRIDE)
+            .ok_or(Status::INVALID_ADDRESS)?;
+        let irq = *self.layout.irqs.get(device.2).ok_or(Status::NOT_FOUND)?;
+        Ok(DeviceCaps {
+            mmio,
+            irq,
+            dma: self.dma_resource.restrict(axon_abi::Rights::MANAGE)?,
+            irq_handle: device.1.try_clone()?,
+        })
     }
     pub fn irq_port(&self, device: &Device, key: u64) -> Result<axon_sys::OwnedHandle, Status> {
         let port =
