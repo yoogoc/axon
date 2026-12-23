@@ -141,8 +141,8 @@ fn publication(
     let mut client = Package::load(fs, "lifecycle-probe")?.manifest;
     client.config = Bytes(43u8.encode().map_err(|_| Status::INVALID_ARGS)?);
     let operations = alloc::vec![
-        Operation::Add { manifest: provider },
         Operation::Add { manifest: client },
+        Operation::Add { manifest: provider },
     ];
     for _ in 0..3 {
         let before = super::scope_info(parent)?;

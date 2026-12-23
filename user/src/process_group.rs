@@ -44,12 +44,11 @@ impl Group {
         resolve: impl Fn(&str) -> Option<&'slot axon_sys::OwnedHandle>,
     ) -> Result<Self, Status> {
         let mut packages = Vec::new();
-        let mut names = alloc::collections::BTreeSet::new();
-        for operation in operations {
-            let Operation::Add { mut manifest } = operation else {
-                return Err(Status::INVALID_ARGS);
-            };
-            if !names.insert(manifest.name.clone()) || manifest.restart != RestartPolicy::Never {
+        let ordered = axon_realmd::process_plan::order(operations, |key| {
+            resolve(key).map(axon_rt::axi::protocol_id).transpose()
+        })?;
+        for mut manifest in ordered {
+            if manifest.restart != RestartPolicy::Never {
                 return Err(Status::INVALID_ARGS);
             }
             let package = Package::load(fs, &manifest.name)?;
@@ -62,11 +61,6 @@ impl Group {
         let mut group = Self::default();
         for (package, config) in packages {
             let result = (|| {
-                for service in &package.manifest.provides {
-                    if resolve(&service.key).is_some() || group.slot(&service.key).is_some() {
-                        return Err(Status::ALREADY_EXISTS);
-                    }
-                }
                 let process = package
                     .launch_instance(parent, |key| group.slot(key).or_else(|| resolve(key)))?;
                 let reactor = runtime.reactor();
