@@ -103,12 +103,24 @@ call --approve realm apply_patch {"realm":0,"patch":{"layer":"runtime","operatio
 ```
 
 用 `patch revert <补丁 ID>` 撤销一层。启动时只应用最终成员状态；未启动的成员代数为 0，必选消费者等待依赖恢复。
-把针对不同包的 `Set`、`Remove`、`Add` 放入同一个 `operations` 数组即可申请进程批量补丁。
+`Replace` 以 `instance` 指定原实例，以 `manifest` 指定 BootFS 中的目标包和新配置。不同于临时的 `realm replace`，
+审批后会记录到 AP4。示例组合额外打包了 `bonjour-service`，但默认不启动它：
+
+```text
+call --approve realm apply_patch {"realm":0,"patch":{"layer":"runtime","operations":[{"Replace":{"instance":9223372036854775808,"manifest":{"name":"bonjour-service","plugin":"bonjour-service","provides":[{"key":"hello","protocol":"example.Hello@1"}],"injects":[],"restart":"Never","config":[0,0,0,0,0,0,0,0],"intercepts":[],"resources":[]}}}]}}
+call hello greet {"name":"Axon"}
+```
+
+原实例名、ID 和服务 Slot 不变，回复变成 `Bonjour, Axon!`。启动时按最终包和配置加载，不重放历史迁移。
+目标包必须保持相同的服务、依赖、重启和 handoff 策略，不能引入硬件权限或拦截器，不支持替换 logd。
+声明 handoff 的进程在线替换时通过 VMO 迁移状态；日志只保存包选择和配置，不保存易失状态。
+
+把针对不同包的 `Set`、`Remove`、`Add`、`Replace` 放入同一个 `operations` 数组即可申请进程批量补丁。
 整批只审批一次，写入一条 AP4 记录（含头和校验最多 468 字节），返回一个 ID，按该 ID 整批撤销。
 同一包重复出现、混入内建操作、目标不受支持或记录过大时整批拒绝。先准备候选进程，再按依赖逆序暂停服务；
 写盘失败会恢复原配置并丢弃候选进程。写盘成功后按已提交状态恢复运行，依赖未就绪的消费者进入 `pending`。
 事务保证日志整批重放，不保证插件在 `apply` 中自行触发的外部副作用可撤销。
-`cargo xtask test-plugins --release` 用同一日志盘启动五次，验证交互、热替换、配置和成员重放、批量撤销及正常退出。
+`cargo xtask test-plugins --release` 用同一日志盘启动六次，验证交互、跨包替换、配置和成员重放、批量撤销及正常退出。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
 `user/Cargo.toml` 中注册二进制，使用 `#[axon_plugin::plugin]`、`axon_plugin::main!` 和

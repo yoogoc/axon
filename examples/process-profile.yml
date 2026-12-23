@@ -1,6 +1,6 @@
 bundles: [base, storage]
 process_bundles: [probe]
-packages: [hello-service]
+packages: [hello-service, bonjour-service]
 launch:
   - {package: hello-service, config: [0, 0, 0, 0, 0, 0, 0, 0]}
 mount:

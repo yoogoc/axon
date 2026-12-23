@@ -310,13 +310,18 @@ mod tests {
         let plan = compose(Profile::Minimal, source).unwrap();
         assert_eq!(
             plan.packages,
-            ["hello-service", "lifecycle-probe", "telemetry-provider"]
+            [
+                "hello-service",
+                "bonjour-service",
+                "lifecycle-probe",
+                "telemetry-provider"
+            ]
         );
         assert_eq!(plan.launch.len(), 3);
         assert!(
             compose(
                 Profile::Minimal,
-                &source.replace("[hello-service]", "[hello-service, lifecycle-probe]")
+                &source.replace("bonjour-service", "lifecycle-probe")
             )
             .is_err()
         );
