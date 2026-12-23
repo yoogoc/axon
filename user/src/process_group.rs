@@ -372,18 +372,37 @@ impl<'boot> Group<'boot> {
                     group.slot(key).or_else(|| resolve(key))
                 });
                 if let Err(error) = launch {
-                    let _ = running.unbind();
+                    let unbind = running.unbind();
                     if let Some(active) = running.active.take() {
-                        let _ = active.stop(runtime);
+                        if let Err(cleanup) = active.stop(runtime) {
+                            axon_rt::println!(
+                                "realmd: process {} cleanup failed: {:?}",
+                                running.package.manifest.name,
+                                cleanup
+                            );
+                        }
                     }
                     drop(running.slots);
                     if let Some(scope) = running.slot_scope.take() {
-                        let _ = unsafe {
+                        if let Err(cleanup) = unsafe {
                             axon_sys::scope_dispose(
                                 scope.as_handle(),
                                 deadline().unwrap_or(axon_abi::Instant(0)),
                             )
-                        };
+                        } {
+                            axon_rt::println!(
+                                "realmd: process {} slot scope cleanup failed: {:?}",
+                                running.package.manifest.name,
+                                cleanup
+                            );
+                        }
+                    }
+                    if let Err(cleanup) = unbind {
+                        axon_rt::println!(
+                            "realmd: process {} slot unbind failed: {:?}",
+                            running.package.manifest.name,
+                            cleanup
+                        );
                     }
                     return Err(error);
                 }
