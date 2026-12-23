@@ -231,7 +231,7 @@ impl<'boot> Group<'boot> {
 }
 
 impl Running<'_> {
-    fn retry_generation(&mut self, events: &mut Vec<Notification>) {
+    pub(super) fn retry_generation(&mut self, events: &mut Vec<Notification>) {
         self.pending = true;
         let _ = self.unbind();
         if let Some(active) = self.active.take() {

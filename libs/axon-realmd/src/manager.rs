@@ -28,6 +28,11 @@ impl ChildBackend for crate::PlanOnly {
 pub enum PatchCommand {
     Apply(crate::builtin::Overrides),
     ProcessBatch(Vec<wire::Operation>),
+    InterceptProcess {
+        instance: u64,
+        key: alloc::string::String,
+        enabled: bool,
+    },
     AddProcess(alloc::boxed::Box<wire::Manifest>),
     RemoveProcess(u64),
     SetProcess {
@@ -241,6 +246,16 @@ impl<B: ChildBackend> ManagerServer for Manager<'_, B> {
                 return Ok(PatchCommand::ProcessBatch(request.patch.operations));
             }
             match request.patch.operations.as_slice() {
+                [
+                    operation @ (wire::Operation::Intercept { instance, key }
+                    | wire::Operation::Unintercept { instance, key }),
+                ] if instance & (1 << 63) != 0 && *instance != crate::builtin::FS_COUNTER => {
+                    return Ok(PatchCommand::InterceptProcess {
+                        instance: *instance,
+                        key: key.clone(),
+                        enabled: matches!(operation, wire::Operation::Intercept { .. }),
+                    });
+                }
                 [wire::Operation::Add { manifest }] => {
                     return Ok(PatchCommand::AddProcess(alloc::boxed::Box::new(
                         manifest.clone(),

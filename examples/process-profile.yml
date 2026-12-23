@@ -1,8 +1,9 @@
 bundles: [base, storage]
 process_bundles: [probe]
-packages: [hello-service, bonjour-service]
+packages: [hello-service, bonjour-service, hello-counter]
 launch:
   - {package: hello-service, config: [0, 0, 0, 0, 0, 0, 0, 0]}
+  - {package: hello-counter}
 mount:
   /: {fs: ext4, dev: dev.blk.0, read_only: true}
   /tmp: {fs: tmpfs, read_only: false}

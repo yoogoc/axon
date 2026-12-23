@@ -28,7 +28,7 @@
 1. **装载**：已能按 profile 启动打包进 BootFS 的进程；尚不支持会话中引入未启动的包。
 2. **依赖注入**：已验证跨进程必选、可选依赖和原 Slot 恢复；还需覆盖外部资源提供者的撤销和恢复。
 3. **服务导出**：已支持多服务 Slot 批量换绑（`f7af893`）；仍需将持有硬件资源的提供者纳入同一路径。
-4. **通用 interceptor capability**：当前只验证 `demo-counter -> fs`、固定 target 和固定 position。尚未将声明驱动的 key、protocol、position、实例身份和生命周期推广到任意 plugin。
+4. **通用 interceptor capability**：已支持同组进程 Slot 的单目标拦截器，按清单校验 key 和 protocol，按声明顺序挂载。尚缺显式位置、多目标和内建服务统一管理。
 5. **进程生命周期**：已有启动、健康检查、状态导入导出、原地配置更新和释放；资源进程与拦截器尚未接入原地配置更新。
 6. **通用 effect 清理**：`provide`、`intercept`、`on`、`spawn` 和自定义 `effect` 的注册、逆序撤销、取消和 `scope_dispose_ack` 仍需在通用 process/colocated plugin 路径中闭合。
 
@@ -36,7 +36,7 @@
 
 1. **独立进程边界**：realmd 尚未成为独立、可监督的系统进程。服务 host 与进程组的权限、实例管理仍需统一。
 2. **成员变更**：`realm remove/add` 仅限当前会话。已审批的 `Remove`、`Add` 支持单操作 AP3 和多包 AP4 重放、撤销和持久化失败回滚。仍限于 profile 已启动的包，排除 logd 和硬件资源进程；尚缺新增包的授权。
-3. **其他补丁操作**：已审批的 `Replace` 支持兼容 BootFS 包的在线替换、迁移、重放和撤销。尚需接入进程 `Intercept`、`Unintercept`，以及涉及设备资源的替换。
+3. **其他补丁操作**：已审批的 `Replace` 支持兼容 BootFS 包的在线替换、迁移、重放和撤销。进程 `Intercept`、`Unintercept` 使用 AP5 单操作补丁，尚未与其他操作混合提交；设备资源替换仍需实现。
 4. **配置**：已审批的 `Set` 支持替换重启或 `hot_config = true` 的原地 `reconfigure`。AP4 支持不同进程包的 `Set`、`Add`、`Remove` 共用一次提交和撤销；尚不支持同包多操作、与内建操作混合或跨日志扇区的事务。
 5. **迁移与监督**：已验证在途调用排空、VMO 迁移、失败恢复、重启熔断与必选依赖恢复。资源提供者仍需验证资源回收、重新授权和依赖树恢复。
 6. **跨层差分**：profile、bundle、host、runtime journal、startup 层尚未形成对通用组合树的统一差分、动作排序、失败回滚和逆操作生成。

@@ -13,6 +13,7 @@ use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus, Supervisor};
 use axon_rt::{axi::Slot, executor::Runtime};
 use axon_sys::OwnedHandle;
 
+mod interception;
 mod transaction;
 
 pub struct Schema {
@@ -419,6 +420,7 @@ impl Running<'_> {
 
 #[derive(Default)]
 pub struct Group<'boot> {
+    interceptors: Vec<interception::Interceptor<'boot>>,
     bootfs: Option<BootFs<'boot>>,
     instances: Vec<Running<'boot>>,
     owner: Option<OwnedHandle>,
@@ -457,6 +459,11 @@ impl<'boot> Group<'boot> {
                     item.slots.keys().cloned().collect(),
                 )
             })
+            .chain(
+                self.interceptors
+                    .iter()
+                    .map(interception::Interceptor::identity),
+            )
     }
 
     pub fn startup_events(&self) -> Vec<Notification> {
@@ -472,6 +479,9 @@ impl<'boot> Group<'boot> {
                 }
             }
             item.report_state(&mut events);
+        }
+        for interceptor in &self.interceptors {
+            interceptor.report(&mut events);
         }
         events
     }
@@ -506,14 +516,21 @@ impl<'boot> Group<'boot> {
     }
 
     pub fn process_states(&self) -> impl Iterator<Item = (&str, &'static str, u64, u64)> {
-        self.instances.iter().map(|item| {
-            (
-                item.package.manifest.name.as_str(),
-                item.state(),
-                item.generation,
-                item.restarts,
+        self.instances
+            .iter()
+            .map(|item| {
+                (
+                    item.package.manifest.name.as_str(),
+                    item.state(),
+                    item.generation,
+                    item.restarts,
+                )
+            })
+            .chain(
+                self.interceptors
+                    .iter()
+                    .map(interception::Interceptor::state),
             )
-        })
     }
 
     pub fn start<'slot>(
@@ -558,6 +575,7 @@ impl<'boot> Group<'boot> {
         layers: &axon_realmd::patch::PatchLayers,
     ) -> Result<Self, Status> {
         let mut packages = Vec::new();
+        let mut interceptors = Vec::new();
         let ordered = axon_realmd::process_plan::order(operations, |key| {
             resolve(key).map(axon_rt::axi::protocol_id).transpose()
         })?;
@@ -572,6 +590,18 @@ impl<'boot> Group<'boot> {
             let config = core::mem::take(&mut manifest.config.0);
             if package.manifest != manifest {
                 return Err(Status::ACCESS_DENIED);
+            }
+            if !manifest.intercepts.is_empty() {
+                if !config.is_empty()
+                    || !manifest.provides.is_empty()
+                    || !manifest.injects.is_empty()
+                    || !manifest.resources.is_empty()
+                    || manifest.intercepts.len() != 1
+                {
+                    return Err(Status::ACCESS_DENIED);
+                }
+                interceptors.push(package);
+                continue;
             }
             let target = layers.process_package(&manifest.name);
             let package = if target == manifest.name {
@@ -604,10 +634,12 @@ impl<'boot> Group<'boot> {
             bootfs: Some(fs.clone()),
             ..Self::default()
         };
-        if packages.is_empty() {
+        if packages.is_empty() && interceptors.is_empty() {
             return Ok(group);
         }
         let count = packages.len() as u64;
+        let filters = interceptors.len() as u64;
+        let generations = count + 1;
         let exports = packages
             .iter()
             .map(|(package, _)| package.manifest.provides.len() as u64)
@@ -618,10 +650,10 @@ impl<'boot> Group<'boot> {
             Some(unsafe {
                 OwnedHandle::from_raw(axon_sys::scope_create(
                     parent,
-                    ((count * 5 + 4) << 20) + (exports << 16),
-                    count * 80 + exports * 2 + 64,
-                    count * 48 + exports + 32,
-                    (count + 1) * 256,
+                    ((generations * 4 + filters * 2) << 20) + (exports << 16) + (count << 17),
+                    generations * 64 + filters * 32 + exports * 2 + count * 4,
+                    generations * 32 + filters * 16 + exports + count * 8,
+                    (count + 1) * 256 + filters * 128,
                 )?)
             })
         };
@@ -757,6 +789,12 @@ impl<'boot> Group<'boot> {
                 Ok(())
             })();
             if let Err(error) = result {
+                let _ = group.stop(runtime);
+                return Err(error);
+            }
+        }
+        for package in interceptors {
+            if let Err(error) = group.register_interceptor(parent, package, layers) {
                 let _ = group.stop(runtime);
                 return Err(error);
             }
@@ -944,6 +982,9 @@ impl<'boot> Group<'boot> {
 
     pub fn stop(&mut self, runtime: &mut Runtime) -> Result<(), Status> {
         let mut result = Ok(());
+        while let Some(mut interceptor) = self.interceptors.pop() {
+            result = result.and(interceptor.stop());
+        }
         while let Some(running) = self.instances.pop() {
             result = result.and(running.unbind());
             if let Some(active) = running.active {
@@ -1124,6 +1165,7 @@ impl<'boot> Group<'boot> {
         exception_deadline: axon_abi::Instant,
     ) -> Result<(), Status> {
         let parent = self.owner.as_ref().map_or(parent, OwnedHandle::as_handle);
+        self.poll_interceptors(events)?;
         for index in 0..self.instances.len() {
             let (before, after) = self.instances.split_at_mut(index);
             let running = &mut after[0];
