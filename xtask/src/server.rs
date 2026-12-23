@@ -1010,6 +1010,10 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         term.check(&oversized, "call: Status(-5)")?;
         term.command("realm scope")?;
     }
+    // First-touch the pager's 4 KiB supply buffer too. Repeating the same
+    // read after warm-up must recover every temporary view, PTE and handle.
+    let peek = format!(r#"{file} | mmap {{"offset":0,"length":16368,"writable":false}} | {pull}"#);
+    term.check(&peek, r#"[{"Ok":[0,0,0,0,0,0]}]"#)?;
     let warm = term.command("realm scope")?;
     let field = |name: &str| -> Result<u64> {
         Ok(baseline
@@ -1057,6 +1061,7 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         }
         Ok(())
     };
+    verify(&peek, r#"[{"Ok":[0,0,0,0,0,0]}]"#)?;
     verify(&extend, r#"{"Ok":1}"#)?;
     verify(
         &format!(r#"{file} | write {{"offset":16367,"data":[9,10]}}"#),
@@ -1106,6 +1111,46 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         &format!(r#"{ro} | lookup {{"name":"note"}} | open_stream {{"mode":"Read"}} | {pull}"#),
         r#"[{"Ok":[0,255,0,67,10,0]}]"#,
     )?;
+    let map = r#"mmap {"offset":0,"length":16368,"writable":true}"#;
+    let mapped = format!("{file} | {map}");
+    let store = r#"write {"offset":4094,"data":[77,65,80,33]}"#;
+    verify(
+        &format!(r#"{ro} | lookup {{"name":"note"}} | {map}"#),
+        denied,
+    )?;
+    verify(
+        &format!(r#"{mapped} | {store} | read {{"offset":16367,"len":2}}"#),
+        "call: Status(-1)",
+    )?;
+    verify(
+        &format!(r#"{file} | mmap {{"offset":0,"length":16368,"writable":false}} | {store}"#),
+        "call: Status(-3)",
+    )?;
+    verify(
+        &format!(r#"{file} | mmap {{"offset":4096,"length":12288,"writable":true}}"#),
+        r#"{"Err":{"Io":{"code":1}}}"#,
+    )?;
+    verify(
+        &format!("{mapped} | {pull} | {store} | {pull}"),
+        r#"[{"Ok":[0,255,0,67,10,0]},{"Ok":4},{"Ok":[0,77,65,80,33,0]}]"#,
+    )?;
+    verify(&format!("{file} | {pull}"), r#"{"Ok":[0,77,65,80,33,0]}"#)?;
+    verify(
+        &format!(
+            r#"{file} | mmap {{"offset":4096,"length":12272,"writable":true}} | write {{"offset":0,"data":[88]}} | read {{"offset":0,"len":2}} | write {{"offset":12271,"data":[99]}}"#
+        ),
+        r#"[{"Ok":1},{"Ok":[88,33]},{"Ok":1}]"#,
+    )?;
+    verify(
+        &format!(r#"{stream} | {pull} | read {{"offset":16367,"len":2}}"#),
+        r#"[{"Ok":[0,77,65,88,33,0]},{"Ok":[99]}]"#,
+    )?;
+    verify(
+        &format!(
+            r#"{ro} | lookup {{"name":"note"}} | mmap {{"offset":12288,"length":4080,"writable":false}} | read {{"offset":4079,"len":1}}"#
+        ),
+        r#"[{"Ok":[99]}]"#,
+    )?;
     let resize = |target: &str, size: u64, mode: u32, time: u64| {
         format!(
             r#"{target} | setattr {{"update":{{"size":{size},"mode":{mode},"modified_ns":{time}}}}}"#
@@ -1138,6 +1183,10 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
     )?;
     verify(&resize(&file, 2, 256, 12), ok)?;
     verify(&format!("{stream} | {push}"), denied)?;
+    verify(
+        &format!(r#"{file} | mmap {{"offset":0,"length":2,"writable":true}}"#),
+        denied,
+    )?;
     verify(&resize(&file, 0, 384, 13), denied)?;
     verify(
         &format!(r#"{file} | write {{"offset":0,"data":[90]}}"#),
@@ -1150,6 +1199,9 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
     if term.command("pager")? != pager {
         return Err("tmpfs used disk pager".into());
     }
+    println!(
+        "SHARED MAP PASS: EL0 stores, read-only alias, Node coherence and cross-command writeback"
+    );
     println!(
         "RW STREAM PASS: four FIFO operations, cross-page writes, mode checks and quota failure"
     );
