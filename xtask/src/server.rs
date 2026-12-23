@@ -275,6 +275,7 @@ fn rollover(mut options: qemu::Options) -> Result<()> {
     if journal::range(&mut term, first, 5)? != page {
         return Err("rollover history changed after reboot".into());
     }
+    journal::sparse_checkpoint(&mut term, &page[4])?;
     journal::boundary(&mut term, first)?;
     shutdown(term, child)?;
     std::fs::remove_file(path)?;

@@ -269,6 +269,30 @@ fn compare(term: &mut Terminal, seq: u64, row: String) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn sparse_checkpoint(term: &mut Terminal, expected: &Entry) -> Result<()> {
+    let doc = axon_axi::parse_and_validate(include_str!("../../../axi/axon.journal.axi"))
+        .map_err(|_| "bad journal schema")?;
+    let codec =
+        Codec::new(&doc, &[], "Journal", "query", Part::Return).map_err(|_| "bad query schema")?;
+    let start = std::time::Instant::now();
+    let page = term.command(r#"call journal query {"filter":{"realm":0,"scope":null,"kind":"DurableEvent"},"range":{"first_seq":0,"limit":2}}"#)?;
+    let bytes = codec
+        .encode(&page)
+        .map_err(|_| format!("bad sparse page: {page}"))?;
+    let rows = QueryResponse::decode(&bytes)
+        .map_err(|_| "bad sparse reply")?
+        .map_err(|_| "sparse query rejected")?;
+    if rows != core::slice::from_ref(expected) {
+        return Err(format!("filtered checkpoint mismatch: {rows:?}").into());
+    }
+    println!(
+        "SPARSE PASS: only checkpoint at seq={} from seq=0 in {:?}",
+        expected.seq,
+        start.elapsed()
+    );
+    Ok(())
+}
+
 pub(super) fn boundary(term: &mut Terminal, first: u64) -> Result<()> {
     term.check(SNAPSHOT, GRANT)?;
     let count = 2 * BOOT + 1;
