@@ -34,6 +34,17 @@ impl<'boot> Package<'boot> {
         if !manifest.intercepts.is_empty() {
             return Err(Status::ACCESS_DENIED);
         }
+        let mut declared = alloc::collections::BTreeSet::new();
+        for dependency in &manifest.injects {
+            if !declared.insert(dependency.service.key.clone()) {
+                return Err(Status::ALREADY_EXISTS);
+            }
+        }
+        for key in &manifest.resources {
+            if !declared.insert(key.clone()) {
+                return Err(Status::ALREADY_EXISTS);
+            }
+        }
         let mut imports = alloc::vec::Vec::new();
         for dependency in &manifest.injects {
             let key = &dependency.service.key;
