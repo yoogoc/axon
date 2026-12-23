@@ -40,6 +40,11 @@ struct Generation {
 }
 
 impl Generation {
+    fn reclaim(self) -> Result<(), Status> {
+        drop(self.client);
+        self.process.dispose_unbound()
+    }
+
     fn stop(self, runtime: &mut Runtime) -> Result<(), Status> {
         let dispose = (|| {
             let expires = deadline()?;
@@ -52,15 +57,8 @@ impl Generation {
             }
             Ok(())
         })();
-        drop(self.client);
-        let reclaim = self.process.dispose_unbound();
-        match dispose {
-            Err(error) => {
-                let _ = reclaim;
-                Err(error)
-            }
-            Ok(()) => reclaim,
-        }
+        let reclaim = self.reclaim();
+        dispose.and(reclaim)
     }
 }
 
@@ -186,19 +184,11 @@ impl Running<'_> {
         };
         if crashed || unhealthy {
             let unbind = self.unbind();
-            let stop = self
-                .active
-                .take()
-                .map(|active| active.stop(runtime))
-                .unwrap_or(Ok(()));
+            let active = self.active.take().ok_or(Status::BAD_STATE)?;
+            let reclaim = active.reclaim();
             self.supervisor
                 .report_exit(true, crate::devices::now_ms()? as u64, limits);
-            if let Err(error) = unbind {
-                if stop.is_ok() {
-                    return Err(error);
-                }
-            }
-            stop?;
+            return unbind.and(reclaim);
         }
         if self
             .supervisor
@@ -227,6 +217,18 @@ pub struct Group<'boot> {
 }
 
 impl<'boot> Group<'boot> {
+    pub(crate) fn provider_endpoint(&self, key: &str) -> Option<Handle> {
+        self.instances.iter().find_map(|running| {
+            running
+                .active
+                .as_ref()?
+                .process
+                .exports
+                .get(key)
+                .map(OwnedHandle::as_handle)
+        })
+    }
+
     pub fn instances(&self) -> impl DoubleEndedIterator<Item = (u64, &str, Vec<String>)> {
         self.instances.iter().map(|item| {
             (

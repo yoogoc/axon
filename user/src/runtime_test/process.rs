@@ -62,6 +62,7 @@ pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Stat
         injection(parent, fs)?;
         if fs.get("telemetry-provider.manifest").is_some() {
             publication(parent, fs, &mut runtime)?;
+            supervision(parent, fs, &mut runtime)?;
         }
         rollback(parent, fs, &mut runtime)?;
     }
@@ -169,6 +170,82 @@ fn publication(
         }
     }
     axon_rt::println!("realmd: 3 process-to-process RPC generations unpublished, Scope unchanged");
+    Ok(())
+}
+
+fn supervision(
+    parent: Handle,
+    fs: &axon_boot::BootFs<'_>,
+    runtime: &mut Runtime,
+) -> Result<(), Status> {
+    use axon_abi::{Instant, MsgHeader, Rights, ipc::RegisterMessage, syscall::number};
+    use axon_axi::rpc::Slot as _;
+    use axon_realmd::{RestartStatus, manager::wire::Operation};
+    let manifest = Package::load(fs, "telemetry-provider")?.manifest;
+    let before = super::scope_info(parent)?;
+    let mut group = crate::process_group::Group::apply(
+        parent,
+        fs,
+        alloc::vec![Operation::Add { manifest }],
+        runtime,
+        |_| None,
+    )?;
+    let grant = group
+        .slot("telemetry")
+        .ok_or(Status::NOT_FOUND)?
+        .restrict(Rights::WRITE | Rights::INSPECT)?;
+    let protocol = axon_rt::axi::protocol_id(&grant)? as u32;
+    let reactor = runtime.reactor();
+    let client = Slot::new(reactor.clone(), grant);
+    let call = |runtime: &mut Runtime| {
+        runtime.block_on(
+            reactor.timeout(client.call(protocol, 0, &41u64.to_le_bytes()), deadline()?),
+        )??
+    };
+    for attempt in 0..=3 {
+        if call(runtime)? != 42u64.to_le_bytes() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let fault = MsgHeader {
+            protocol,
+            method: u16::MAX,
+            flags: MsgHeader::ONEWAY,
+            ..Default::default()
+        };
+        axon_sys::ipc_registers(
+            number::IPC_SEND,
+            group
+                .provider_endpoint("telemetry")
+                .ok_or(Status::NOT_FOUND)?,
+            RegisterMessage::new(fault, &[])?,
+            Instant(0),
+        )?;
+        let expires = deadline()?;
+        while group.available("telemetry") {
+            if unsafe { axon_sys::clock_get()? } >= expires {
+                return Err(Status::TIMED_OUT);
+            }
+            runtime.block_on(reactor.sleep(1_000_000))??;
+            group.poll(parent, runtime)?;
+        }
+        if group.available("telemetry") || call(runtime) != Err(Status::SHOULD_WAIT) {
+            return Err(Status::BAD_STATE);
+        }
+        match group.supervision("telemetry") {
+            Some(RestartStatus::Waiting { deadline }) if attempt < 3 => {
+                runtime.block_on(reactor.sleep_until(Instant(deadline * 1_000_000)))??;
+                group.poll(parent, runtime)?;
+            }
+            Some(RestartStatus::CircuitOpen) if attempt == 3 => (),
+            _ => return Err(Status::BAD_STATE),
+        }
+    }
+    drop(client);
+    group.stop(runtime)?;
+    if super::scope_info(parent)? != before {
+        return Err(Status::BAD_STATE);
+    }
+    axon_rt::println!("realmd: telemetry Slot rebound 3 times, circuit open, Scope unchanged");
     Ok(())
 }
 
