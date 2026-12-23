@@ -195,6 +195,8 @@ impl Services {
     ) -> Result<alloc::vec::Vec<u8>, Status> {
         if key == "log" {
             self.log_request(header, body)
+        } else if key == "net" {
+            self.interface_request(method, header, body)
         } else if key == "net.resolver" {
             self.resolver_request(header, body)
         } else if key == "dev.rng.0" {
@@ -286,7 +288,6 @@ impl Services {
 
     fn dispatch(&mut self, key: &str, method: &str, body: &[u8]) -> Result<String, Status> {
         let net = self.network.as_ref();
-        let ip = |bytes: [u8; 4]| format!(r#"{{"V4":{{"octets":{bytes:?}}}}}"#);
         match (key, method) {
             ("fs", "statfs") => {
                 let stats = self.files.root.statfs();
@@ -301,40 +302,11 @@ impl Services {
                 self.sectors
             )),
             ("dev.net.0", "mac") => Ok(format!("{:?}", net.ok_or(Status::NOT_FOUND)?.mac())),
-            ("dev.net.0" | "net", "link_up") => {
+            ("dev.net.0", "link_up") => {
                 let up = net
                     .and_then(|nic| nic.link_up())
                     .ok_or(Status::SHOULD_WAIT)?;
                 Ok(format!("{up}"))
-            }
-            ("net", "addresses") => Ok(match net.and_then(|n| n.ipv4()) {
-                Some(addr) => format!("[{}]", ip(addr)),
-                None => "[]".into(),
-            }),
-            ("net", "routes") => {
-                let Some(route) = net.and_then(|n| n.routes()) else {
-                    return Ok("[]".into());
-                };
-                let mask = u32::MAX
-                    .checked_shl(32 - u32::from(route.prefix_len))
-                    .unwrap_or(0);
-                let subnet = (u32::from_be_bytes(route.address) & mask).to_be_bytes();
-                let mut routes = format!(
-                    r#"[{{"network":{},"prefix_len":{},"gateway":null}}"#,
-                    ip(subnet),
-                    route.prefix_len
-                );
-                if let Some(gateway) = route.gateway {
-                    write!(
-                        routes,
-                        r#",{{"network":{},"prefix_len":0,"gateway":{}}}"#,
-                        ip([0; 4]),
-                        ip(gateway)
-                    )
-                    .unwrap();
-                }
-                routes.push(']');
-                Ok(routes)
             }
             ("dev.console.0", "write") => {
                 let bytes = byte_slice(body)?;

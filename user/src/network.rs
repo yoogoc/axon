@@ -1,3 +1,4 @@
+mod interface;
 use crate::devices::{Device, Devices, now_ms, wait};
 use axon_abi::Status;
 use axon_netd::stack::{Ethernet, Stack};

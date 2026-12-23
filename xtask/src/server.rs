@@ -1445,7 +1445,7 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
     )?;
     term.check(
         "call net addresses {}",
-        r#"[{"V4":{"octets":[10,0,2,15]}}]"#,
+        r#"[{"V4":{"octets":[10,0,2,15]}},{"V6":{"octets":[254,128,0,0,0,0,0,0,80,84,0,255,254,18,52,86]}}]"#,
     )?;
     term.check(
         "call net routes {}",
@@ -1570,7 +1570,7 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
         echo(addr)?;
         term.check(
             "call net addresses {}",
-            r#"[{"V4":{"octets":[10,0,2,15]}}]"#,
+            r#"[{"V4":{"octets":[10,0,2,15]}},{"V6":{"octets":[254,128,0,0,0,0,0,0,80,84,0,255,254,18,52,86]}}]"#,
         )?;
     }
     Ok(())

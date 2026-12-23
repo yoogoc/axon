@@ -36,7 +36,11 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
     let (mut term, child, _) = launch_network(options, false, Some(addr.port()))?;
     term.check(
         "call net addresses {}",
-        r#"[{"V4":{"octets":[192,0,2,10]}}]"#,
+        r#"[{"V4":{"octets":[192,0,2,10]}},{"V6":{"octets":[254,128,0,0,0,0,0,0,80,84,0,255,254,18,52,86]}}]"#,
+    )?;
+    term.check(
+        "call net routes {}",
+        r#"{"network":{"V6":{"octets":[254,128,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}},"prefix_len":64,"gateway":null}"#,
     )?;
     let bind = r#"call net.socket bind {"addr":{"ip":{"V4":{"octets":[0,0,0,0]}},"port":19001}}"#;
     let send = r#"call net.socket send {"datagram":{"peer":{"ip":{"V4":{"octets":[192,0,2,53]}},"port":19002},"data":[0,255,65,88]}}"#;
