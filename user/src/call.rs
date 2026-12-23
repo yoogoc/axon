@@ -250,7 +250,11 @@ impl Services {
         };
         let pending = reactor.submit(slot, header, payload)?;
         let request = ipc::reply_recv(endpoint, None, &mut frame, deadline)?;
-        // Always consume the implicit reply, including provider-side errors.
+        // The Manager can enter another Endpoint during patch persistence.
+        let deferred = (key == "realm")
+            .then(axon_rt::executor::DeferredReply::take)
+            .transpose()?;
+        // Always consume the reply, including provider-side errors.
         // An approval from the console is bound to the exact submitted bytes.
         // Non-management interceptors may still transform valid requests.
         let encoded = if request.header == header && (key != "realm" || request.payload == payload)
@@ -266,21 +270,21 @@ impl Services {
             Err(Status::PROTOCOL_MISMATCH)
         };
         drop(request);
-        let sent = reply(
-            endpoint,
-            header,
-            encoded.as_deref().unwrap_or(&[]),
-            &mut frame,
-        );
-        // A callback may itself receive IPC on this thread. Release the
-        // Manager's implicit reply before entering the subscriber loop.
-        if key == "realm" {
+        let error = encoded.as_ref().err().copied();
+        let body = encoded.unwrap_or_default();
+        if let Some(saved) = deferred {
+            let sent = saved.send(header, plain(body));
+            // A committed change requires notification even if ash canceled.
             self.finish_commit();
+            sent?;
+        } else {
+            reply(endpoint, header, &body, &mut frame)?;
         }
-        sent?;
         let receive = reactor.timeout(pending.receive(&mut frame), expires);
         let reply = self.runtime.block_on(receive)?.flatten()?;
-        encoded?;
+        if let Some(e) = error {
+            return Err(e);
+        }
         if reply.header
             != (MsgHeader {
                 len: reply.payload.len() as u32,

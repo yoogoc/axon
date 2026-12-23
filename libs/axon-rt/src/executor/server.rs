@@ -25,9 +25,10 @@ pub struct Request {
     pub handles: Vec<OwnedHandle>,
 }
 
-// The kernel indexes saved replies by execution. Never migrate a token.
-struct Reply(u64, PhantomData<*mut ()>);
-impl Drop for Reply {
+/// A reply saved on this execution. Dropping it discards the pending reply.
+/// The kernel indexes saved replies by execution. Never migrate a token.
+pub struct DeferredReply(u64, PhantomData<*mut ()>);
+impl Drop for DeferredReply {
     fn drop(&mut self) {
         if self.0 != 0 {
             // SAFETY: the discard form reads no bytes and consumes only this token.
@@ -35,8 +36,16 @@ impl Drop for Reply {
         }
     }
 }
-impl Reply {
-    fn send(
+impl DeferredReply {
+    /// Save the implicit reply immediately after receiving a two-way request,
+    /// before calling any other service on this execution.
+    pub fn take() -> Result<Self, Status> {
+        // SAFETY: no pointers; the kernel rejects an absent implicit reply.
+        unsafe { axon_sys::ipc_defer_reply() }.map(|token| Self(token, PhantomData))
+    }
+
+    /// Publish a response once. A canceled caller no longer needs a reply.
+    pub fn send(
         mut self,
         request: MsgHeader,
         response: Packet<Vec<u8>, OwnedHandle>,
@@ -86,16 +95,15 @@ impl<'a> Endpoint<'a> {
         })
     }
 
-    async fn receive(&self, buffer: &mut [u8]) -> Result<(Request, Option<Reply>), Status> {
+    async fn receive(&self, buffer: &mut [u8]) -> Result<(Request, Option<DeferredReply>), Status> {
         loop {
             match ipc::reply_recv(self.handle.as_handle(), None, buffer, Instant(0)) {
                 Ok(mut frame) => {
                     let reply = if frame.header.flags & MsgHeader::ONEWAY != 0 {
                         None
                     } else {
-                        // SAFETY: this execution has just received the request.
-                        match unsafe { axon_sys::ipc_defer_reply() } {
-                            Ok(token) => Some(Reply(token, PhantomData)),
+                        match DeferredReply::take() {
+                            Ok(reply) => Some(reply),
                             Err(Status::CANCELED) => continue,
                             Err(error) => return Err(error),
                         }

@@ -22,7 +22,7 @@ mod select;
 mod server;
 pub use reactor::{PendingCall, Reactor, Runtime};
 pub use select::{Either, select};
-pub use server::{Endpoint, Request};
+pub use server::{DeferredReply, Endpoint, Request};
 
 const MAX_TASKS: usize = 64;
 
