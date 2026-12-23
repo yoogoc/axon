@@ -1010,6 +1010,12 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
         r#""gateway":{"V4":{"octets":[10,0,2,2]}}"#,
     )?;
     term.check(r#"call fs statfs {"extra":1}"#, "call: Status(-1)")?;
+    for target in [0, 1, u32::MAX] {
+        term.check(
+            &format!(r#"call events subscribe {{"name":"ash/transient","target":{target}}}"#),
+            "call: Status(-1)",
+        )?;
+    }
     term.check("call fs absent {}", "call: Status(-10)")?;
     let stats = term.command("call fs statfs {}")?;
     let fs_binding = r#"call sysgraph describe_slot {"realm":0,"key":"fs"}"#;

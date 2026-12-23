@@ -9,7 +9,7 @@ use axon_abi::{
     Handle, Instant, MsgHeader, Status,
     ipc::{IPC_BUFFER_BYTES, MAX_FRAME},
 };
-use axon_axi::dynamic::{Codec, Part};
+use axon_axi::dynamic::{Codec, Error, MethodCodec};
 use axon_rt::ipc;
 use core::fmt::{self, Write};
 
@@ -49,16 +49,6 @@ impl Services {
     ) -> Result<String, Status> {
         let schema = schema(key).ok_or(Status::NOT_FOUND)?;
         let doc = axon_axi::parse_and_validate(schema.source).map_err(|_| Status::BAD_STATE)?;
-        let protocol = doc
-            .protocols
-            .iter()
-            .find(|p| p.name == schema.protocol && p.id as u32 == schema.id())
-            .ok_or(Status::PROTOCOL_MISMATCH)?;
-        let ordinal = protocol
-            .methods
-            .iter()
-            .position(|m| m.name == method)
-            .ok_or(Status::NOT_FOUND)?;
         let imports = doc
             .imports
             .iter()
@@ -69,18 +59,34 @@ impl Services {
             })
             .collect::<Result<alloc::vec::Vec<_>, _>>()?;
         let imports: alloc::vec::Vec<_> = imports.iter().collect();
-        let codec = |part| {
-            Codec::new(&doc, &imports, schema.protocol, method, part)
-                .map_err(|_| Status::PROTOCOL_MISMATCH)
-        };
-        let args = codec(Part::Arguments)?;
-        let result = codec(Part::Return)?;
-        let payload = args.encode(json).map_err(|_| Status::INVALID_ARGS)?;
-        let reply = self.exchange(key, ordinal, &payload, |host, header, body| {
-            args.decode(body).map_err(|_| Status::PROTOCOL_MISMATCH)?;
-            host.dispatch_request(key, method, header, body, &result, approval)
-        })?;
-        result.decode(&reply).map_err(|_| Status::PROTOCOL_MISMATCH)
+        let codec =
+            MethodCodec::new(&doc, &imports, schema.protocol, method).map_err(|e| match e {
+                Error::UnknownMethod => Status::NOT_FOUND,
+                _ => Status::PROTOCOL_MISMATCH,
+            })?;
+        if codec.protocol_id() != schema.protocol_id() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        // This colocated route has no attachment table. Reject indices before
+        // submission, including in requests transformed by an interceptor.
+        let args = codec.arguments();
+        let result = codec.result();
+        let payload = args
+            .encode_with_handles(json, 0)
+            .map_err(|_| Status::INVALID_ARGS)?;
+        let reply = self.exchange(
+            key,
+            codec.ordinal().into(),
+            &payload,
+            |host, header, body| {
+                args.decode_with_handles(body, 0)
+                    .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+                host.dispatch_request(key, method, header, body, result, approval)
+            },
+        )?;
+        result
+            .decode_with_handles(&reply, 0)
+            .map_err(|_| Status::PROTOCOL_MISMATCH)
     }
 
     pub(super) fn exchange(
@@ -159,7 +165,12 @@ impl Services {
         let receive = reactor.timeout(pending.receive(&mut frame), expires);
         let reply = self.runtime.block_on(receive)?.flatten()?;
         encoded?;
-        if reply.header.protocol != header.protocol || reply.header.method != header.method {
+        if reply.header
+            != (MsgHeader {
+                len: reply.payload.len() as u32,
+                ..header
+            })
+        {
             return Err(Status::PROTOCOL_MISMATCH);
         }
         Ok(reply.payload.to_vec())
