@@ -207,11 +207,12 @@ pub fn run(
     cpus: u32,
     memory: u64,
 ) -> Result<bool, Status> {
+    let archive_pages = archive.len().div_ceil(PAGE) as u64;
     let quota = Quota {
         kernel_bytes: 32 << 20,
         objects: 512,
         handles: 512,
-        phys_pages: 2048,
+        phys_pages: 2048 + archive_pages,
     };
     let root = Scope::root(quota, SlabAllocator)?;
     let child = Proc::create(
@@ -220,7 +221,7 @@ pub fn run(
             kernel_bytes: 12 << 20,
             objects: 128,
             handles: 128,
-            phys_pages: 512,
+            phys_pages: 512 + archive_pages,
         },
         "init",
         17,

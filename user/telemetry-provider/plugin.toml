@@ -1,0 +1,6 @@
+[plugin]
+name = "telemetry-provider"
+form = "process"
+
+[provide]
+telemetry = "example.Telemetry@1"

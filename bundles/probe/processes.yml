@@ -1,0 +1,4 @@
+packages: [lifecycle-probe, telemetry-provider]
+launch:
+  - {package: lifecycle-probe, config: [43, 0, 0, 0, 0, 0, 0, 0]}
+  - {package: telemetry-provider}

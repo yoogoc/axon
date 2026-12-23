@@ -184,6 +184,28 @@ impl Services {
                 self.binding_event(item.service, ServiceChange::Added);
             }
         }
+        let processes: alloc::vec::Vec<_> = self
+            .processes
+            .instances()
+            .map(|(id, name, keys)| (id, alloc::string::String::from(name), keys))
+            .collect();
+        for (id, name, keys) in processes {
+            for key in keys {
+                self.notify(Notification::ServiceAdded(ServiceAdded {
+                    key,
+                    instance: id,
+                    generation: 1,
+                }));
+            }
+            self.notify(Notification::StateChanged(StateChanged {
+                instance: Instance {
+                    id,
+                    name,
+                    state: InstanceState::Active,
+                },
+                generation: 1,
+            }));
+        }
         let mounts: alloc::vec::Vec<_> = self.files.namespace.mounts().copied().collect();
         for mount in mounts {
             self.notify(Notification::FsMounted(FsMounted {
@@ -272,6 +294,36 @@ impl Services {
     }
 
     pub fn shutdown(&mut self) -> Result<(), Status> {
+        let mut processes = core::mem::take(&mut self.processes);
+        let mut removed = 0;
+        let departing: alloc::vec::Vec<_> = processes
+            .instances()
+            .rev()
+            .map(|(id, name, keys)| (id, alloc::string::String::from(name), keys))
+            .collect();
+        processes.stop(&mut self.runtime)?;
+        for (id, name, keys) in departing {
+            for key in keys {
+                let event = ServiceRemoved {
+                    key,
+                    instance: id,
+                    generation: 1,
+                };
+                self.notify(Notification::ServiceRemoved(event.clone()));
+                if matches!(self.observer.recent.borrow().back(), Some(Notification::ServiceRemoved(last)) if last == &event)
+                {
+                    removed += 1;
+                }
+            }
+            self.notify(Notification::StateChanged(StateChanged {
+                instance: Instance {
+                    id,
+                    name,
+                    state: InstanceState::Disposed,
+                },
+                generation: 1,
+            }));
+        }
         // Bypass the polling interval, but don't let new IRQs delay exit forever.
         self.pull_kernel_logs(32)?;
         self.journal
@@ -282,7 +334,6 @@ impl Services {
         self.counter.set(false).map_err(|_| Status::BAD_STATE)?;
         self.counter_changed(before);
         let services: alloc::vec::Vec<_> = self.realm.instances().collect();
-        let mut removed = 0;
         for item in services.into_iter().rev() {
             self.realm
                 .stop(item.service)

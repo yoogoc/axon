@@ -247,6 +247,8 @@ impl<P: ?Sized + 'static> Client<P> {
 /// Realmd grants separate import and export lists; sharing a local host
 /// registry is not permission to resolve every installed service.
 pub struct Ctx {
+    imports: Vec<process::Import>,
+    providers: Vec<process::Provider>,
     services: &'static [ServiceKey<'static>],
     exports: &'static [ServiceKey<'static>],
     registry: Registry,
@@ -271,6 +273,8 @@ impl Ctx {
         exports: &'static [ServiceKey<'static>],
     ) -> Self {
         Self {
+            imports: Vec::new(),
+            providers: Vec::new(),
             services,
             exports,
             registry,
@@ -298,13 +302,14 @@ impl Ctx {
         self.services
             .iter()
             .copied()
+            .chain(self.imports.iter().map(|grant| grant.key))
             .find(|service| service.0 == key)
     }
     pub fn is_disposed(&self) -> bool {
         self.disposed.get()
     }
     pub const fn service_count(&self) -> usize {
-        self.services.len()
+        self.services.len() + self.imports.len()
     }
     pub fn provide(&self, key: &'static str) -> Result<ServiceKey<'static>, Error> {
         if self.is_disposed() {

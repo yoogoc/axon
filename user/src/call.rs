@@ -139,25 +139,62 @@ impl Services {
         json: &str,
         approval: Approval,
     ) -> Result<String, Status> {
-        let schema = schema(key).ok_or(Status::NOT_FOUND)?;
-        let doc = axon_axi::parse_and_validate(schema.source).map_err(|_| Status::BAD_STATE)?;
+        let remote = self.processes.slot(key);
+        let (source, protocol, id) = if let Some(slot) = remote {
+            let entry = crate::process_group::schema(slot)?;
+            (entry.source, entry.protocol, entry.id)
+        } else {
+            let entry = schema(key).ok_or(Status::NOT_FOUND)?;
+            (entry.source, entry.protocol, entry.protocol_id())
+        };
+        let doc = axon_axi::parse_and_validate(source).map_err(|_| Status::BAD_STATE)?;
         let imports = doc
             .imports
             .iter()
             .map(|import| {
-                let source = crate::services::package_source(&import.path, import.version)
+                let source = crate::process_group::package_source(&import.path, import.version)
                     .ok_or(Status::PROTOCOL_MISMATCH)?;
                 axon_axi::parse_and_validate(source).map_err(|_| Status::BAD_STATE)
             })
             .collect::<Result<alloc::vec::Vec<_>, _>>()?;
         let imports: alloc::vec::Vec<_> = imports.iter().collect();
-        let codec =
-            MethodCodec::new(&doc, &imports, schema.protocol, method).map_err(|e| match e {
-                Error::UnknownMethod => Status::NOT_FOUND,
-                _ => Status::PROTOCOL_MISMATCH,
-            })?;
-        if codec.protocol_id() != schema.protocol_id() {
+        let codec = MethodCodec::new(&doc, &imports, protocol, method).map_err(|e| match e {
+            Error::UnknownMethod => Status::NOT_FOUND,
+            _ => Status::PROTOCOL_MISMATCH,
+        })?;
+        if codec.protocol_id() != id {
             return Err(Status::PROTOCOL_MISMATCH);
+        }
+        if let Some(slot) = remote {
+            use axon_axi::rpc::Slot as _;
+            let declaration = doc
+                .protocols
+                .iter()
+                .find(|item| item.id == id)
+                .and_then(|item| item.methods.get(codec.ordinal() as usize))
+                .ok_or(Status::PROTOCOL_MISMATCH)?;
+            if declaration
+                .annotations
+                .iter()
+                .any(|item| matches!(item, axon_axi::Annotation::RequiresApproval))
+            {
+                return Err(Status::ACCESS_DENIED);
+            }
+            let body = codec
+                .arguments()
+                .encode_with_handles(json, 0)
+                .map_err(|_| Status::INVALID_ARGS)?;
+            let reactor = self.runtime.reactor();
+            let grant = slot.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT)?;
+            let client = Slot::new(reactor.clone(), grant);
+            let call = client.call(id as u32, codec.ordinal(), &body);
+            let reply = self
+                .runtime
+                .block_on(reactor.timeout(call, crate::plugin_process::deadline()?))???;
+            return codec
+                .result()
+                .decode_with_handles(&reply, 0)
+                .map_err(|_| Status::PROTOCOL_MISMATCH);
         }
         if key == "net.socket" {
             return self.socket_call(&codec, json);

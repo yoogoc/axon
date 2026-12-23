@@ -25,6 +25,7 @@ mod network;
 mod notifications;
 mod patches;
 mod plugin_process;
+mod process_group;
 mod resolver;
 mod runtime_test;
 mod services;
@@ -132,19 +133,20 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         alloc::format!("AXI profile planned {} services", plan.len()),
     )?;
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
-        let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
-        let counter_manifest = fs.get("demo-counter.manifest").ok_or(Status::NOT_FOUND)?;
         let mut host = services::Services::start(
             scope,
             record.region,
             composition,
             early,
             &mut devices,
-            counter,
-            counter_manifest,
+            &fs,
             kernel_log,
         )?;
         host.replay_patches(startup)?;
+        host.processes =
+            process_group::Group::start(scope, &fs, profile, &mut host.runtime, |key| {
+                host.realm.slot(key)
+            })?;
         host.announce();
         axon_rt::println!(
             "journald: replayed {} records",
@@ -165,6 +167,11 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     drop(kernel_log);
     devices::Rng::open(&mut devices)?.seed()?;
     runtime_test::run(scope)?;
+    {
+        let mut runtime = axon_rt::executor::Runtime::new(scope)?;
+        process_group::Group::start(scope, &fs, profile, &mut runtime, |_| None)?
+            .stop(&mut runtime)?;
+    }
     runtime_test::process::run(scope, &fs)?;
     axon_rt::println!("axon-rt: shared Port, timeout cancellation and join passed");
     let image = Elf::parse(fs.get(&name).ok_or(Status::BAD_STATE)?, 183, 0x6000_0000)

@@ -114,7 +114,28 @@ fn expand(
             format!("expected plugin name {:?} from {path}", data.plugin.name),
         ));
     }
+    let imports = data
+        .inject
+        .iter()
+        .map(|(key, service)| {
+            let (protocol, optional) = match service {
+                Service::Protocol(protocol) => (protocol, false),
+                Service::Details { protocol, optional } => (protocol, optional.unwrap_or(false)),
+            };
+            quote! { (#key, #protocol, #optional) }
+        })
+        .collect::<Vec<_>>();
     check("inject", &inject, data.inject, &manifest)?;
+    let exports = data
+        .provide
+        .iter()
+        .map(|(key, service)| {
+            let protocol = match service {
+                Service::Protocol(protocol) | Service::Details { protocol, .. } => protocol,
+            };
+            quote! { (#key, #protocol) }
+        })
+        .collect::<Vec<_>>();
     check("provide", &provide, data.provide, &manifest)?;
     check("intercept", &intercept, data.intercept, &manifest)?;
 
@@ -128,7 +149,9 @@ fn expand(
         impl #generics #ident #ty #bounds {
             pub const PLUGIN_NAME: &'static str = #name;
             pub const INJECT: &'static [&'static str] = &[#(#inject),*];
+            pub const IMPORTS: &'static [(&'static str, &'static str, bool)] = &[#(#imports),*];
             pub const PROVIDE: &'static [&'static str] = &[#(#provide),*];
+            pub const EXPORTS: &'static [(&'static str, &'static str)] = &[#(#exports),*];
             pub const INTERCEPT: &'static [&'static str] = &[#(#intercept),*];
         }
     })

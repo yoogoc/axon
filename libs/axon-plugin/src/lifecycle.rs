@@ -92,6 +92,9 @@ impl<P: Plugin, S: State> Instance<P, S> {
                 _ => LifecycleError::InvalidState,
             });
         }
+        if !host.ctx.providers_ready() {
+            return Err(LifecycleError::InvalidState);
+        }
         self.phase.replace(Phase::Active(host));
         Ok(())
     }

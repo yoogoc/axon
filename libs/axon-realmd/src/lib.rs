@@ -11,6 +11,7 @@ pub mod events;
 pub mod journal;
 pub mod manager;
 pub mod patch;
+pub mod process_plan;
 pub mod profile;
 pub mod profile_loader;
 pub mod sysgraph;

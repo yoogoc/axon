@@ -22,7 +22,7 @@ pub fn prepare_with_patch(
         release,
         cmdline,
         profile,
-        crate::bundles::compile(profile)?,
+        crate::bundles::profile_source(profile),
         patch,
     )
 }
@@ -31,14 +31,16 @@ pub fn prepare_composition(
     release: bool,
     cmdline: &str,
     profile: super::qemu::Profile,
-    realm_patch: Vec<u8>,
+    source: &str,
     patch: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let composition = crate::bundles::compose(profile, source)?;
+    let realm_patch = &composition.realm;
     let startup = patch
         .map(|path| {
             let source =
                 fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            crate::bundles::startup(profile, &realm_patch, &source)
+            crate::bundles::startup(profile, realm_patch, &source)
                 .map_err(|e| format!("{}: {e}", path.display()))
         })
         .transpose()?;
@@ -72,18 +74,13 @@ pub fn prepare_composition(
     let fuzz = fs::read(bin.join("fuzz"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
     let mmap_client = fs::read(bin.join("mmap-client"))?;
-    let instance = fs::read(bin.join("demo-instance"))?;
-    let counter = fs::read(bin.join("demo-counter"))?;
+    let packages = composition.package_files(&bin)?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
-    let counter_manifest =
-        crate::manifest::compile(include_str!("../../user/demo-counter/plugin.toml"))?;
     for (name, bytes) in [
         ("init", &init),
         ("utest-runner", &runner),
         ("mmap-client", &mmap_client),
         ("fuzz", &fuzz),
-        ("demo-instance", &instance),
-        ("demo-counter", &counter),
         ("demo-kvd", &kvd),
     ] {
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
@@ -93,21 +90,20 @@ pub fn prepare_composition(
         prepare_root()?;
     }
     let profile_manifest = profile.manifest();
-    let instance_manifest =
-        crate::manifest::compile(include_str!("../../user/demo-instance/plugin.toml"))?;
     let mut entries: Vec<(&str, &[u8])> = vec![
         ("init", &init),
         ("utest-runner", &runner),
         ("mmap-client", &mmap_client),
         ("fuzz", &fuzz),
-        ("demo-instance", &instance),
-        ("demo-counter", &counter),
         ("demo-kvd", &kvd),
         ("profile", &profile_manifest),
-        ("realm.patch", &realm_patch),
-        ("demo-instance.manifest", &instance_manifest),
-        ("demo-counter.manifest", &counter_manifest),
+        ("realm.patch", realm_patch),
     ];
+    entries.extend(
+        packages
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice())),
+    );
     if let Some(bytes) = startup.as_deref() {
         entries.push(("startup.patch", bytes));
     }
