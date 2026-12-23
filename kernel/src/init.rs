@@ -311,17 +311,18 @@ pub fn run(
         Rights::MANAGE | Rights::INSPECT,
     )?;
     let logger = root.create_object(axon_abi::ObjKind::DebugLog, |header| Ok(DebugLog(header)))?;
-    let log = export(&child, &root, logger, Rights::WRITE)?;
+    let log = export(&child, &root, logger.clone(), Rights::WRITE)?;
     use axon_abi::bootstrap::Bootstrap;
     let mut payload = [0; 64];
     let drivers = if let Some((window, layout)) = virtio {
         let memory = driver_memory(&child, &root, window.region())?;
         let drivers = Endpoint::new(&child.scope)?;
         let handle = export(&child, &child.scope, drivers.clone(), Rights::READ)?;
+        let reader = export(&child, &root, logger, Rights::READ)?;
         let record = Message::snapshot(
             &child.scope,
             axon_abi::bootstrap::VirtioLayout::HEADER,
-            |body| layout.pack(memory, body),
+            |body| layout.pack(memory, reader, body),
         )?;
         Endpoint::submit(&drivers, 0, record)?;
         handle

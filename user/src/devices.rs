@@ -36,10 +36,12 @@ impl Devices {
     /// # Safety
     /// Called once with the initial process's kernel-only bootstrap endpoint.
     /// Its VMAR mappings must be retained while any driver is live.
-    pub unsafe fn receive(endpoint: Handle) -> Result<Self, Status> {
+    pub unsafe fn receive(endpoint: Handle) -> Result<(Self, axon_sys::OwnedHandle), Status> {
         let mut buf = alloc::vec![0; MAX_FRAME];
         let record = axon_sys::ipc::reply_recv(endpoint, None, &mut buf, Instant(0))?;
-        let (memory, layout) = VirtioLayout::unpack(record.header, record.payload)?;
+        let (memory, layout, reader) = VirtioLayout::unpack(record.header, record.payload)?;
+        // SAFETY: a distinct entry installed by the kernel for this one-shot receiver.
+        let reader = unsafe { axon_sys::OwnedHandle::from_raw(reader) };
         let align = DriverMemory::DMA_SIZE.next_power_of_two();
         if !memory.physical[0].is_multiple_of(align)
             || memory
@@ -76,14 +78,17 @@ impl Devices {
                 Err(error) => return Err(driver_error(error)),
             }
         }
-        Ok(Self {
-            memory,
-            layout,
-            available,
-            inventory,
-            pending: None,
-            pages: 0,
-        })
+        Ok((
+            Self {
+                memory,
+                layout,
+                available,
+                inventory,
+                pending: None,
+                pages: 0,
+            },
+            reader,
+        ))
     }
     pub fn bind_pending(&mut self, instance: u64) -> Result<(), Status> {
         if let Some(path) = self.pending.take() {

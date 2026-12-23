@@ -153,31 +153,37 @@ pub struct VirtioLayout {
 impl VirtioLayout {
     pub const STRIDE: u64 = 512;
     pub const LEN: usize = 72;
-    /// Methods 2 and 3 carried only six and seven DMA frames respectively.
+    /// Method 5 adds a separate read-only debuglog grant for colocated logd.
     pub const HEADER: MsgHeader = MsgHeader {
-        method: 4,
-        len: (DriverMemory::LEN + Self::LEN) as u32,
+        method: 5,
+        len: (DriverMemory::LEN + Self::LEN + 4) as u32,
         ..Bootstrap::HEADER
     };
-    pub fn pack(self, memory: DriverMemory, body: &mut [u8]) -> Result<(), Status> {
-        if body.len() != Self::HEADER.len as usize {
+    pub fn pack(self, memory: DriverMemory, reader: Handle, body: &mut [u8]) -> Result<(), Status> {
+        if reader == Handle::INVALID || body.len() != Self::HEADER.len as usize {
             return Err(Status::INVALID_ARGS);
         }
         let (words, layout) = body.split_at_mut(DriverMemory::LEN);
         for (dst, value) in words.as_chunks_mut::<8>().0.iter_mut().zip(memory.words()) {
             *dst = value.to_le_bytes();
         }
-        layout.copy_from_slice(&self.encode());
+        layout[..Self::LEN].copy_from_slice(&self.encode());
+        layout[Self::LEN..].copy_from_slice(&reader.as_raw().to_le_bytes());
         Ok(())
     }
-    pub fn unpack(header: MsgHeader, body: &[u8]) -> Result<(DriverMemory, Self), Status> {
+    pub fn unpack(header: MsgHeader, body: &[u8]) -> Result<(DriverMemory, Self, Handle), Status> {
         if header != Self::HEADER || body.len() != header.len as usize {
             return Err(Status::INVALID_ARGS);
         }
         let (memory, layout) = body.split_at(DriverMemory::LEN);
         let chunks = memory.as_chunks::<8>().0;
         let words = core::array::from_fn(|i| u64::from_le_bytes(chunks[i]));
-        Ok((DriverMemory::decode(words)?, Self::decode(layout)?))
+        let (layout, raw) = layout.split_at(Self::LEN);
+        let reader = Handle::from_raw(u32::from_le_bytes(raw.try_into().unwrap()));
+        if reader == Handle::INVALID {
+            return Err(Status::INVALID_ARGS);
+        }
+        Ok((DriverMemory::decode(words)?, Self::decode(layout)?, reader))
     }
     fn encode(self) -> [u8; Self::LEN] {
         let mut body = [0; Self::LEN];
@@ -226,11 +232,22 @@ fn layout_requires_one_distinct_spi_per_transport() {
         ],
     };
     let mut frame = [0; VirtioLayout::HEADER.len as usize];
-    layout.pack(mem, &mut frame).unwrap();
+    let reader = Handle::from_raw(0x8000_0042);
+    assert!(layout.pack(mem, Handle::INVALID, &mut frame).is_err());
+    layout.pack(mem, reader, &mut frame).unwrap();
     assert_eq!(
         VirtioLayout::unpack(VirtioLayout::HEADER, &frame),
-        Ok((mem, layout))
+        Ok((mem, layout, reader))
     );
+    let no_reader = MsgHeader {
+        method: 4,
+        len: 168,
+        ..VirtioLayout::HEADER
+    };
+    assert!(VirtioLayout::unpack(no_reader, &frame[..168]).is_err());
+    let mut invalid = frame;
+    invalid[168..].fill(0);
+    assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &invalid).is_err());
     let old = MsgHeader {
         method: 2,
         len: 136,

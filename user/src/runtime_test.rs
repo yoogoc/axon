@@ -9,6 +9,49 @@ pub(super) mod handoff;
 pub(super) mod process;
 mod typed;
 
+pub fn debuglog(reader: &OwnedHandle, writer: Handle, bootfs: Handle) -> Result<(), Status> {
+    use axon_abi::debuglog::{SIZE, decode};
+    let log = reader.as_handle();
+    let size = SIZE as u64;
+    let mut row = [0xa5; SIZE];
+    // SAFETY: the test owns row. The deliberately overflowing user range
+    // cannot alias a live allocation, and must fail without moving the cursor.
+    unsafe {
+        let dst = row.as_mut_ptr() as u64;
+        if axon_sys::debuglog_read(writer, 0, dst, size) != Err(Status::ACCESS_DENIED)
+            || axon_sys::debuglog_read(writer, 0, u64::MAX, 0) != Err(Status::ACCESS_DENIED)
+            || axon_sys::debuglog_read(bootfs, 0, dst, size) != Err(Status::BAD_HANDLE)
+            || axon_sys::debuglog_read(Handle::INVALID, 0, dst, size) != Err(Status::BAD_HANDLE)
+            || axon_sys::debuglog_read(log, 0, dst, size - 1) != Err(Status::INVALID_ARGS)
+            || axon_sys::debuglog_read(log, u64::MAX, dst, size) != Err(Status::SHOULD_WAIT)
+            || axon_sys::debuglog_write(log, b"x".as_ptr() as u64, 1) != Err(Status::ACCESS_DENIED)
+            || reader.try_clone().err() != Some(Status::ACCESS_DENIED)
+            || row != [0xa5; SIZE]
+        {
+            return Err(Status::BAD_STATE);
+        }
+        match axon_sys::debuglog_read(log, 0, u64::MAX, size) {
+            Err(Status::INVALID_ADDRESS) => (),
+            // log=off or no exportable messages at this level.
+            Err(Status::SHOULD_WAIT) => return Ok(()),
+            _ => return Err(Status::BAD_STATE),
+        }
+        axon_sys::debuglog_read(log, 0, dst, size)?;
+        let first = decode(&row)?;
+        let mut again = [0; SIZE];
+        axon_sys::debuglog_read(log, first.seq, again.as_mut_ptr() as u64, size)?;
+        if row != again {
+            return Err(Status::BAD_STATE);
+        }
+        axon_rt::println!(
+            "debuglog: split rights and copy retry verified at seq={} time={}",
+            first.seq,
+            first.time
+        );
+    }
+    Ok(())
+}
+
 pub fn run(parent: Handle) -> Result<(), Status> {
     // SAFETY: the test Scope owns both endpoints; no handles escape this test.
     let scope =

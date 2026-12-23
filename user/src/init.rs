@@ -124,7 +124,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         alloc::format!("AXI profile planned {} services", plan.len()),
     )?;
     // SAFETY: the kernel grants this endpoint and its mappings only to init.
-    let mut devices = unsafe { devices::Devices::receive(record.drivers)? };
+    let (mut devices, reader) = unsafe { devices::Devices::receive(record.drivers)? };
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
         let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
         let mut host =
@@ -147,6 +147,8 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         );
     }
     // The self-test profile has no persistent driver host.
+    runtime_test::debuglog(&reader, record.log, record.bootfs)?;
+    drop(reader);
     devices::Rng::open(&mut devices)?.seed()?;
     runtime_test::run(scope)?;
     runtime_test::process::run(scope, &fs)?;
