@@ -852,7 +852,7 @@ fn config_rollback(
     greet(runtime)?;
     let first = runtime
         .block_on(reactor.timeout(client.call(protocol, u16::MAX, &[]), deadline()?))???;
-    if first != 1u64.to_le_bytes() || group.interceptor_count("hello-audit")? != 2 {
+    if first != 1u64.to_le_bytes() || group.interceptor_count("hello-audit:hello")? != 2 {
         return Err(Status::BAD_STATE);
     }
     group.set_interceptor(name, "hello", false, runtime, &mut events, |_| Ok(()))?;
@@ -863,6 +863,39 @@ fn config_rollback(
     }
     axon_rt::println!(
         "realmd: reverse attachment retained declared interceptor order and promoted next hop on detach"
+    );
+    let audit =
+        |key: &str, enabled| ProcessEdit::Intercept("hello-audit".into(), key.into(), enabled);
+    let switch = [audit("hello", false), audit("telemetry.stats", true)];
+    group.commit_batch(&switch, parent, runtime, &mut events, |_| Ok(()))?;
+    let stats = group.slot("telemetry.stats").ok_or(Status::NOT_FOUND)?;
+    let stats_protocol = axon_rt::axi::protocol_id(stats)? as u32;
+    let stats = Slot::new(
+        reactor.clone(),
+        stats.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT)?,
+    );
+    let total = |runtime: &mut Runtime| {
+        runtime.block_on(reactor.timeout(stats.call(stats_protocol, 0, &[]), deadline()?))??
+    };
+    total(runtime)?;
+    if group.interceptor_count("hello-audit:hello") != Err(Status::NOT_FOUND)
+        || group.interceptor_count("hello-audit:telemetry.stats")? != 1
+    {
+        return Err(Status::BAD_STATE);
+    }
+    group.set_interceptor("hello-audit", "hello", true, runtime, &mut events, |_| {
+        Ok(())
+    })?;
+    greet(runtime)?;
+    total(runtime)?;
+    if group.interceptor_count("hello-audit:hello")? != 1
+        || group.interceptor_count("hello-audit:telemetry.stats")? != 2
+    {
+        return Err(Status::BAD_STATE);
+    }
+    drop(stats);
+    axon_rt::println!(
+        "realmd: multi-target interceptor switched bindings and counted independent protocols"
     );
     drop(client);
     group.stop(runtime)?;
