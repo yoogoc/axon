@@ -118,10 +118,11 @@ impl Devices {
         ))
     }
     pub fn bind_pending(&mut self, instance: u64) -> Result<(), Status> {
-        if let Some(path) = self.pending.take() {
+        if let Some(path) = self.pending.as_deref() {
             self.inventory
-                .bind_driver(&path, instance)
+                .bind_driver(path, instance)
                 .map_err(|_| Status::BAD_STATE)?;
+            self.pending = None;
         }
         Ok(())
     }
