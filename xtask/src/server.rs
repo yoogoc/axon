@@ -120,13 +120,22 @@ fn echo(addr: SocketAddr) -> Result<()> {
 }
 
 pub fn run(release: bool) -> Result<()> {
+    crate::build(release)?;
+    mount_profiles(release)?;
+    minimal(release)?;
+    network_sessions(release)
+}
+
+pub fn test_network(release: bool) -> Result<()> {
+    crate::build(release)?;
+    network_sessions(release)
+}
+
+fn network_sessions(release: bool) -> Result<()> {
     let mut options = qemu::Options::parse(&[])?;
     options.profile = qemu::Profile::Server;
     options.release = release;
     options.cmdline = "log=info".into();
-    crate::build(release)?;
-    mount_profiles(release)?;
-    minimal(release)?;
     crate::image::prepare(release, &options.cmdline, options.profile)?;
     let path = format!("target/test-server-{}.journal", std::process::id());
     crate::journal::provision(&path, true)?;
