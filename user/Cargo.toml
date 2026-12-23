@@ -50,6 +50,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "stats-probe"
+path = "src/stats_probe.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "process-probe"
 path = "src/process_probe.rs"
 test = false

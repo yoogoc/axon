@@ -108,6 +108,7 @@ struct Running<'boot> {
     external: BTreeMap<String, OwnedHandle>,
     slot_scope: Option<OwnedHandle>,
     active: Option<Generation>,
+    pending: bool,
     generation: u64,
     restarts: u64,
     supervisor: Supervisor,
@@ -115,6 +116,9 @@ struct Running<'boot> {
 
 impl Running<'_> {
     fn state(&self) -> &'static str {
+        if self.pending {
+            return "pending";
+        }
         match self.supervisor.status() {
             RestartStatus::Waiting { .. } => "waiting",
             RestartStatus::CircuitOpen => "circuit-open",
@@ -259,7 +263,9 @@ impl Running<'_> {
             instance: Instance {
                 id: self.id,
                 name: self.package.manifest.name.clone(),
-                state: if active {
+                state: if self.pending {
+                    InstanceState::Pending
+                } else if active {
                     InstanceState::Active
                 } else {
                     InstanceState::Failed
@@ -274,8 +280,17 @@ impl Running<'_> {
         parent: Handle,
         runtime: &mut Runtime,
         exception_deadline: axon_abi::Instant,
+        ready: bool,
         resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
     ) -> Result<(), Status> {
+        if !ready {
+            if let Some(active) = self.active.take() {
+                self.pending = true;
+                let unbind = self.unbind();
+                return unbind.and(active.stop(runtime));
+            }
+            return Ok(());
+        }
         let policy = match self.package.manifest.restart {
             axon_realmd::manager::wire::RestartPolicy::Always => RestartPolicy::Always,
             axon_realmd::manager::wire::RestartPolicy::OnFailure => RestartPolicy::OnFailure,
@@ -313,13 +328,17 @@ impl Running<'_> {
                 .report_exit(true, crate::devices::now_ms()? as u64, limits);
             return unbind.and(reclaim);
         }
-        if self
-            .supervisor
-            .take_due(crate::devices::now_ms()? as u64)
-            .is_some()
+        let resume = core::mem::take(&mut self.pending);
+        if resume
+            || self
+                .supervisor
+                .take_due(crate::devices::now_ms()? as u64)
+                .is_some()
         {
             self.generation = self.generation.wrapping_add(1);
-            self.restarts = self.restarts.saturating_add(1);
+            if !resume {
+                self.restarts = self.restarts.saturating_add(1);
+            }
             if let Err(error) = self.launch(parent, runtime, resolve) {
                 axon_rt::println!(
                     "realmd: process {} launch failed: {:?}",
@@ -515,6 +534,9 @@ impl<'boot> Group<'boot> {
                 let mut external = BTreeMap::new();
                 if package.manifest.restart != axon_realmd::manager::wire::RestartPolicy::Never
                     || package.manifest.resources.is_empty()
+                    || package.manifest.injects.iter().any(|dependency| {
+                        !dependency.optional && group.slot(&dependency.service.key).is_some()
+                    })
                 {
                     for dependency in &package.manifest.injects {
                         let key = &dependency.service.key;
@@ -573,6 +595,7 @@ impl<'boot> Group<'boot> {
                     external,
                     slot_scope,
                     active: None,
+                    pending: false,
                     generation: 1,
                     restarts: 0,
                     supervisor: Supervisor::default(),
@@ -785,7 +808,14 @@ impl<'boot> Group<'boot> {
             let (before, after) = self.instances.split_at_mut(index);
             let running = &mut after[0];
             let previous = (running.generation, running.active.is_some());
-            let result = running.poll(parent, runtime, exception_deadline, |key| {
+            let ready = running.package.manifest.injects.iter().all(|dependency| {
+                dependency.optional
+                    || before
+                        .iter()
+                        .find(|item| item.slots.contains_key(&dependency.service.key))
+                        .is_none_or(|item| item.active.is_some())
+            });
+            let result = running.poll(parent, runtime, exception_deadline, ready, |key| {
                 before.iter().find_map(|item| item.slots.get(key))
             });
             let generation = running.generation;
