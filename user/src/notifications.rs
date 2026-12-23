@@ -142,6 +142,10 @@ impl Services {
             }),
         };
         self.notify(binding);
+        self.instance_state(instance, current);
+    }
+
+    fn instance_state(&mut self, id: u64, current: axon_realmd::Instance) {
         let state = match current.lifecycle {
             Lifecycle::Active => InstanceState::Active,
             Lifecycle::Disposed => InstanceState::Disposed,
@@ -152,12 +156,24 @@ impl Services {
         };
         self.notify(Notification::StateChanged(StateChanged {
             instance: Instance {
-                id: instance,
-                name: name.into(),
+                id,
+                name: current.service.into(),
                 state,
             },
-            generation,
+            generation: current.generation,
         }));
+    }
+
+    /// The counter intercepts an existing Slot. It has an instance identity
+    /// but must not generate a fictitious service binding. Compare only at
+    /// publication boundaries, never while a patch is staged.
+    pub fn counter_changed(&mut self, before: axon_realmd::Instance) {
+        let after = self.counter.instance();
+        if after.generation != 0
+            && (before.generation != after.generation || before.lifecycle != after.lifecycle)
+        {
+            self.instance_state(axon_realmd::builtin::FS_COUNTER, after);
+        }
     }
 
     pub fn announce(&mut self) {
@@ -178,6 +194,9 @@ impl Services {
             }));
         }
         self.observe_link();
+        if self.counter.active() {
+            self.instance_state(axon_realmd::builtin::FS_COUNTER, self.counter.instance());
+        }
     }
 
     pub fn observe_link(&mut self) {
@@ -200,8 +219,9 @@ impl Services {
         }
     }
 
-    pub fn finish_commit(&mut self) {
+    pub fn finish_commit(&mut self, counter_before: axon_realmd::Instance) {
         if let Some((applied, rebound)) = self.committed.take() {
+            self.counter_changed(counter_before);
             if rebound {
                 self.rebound();
             }
@@ -258,7 +278,9 @@ impl Services {
             .borrow_mut()
             .flush()
             .map_err(|_| Status::BAD_STATE)?;
+        let before = self.counter.instance();
         self.counter.set(false).map_err(|_| Status::BAD_STATE)?;
+        self.counter_changed(before);
         let services: alloc::vec::Vec<_> = self.realm.instances().collect();
         let mut removed = 0;
         for item in services.into_iter().rev() {

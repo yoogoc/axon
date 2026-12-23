@@ -65,7 +65,12 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                         Err(error) => write!(host.console, "egress: {error:?}\r\n"),
                     }.map_err(|_| Status::BAD_STATE)?;
                 }
-                "realm" if arg.starts_with("counter ") => host.counter.command(arg[8..].trim(), &mut host.console).map_err(|_| Status::BAD_STATE)?,
+                "realm" if arg.starts_with("counter ") => {
+                    let before = host.counter.instance();
+                    let result = host.counter.command(arg[8..].trim(), &mut host.console);
+                    host.counter_changed(before);
+                    result.map_err(|_| Status::BAD_STATE)?;
+                }
                 "realm" | "slot" => host.inspect(cmd, arg.trim()).map_err(|_| Status::BAD_STATE)?,
                 "ls" | "cat" | "cd" | "pwd" | "mount" => host.files
                     .command(cmd, arg.trim(), &mut host.console)
@@ -80,7 +85,9 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
 }
 
 pub fn poll_services(host: &mut Services) -> Result<(), Status> {
+    let before = host.counter.instance();
     host.counter.poll()?;
+    host.counter_changed(before);
     host.poll_logs()?;
     if let Some(subscription) = &mut host.subscription {
         subscription.poll();

@@ -251,9 +251,14 @@ impl Services {
         let pending = reactor.submit(slot, header, payload)?;
         let request = ipc::reply_recv(endpoint, None, &mut frame, deadline)?;
         // The Manager can enter another Endpoint during patch persistence.
-        let deferred = (key == "realm")
-            .then(axon_rt::executor::DeferredReply::take)
-            .transpose()?;
+        let deferred = if key == "realm" {
+            Some((
+                axon_rt::executor::DeferredReply::take()?,
+                self.counter.instance(),
+            ))
+        } else {
+            None
+        };
         // Always consume the reply, including provider-side errors.
         // An approval from the console is bound to the exact submitted bytes.
         // Non-management interceptors may still transform valid requests.
@@ -272,10 +277,10 @@ impl Services {
         drop(request);
         let error = encoded.as_ref().err().copied();
         let body = encoded.unwrap_or_default();
-        if let Some(saved) = deferred {
+        if let Some((saved, before)) = deferred {
             let sent = saved.send(header, plain(body));
             // A committed change requires notification even if ash canceled.
-            self.finish_commit();
+            self.finish_commit(before);
             sent?;
         } else {
             reply(endpoint, header, &body, &mut frame)?;

@@ -125,8 +125,11 @@ impl Counter {
             .binding
             .get()
     }
+    pub fn instance(&self) -> Instance {
+        self.0.get(NAME).unwrap()
+    }
     pub fn active(&self) -> bool {
-        self.0.get(NAME).unwrap().lifecycle == Lifecycle::Active
+        self.instance().lifecycle == Lifecycle::Active
     }
     pub fn set(&mut self, enabled: bool) -> Result<(), axon_realmd::Error> {
         if enabled {
