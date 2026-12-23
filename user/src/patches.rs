@@ -359,7 +359,7 @@ impl Services {
             } else {
                 Some(value.parse::<u64>().map_err(|_| fmt::Error)?)
             };
-            journal.set_retention(records);
+            journal.set_retention(records).map_err(|_| fmt::Error)?;
             return write!(
                 out,
                 "journal retention={:?} floor={}\r\n",

@@ -32,13 +32,16 @@ fn error(e: fat::Error<Error>) -> Error {
         fat::Error::Io(e) => e,
     }
 }
-fn segment(index: u64, count: u64) -> Sector {
+fn segment(index: u64, count: u64, retention: Option<u64>) -> Sector {
     let mut bytes = [0; 512];
     bytes[..8].copy_from_slice(b"AXJNL002");
     bytes[8..16].copy_from_slice(&count.to_le_bytes());
     bytes[16..24].copy_from_slice(&index.to_le_bytes());
     bytes[24..32].copy_from_slice(&(index * RECORDS_PER_FILE).to_le_bytes());
     bytes[32..40].copy_from_slice(&fat::FILE_SECTORS.to_le_bytes());
+    if index == 0 {
+        bytes[40..48].copy_from_slice(&retention.unwrap_or(0).to_le_bytes());
+    }
     seal(&mut bytes);
     bytes
 }
@@ -54,7 +57,7 @@ impl<D: Device> Storage<D> {
             files
                 .file(i)
                 .map_err(error)?
-                .write(0, &segment(i, 0))
+                .write(0, &segment(i, 0, None))
                 .map_err(error)?;
         }
         files.sync()?;
@@ -63,16 +66,17 @@ impl<D: Device> Storage<D> {
     pub fn open(
         mut device: D,
         mut visit: impl FnMut(super::Record<'_>) -> Result<(), Error>,
-    ) -> Result<(Self, u64), Error> {
+    ) -> Result<(Self, u64, Option<u64>), Error> {
         let mut sector = [0; 512];
-        let (mut store, count) = match device.sectors() {
+        let (mut store, count, retention) = match device.sectors() {
             SECTORS => {
                 device.read(0, &mut sector)?;
                 let count = word(&sector, 8);
-                if count >= SECTORS || sector != header(count) {
+                let retention = (word(&sector, 24) != 0).then_some(word(&sector, 24));
+                if count >= SECTORS || sector != header(count, retention) {
                     return Err(Error::Corrupt);
                 }
-                (Self::Boot(device), count)
+                (Self::Boot(device), count, retention)
             }
             IMAGE_SECTORS => {
                 let mut files = Files::open(Disk(device)).map_err(error)?;
@@ -82,7 +86,8 @@ impl<D: Device> Storage<D> {
                     .read(0, &mut sector)
                     .map_err(error)?;
                 let count = word(&sector, 8);
-                if count > 2 * RECORDS_PER_FILE || sector != segment(0, count) {
+                let retention = (word(&sector, 40) != 0).then_some(word(&sector, 40));
+                if count > 2 * RECORDS_PER_FILE || sector != segment(0, count, retention) {
                     return Err(Error::Corrupt);
                 }
                 files
@@ -90,10 +95,10 @@ impl<D: Device> Storage<D> {
                     .map_err(error)?
                     .read(0, &mut sector)
                     .map_err(error)?;
-                if sector != segment(1, 0) {
+                if sector != segment(1, 0, None) {
                     return Err(Error::Corrupt);
                 }
-                (Self::Segments(files), count)
+                (Self::Segments(files), count, retention)
             }
             _ => return Err(Error::Invalid),
         };
@@ -108,7 +113,7 @@ impl<D: Device> Storage<D> {
             Self::Segments(_) => (count + 1).min(store.capacity()),
         };
         store.blank(count, end)?;
-        Ok((store, count))
+        Ok((store, count, retention))
     }
     pub fn scan_batches(
         &mut self,
@@ -200,11 +205,11 @@ impl<D: Device> Storage<D> {
                 .map_err(error),
         }
     }
-    pub fn publish(&mut self, end: u64) -> Result<(), Error> {
+    pub fn publish(&mut self, end: u64, retention: Option<u64>) -> Result<(), Error> {
         match self {
             Self::Boot(d) => {
                 d.flush()?;
-                d.write(0, &header(end))?;
+                d.write(0, &header(end, retention))?;
                 d.flush()
             }
             Self::Segments(files) => {
@@ -212,7 +217,34 @@ impl<D: Device> Storage<D> {
                 files
                     .file(0)
                     .map_err(error)?
-                    .write(0, &segment(0, end))
+                    .write(0, &segment(0, end, retention))
+                    .map_err(error)?;
+                files.sync()
+            }
+        }
+    }
+
+    pub fn set_retention(&mut self, retention: Option<u64>) -> Result<(), Error> {
+        match self {
+            Self::Boot(d) => {
+                let mut sector = [0; 512];
+                d.read(0, &mut sector)?;
+                let count = word(&sector, 8);
+                d.write(0, &header(count, retention))?;
+                d.flush()
+            }
+            Self::Segments(files) => {
+                let mut sector = [0; 512];
+                files
+                    .file(0)
+                    .map_err(error)?
+                    .read(0, &mut sector)
+                    .map_err(error)?;
+                let count = word(&sector, 8);
+                files
+                    .file(0)
+                    .map_err(error)?
+                    .write(0, &segment(0, count, retention))
                     .map_err(error)?;
                 files.sync()
             }
