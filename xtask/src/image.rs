@@ -22,7 +22,7 @@ pub fn prepare_with_patch(
         release,
         cmdline,
         profile,
-        crate::bundles::compile(profile)?,
+        crate::bundles::profile_source(profile),
         patch,
     )
 }
@@ -31,9 +31,10 @@ pub fn prepare_composition(
     release: bool,
     cmdline: &str,
     profile: super::qemu::Profile,
-    realm_patch: Vec<u8>,
+    source: &str,
     patch: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let realm_patch = crate::bundles::compile_source(profile, source)?;
     let startup = patch
         .map(|path| {
             let source =
@@ -72,7 +73,7 @@ pub fn prepare_composition(
     let fuzz = fs::read(bin.join("fuzz"))?;
     let runner = fs::read(bin.join("utest-runner"))?;
     let mmap_client = fs::read(bin.join("mmap-client"))?;
-    let packages = crate::bundles::packages(profile, &bin)?;
+    let packages = crate::bundles::packages(profile, source, &bin)?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
     for (name, bytes) in [
         ("init", &init),

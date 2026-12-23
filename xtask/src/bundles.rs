@@ -160,7 +160,7 @@ pub fn startup(profile: Profile, base: &[u8], source: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn profile_source(profile: Profile) -> &'static str {
+pub fn profile_source(profile: Profile) -> &'static str {
     match profile {
         Profile::Boot => include_str!("../../profiles/boot"),
         Profile::Minimal => include_str!("../../profiles/minimal"),
@@ -170,9 +170,10 @@ fn profile_source(profile: Profile) -> &'static str {
 
 pub fn packages(
     profile: Profile,
+    source: &str,
     bin: &std::path::Path,
 ) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
-    let selection: Selection = serde_yaml_ng::from_str(profile_source(profile))?;
+    let selection: Selection = serde_yaml_ng::from_str(source)?;
     selection.check_packages()?;
     let mut files = crate::manifest::package_files(&selection.packages, bin)?;
     let mut operations = Vec::new();
@@ -196,7 +197,8 @@ pub fn packages(
     Ok(files)
 }
 
-pub fn compile(profile: Profile) -> Result<Vec<u8>> {
+#[cfg(test)]
+fn compile(profile: Profile) -> Result<Vec<u8>> {
     compile_source(profile, profile_source(profile))
 }
 

@@ -217,13 +217,18 @@ fn mount_profiles(release: bool) -> Result<()> {
     let path = format!("target/test-mounts-{}.journal", std::process::id());
     crate::journal::legacy_test_disk(&path)?;
     options.journal = Some(path.clone());
-    let base = "bundles: [base, storage]\nmount:\n  /: {fs: ext4, dev: dev.blk.0}\n";
+    let base = "bundles: [base, storage]\npackages: [demo-instance, demo-counter]\nmount:\n  /: {fs: ext4, dev: dev.blk.0}\n";
     let ro = r#"call fs mount {"device":"tmpfs","read_only":true}"#;
     let rw = r#"call fs mount {"device":"tmpfs","read_only":false}"#;
     let create = r#"create {"name":"note","kind":"File","mode":384}"#;
     for (extra, tmp) in [("  /tmp: {fs: tmpfs}\n", Some(true)), ("", None)] {
-        let patch = crate::bundles::compile_source(options.profile, &format!("{base}{extra}"))?;
-        crate::image::prepare_composition(release, &options.cmdline, options.profile, patch, None)?;
+        crate::image::prepare_composition(
+            release,
+            &options.cmdline,
+            options.profile,
+            &format!("{base}{extra}"),
+            None,
+        )?;
         let (mut term, child, _) = launch_with_mounts(&options, false, None, false, tmp)?;
         let cold = term.command("realm scope")?;
         // The first restricted client can allocate reusable registry capacity
