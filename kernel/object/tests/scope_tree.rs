@@ -178,9 +178,9 @@ fn a_finishing_child_resumes_a_blocked_parent_even_after_its_public_owner_is_dro
 fn child_construction_paused_before_publication_rolls_back_after_parent_disposal() {
     let backend = TestAllocator::new();
     let root = root(&backend);
-    // Account and journal are allocated. Pause node allocation outside the
+    // Account, journal and job are allocated. Pause node allocation outside the
     // parent's child-registration lock, so disposal can win publication.
-    let pause = backend.pause_after(2);
+    let pause = backend.pause_after(3);
     let worker = {
         let root = root.clone();
         std::thread::spawn(move || root.child(Quota::kernel_bytes(128 * 1024)))
@@ -199,7 +199,7 @@ fn child_construction_paused_before_publication_rolls_back_after_parent_disposal
 fn child_publication_holding_the_registry_lock_is_included_in_parent_disposal() {
     let backend = TestAllocator::new();
     let root = root(&backend);
-    let pause = backend.pause_after(3); // parent registry allocation holds its lock
+    let pause = backend.pause_after(4); // parent registry allocation holds its lock
     let worker = {
         let root = root.clone();
         std::thread::spawn(move || root.child(Quota::kernel_bytes(128 * 1024)))

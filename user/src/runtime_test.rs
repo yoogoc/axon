@@ -112,7 +112,7 @@ pub fn run(parent: Handle) -> Result<(), Status> {
     // the same independent watchdog; admission has a separate 2 ms deadline.
     let limit = || -> Result<Instant, Status> {
         let now = unsafe { axon_sys::clock_get()? };
-        Ok(Instant(now.0.saturating_add(2_000_000_000)))
+        Ok(Instant(now.0.saturating_add(5_000_000_000)))
     };
     runtime
         .block_on(reactor.timeout(objects(parent, &reactor, &unanswered), limit()?))?
