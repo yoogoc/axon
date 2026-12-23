@@ -1,5 +1,6 @@
 //! Isolated Ethernet segment: QEMU frames travel over a loopback stream.
 //! No resolver configuration or test names are injected into the guest.
+mod ipv6;
 mod tcp;
 use super::{Result, TIMEOUT, launch_network, qemu, shutdown};
 use smoltcp::{
@@ -107,6 +108,10 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
     super::streams::check(&mut term)?;
     shutdown(term, child)?;
     let counts = peer.join().map_err(|_| "Ethernet peer panicked")??;
+    if counts.ipv6 != ipv6::Probe::Done {
+        return Err(format!("incomplete IPv6 exchange: {:?}", counts.ipv6).into());
+    }
+    println!("IPv6 PASS: link-local Interface, neighbor advertisement and binary ICMPv6 echo");
     if counts.tcp_exchanges != 3
         || counts.tcp_triggers != 1
         || counts.tcp_accepts != 1
@@ -137,6 +142,7 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
 
 #[derive(Debug, Default)]
 struct Counts {
+    ipv6: ipv6::Probe,
     application: u8,
     positive: u8,
     zero: u8,
@@ -185,6 +191,11 @@ fn serve(mut stream: TcpStream) -> Result<Counts> {
         {
             write_frame(&mut stream, &out)?;
         }
+        // The first application datagram proves the guest has finished DHCP setup.
+        if counts.application == 1 && counts.ipv6 == ipv6::Probe::Waiting {
+            write_frame(&mut stream, &ipv6::solicit())?;
+            counts.ipv6 = ipv6::Probe::Sent;
+        }
     }
 }
 
@@ -227,6 +238,9 @@ fn respond(
         eth.emit(&mut out);
         arp.emit(&mut ArpPacket::new_unchecked(out.payload_mut()));
         return Ok(Some(bytes));
+    }
+    if frame.ethertype() == EthernetProtocol::Ipv6 {
+        return counts.ipv6.receive(frame);
     }
     if frame.ethertype() != EthernetProtocol::Ipv4 {
         return Ok(None);
