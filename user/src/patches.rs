@@ -253,7 +253,7 @@ impl Changes<'_> {
                 .map_err(|_| Error::Persistence)
         };
         let outcome = if replacement.is_some() {
-            realm.replace_transactional("net", persist)
+            realm.replace_group_in(RealmId::ROOT, axon_realmd::builtin::NETD, persist)
         } else {
             persist()
         };

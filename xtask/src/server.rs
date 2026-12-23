@@ -154,11 +154,13 @@ fn startup_override(options: &qemu::Options) -> Result<()> {
     term.check("realm counter status", "fs counter on calls=1 ")?;
     term.check("call net link_up {}", "true")?;
     let tree = term.command("realm ls")?;
-    if !tree
-        .lines()
-        .any(|line| line.starts_with("/net ") && line.contains("Active generation=2 "))
-    {
-        return Err(format!("expected exactly one net replacement: {tree}").into());
+    for key in axon_realmd::builtin::NETD {
+        if !tree.lines().any(|line| {
+            line.starts_with(&format!("/{key} "))
+                && line.ends_with("Active generation=2 restarts=0")
+        }) {
+            return Err(format!("expected one {key} replacement: {tree}").into());
+        }
     }
     shutdown(term, child)?;
     if before != std::fs::read(disk)? {
@@ -491,20 +493,23 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
         3 => &[3],
         _ => &[],
     };
-    let mut provider = None;
-    if rebound.lines().count() != generations.len()
-        || !rebound.lines().zip(generations).all(|(line, generation)| {
-            let Some(id) = line
-                .strip_prefix("service/rebound net id=")
+    let mut lines = rebound.lines();
+    let mut providers = std::collections::BTreeMap::new();
+    for generation in generations {
+        for &key in axon_realmd::builtin::NETD {
+            let id = lines
+                .next()
+                .and_then(|s| s.strip_prefix(&format!("service/rebound {key} id=")))
                 .and_then(|s| s.strip_suffix(&format!(" generation={generation}")))
                 .and_then(|s| s.parse::<u64>().ok())
-            else {
-                return false;
-            };
-            id != 0 && *provider.get_or_insert(id) == id
-        })
-    {
-        return Err(format!("wrong replacement events: {rebound}").into());
+                .ok_or_else(|| format!("wrong replacement events: {rebound}"))?;
+            if id == 0 || *providers.entry(key).or_insert(id) != id {
+                return Err(format!("unstable {key} declaration: {rebound}").into());
+            }
+        }
+    }
+    if lines.next().is_some() {
+        return Err(format!("unexpected replacement events: {rebound}").into());
     }
     term.check("call net link_up {}", "true")?;
     echo(addr)?;

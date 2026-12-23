@@ -61,6 +61,9 @@ macro_rules! schema {
     };
 }
 
+/// The Server host replaces all netd protocol endpoints together.
+pub const NETD: &[&str] = &["net", "net.socket", "net.resolver"];
+
 pub const CATALOG: &[Schema] = &[
     schema!(
         "dev.rng.0",
@@ -266,10 +269,7 @@ pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {
             && ["fs", "dev.console.0", "events", "realm"]
                 .iter()
                 .any(|&key| !has(key)))
-        || (profile == Profile::Server
-            && ["net", "net.resolver", "net.socket"]
-                .iter()
-                .any(|&key| !has(key)))
+        || (profile == Profile::Server && NETD.iter().any(|&key| !has(key)))
     {
         return Err(Error::Missing);
     }

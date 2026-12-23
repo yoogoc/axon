@@ -41,8 +41,9 @@ pub struct Services {
     // Detach before tearing down the providers and their slots.
     pub counter: crate::counter::Counter,
     pub realm: Realm<Host>,
-    // ash acquires this client handle only once, not on every replacement.
+    // ash acquires restricted client handles only once, not on every replacement.
     pub net_client: Option<OwnedHandle>,
+    pub resolver_client: Option<OwnedHandle>,
     pub socket_client: Option<axon_rt::axi::Slot>,
     pub(super) scope: Handle,
     pub(super) region: Handle,
@@ -263,12 +264,16 @@ impl Services {
                 .ok_or(Status::BAD_STATE)?;
             devices.bind_pending(instance)?;
         }
-        let net_client = realm.slot("net").map(OwnedHandle::try_clone).transpose()?;
-        let socket_client = realm
-            .slot("net.socket")
-            .map(|slot| slot.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT))
-            .transpose()?
-            .map(|grant| axon_rt::axi::Slot::new(runtime.reactor(), grant));
+        let client = |key| {
+            realm
+                .slot(key)
+                .map(|slot| slot.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT))
+                .transpose()
+        };
+        let net_client = client("net")?;
+        let resolver_client = client("net.resolver")?;
+        let socket_client =
+            client("net.socket")?.map(|grant| axon_rt::axi::Slot::new(runtime.reactor(), grant));
         let counter = crate::counter::Counter::new(
             scope,
             realm.slot("fs").ok_or(Status::NOT_FOUND)?,
@@ -293,6 +298,7 @@ impl Services {
             region,
             counter,
             net_client,
+            resolver_client,
             socket_client,
             files: files.ok_or(Status::BAD_STATE)?,
             journal,
@@ -313,10 +319,16 @@ impl Services {
         let replacement = net.prepare_replacement();
         // The single-threaded host cannot poll a new request between the
         // successful Slot publication and the infallible socket exchange.
-        self.realm.replace("net").map_err(|error| {
-            axon_rt::println!("realmd: {error:?}");
-            Status::BAD_STATE
-        })?;
+        self.realm
+            .replace_group_in(
+                axon_realmd::RealmId::ROOT,
+                axon_realmd::builtin::NETD,
+                || Ok(()),
+            )
+            .map_err(|error| {
+                axon_rt::println!("realmd: {error:?}");
+                Status::BAD_STATE
+            })?;
         net.commit_replacement(replacement);
         Ok(self.realm.get("net").unwrap().generation)
     }

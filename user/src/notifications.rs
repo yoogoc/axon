@@ -195,7 +195,9 @@ impl Services {
     }
 
     pub fn rebound(&mut self) {
-        self.binding_event("net", ServiceChange::Rebound);
+        for &key in axon_realmd::builtin::NETD {
+            self.binding_event(key, ServiceChange::Rebound);
+        }
     }
 
     pub fn finish_commit(&mut self) {

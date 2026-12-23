@@ -105,10 +105,10 @@ impl Services {
         dispatch: impl FnOnce(&mut Self, MsgHeader, &[u8]) -> Result<alloc::vec::Vec<u8>, Status>,
     ) -> Result<alloc::vec::Vec<u8>, Status> {
         let schema = schema(key).ok_or(Status::NOT_FOUND)?;
-        let slot = if key == "net" {
-            self.net_client.as_ref()
-        } else {
-            self.realm.slot(key)
+        let slot = match key {
+            "net" => self.net_client.as_ref(),
+            "net.resolver" => self.resolver_client.as_ref(),
+            _ => self.realm.slot(key),
         }
         .ok_or(Status::NOT_FOUND)?;
         if axon_rt::axi::protocol_id(slot)? != schema.protocol_id() {
