@@ -12,6 +12,34 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[serde(deny_unknown_fields)]
 struct Selection {
     bundles: Vec<String>,
+    #[serde(default)]
+    mount: serde_yaml_ng::Mapping,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    fs: String,
+    dev: Option<String>,
+    read_only: Option<bool>,
+}
+
+fn mount_config(entries: serde_yaml_ng::Mapping) -> Result<builtin::MountConfig> {
+    let mut mounts = Vec::new();
+    for (path, value) in entries {
+        let path = path.as_str().ok_or("expected a mount path")?;
+        let binding: Binding = serde_yaml_ng::from_value(value)?;
+        mounts.push(builtin::MountSpec {
+            path: path.into(),
+            fs: binding.fs,
+            dev: binding.dev,
+            read_only: binding.read_only.unwrap_or(true),
+        });
+    }
+    mounts.sort_by(|a, b| a.path.cmp(&b.path));
+    let config = builtin::MountConfig { mounts };
+    builtin::MountPlan::try_from(&config).map_err(|e| format!("invalid mount table: {e:?}"))?;
+    Ok(config)
 }
 
 #[derive(Deserialize)]
@@ -110,6 +138,10 @@ pub fn compile(profile: Profile) -> Result<Vec<u8>> {
         Profile::Minimal => include_str!("../../profiles/minimal"),
         Profile::Server => include_str!("../../profiles/server"),
     };
+    compile_source(profile, source)
+}
+
+pub fn compile_source(profile: Profile, source: &str) -> Result<Vec<u8>> {
     let selection: Selection = serde_yaml_ng::from_str(source)?;
     if selection
         .bundles
@@ -133,6 +165,23 @@ pub fn compile(profile: Profile) -> Result<Vec<u8>> {
         };
         operations
             .extend(bundle(source).map_err(|e| format!("bundles/{key}/realm.patch.yml: {e}"))?);
+    }
+    if profile == Profile::Boot {
+        if !selection.mount.is_empty() {
+            return Err("boot profile has no disk filesystem".into());
+        }
+    } else {
+        let config = mount_config(selection.mount)?;
+        let fs = operations
+            .iter_mut()
+            .find_map(|op| match op {
+                Operation::Add { manifest } if manifest.name == "fs" => Some(manifest),
+                _ => None,
+            })
+            .ok_or("missing filesystem declaration")?;
+        fs.config.0 = config
+            .encode_with_handles(0)
+            .map_err(|e| format!("mount encoding: {e:?}"))?;
     }
     let patch = Patch {
         layer: profile.name().into(),
@@ -271,6 +320,78 @@ mod tests {
         ] {
             assert!(bundle(source).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn profile_mounts_must_match_the_available_backends() {
+        let compile = |mount: &str| {
+            compile_source(
+                Profile::Minimal,
+                &format!("bundles: [base, storage]\nmount:\n{mount}"),
+            )
+        };
+        let root = "  /: {fs: ext4, dev: dev.blk.0}";
+        assert!(compile(root).is_ok());
+        assert_eq!(
+            compile(&format!("  /tmp: {{fs: tmpfs, read_only: false}}\n{root}")).unwrap(),
+            super::compile(Profile::Minimal).unwrap()
+        );
+        assert!(
+            compile_source(Profile::Boot, &format!("bundles: [base]\nmount:\n{root}")).is_err()
+        );
+        assert!(compile_source(Profile::Minimal, "bundles: [base, storage]").is_err());
+        for bad in [
+            "  /tmp: {fs: tmpfs}",
+            "  /: {fs: ext4, dev: dev.blk.1}",
+            "  /: {fs: ext4, dev: dev.blk.0, read_only: false}",
+            "  /: {fs: tmpfs, dev: dev.blk.0}",
+            "  /: {fs: ext4, dev: dev.blk.0, grants: all}",
+            "  /: {fs: ext4, dev: dev.blk.0, read_only: false, read_only: true}",
+            &format!("{root}\n{root}"),
+            &format!("{root}\n  /tmp: {{fs: tmpfs, dev: dev.blk.0}}"),
+            &format!("{root}\n  /tmp/..: {{fs: tmpfs}}"),
+            &format!("{root}\n  /etc: {{fs: tmpfs}}"),
+        ] {
+            assert!(compile(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn guest_revalidates_mount_wire_and_the_rest_of_the_manifest() {
+        let profile = Profile::Server;
+        let original = Patch::decode(&compile(profile).unwrap()).unwrap();
+        let reject = |key: &str, edit: fn(&mut axon_realmd::manager::wire::Manifest)| {
+            let mut patch = original.clone();
+            let manifest = patch
+                .operations
+                .iter_mut()
+                .find_map(|op| match op {
+                    Operation::Add { manifest } if manifest.name == key => Some(manifest),
+                    _ => None,
+                })
+                .unwrap();
+            edit(manifest);
+            assert!(builtin::compose(profile, &patch.encode().unwrap()).is_err());
+        };
+        reject("fs", |m| m.config.0.clear());
+        reject("fs", |m| m.config.0.push(0));
+        reject("fs", |m| m.injects.clear());
+        reject("fs", |m| m.plugin = "@axon/netd".into());
+        reject("fs", |m| m.provides.clear());
+        reject("net", |m| m.config.0.push(1));
+        fn change(
+            m: &mut axon_realmd::manager::wire::Manifest,
+            edit: fn(&mut Vec<builtin::MountSpec>),
+        ) {
+            let mut config = builtin::MountConfig::decode(&m.config.0).unwrap();
+            edit(&mut config.mounts);
+            m.config.0 = config.encode().unwrap();
+        }
+        reject("fs", |m| change(m, |v| v[0].read_only = false));
+        reject("fs", |m| change(m, |v| v[0].dev = Some("dev.blk.1".into())));
+        reject("fs", |m| change(m, |v| v[1].path = "/etc".into()));
+        reject("fs", |m| change(m, |v| v.push(v[1].clone())));
+        reject("fs", |m| change(m, |v| v.clear()));
     }
 
     #[test]

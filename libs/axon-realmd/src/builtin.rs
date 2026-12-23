@@ -231,21 +231,45 @@ pub struct Selection {
     pub fs_counter: bool,
 }
 
+pub struct Composition {
+    pub plan: RealmPlan,
+    pub mounts: Option<MountPlan>,
+}
+
+pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {
+    Ok(compose(profile, bytes)?.plan)
+}
+
 /// Consume only canonical Add operations. Boot runs just the RNG probe;
 /// service profiles bind it in the same DAG as the other drivers.
-pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {
+pub fn compose(profile: Profile, bytes: &[u8]) -> Result<Composition, Error> {
     let patch = wire::Patch::decode_with_handles(bytes, 0).map_err(|_| Error::InvalidWire)?;
     if patch.layer != profile.name() {
         return Err(Error::WrongProfile);
     }
     let mut services = Vec::new();
     let mut rng = false;
+    let mut mounts = None;
     for op in patch.operations {
         let wire::Operation::Add { manifest } = op else {
             return Err(Error::Unsupported);
         };
         let item = schema(&manifest.name).ok_or(Error::Unsupported)?;
-        if item.manifest() != manifest {
+        let mut expected = item.manifest();
+        if item.service.name == "fs" {
+            if mounts.is_some() {
+                return Err(Error::Duplicate);
+            }
+            let config = MountConfig::decode_with_handles(&manifest.config.0, 0)
+                .map_err(|_| Error::InvalidWire)?;
+            mounts = Some(MountPlan::try_from(&config).map_err(|_| Error::Unsupported)?);
+            expected.config = Bytes(
+                config
+                    .encode_with_handles(0)
+                    .map_err(|_| Error::InvalidWire)?,
+            );
+        }
+        if expected != manifest {
             return Err(Error::Unsupported);
         }
         match item.service.name {
@@ -274,5 +298,5 @@ pub fn load(profile: Profile, bytes: &[u8]) -> Result<RealmPlan, Error> {
     {
         return Err(Error::Missing);
     }
-    Ok(plan)
+    Ok(Composition { plan, mounts })
 }
