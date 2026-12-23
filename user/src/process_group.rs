@@ -304,11 +304,18 @@ impl<'boot> Group<'boot> {
         }
         let mut provided = BTreeMap::new();
         for (package, _) in &packages {
+            let mut injected = BTreeMap::new();
+            for dependency in &package.manifest.injects {
+                injected.insert(dependency.service.key.clone(), ());
+            }
             for service in &package.manifest.provides {
                 if service.key.is_empty() {
                     return Err(Status::INVALID_ARGS);
                 }
                 axon_plugin::process::protocol_id(&service.protocol)?;
+                if injected.contains_key(&service.key) {
+                    return Err(Status::ALREADY_EXISTS);
+                }
                 if provided.insert(service.key.clone(), ()).is_some() {
                     return Err(Status::ALREADY_EXISTS);
                 }
