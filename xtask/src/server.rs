@@ -1000,6 +1000,16 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
     // on every subsequent operation, including another identical write.
     let extend = format!(r#"{file} | write {{"offset":16367,"data":[42]}}"#);
     term.check(&extend, r#"{"Ok":1}"#)?;
+    let stream = format!(r#"{file} | open_stream {{"mode":"ReadWrite"}}"#);
+    let push = r#"write {"offset":4094,"data":[255,0,66,10]}"#;
+    let pull = r#"read {"offset":4093,"len":6}"#;
+    // Fill ash's 16 history slots with long commands interleaved with Scope
+    // queries. Invalid batches must not write, checked by full readback.
+    let oversized = format!("{stream} | {push} | {pull} | {pull} | {pull} | {pull}");
+    for _ in 0..8 {
+        term.check(&oversized, "call: Status(-5)")?;
+        term.command("realm scope")?;
+    }
     let warm = term.command("realm scope")?;
     let field = |name: &str| -> Result<u64> {
         Ok(baseline
@@ -1064,6 +1074,38 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             &format!(r#"{{"Ok":{chunk:?}}}"#).replace(' ', ""),
         )?;
     }
+    verify(
+        &format!(r#"{stream} | {push} | read {{"offset":0,"len":449}}"#),
+        "call: Status(-1)",
+    )?;
+    verify(&oversized, "call: Status(-5)")?;
+    verify(
+        &format!(r#"{file} | open_stream {{"mode":"Read"}} | {push} | {pull}"#),
+        r#"[{"Err":"PermissionDenied"},{"Ok":[0,0,0,0,0,0]}]"#,
+    )?;
+    verify(
+        &format!(
+            r#"{ro} | lookup {{"name":"note"}} | open_stream {{"mode":"ReadWrite"}} | {push}"#
+        ),
+        denied,
+    )?;
+    verify(
+        &format!(
+            r#"{stream} | {push} | {pull} | write {{"offset":16367,"data":[1,2]}} | read {{"offset":16367,"len":448}}"#
+        ),
+        r#"[{"Ok":4},{"Ok":[0,255,0,66,10,0]},{"Err":"NoSpace"},{"Ok":[42]}]"#,
+    )?;
+    verify(&format!("{file} | {pull}"), r#"{"Ok":[0,255,0,66,10,0]}"#)?;
+    verify(
+        &format!(
+            r#"{file} | open_stream {{"mode":"Write"}} | {pull} | write {{"offset":4096,"data":[67]}}"#
+        ),
+        r#"[{"Err":"PermissionDenied"},{"Ok":1}]"#,
+    )?;
+    verify(
+        &format!(r#"{ro} | lookup {{"name":"note"}} | open_stream {{"mode":"Read"}} | {pull}"#),
+        r#"[{"Ok":[0,255,0,67,10,0]}]"#,
+    )?;
     let resize = |target: &str, size: u64, mode: u32, time: u64| {
         format!(
             r#"{target} | setattr {{"update":{{"size":{size},"mode":{mode},"modified_ns":{time}}}}}"#
@@ -1089,11 +1131,13 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         &format!(r#"{file} | read {{"offset":0,"len":7}}"#),
         r#"{"Ok":[65,88,0,0,0,0,0]}"#,
     )?;
+    verify(&format!("{file} | {pull}"), r#"{"Ok":[0,0,0,0,0,0]}"#)?;
     verify(
         &format!(r#"{file} | read {{"offset":16367,"len":1}}"#),
         r#"{"Ok":[0]}"#,
     )?;
     verify(&resize(&file, 2, 256, 12), ok)?;
+    verify(&format!("{stream} | {push}"), denied)?;
     verify(&resize(&file, 0, 384, 13), denied)?;
     verify(
         &format!(r#"{file} | write {{"offset":0,"data":[90]}}"#),
@@ -1106,6 +1150,9 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
     if term.command("pager")? != pager {
         return Err("tmpfs used disk pager".into());
     }
+    println!(
+        "RW STREAM PASS: four FIFO operations, cross-page writes, mode checks and quota failure"
+    );
     println!(
         "TMPFS PASS: scoped AXI create/write/read, 16368 bytes verified, sparse quota, directory cookies and patch isolation"
     );
