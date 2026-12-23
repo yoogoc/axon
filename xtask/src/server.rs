@@ -240,8 +240,9 @@ fn launch_with_monitor(
     let expected = if network { 12 } else { 10 };
     let events = term.command("events")?;
     let lines: Vec<_> = events.lines().collect();
-    if lines.len() != expected * 2 + 1 + usize::from(network)
+    if lines.len() != expected * 2 + 2 + usize::from(network)
         || lines[expected * 2] != "fs/mounted / dev.blk.0 ext4 read_only=true"
+        || lines[expected * 2 + 1] != "fs/mounted /tmp tmpfs tmpfs read_only=false"
         || (network && lines.last() != Some(&"net/link-up eth0"))
     {
         return Err(format!("missing or replayed startup notifications: {events}").into());

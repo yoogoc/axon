@@ -8,6 +8,14 @@ use core::{fmt::Write, ops::ControlFlow};
 pub(crate) const ROOT_DEVICE: &str = "dev.blk.0";
 pub(crate) const TMP_DEVICE: &str = "tmpfs";
 
+pub fn filesystem_type(device: &str) -> &'static str {
+    match device {
+        ROOT_DEVICE => "ext4",
+        TMP_DEVICE => "tmpfs",
+        _ => "unknown",
+    }
+}
+
 pub fn offset_path(arg: &str) -> Option<(u64, &str)> {
     let Some(args) = arg.strip_prefix("-o ") else {
         return Some((0, arg));
@@ -216,11 +224,7 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
             "mount" if arg.is_empty() => {
                 for mount in self.namespace.mounts() {
                     let mode = if mount.read_only { "ro" } else { "rw" };
-                    let kind = match mount.filesystem {
-                        ROOT_DEVICE => "ext4",
-                        TMP_DEVICE => "tmpfs",
-                        _ => "unknown",
-                    };
+                    let kind = filesystem_type(mount.filesystem);
                     write!(
                         out,
                         "{} on {} type {kind} ({mode})\r\n",

@@ -168,12 +168,15 @@ impl Services {
                 self.binding_event(item.service, ServiceChange::Added);
             }
         }
-        self.notify(Notification::FsMounted(FsMounted {
-            path: "/".into(),
-            device: "dev.blk.0".into(),
-            filesystem: "ext4".into(),
-            read_only: true,
-        }));
+        let mounts: alloc::vec::Vec<_> = self.files.namespace.mounts().copied().collect();
+        for mount in mounts {
+            self.notify(Notification::FsMounted(FsMounted {
+                path: mount.path.into(),
+                device: mount.filesystem.into(),
+                filesystem: crate::files::filesystem_type(mount.filesystem).into(),
+                read_only: mount.read_only,
+            }));
+        }
         self.observe_link();
     }
 
