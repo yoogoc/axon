@@ -501,6 +501,27 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.exact("patch revert 6", "patch committed id=6")?;
     term.exact("realm count hello-counter", "count: Status(-10)")?;
     term.check("patch ls", "active=[]")?;
+    let mixed = format!(
+        r#"realm apply_patch {{"realm":0,"patch":{{"layer":"runtime","operations":[{{"Intercept":{{"key":"hello","instance":{counter}}}}},{{"Set":{{"instance":{instance},"config":[1,0,0,0,0,0,0,0]}}}}]}}}}"#
+    );
+    term.exact(&format!("call {mixed}"), r#"{"Err":"PermissionDenied"}"#)?;
+    term.exact(
+        &format!("call --approve {}", mixed.replace("hello", "telemetry")),
+        r#"{"Err":"InvalidPatch"}"#,
+    )?;
+    term.exact(greet, original)?;
+    term.exact(&format!("call --approve {mixed}"), r#"{"Ok":8}"#)?;
+    term.exact(greet, updated)?;
+    term.exact("realm count hello-counter", "hello-counter calls=1")?;
+    shutdown(term, child)?;
+    let (mut term, child, _) = open_terminal(&options, false, None)?;
+    term.check("patch ls", "active=[8]")?;
+    term.exact(greet, updated)?;
+    term.exact("realm count hello-counter", "hello-counter calls=1")?;
+    term.exact("patch revert 8", "patch committed id=8")?;
+    term.exact(greet, original)?;
+    term.exact("realm count hello-counter", "count: Status(-10)")?;
+    term.check("patch ls", "active=[]")?;
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!(

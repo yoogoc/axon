@@ -224,6 +224,7 @@ impl Changes<'_> {
                 }
                 let mut edits = Vec::with_capacity(operations.len());
                 for operation in operations {
+                    let enabled = matches!(operation, Operation::Intercept { .. });
                     let name = |id| {
                         self.processes
                             .process_name(id)
@@ -231,6 +232,14 @@ impl Changes<'_> {
                             .ok_or(RealmError::NotFound)
                     };
                     edits.push(match operation {
+                        Operation::Intercept { instance, key }
+                        | Operation::Unintercept { instance, key } => {
+                            let package = self
+                                .processes
+                                .interceptor_name(instance, &key)
+                                .ok_or(RealmError::InvalidPatch)?;
+                            ProcessEdit::Intercept(package.into(), key, enabled)
+                        }
                         Operation::Replace {
                             instance,
                             mut manifest,
@@ -254,7 +263,6 @@ impl Changes<'_> {
                         Operation::Set { instance, config } => {
                             ProcessEdit::Config(name(instance)?, Some(config.0))
                         }
-                        _ => return Err(RealmError::InvalidPatch),
                     });
                 }
                 self.patches

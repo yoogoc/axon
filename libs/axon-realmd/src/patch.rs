@@ -125,6 +125,7 @@ pub const REVERT: u16 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessEdit {
+    Intercept(String, String, bool),
     Replace(String, String, Option<Vec<u8>>),
     Config(String, Option<Vec<u8>>),
     Membership(String, bool),
@@ -133,7 +134,10 @@ pub enum ProcessEdit {
 impl ProcessEdit {
     pub fn name(&self) -> &str {
         match self {
-            Self::Config(name, _) | Self::Membership(name, _) | Self::Replace(name, ..) => name,
+            Self::Config(name, _)
+            | Self::Membership(name, _)
+            | Self::Replace(name, ..)
+            | Self::Intercept(name, ..) => name,
         }
     }
 }
@@ -224,6 +228,10 @@ impl Layer {
             }
             size += 4 + edit.name().len();
             match edit {
+                ProcessEdit::Intercept(_, key, _) => {
+                    Self::validate_package(id, key)?;
+                    size += key.len();
+                }
                 ProcessEdit::Replace(_, package, Some(bytes)) if bytes.len().is_multiple_of(8) => {
                     Self::validate_package(id, package)?;
                     size += 1 + package.len() + bytes.len();
@@ -272,6 +280,9 @@ impl Layer {
                 for edit in edits {
                     let mut replacement = Vec::new();
                     let (tag, config): (u8, &[u8]) = match edit {
+                        ProcessEdit::Intercept(_, key, enabled) => {
+                            (4 + u8::from(*enabled), key.as_bytes())
+                        }
                         ProcessEdit::Replace(_, package, Some(config)) => {
                             replacement.push(package.len() as u8);
                             replacement.extend_from_slice(package.as_bytes());
@@ -332,6 +343,13 @@ impl Layer {
                 edits.push(match header[0] {
                     tag @ 0..=1 if len == 0 => ProcessEdit::Membership(name, tag == 1),
                     2 => ProcessEdit::Config(name, Some(config.to_vec())),
+                    tag @ 4..=5 => ProcessEdit::Intercept(
+                        name,
+                        core::str::from_utf8(config)
+                            .map_err(|_| Error::InvalidData)?
+                            .into(),
+                        tag == 5,
+                    ),
                     3 => {
                         let (&size, body) = config.split_first().ok_or(Error::InvalidData)?;
                         let (package, bytes) = body
@@ -518,6 +536,16 @@ impl PatchLayers {
                     key: target,
                     enabled,
                 } if Some(*id) != skip && package == name && target == key => Some(*enabled),
+                Layer::Batch { id, edits } if Some(*id) != skip => {
+                    edits.iter().find_map(|edit| match edit {
+                        ProcessEdit::Intercept(package, target, enabled)
+                            if package == name && target == key =>
+                        {
+                            Some(*enabled)
+                        }
+                        _ => None,
+                    })
+                }
                 _ => None,
             })
             .unwrap_or(false)
@@ -603,6 +631,9 @@ impl Change<'_> {
             });
             for edit in &mut targets {
                 match edit {
+                    ProcessEdit::Intercept(name, key, enabled) => {
+                        *enabled = self.layers.interception_except(name, key, Some(*id));
+                    }
                     ProcessEdit::Replace(name, package, config) => {
                         *package = self
                             .layers
@@ -669,6 +700,47 @@ impl Change<'_> {
 mod tests {
     use super::Action::*;
     use super::*;
+
+    #[test]
+    fn mixed_interception_resolves_across_single_and_batch_layers() {
+        use ProcessEdit::*;
+        let mut live = PatchLayers::default();
+        let mut replay = PatchLayers::default();
+        for index in 0..3 {
+            let change = if index == 1 {
+                live.batch(alloc::vec![
+                    Intercept("probe".into(), "hello".into(), false),
+                    Config("service".into(), Some(alloc::vec![1;8]))
+                ])
+            } else {
+                live.intercept("probe", "hello", true)
+            }
+            .unwrap();
+            let (kind, bytes) = change.record();
+            change.commit();
+            replay.replay(kind, &bytes).unwrap();
+            assert_eq!(live, replay);
+            assert_eq!(live.interception("probe", "hello"), index != 1);
+        }
+        assert_eq!(
+            live.revert(3).unwrap().interception_target(),
+            Some(("probe", "hello", false))
+        );
+        let revert = live.revert(2).unwrap();
+        assert_eq!(
+            revert.batch_targets(),
+            Some(alloc::vec![
+                Intercept("probe".into(), "hello".into(), true),
+                Config("service".into(), None)
+            ])
+        );
+        let (kind, bytes) = revert.record();
+        revert.commit();
+        replay.replay(kind, &bytes).unwrap();
+        assert_eq!(live, replay);
+        assert!(live.interception("probe", "hello"));
+        assert_eq!(live.process_config("service"), None);
+    }
 
     #[test]
     fn interceptor_layers_bind_package_and_key_and_replay_exact_reverts() {
