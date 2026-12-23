@@ -517,6 +517,27 @@ impl<B: LifecycleBackend> Realm<B> {
         self.publish(index, true)
     }
 
+    /// Activate an inactive local declaration behind a closed admission gate.
+    /// The backend must detach the staged binding on dispose. Until persistence
+    /// succeeds, no generation, shadowing change or consumer callback is committed.
+    pub fn start_transactional_in(
+        &mut self,
+        realm: RealmId,
+        service: &str,
+        persist: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let index = self.local(realm, service)?;
+        if self.entries[index].provider.is_some() {
+            return Err(Error::InvalidState);
+        }
+        self.publish_with(index, false, |backend, entry, new| {
+            backend
+                .slot_rebind(&entry.slot, new)
+                .map_err(|e| Stage::Rebind.error(e))?;
+            persist()
+        })
+    }
+
     /// For a single-threaded host with admission stopped. Keep the old provider
     /// alive until the durable commit succeeds. If persistence fails, restore its
     /// route before disposing the candidate. Never resume on a failed rollback.
@@ -623,11 +644,17 @@ impl<B: LifecycleBackend> Realm<B> {
     }
 
     fn publish(&mut self, index: usize, restart: bool) -> Result<(), Error> {
-        self.publish_with(index, restart, |backend, entry, new| {
+        let result = self.publish_with(index, restart, |backend, entry, new| {
             backend
                 .slot_rebind(&entry.slot, new)
                 .map_err(|e| Stage::Rebind.error(e))
-        })
+        });
+        // Only an ordinary load failure changes the visible declaration.
+        let entry = &mut self.entries[index];
+        if matches!(result, Err(Error::Backend { .. })) && entry.provider.is_none() {
+            entry.instance.lifecycle = Lifecycle::Failed;
+        }
+        result
     }
 
     fn candidate(&self, index: usize, restart: bool) -> Result<Instance, Error> {
@@ -662,36 +689,23 @@ impl<B: LifecycleBackend> Realm<B> {
         let before = self.active(self.entries[index].realm, candidate.service);
         let entry = &mut self.entries[index];
         let backend = &mut self.nodes.get_mut(&entry.realm).unwrap().backend;
-        let result = backend
+        let mut new = backend
             .apply(candidate)
-            .map_err(|e| Stage::Apply.error(e))
-            .and_then(|mut new| {
-                if let Err(error) = bind(backend, entry, &mut new) {
-                    backend.dispose(new);
-                    return Err(error);
-                }
-                Ok(new)
-            });
-        match result {
-            Ok(new) => {
-                candidate.lifecycle = Lifecycle::Active;
-                entry.instance = candidate;
-                entry.suspended = false;
-                entry.removed = false;
-                if let Some(old) = entry.provider.replace(new) {
-                    backend.dispose(old);
-                }
-                self.notify_change(index, before, Some(index));
-                self.notify_existing(index, &[]);
-                Ok(())
-            }
-            Err(error) => {
-                if entry.provider.is_none() {
-                    entry.instance.lifecycle = Lifecycle::Failed;
-                }
-                Err(error)
-            }
+            .map_err(|e| Stage::Apply.error(e))?;
+        if let Err(error) = bind(backend, entry, &mut new) {
+            backend.dispose(new);
+            return Err(error);
         }
+        candidate.lifecycle = Lifecycle::Active;
+        entry.instance = candidate;
+        entry.suspended = false;
+        entry.removed = false;
+        if let Some(old) = entry.provider.replace(new) {
+            backend.dispose(old);
+        }
+        self.notify_change(index, before, Some(index));
+        self.notify_existing(index, &[]);
+        Ok(())
     }
 
     // Replay earlier publications, but not providers already sending Rebound.

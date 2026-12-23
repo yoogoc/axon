@@ -427,6 +427,69 @@ fn stale_exits_are_ignored_and_failed_restarts_exhaust_the_budget() {
 }
 
 #[test]
+fn transactional_activation_does_not_publish_an_aborted_generation() {
+    use axon_realmd::RealmId;
+    const ROOT: RealmId = RealmId::ROOT;
+    let plan = RealmPlan::build(&[
+        Service {
+            name: "monitor",
+            dependencies: &["?demo-kvd"],
+        },
+        Service {
+            name: KV,
+            dependencies: &[],
+        },
+    ])
+    .unwrap();
+    let host = Host::default();
+    let fault = host.fail_once.clone();
+    let mut realm = Realm::with_backend(&plan, host).unwrap();
+    realm.start("monitor").unwrap();
+    let watcher = realm.slot("monitor").unwrap().clone();
+    let slot = realm.slot(KV).unwrap().clone();
+    for generation in 1..=2 {
+        let before = realm.get(KV).unwrap();
+        for stage in [Stage::Apply, Stage::Rebind] {
+            *fault.lock().unwrap() = Some(stage);
+            assert_eq!(
+                realm.start_transactional_in(ROOT, KV, || unreachable!()),
+                Err(Error::Backend { stage, status: -42 })
+            );
+            assert_eq!(realm.get(KV), Some(before));
+            assert!(slot.route.lock().unwrap().bound.is_none());
+        }
+        assert_eq!(
+            realm.start_transactional_in(ROOT, KV, || {
+                assert_eq!(slot.call(|_, n| n), generation);
+                assert!(watcher.route.lock().unwrap().events.is_empty());
+                Err(Error::Persistence)
+            }),
+            Err(Error::Persistence)
+        );
+        assert_eq!(realm.get(KV), Some(before));
+        assert!(realm.resolve(ROOT, KV).is_none());
+        assert!(slot.route.lock().unwrap().bound.is_none());
+        assert!(watcher.route.lock().unwrap().events.is_empty());
+        realm.start_transactional_in(ROOT, KV, || Ok(())).unwrap();
+        assert_eq!(realm.get(KV).unwrap().generation, generation);
+        assert_eq!(
+            realm.start_transactional_in(ROOT, KV, || unreachable!()),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(slot.call(|_, n| n), generation);
+        realm.stop(KV).unwrap();
+        assert_eq!(
+            std::mem::take(&mut watcher.route.lock().unwrap().events),
+            [(KV, ServiceChange::Added), (KV, ServiceChange::Removed)]
+        );
+        assert_eq!(
+            std::mem::take(&mut slot.route.lock().unwrap().disposed),
+            [generation; 3]
+        );
+    }
+}
+
+#[test]
 fn failed_patch_commit_restores_the_previous_route_before_disposal() {
     let host = Host::default();
     let fault = host.fail_once.clone();
