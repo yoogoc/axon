@@ -1,44 +1,126 @@
-extern crate alloc;
-use alloc::vec::Vec;
+//! Flat, bounded in-memory mount. Node capabilities bind to IDs, not names:
+//! unlink and recreation cannot redirect an old writer to a new file.
+use crate::{NodeKind, PathSource, ResolveError};
+use alloc::{string::String, vec::Vec};
+
+const ROOT: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Full,
     NotFound,
     AlreadyExists,
+    InvalidName,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct File {
-    pub name: &'static str,
-    pub data: &'static [u8],
+    pub id: u64,
+    pub name: String,
+    pub mode: u32,
+    pub data: Vec<u8>,
 }
 pub struct Tmpfs {
     capacity: usize,
+    remaining: usize,
+    next: u64,
     files: Vec<File>,
 }
 impl Tmpfs {
     pub const fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, usize::MAX)
+    }
+    pub const fn with_limits(capacity: usize, bytes: usize) -> Self {
         Self {
             capacity,
+            remaining: bytes,
+            next: ROOT + 1,
             files: Vec::new(),
         }
     }
-    pub fn create(&mut self, name: &'static str, data: &'static [u8]) -> Result<(), Error> {
+    pub fn create(&mut self, name: &str, data: &[u8]) -> Result<(), Error> {
+        self.insert(name, 0o600, data).map(|_| ())
+    }
+    pub fn insert(&mut self, name: &str, mode: u32, data: &[u8]) -> Result<u64, Error> {
+        if matches!(name, "" | "." | "..") || name.len() > 255 || name.contains(['/', '\0']) {
+            return Err(Error::InvalidName);
+        }
         if self.files.iter().any(|f| f.name == name) {
             return Err(Error::AlreadyExists);
         }
-        if self.files.len() >= self.capacity {
+        if self.files.len() >= self.capacity || data.len() > self.remaining {
             return Err(Error::Full);
         }
-        self.files.push(File { name, data });
-        Ok(())
+        let id = self.next;
+        let next = id.checked_add(1).ok_or(Error::Full)?;
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(name.len())
+            .map_err(|_| Error::Full)?;
+        owned.push_str(name);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(data.len())
+            .map_err(|_| Error::Full)?;
+        bytes.extend_from_slice(data);
+        self.files.try_reserve(1).map_err(|_| Error::Full)?;
+        self.files.push(File {
+            id,
+            name: owned,
+            mode: mode & 0o777,
+            data: bytes,
+        });
+        self.next = next;
+        self.remaining -= data.len();
+        Ok(id)
     }
-    pub fn read(&self, name: &str) -> Result<&'static [u8], Error> {
+    pub fn entries(&self) -> &[File] {
+        &self.files
+    }
+    pub fn file(&self, id: u64) -> Result<&File, Error> {
+        self.files
+            .iter()
+            .find(|f| f.id == id)
+            .ok_or(Error::NotFound)
+    }
+    pub fn read(&self, name: &str) -> Result<&[u8], Error> {
         self.files
             .iter()
             .find(|f| f.name == name)
-            .map(|f| f.data)
+            .map(|f| f.data.as_slice())
             .ok_or(Error::NotFound)
+    }
+    pub fn read_at(&self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        let bytes = &self.file(id)?.data;
+        let start = offset.min(bytes.len() as u64) as usize;
+        let n = out.len().min(bytes.len() - start);
+        out[..n].copy_from_slice(&bytes[start..start + n]);
+        Ok(n)
+    }
+    /// Reserve before mutation. A failed extension must not overwrite even
+    /// the portion of a write that would fit inside the old file.
+    pub fn write_at(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<usize, Error> {
+        let dst = &mut self
+            .files
+            .iter_mut()
+            .find(|f| f.id == id)
+            .ok_or(Error::NotFound)?
+            .data;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let start = usize::try_from(offset).map_err(|_| Error::Full)?;
+        let end = start.checked_add(data.len()).ok_or(Error::Full)?;
+        let growth = end.saturating_sub(dst.len());
+        if growth > self.remaining {
+            return Err(Error::Full);
+        }
+        if growth != 0 {
+            dst.try_reserve_exact(growth).map_err(|_| Error::Full)?;
+            dst.resize(end, 0);
+            self.remaining -= growth;
+        }
+        dst[start..end].copy_from_slice(data);
+        Ok(data.len())
     }
     pub fn len(&self) -> usize {
         self.files.len()
@@ -52,13 +134,74 @@ impl Tmpfs {
             .iter()
             .position(|file| file.name == name)
             .ok_or(Error::NotFound)?;
-        self.files.remove(index);
+        self.remaining += self.files.remove(index).data.len();
         Ok(())
     }
 }
+
+impl PathSource for Tmpfs {
+    fn root_id(&mut self) -> u64 {
+        ROOT
+    }
+    fn lookup_child(&mut self, parent: u64, name: &[u8]) -> Result<(u64, NodeKind), ResolveError> {
+        if parent != ROOT {
+            return Err(ResolveError::NotDirectory);
+        }
+        let file = self
+            .files
+            .iter()
+            .find(|f| f.name.as_bytes() == name)
+            .ok_or(ResolveError::NotFound)?;
+        Ok((file.id, NodeKind::File))
+    }
+    fn link_target(&mut self, _: u64) -> Result<Vec<u8>, ResolveError> {
+        Err(ResolveError::NotFound)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn holes_overwrites_and_failed_growth_share_a_byte_budget() {
+        let mut fs = Tmpfs::with_limits(3, 8);
+        let a = fs.insert("a", 0o7777, b"ab").unwrap();
+        assert_eq!(fs.file(a).unwrap().mode, 0o777);
+        fs.create("b", b"xyz").unwrap();
+        assert_eq!(fs.write_at(a, 4, b"z"), Ok(1));
+        assert_eq!(fs.write_at(a, 1, b"d"), Ok(1));
+        assert_eq!(fs.write_at(a, 2, b"long"), Err(Error::Full));
+        assert_eq!(fs.write_at(a, u64::MAX, &[0]), Err(Error::Full));
+        assert_eq!(fs.write_at(a, u64::MAX, &[]), Ok(0));
+        assert_eq!(fs.read("a").unwrap(), b"ad\0\0z");
+        let mut dst = [9; 4];
+        assert_eq!(fs.read_at(a, u64::MAX, &mut dst), Ok(0));
+        assert_eq!(fs.read_at(a, 3, &mut dst), Ok(2));
+        assert_eq!(dst, [0, b'z', 9, 9]);
+        assert_eq!(fs.create("c", b"!"), Err(Error::Full));
+        assert_eq!(fs.len(), 2);
+        fs.unlink("a").unwrap();
+        let new = fs.insert("a", 0o600, b"hello").unwrap();
+        assert_ne!(a, new);
+        assert_eq!(fs.write_at(a, 0, b"!"), Err(Error::NotFound));
+        assert_eq!(fs.read("a").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn the_tmpfs_root_only_accepts_single_components() {
+        let mut fs = Tmpfs::with_limits(1, 0);
+        for name in ["", ".", "..", "../a", "a/b", "a\0b", &"x".repeat(256)] {
+            assert_eq!(fs.create(name, &[]), Err(Error::InvalidName));
+        }
+        let id = fs.insert(&"x".repeat(255), 0, &[]).unwrap();
+        assert_eq!(
+            fs.lookup_child(ROOT, &[b'x'; 255]),
+            Ok((id, NodeKind::File))
+        );
+        assert_eq!(fs.lookup_child(id, b"a"), Err(ResolveError::NotDirectory));
+        assert_eq!(fs.create(&"x".repeat(255), &[]), Err(Error::AlreadyExists));
+    }
+
     #[test]
     fn creates_and_reads_tmpfs_files() {
         let mut fs = Tmpfs::new(1);
