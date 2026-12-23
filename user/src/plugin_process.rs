@@ -12,6 +12,27 @@ pub struct Package<'boot> {
 }
 
 impl<'boot> Package<'boot> {
+    pub fn replacement(&self, fs: &axon_boot::BootFs<'boot>, target: &str) -> Result<Self, Status> {
+        let mut candidate = Self::load(fs, target)?;
+        let current = &self.manifest;
+        let next = &candidate.manifest;
+        if current.name == "logd"
+            || target == "logd"
+            || !current.resources.is_empty()
+            || !next.resources.is_empty()
+            || !current.intercepts.is_empty()
+            || !next.intercepts.is_empty()
+            || next.provides != current.provides
+            || next.injects != current.injects
+            || next.restart != current.restart
+            || candidate.handoff != self.handoff
+        {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        candidate.manifest.name = current.name.clone();
+        Ok(candidate)
+    }
+
     pub fn load(fs: &axon_boot::BootFs<'boot>, name: &str) -> Result<Self, Status> {
         use axon_axi::Message;
         use axon_realmd::manager::wire::Manifest;

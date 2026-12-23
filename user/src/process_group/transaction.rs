@@ -27,6 +27,7 @@ impl Group<'_> {
             if let Some(edit) = edit {
                 matched += 1;
                 match edit {
+                    ProcessEdit::Replace(..) => return Err(Status::NOT_SUPPORTED),
                     ProcessEdit::Membership(_, present) => stage.removed = !present,
                     ProcessEdit::Config(_, config) => {
                         let bytes = config.as_ref().unwrap_or(&item.base_config.0);
