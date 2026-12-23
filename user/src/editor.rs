@@ -33,6 +33,36 @@ impl Editor {
         Self::default()
     }
 
+    pub fn input_batch(
+        &mut self,
+        input: &mut &[u8],
+        output: &mut impl fmt::Write,
+    ) -> Result<Option<String>, fmt::Error> {
+        while let Some((&byte, rest)) = input.split_first() {
+            if matches!(self.escape, Escape::Idle) && self.cursor == self.line.len() {
+                let count = input
+                    .iter()
+                    .take(MAX_LINE - self.cursor)
+                    .take_while(|&&value| matches!(value, b' '..=b'~'))
+                    .count();
+                if count > 0 {
+                    let text = core::str::from_utf8(&input[..count]).map_err(|_| fmt::Error)?;
+                    self.after_cr = false;
+                    self.line.push_str(text);
+                    self.cursor += count;
+                    *input = &input[count..];
+                    output.write_str(text)?;
+                    continue;
+                }
+            }
+            *input = rest;
+            if let Some(line) = self.input(byte, output)? {
+                return Ok(Some(line));
+            }
+        }
+        Ok(None)
+    }
+
     /// The caller prints the initial prompt and a new prompt after each submission.
     pub fn input(
         &mut self,
