@@ -1,4 +1,5 @@
 bundles: [base, storage, net]
+process_bundles: [logd]
 packages: [demo-instance, demo-counter]
 mount:
   /: { fs: ext4, dev: dev.blk.0, read_only: true }
