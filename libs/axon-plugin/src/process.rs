@@ -74,15 +74,7 @@ impl Ctx {
 }
 
 pub fn protocol_id(protocol: &str) -> Result<u64, Status> {
-    let (path, version) = protocol.rsplit_once('@').ok_or(Status::INVALID_ARGS)?;
-    let (package, interface) = path.rsplit_once('.').ok_or(Status::INVALID_ARGS)?;
-    let version = version
-        .parse::<core::num::NonZeroU16>()
-        .map_err(|_| Status::INVALID_ARGS)?;
-    if package.is_empty() || interface.is_empty() {
-        return Err(Status::INVALID_ARGS);
-    }
-    Ok(axon_axi::protocol_id(package, interface, version.get()))
+    axon_axi::protocol_id_from_name(protocol).ok_or(Status::INVALID_ARGS)
 }
 
 fn match_imports(declared: Imports, keys: &[String]) -> Result<Vec<(&'static str, u64)>, Status> {

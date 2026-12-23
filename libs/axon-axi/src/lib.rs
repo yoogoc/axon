@@ -956,6 +956,21 @@ pub fn protocol_id(package: &str, protocol: &str, version: u16) -> u64 {
     xxhash_rust::const_xxh3::xxh3_64(format!("{package}.{protocol}@{version}").as_bytes())
 }
 
+pub fn protocol_id_from_name(name: &str) -> Option<u64> {
+    let (path, version) = name.rsplit_once('@')?;
+    let (package, interface) = path.rsplit_once('.')?;
+    let version = version.parse::<core::num::NonZeroU16>().ok()?;
+    if !path.split('.').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    }) {
+        return None;
+    }
+    Some(protocol_id(package, interface, version.get()))
+}
+
 pub fn parse(source: &str) -> Result<Document, ParseError> {
     let mut lexer = Lexer {
         source,
