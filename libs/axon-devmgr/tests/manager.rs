@@ -116,6 +116,17 @@ fn failed_bindings_and_stale_teardown_preserve_the_inventory() {
 }
 
 #[test]
+fn manager_reports_atomic_rebind_immediately() {
+    let mut tree = DeviceTree::new(1);
+    tree.enumerate(FIRST).unwrap();
+    tree.bind_driver(FIRST.name, 11).unwrap();
+    assert_eq!(describe(&tree, FIRST.name).unwrap().driver_instance, Some(11));
+    tree.rebind_driver(FIRST.name, 11, 12).unwrap();
+    assert_eq!(describe(&tree, FIRST.name).unwrap().driver_instance, Some(12));
+    assert_eq!(list(&tree)[0].driver_instance, Some(12));
+}
+
+#[test]
 fn dispatch_rejects_malformed_or_misdirected_requests() {
     let tree = DeviceTree::new(0);
     let server = Manager::new(&tree).unwrap();
