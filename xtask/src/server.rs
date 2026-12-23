@@ -920,6 +920,14 @@ fn check_realms(term: &mut Terminal) -> Result<()> {
         r#"call realm dispose_realm {"realm":0}"#,
         r#"{"Err":"PermissionDenied"}"#,
     )?;
+    term.check(
+        r#"call --approve realm dispose_realm {"realm":0}"#,
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
+    term.check(
+        r#"call --approve realm create_child_realm {"parent":0,"name":"team"}"#,
+        "call: --approve requires a realm patch or disposal",
+    )?;
     let create = r#"call realm create_child_realm {"parent":0,"name":"team"}"#;
     term.check(create, r#"{"Ok":1}"#)?;
     if term.command("realm scope")? == baseline {
@@ -946,7 +954,22 @@ fn check_realms(term: &mut Terminal) -> Result<()> {
         return Err(format!("wrong local Realm listing: {branch}").into());
     }
     term.check("realm ls /team/../job", "realm: not found")?;
-    term.check(r#"call realm dispose_realm {"realm":1}"#, r#"{"Ok":null}"#)?;
+    let charged = term.command("realm scope")?;
+    term.check(
+        r#"call realm dispose_realm {"realm":1}"#,
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
+    if term.command("realm ls /team")? != branch || term.command("realm scope")? != charged {
+        return Err("unapproved disposal changed the subtree or its Scope".into());
+    }
+    term.check(
+        r#"call --approve realm dispose_realm {"realm":1}"#,
+        r#"{"Ok":null}"#,
+    )?;
+    term.check(
+        r#"call --approve realm dispose_realm {"realm":1}"#,
+        r#"{"Err":"NotFound"}"#,
+    )?;
     term.check("realm ls /team/job", "realm: not found")?;
     term.check(
         r#"call realm describe {"realm":2}"#,
@@ -1018,7 +1041,7 @@ fn check_graph(term: &mut Terminal, parent: u64) -> Result<()> {
         return Err("inherited fs binding mismatch".into());
     }
     term.check(
-        &format!(r#"call realm dispose_realm {{"realm":{parent}}}"#),
+        &format!(r#"call --approve realm dispose_realm {{"realm":{parent}}}"#),
         r#"{"Ok":null}"#,
     )?;
     if term.command(inherited)? != "null" || graph_snapshot(term)? != rows[..1] {
