@@ -420,31 +420,41 @@ impl<'boot> Group<'boot> {
     pub fn stop(&mut self, runtime: &mut Runtime) -> Result<(), Status> {
         let mut result = Ok(());
         while let Some(running) = self.instances.pop() {
-            result = result.and(running.unbind());
+            if let Err(error) = running.unbind() {
+                result = result.or(Err(error));
+            }
             if let Some(active) = running.active {
                 let dispose = active.stop(runtime);
                 if dispose.is_ok() {
                     axon_rt::println!("realmd: process {} disposed", running.package.manifest.name);
                 }
-                result = result.and(dispose);
+                if let Err(error) = dispose {
+                    result = result.or(Err(error));
+                }
             }
             drop(running.slots);
             if let Some(scope) = running.slot_scope {
-                result = result.and(unsafe {
+                let dispose = unsafe {
                     axon_sys::scope_dispose(
                         scope.as_handle(),
                         deadline().unwrap_or(axon_abi::Instant(0)),
                     )
-                });
+                };
+                if let Err(error) = dispose {
+                    result = result.or(Err(error));
+                }
             }
         }
         if let Some(scope) = self.owner.take() {
-            result = result.and(unsafe {
+            let dispose = unsafe {
                 axon_sys::scope_dispose(
                     scope.as_handle(),
                     deadline().unwrap_or(axon_abi::Instant(0)),
                 )
-            });
+            };
+            if let Err(error) = dispose {
+                result = result.or(Err(error));
+            }
         }
         result
     }
