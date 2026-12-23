@@ -13,6 +13,7 @@ mod ext4_path;
 #[cfg(test)]
 mod ext4_tests;
 pub mod fat;
+pub mod fixed_fat;
 pub mod node;
 mod path;
 pub mod tmpfs;
