@@ -93,6 +93,7 @@ dependencies = [
  "axon-abi",
  "axon-boot",
  "axon-hal",
+ "axon-kmem",
  "axon-ktest-macros",
  "axon-object",
  "axon-process",
