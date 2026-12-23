@@ -85,6 +85,10 @@ impl DeviceTree {
         Ok(())
     }
 
+    pub fn driver_instance(&self, path: &str) -> Result<Option<u64>, Error> {
+        Ok(self.devices[self.index(path)?].driver_instance)
+    }
+
     /// A late teardown for a different instance must not clear a new binding.
     pub fn unbind_driver(&mut self, path: &str, instance: u64) -> Result<(), Error> {
         let index = self.index(path)?;
@@ -257,5 +261,8 @@ mod tests {
         assert_eq!(tree.rebind_driver("a", 7, 9), Ok(()));
         assert_eq!(tree.rebind_driver("a", 7, 10), Err(Error::BindingMismatch));
         assert_eq!(tree.rebind_driver("missing", 9, 10), Err(Error::NotFound));
+        assert_eq!(tree.driver_instance("a"), Ok(Some(9)));
+        assert_eq!(tree.driver_instance("b"), Ok(Some(8)));
+        assert_eq!(tree.driver_instance("missing"), Err(Error::NotFound));
     }
 }
