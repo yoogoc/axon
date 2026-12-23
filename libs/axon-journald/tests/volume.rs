@@ -190,8 +190,8 @@ fn scans_stop_at_the_requested_match_and_propagate_visitor_errors() {
 #[test]
 fn oldest_deadline_and_full_page_each_flush_without_exposing_pending_rows() {
     let mut v = Volume::open_or_create(Disk::blank()).unwrap();
-    v.enqueue(9, ENTRY).unwrap();
-    v.enqueue(FLUSH_NS, ENTRY).unwrap();
+    assert_eq!(v.enqueue_sequence(9, ENTRY), Ok(0));
+    assert_eq!(v.enqueue_sequence(FLUSH_NS, ENTRY), Ok(1));
     v.flush_due(FLUSH_NS + 8).unwrap();
     assert_eq!(v.committed_count(), Ok(0));
     v.scan(0, |_, _| panic!("early publication")).unwrap();
