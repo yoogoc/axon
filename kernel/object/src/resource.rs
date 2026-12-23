@@ -17,22 +17,30 @@ pub struct DmaResource<A: BlockAllocator> {
 }
 
 pub struct IrqResource<A: BlockAllocator> {
+    lines: [u16; 32],
     budget: ScopeBudget<A>,
     header: ObjectHeader<A>,
 }
 impl<A: BlockAllocator + Send + Sync + 'static> IrqResource<A> {
-    pub fn bootstrap(owner: &Scope<A>) -> Result<ScopedArc<Self, A>, Status> {
+    pub fn bootstrap(owner: &Scope<A>, lines: [u16; 32]) -> Result<ScopedArc<Self, A>, Status> {
+        if lines.iter().any(|line| !(32..1020).contains(line)) {
+            return Err(Status::INVALID_ARGS);
+        }
         owner.create_object(ObjKind::Resource, |header| {
             Ok(Self {
+                lines,
                 budget: owner.budget(),
                 header,
             })
         })
     }
-    pub fn authorize(&self, authority: &CapRef<A>, now: Instant) -> Result<(), Status> {
+    pub fn authorize(&self, authority: &CapRef<A>, now: Instant, number: u32) -> Result<(), Status> {
         authority.check(now, Rights::MANAGE)?;
         if authority.object().koid() != self.koid() {
             return Err(Status::BAD_HANDLE);
+        }
+        if !self.lines.iter().any(|line| u32::from(*line) == number) {
+            return Err(Status::ACCESS_DENIED);
         }
         self.budget.check_active()
     }

@@ -46,6 +46,44 @@ fn recovered(owner: Scope<TestAllocator>, backend: TestAllocator) {
     assert_eq!(backend.stats().0.free_pages, backend.stats().0.total_pages);
 }
 #[test]
+fn irq_authority_only_accepts_exact_platform_lines() {
+    use axon_object::resource::IrqResource;
+    let backend = TestAllocator::new();
+    let scope = owner(&backend);
+    let lines = core::array::from_fn(|index| 48 + 2 * index as u16);
+    let resource = IrqResource::bootstrap(&scope, lines).unwrap();
+    let now = Instant(0);
+    let grant = CapTree::new(
+        &scope,
+        resource.clone(),
+        Grant {
+            badge: 0,
+            rights: Rights::MANAGE,
+            expiry: None,
+        },
+        now,
+    )
+    .unwrap();
+    for line in lines {
+        resource.authorize(grant.root(), now, line.into()).unwrap();
+    }
+    for number in [0, 31, 47, 49, 111, 65536 + 48, u32::MAX] {
+        assert_eq!(
+            resource.authorize(grant.root(), now, number),
+            Err(Status::ACCESS_DENIED)
+        );
+    }
+    for invalid in [31, 1020] {
+        assert_eq!(
+            IrqResource::bootstrap(&scope, [invalid; 32]).err(),
+            Some(Status::INVALID_ARGS)
+        );
+    }
+    drop((resource, grant));
+    recovered(scope, backend);
+}
+
+#[test]
 fn dma_requires_a_live_typed_grant_and_is_not_an_mmio_aperture() {
     use axon_object::resource::DmaResource;
     let backend = TestAllocator::new();
