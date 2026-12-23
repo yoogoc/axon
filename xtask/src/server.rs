@@ -240,6 +240,7 @@ pub fn test_plugins(release: bool) -> Result<()> {
         "/lifecycle-probe  healthy generation=1 restarts=0",
     )?;
     term.check("slot ls", "example.Telemetry@1 state=healthy")?;
+    term.check("slot ls", "example.Statistics@1 state=healthy")?;
     term.check("slot ls", "example.Hello@1")?;
     term.check("slot describe hello", "greet(name: string) -> Greeting")?;
     term.exact(
@@ -256,6 +257,11 @@ pub fn test_plugins(release: bool) -> Result<()> {
         "telemetry-provider generation=2",
     )?;
     term.check("events service/rebound", "service/rebound telemetry id=")?;
+    term.check(
+        "events service/rebound",
+        "service/rebound telemetry.stats id=",
+    )?;
+    term.exact("call telemetry.stats total {}", "2")?;
     term.check("events instance/state", "generation=2 Active")?;
     term.check(
         "realm ls",
@@ -276,6 +282,7 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.exact("call telemetry calls {}", "3")?;
     term.exact(r#"call telemetry increment {"value":10}"#, "11")?;
     term.exact("call telemetry calls {}", "4")?;
+    term.exact("call telemetry.stats total {}", "4")?;
     term.exact(
         "realm replace --handoff hello-service",
         "replace: Status(-13)",

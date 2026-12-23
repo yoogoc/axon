@@ -70,7 +70,7 @@ mod wire {
 #[axon_plugin::plugin(
     name = "telemetry-provider",
     manifest = "telemetry-provider/plugin.toml",
-    provide = ["telemetry"]
+    provide = ["telemetry", "telemetry.stats"]
 )]
 struct Telemetry;
 
@@ -83,6 +83,31 @@ impl wire::TelemetryServer for Telemetry {
     async fn calls(&self, _: wire::CallsRequest) -> wire::CallsResponse {
         CALLS.load(Ordering::Relaxed)
     }
+}
+
+#[allow(dead_code)]
+mod stats {
+    include!(concat!(env!("OUT_DIR"), "/example_statistics.rs"));
+}
+
+impl stats::StatisticsServer for Telemetry {
+    async fn total(&self, _: stats::TotalRequest) -> stats::TotalResponse {
+        CALLS.load(Ordering::Relaxed)
+    }
+}
+
+async fn statistics(request: Request) -> Result<Vec<u8>, Status> {
+    if !request.handles.is_empty() {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    stats::dispatch(
+        &Telemetry,
+        request.header.protocol,
+        request.header.method,
+        &request.payload,
+    )
+    .await
+    .map_err(|_| Status::PROTOCOL_MISMATCH)
 }
 
 async fn increment(request: Request) -> Result<Vec<u8>, Status> {
@@ -104,6 +129,7 @@ impl Plugin for Telemetry {
 
     async fn apply(ctx: &Ctx, _: ()) -> Result<(), Error> {
         ctx.provide_remote("telemetry", increment)?;
+        ctx.provide_remote("telemetry.stats", statistics)?;
         if ctx.provide_remote("telemetry", increment) != Err(Error::AlreadyRegistered)
             || ctx.provide_remote("fs", increment) != Err(Error::NotFound)
         {
