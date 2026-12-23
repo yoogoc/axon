@@ -81,6 +81,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
 
 pub fn poll_services(host: &mut Services) -> Result<(), Status> {
     host.counter.poll()?;
+    host.flush_due_logs()?;
     if let Some(subscription) = &mut host.subscription {
         subscription.poll();
     }

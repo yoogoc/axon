@@ -106,15 +106,19 @@ impl Backend for Output<'_> {
         self.volume
             .try_borrow_mut()
             .map_err(|_| Status::BAD_STATE)?
-            .append(Record {
-                time: record.timestamp,
-                realm: DISK_ROOT,
-                scope: self.scope,
-                kind: LOG,
-                payload,
-            })
+            .enqueue(
+                record.timestamp,
+                Record {
+                    time: record.timestamp,
+                    realm: DISK_ROOT,
+                    scope: self.scope,
+                    kind: LOG,
+                    payload,
+                },
+            )
             .map_err(|_| Status::BAD_STATE)?;
-        // A console failure after the commit cannot invalidate the journal.
+        // Sink.write is not a durability ACK. Console output is immediate;
+        // only committed batches are visible to Journal readers.
         if write!(
             self.console,
             "[{:?}] {}: {:?} {:?}\r\n",
@@ -122,13 +126,23 @@ impl Backend for Output<'_> {
         )
         .is_err()
         {
-            axon_rt::println!("logd: console unavailable after journal commit");
+            axon_rt::println!("logd: console unavailable after journal enqueue");
         }
         Ok(())
     }
 }
 
 impl Services {
+    pub fn flush_due_logs(&self) -> Result<(), Status> {
+        self.journal
+            .borrow_mut()
+            .flush_due(now()?)
+            .map_err(|error| {
+                axon_rt::println!("journald: timed flush failed: {error:?}");
+                Status::BAD_STATE
+            })
+    }
+
     pub fn log_request(&mut self, header: MsgHeader, body: &[u8]) -> Result<Vec<u8>, Status> {
         let mut out = Output {
             scope: self.scope_info()?.koid.as_raw(),

@@ -252,6 +252,10 @@ impl Services {
     }
 
     pub fn shutdown(&mut self) -> Result<(), Status> {
+        self.journal
+            .borrow_mut()
+            .flush()
+            .map_err(|_| Status::BAD_STATE)?;
         self.counter.set(false).map_err(|_| Status::BAD_STATE)?;
         let services: alloc::vec::Vec<_> = self.realm.instances().collect();
         let mut removed = 0;
