@@ -1,4 +1,4 @@
-//! A split virtqueue and its bounce buffer in one coherent 4 KiB page.
+//! A split virtqueue and its bounce buffer in an exclusive coherent DMA window.
 //! One outstanding chain per queue; RX and TX run independently.
 use crate::{DESC_NEXT, DESC_WRITE, Error, RegisterIo, Transport};
 use core::{
@@ -47,6 +47,7 @@ pub struct Buffer {
 pub struct Queue {
     page: usize,
     physical: u64,
+    capacity: usize,
     index: u32,
     sequence: u16,
     pending: Option<u32>,
@@ -62,12 +63,29 @@ impl Queue {
         page: usize,
         physical: u64,
     ) -> Result<Self, Error> {
+        // SAFETY: the caller supplies exactly one coherent frame.
+        unsafe { Self::attach_window(device, index, page, physical, 1) }
+    }
+    /// # Safety
+    /// As for `attach`, but all `pages` frames must be contiguous in both
+    /// address spaces, exclusive to this queue and pinned through reset.
+    pub unsafe fn attach_window<R: RegisterIo>(
+        device: &mut Transport<R>,
+        index: u32,
+        page: usize,
+        physical: u64,
+        pages: usize,
+    ) -> Result<Self, Error> {
+        if !(1..=4).contains(&pages) {
+            return Err(Error::InvalidBuffer);
+        }
+        let size = pages * 4096;
         if page == 0
             || physical == 0
             || !page.is_multiple_of(4096)
             || !physical.is_multiple_of(4096)
-            || physical.checked_add(4096).is_none()
-            || page.checked_add(4096).is_none()
+            || physical.checked_add(size as u64).is_none()
+            || page.checked_add(size).is_none()
         {
             return Err(Error::InvalidBuffer);
         }
@@ -81,6 +99,7 @@ impl Queue {
         Ok(Self {
             page,
             physical,
+            capacity: size - DATA,
             index,
             sequence: 0,
             pending: None,
@@ -98,8 +117,11 @@ impl Queue {
         // SAFETY: used element fields are aligned and bounded by COUNT.
         u32::from_le(unsafe { ptr::read_volatile((self.page + offset) as *const u32) })
     }
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
     fn check(&self, offset: usize, len: usize) -> Result<(), Error> {
-        if offset > CAPACITY || len > CAPACITY - offset {
+        if offset > self.capacity || len > self.capacity - offset {
             return Err(Error::InvalidBuffer);
         }
         if self.pending.is_some() {
@@ -206,6 +228,38 @@ mod tests {
     }
     #[repr(align(4096))]
     struct Page([u8; 4096]);
+    #[test]
+    fn bounce_window_stops_at_the_last_exclusive_frame() {
+        let mut device = Transport::new(Registers(0)).unwrap();
+        let mut pages = [const { Page([0; 4096]) }; 5];
+        let base = pages.as_mut_ptr() as usize;
+        for (addr, pa, count) in [
+            (base, 4096, 0),
+            (base, 4096, 5),
+            (usize::MAX - 8191, 4096, 4),
+            (base, u64::MAX - 8191, 4),
+        ] {
+            // SAFETY: invalid geometry must be rejected before any DMA access.
+            assert!(matches!(
+                unsafe { Queue::attach_window(&mut device, 0, addr, pa, count) },
+                Err(Error::InvalidBuffer)
+            ));
+        }
+        // SAFETY: four adjacent test pages with a fifth as a canary.
+        let mut q = unsafe { Queue::attach_window(&mut device, 0, base, 4096, 4) }.unwrap();
+        assert_eq!(q.capacity(), 4 * 4096 - DATA);
+        q.write(CAPACITY - 1, &[1, 2]).unwrap();
+        q.write(q.capacity() - 1, &[3]).unwrap();
+        assert_eq!(
+            q.write(q.capacity() - 1, &[4, 5]),
+            Err(Error::InvalidBuffer)
+        );
+        assert_eq!(pages[0].0[4095], 1);
+        assert_eq!(pages[1].0[0], 2);
+        assert_eq!(pages[3].0[4095], 3);
+        assert_eq!(pages[4].0, [0; 4096]);
+    }
+
     #[test]
     fn validates_ownership_wrap_and_device_response() {
         let mut device = Transport::new(Registers(0)).unwrap();
