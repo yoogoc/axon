@@ -241,6 +241,7 @@ impl Rng {
                 if let Ok(deadline) = deadline {
                     let _ = unsafe { axon_sys::port_wait(self.irq_port.as_handle(), deadline) };
                 }
+                let _ = unsafe { axon_sys::irq_ack(self.device.1.as_handle()) };
             },
         )
         .map_err(|error| match error {
