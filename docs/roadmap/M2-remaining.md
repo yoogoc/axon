@@ -2,8 +2,7 @@
 
 > 本文只盘点，不实现功能。
 >
-> 当前基线：本地 `main` 已包含已验收的 M2 子功能 merge commit
-> `9f95f9d`，以及其后的 DNS TCP 和 manifest-driven interceptor 证据提交。
+> 当前基线：`main` 的 `50df3d9`。进程插件的复现命令见[开发说明](../development.md#进程插件组合)。
 > M2 阶段整体仍未完成，M3 尚未开始。
 
 ## 判定口径
@@ -16,7 +15,7 @@
 
 ### T2.1 异步执行器
 
-1. 用完整的 IRQ/Port 等待路径替代 ash 和设备服务中的固定 1 ms 协作轮询。
+1. ash 已支持控制台 IRQ 空闲等待（`4b24441`），仍需覆盖其他设备和并发服务的等待路径。
 2. 对所有需要等待的对象统一完成 IRQ、Notification、Channel、Endpoint、Timer 和关闭事件的生命周期绑定；当前异步执行器本身已具备主要能力，但设备侧仍不是完整的 IRQ 驱动模型。
 
 ### T2.2 AXI IDL
@@ -26,29 +25,21 @@
 
 ### T2.3 `axon-plugin`
 
-1. **通用 manifest-driven process launch**：当前只有 `demo-counter` 的 manifest 被加载、校验并用于启动；尚未能根据任意已编译 Manifest 选择和启动任意 process plugin。
-2. **process-side `Ctx::get` / dependency injection**：Manifest 的 `injects` 仍未转化为跨进程的真实依赖客户端和授权；远程 `Ctx::get` 尚未完成。
-3. **通用 `provide`**：Manifest 的 `provides` 尚未驱动跨进程服务 Slot 创建、发布和撤销；当前没有通用 process plugin 服务导出路径。
+1. **装载**：已能按 profile 启动打包进 BootFS 的进程；尚不支持会话中引入未启动的包。
+2. **依赖注入**：已验证跨进程必选、可选依赖和原 Slot 恢复；还需覆盖外部资源提供者的撤销和恢复。
+3. **服务导出**：已支持多服务 Slot 批量换绑（`f7af893`）；仍需将持有硬件资源的提供者纳入同一路径。
 4. **通用 interceptor capability**：当前只验证 `demo-counter -> fs`、固定 target 和固定 position。尚未将声明驱动的 key、protocol、position、实例身份和生命周期推广到任意 plugin。
-5. **完整 process lifecycle protocol**：`apply`、`dispose`、`export_state`、`import_state`、`health` 尚未作为通用 process plugin 与 realmd 的标准生命周期协议接通。
+5. **进程生命周期**：已有启动、健康检查、状态导入导出和释放；尚需支持配置原地更新。
 6. **通用 effect 清理**：`provide`、`intercept`、`on`、`spawn` 和自定义 `effect` 的注册、逆序撤销、取消和 `scope_dispose_ack` 仍需在通用 process/colocated plugin 路径中闭合。
 
 ### T2.4 realmd
 
-1. **realmd 独立进程边界**：当前 realmd、服务 host、vfsd、netd、journald、logd 和驱动仍主要在 init 的服务 host 内运行；realmd 尚未成为独立、可监督的系统进程。
-2. **通用清单装载**：当前 build-time 预编译和 guest revalidation 主要覆盖 builtin profile 以及少量 demo manifest；尚未支持通用插件包、插件二进制和 Manifest 的 profile-driven launch。
-3. **通用依赖/权限注入**：Realm 的依赖 DAG 和生命周期已有实现，但 process plugin 的 `inject`、`provide` 权限尚未进入通用 realmd 实例模型。
-4. **通用 patch operation**：当前运行时/AP1 路径主要支持 net replacement 和 fs counter interception。以下操作尚未完成通用实现和真实验收：
-   - `Add`
-   - `Remove`
-   - `Replace`（任意服务，而非仅 net）
-   - `Set`
-   - `Intercept`
-   - `Unintercept`
-5. **`Set` / hot config / reconfigure**：`hot_config = true` 的原地 `reconfigure` 尚未完成；不支持 hot config 时的通用替换重启策略也尚未接入清单和 patch 差分。
-6. **通用 handoff**：`demo-kvd` 已有 handoff 验收，但尚未抽象为任意声明 `handoff = true` 的插件都能使用的 process lifecycle 能力。
-7. **通用崩溃监督**：demo-counter 的异常 Port、三次重启和熔断已验收；尚未覆盖任意进程 plugin、任意资源 provider 和其依赖树的统一崩溃回收与重启。
-8. **完整 patch-layer 差分**：profile、bundle、host、runtime journal、startup 层目前仍由 builtin/AP1 特例驱动；尚未形成对通用组合树的统一差分、动作排序、失败回滚和逆操作生成。
+1. **独立进程边界**：realmd 尚未成为独立、可监督的系统进程。服务 host 与进程组的权限、实例管理仍需统一。
+2. **优先：持久化成员变更**。`realm remove/add` 已验证必选消费者停用和恢复、可选消费者不重启，但仅限当前会话，排除 logd 和硬件资源进程。下一步将 `Remove`、`Add` 接入审批、日志、重放与撤销，并测试写盘失败时的回滚。
+3. **其他补丁操作**：`realm replace` 已支持进程热替换，尚需统一 `Replace`、`Intercept`、`Unintercept` 的补丁语义。
+4. **配置**：单个已审批的 `Set` 已支持替换重启、AP2 重放和撤销（`07146ff`）。尚缺 `hot_config = true` 的原地 `reconfigure`。
+5. **迁移与监督**：已验证在途调用排空、VMO 迁移、失败恢复、重启熔断与必选依赖恢复。资源提供者仍需验证资源回收、重新授权和依赖树恢复。
+6. **跨层差分**：profile、bundle、host、runtime journal、startup 层尚未形成对通用组合树的统一差分、动作排序、失败回滚和逆操作生成。
 
 ### T2.5 `axon-events`
 
@@ -93,8 +84,8 @@
 
 ### T2.11 journald 与 logd
 
-1. **独立 journald/logd 进程边界**：当前 journald、logd 仍由服务 host 承载，尚未分别成为 realmd 可监督的独立服务进程。
-2. **动态 retention**：当前分段卷和写回已有实现，但尚未完成按保留策略动态淘汰旧记录、更新索引并保持查询边界一致。
+1. **独立进程边界**：server 已引入受监督的 logd 进程；journald 仍需独立部署和监督。
+2. **动态 retention**：已支持逻辑保留边界和元数据持久化（`fc11f4f`），不等于物理空间回收。
 3. **segment reclamation**：尚未完成安全的段回收/重用、崩溃恢复、并发 reader/follower 处理和完整 Scope/磁盘记账。
 4. **日志与内核 debuglog 的独立汇聚路径**：现有路径仍受同进程和固定卷实现约束，尚未完成独立 logd 的完整拉取、合并、分段写回和生命周期验收。
 
@@ -102,11 +93,10 @@
 
 1. **通用资源调用**：当前 `call` 和带附件路径对 fs 做了较多专门限制；尚未允许在相同安全边界下对任意资源、Slot、Channel 和 handle 进行通用、有界、类型检查的动态调用。
 2. **通用 typed pipeline**：完整类型化管道明确推迟到 M5；M2 只完成 ash v0 的受限动态调用和文件管道，不能将其标成已完成的完整 ash。
-3. **IRQ 驱动的空闲等待**：ash 当前仍依赖协作式定时等待，需等待 T2.1/T2.7 的 IRQ/Port 路径完成后再收敛。
 
 ### T2.13 profiles 与 bundles
 
-1. **完整 profile composition**：当前 boot/minimal/server 的 builtin bundles 已能编译、校验和启动，但组合对象仍是 builtin catalog/AP1 特例；尚未支持通用 plugin manifest、依赖、资源和权限的 profile composition。
+1. **完整 profile composition**：已有 `packages`、`launch` 和 `process_bundles`，尚需统一内建服务和进程包的组合与授权模型。
 2. **boot profile 的长期服务集合**：boot 目前主要承担一次性探测/自测路径；路线图期望的 base bundle 中 realmd、logd、devmgr、驱动和 vfsd 的长期独立服务组合尚未实现。
 3. **bundle 到独立 process 的启动链**：bundle 中声明的 plugin 尚未统一变成可监督的 process/Realm 实例，尚未完成从编译产物、Manifest、资源分配到启动回报的通用链路。
 4. **profile 资源与权限组合**：profile/bundle 还不能声明并验证每个插件的 MMIO、IRQ、DMA、文件和网络权限上限，并在 guest 启动时按同一 authority ceiling 复核。

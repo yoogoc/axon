@@ -89,7 +89,7 @@ AP2 日志按包名保存配置，撤销恢复上一层或 profile 默认值。�
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
 `user/Cargo.toml` 中注册二进制，使用 `#[axon_plugin::plugin]`、`axon_plugin::main!` 和
-`Ctx::provide_remote`。当前进程组仅接受 `restart = never`（默认），不接管专用拦截器。
+`Ctx::provide_remote`。进程组按清单监督进程，失败重启示例见 `user/telemetry-provider/plugin.toml`，不接管专用拦截器。
 进程服务的 `ash` 调用只支持无附件、不需要审批的方法。向内建服务授予 Slot 不意味着
 所有同进程服务已具备常驻请求循环；示例使用的是独立提供方。
 
