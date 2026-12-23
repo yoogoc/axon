@@ -189,6 +189,36 @@ fn cancel_releases_sender_buffer_without_endpoint_disposal() {
 }
 
 #[test]
+fn quiesce_waits_for_canceled_server_work_and_resumes_without_rebinding() {
+    use axon_object::slot::Slot;
+    let scope = owner();
+    let slot = Slot::new_with(&scope, 33, 0, |slot| Ok(slot.clone())).unwrap();
+    assert_eq!(slot.quiesce(true), Err(Status::NOT_FOUND));
+    let endpoint = Endpoint::new(&scope).unwrap();
+    Slot::rebind(&slot, &scope, endpoint.clone()).unwrap();
+    let route = slot.route(0).unwrap();
+    assert_eq!(slot.quiesce(true), Err(Status::SHOULD_WAIT));
+    assert_eq!(slot.route(0).err(), Some(Status::SHOULD_WAIT));
+    let call = Endpoint::submit_route(&route, 0, message(0))
+        .unwrap()
+        .0
+        .unwrap();
+    drop(route);
+    assert_eq!(slot.quiesce(true), Err(Status::SHOULD_WAIT));
+    let reply = Endpoint::receive(&endpoint).unwrap().reply.unwrap();
+    drop(call);
+    assert_eq!(slot.quiesce(true), Err(Status::SHOULD_WAIT));
+    drop(reply);
+    slot.quiesce(true).unwrap();
+    assert_eq!(slot.route(0).err(), Some(Status::SHOULD_WAIT));
+    slot.quiesce(false).unwrap();
+    assert_eq!(slot.route(0).unwrap().generation, 1);
+    slot.quiesce(true).unwrap();
+    Slot::rebind(&slot, &scope, Endpoint::new(&scope).unwrap()).unwrap();
+    assert_eq!(slot.route(0).unwrap().generation, 2);
+}
+
+#[test]
 fn slot_retains_only_in_flight_generations() {
     use axon_abi::signals;
     use axon_object::{KernelObject, slot::Slot};

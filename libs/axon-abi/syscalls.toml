@@ -692,3 +692,11 @@ args = [{ name = "irq", type = "handle" }]
 returns = []
 rights = [{ arg = "irq", flags = ["SIGNAL"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "NOT_FOUND", "PEER_CLOSED"]
+
+[[syscall]]
+number = 77
+name = "slot_quiesce"
+args = [{ name = "slot", type = "handle" }, { name = "pause", type = "u64" }]
+returns = []
+rights = [{ arg = "slot", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NOT_FOUND", "PEER_CLOSED", "SHOULD_WAIT"]
