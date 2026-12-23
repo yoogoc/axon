@@ -303,6 +303,67 @@ pub(super) fn boundary(term: &mut Terminal, first: u64) -> Result<()> {
     term.check("journal next", "eof")
 }
 
+pub(super) fn patch_cycles(term: &mut Terminal, first: u64) -> Result<()> {
+    use axon_realmd::{
+        journal::wire::EventKind,
+        patch::{Action, encode_patch},
+    };
+    let expected = encode_patch(1, &[Action::SetFsCounter(true)]).unwrap();
+    let mut baseline = None;
+    for _ in 0..4 {
+        term.check("patch apply /etc/counter.ap1", "patch committed id=1")?;
+        term.check("call fs sync {}", r#"{"Ok":null}"#)?;
+        term.check("realm counter status", "on calls=1 ")?;
+        term.check("patch revert 1", "patch committed id=1")?;
+        term.check("realm counter status", "fs counter off")?;
+        let after = term.command("realm scope")?;
+        if !after.starts_with("children=")
+            || baseline.get_or_insert_with(|| after.clone()) != &after
+        {
+            return Err(format!("patch cycle Scope drift: {baseline:?} -> {after}").into());
+        }
+    }
+    let rows = range(term, first, 9)?;
+    if rows.len() != 8
+        || rows.iter().enumerate().any(|(i, e)| {
+            let kind = if i % 2 == 0 {
+                EventKind::PatchApplied
+            } else {
+                EventKind::PatchReverted
+            };
+            e.kind != kind || e.payload.0 != expected || e.scope != rows[0].scope
+        })
+    {
+        return Err(format!("wrong patch transaction history: {rows:?}").into());
+    }
+    println!("PATCH CYCLES PASS: four apply/revert pairs, exact AP1 journal and stable Scope");
+    Ok(())
+}
+
+pub(super) fn reject_full_patch(term: &mut Terminal, capacity: u64) -> Result<()> {
+    term.check(FOLLOW, GRANT)?;
+    submit(term, capacity, 1)?;
+    let mut baseline = None;
+    for _ in 0..3 {
+        term.check("patch apply /etc/counter.ap1", "patch: apply failed")?;
+        term.check("patch ls", "active=[] fs_counter=false net=None")?;
+        term.check("realm counter status", "fs counter off")?;
+        term.check("call fs sync {}", r#"{"Ok":null}"#)?;
+        term.check("journal next", "pending")?;
+        let after = term.command("realm scope")?;
+        if !after.starts_with("children=")
+            || baseline.get_or_insert_with(|| after.clone()) != &after
+        {
+            return Err(format!("failed patch Scope drift: {baseline:?} -> {after}").into());
+        }
+    }
+    term.check("journal close", "closed")?;
+    println!(
+        "PATCH ABORT PASS: full journal rolled back staged interceptor, no follow entry or Scope drift"
+    );
+    Ok(())
+}
+
 pub(super) fn freeze(term: &mut Terminal) -> Result<()> {
     term.check(SNAPSHOT, GRANT)
 }

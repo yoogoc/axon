@@ -277,6 +277,7 @@ fn rollover(mut options: qemu::Options) -> Result<()> {
     }
     journal::sparse_checkpoint(&mut term, &page[4])?;
     journal::boundary(&mut term, first)?;
+    journal::patch_cycles(&mut term, first + 9)?;
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!("SEGMENT PASS: guest backfill crossed 64 MiB, durable append and cold Channel replay");
@@ -300,6 +301,7 @@ fn full_segments(mut options: qemu::Options) -> Result<()> {
         &format!("seq={} log Info test.history: \"prior\"", capacity - 1),
     )?;
     term.check(r#"call events publish {"event":{"name":"ash/overflow","realm":0,"payload":[],"durable":true},"mode":"Emit"}"#, r#"{"Err":"Disconnected"}"#)?;
+    journal::reject_full_patch(&mut term, capacity)?;
     shutdown(term, child)?;
     check_unchanged(&path, &before)?;
     std::fs::remove_file(path)?;
