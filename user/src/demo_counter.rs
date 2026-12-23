@@ -31,10 +31,10 @@ fn serve(protocol: u32, endpoint: Handle) -> Result<(), Status> {
         {
             fail();
         }
-        if header.protocol != protocol || header.flags != 0 {
+        if header.protocol != protocol || header.flags & !MsgHeader::HAS_HANDLES != 0 {
             return Err(Status::PROTOCOL_MISMATCH);
         }
-        if header.method == u16::MAX && request.payload.is_empty() {
+        if header.method == u16::MAX && header.handles == 0 && request.payload.is_empty() {
             // Direct health/count query from the supervisor, not a filesystem method.
             drop(request);
             let response = MsgHeader { len: 8, ..header };
@@ -45,7 +45,24 @@ fn serve(protocol: u32, endpoint: Handle) -> Result<(), Status> {
                 forever,
             )?;
         } else {
-            let mut reply = ipc::call(NEXT, header, request.payload, &mut output, forever)?;
+            let mut reply = if header.handles == 0 {
+                ipc::call(NEXT, header, request.payload, &mut output, forever)?
+            } else {
+                let payload = request.payload;
+                let handles = core::iter::from_fn(|| request.take_handle());
+                ipc::call_with_handles(
+                    NEXT,
+                    MsgHeader {
+                        flags: 0,
+                        handles: 0,
+                        ..header
+                    },
+                    payload,
+                    handles,
+                    &mut output,
+                    forever,
+                )?
+            };
             drop(request);
             count = count.saturating_add(1);
             let response = if reply.header.handles == 0 {

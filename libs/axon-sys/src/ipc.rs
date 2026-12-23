@@ -198,11 +198,11 @@ pub fn call<'a>(
 /// `call`, pass a plain header: the wrapper builds the handle count and suffix.
 /// The arguments are consumed even on error: a timeout can occur on either
 /// side of delivery, so returning the handles would be unsound.
-pub fn call_with_handles<'a, const N: usize>(
+pub fn call_with_handles<'a>(
     target: Handle,
     header: MsgHeader,
     payload: &[u8],
-    handles: [OwnedHandle; N],
+    handles: impl IntoIterator<Item = OwnedHandle>,
     output: &'a mut [u8],
     deadline: Instant,
 ) -> Result<Frame<'a>, Status> {
@@ -211,7 +211,7 @@ pub fn call_with_handles<'a, const N: usize>(
     }
     let mut bytes = [0; IPC_BUFFER_BYTES + MAX_HANDLES * 4];
     let ([lo, hi], pending) = pack(header, payload, handles, &mut bytes)?;
-    // SAFETY: the kernel snapshots the initialized body and exactly N entries.
+    // SAFETY: the kernel snapshots the initialized body and the packed entries.
     // A reply proves delivery. On error Drop closes any unmoved entries; moved
     // handle values cannot alias later entries (non-wrapping generations).
     unsafe {
