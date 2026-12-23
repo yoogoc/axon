@@ -4,6 +4,7 @@
 extern crate alloc;
 mod file_call;
 mod file_stream;
+mod mapped_batch;
 mod slot_pipeline;
 mod stream_client;
 

@@ -73,10 +73,9 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
     let mut faults = 0;
     let service = async {
         loop {
-            if let Some(page) = session.poll()? {
-                if protocol != CLIENT {
-                    return Err(Status::PROTOCOL_MISMATCH);
-                }
+            if let Some(page) = session.poll()?
+                && protocol == CLIENT
+            {
                 // Touch EOF first, then scan in file order. The last page is
                 // resident when revisited and must not fault twice.
                 let size = session.file().ok_or(Status::BAD_STATE)?.size;

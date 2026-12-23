@@ -31,6 +31,7 @@ pub fn run(
 struct Plan<'a, 'b> {
     calls: Vec<(MethodCodec<'a>, &'b str)>,
     batch: Vec<(MethodCodec<'a>, crate::stream_client::Operation)>,
+    mapping: Option<crate::node::MmapRequest>,
 }
 
 // Validate every stage before allowing a create or write. This is not a
@@ -39,8 +40,9 @@ fn plan<'a, 'b>(doc: &'a axon_axi::Document, mut line: &'b str) -> Result<Plan<'
     let mut plan = Plan {
         calls: Vec::new(),
         batch: Vec::new(),
+        mapping: None,
     };
-    let mut streaming = false;
+    let mut data_plane = false;
     let mut read_bytes = 0;
     let mut target = String::from("Filesystem");
     loop {
@@ -80,9 +82,19 @@ fn plan<'a, 'b>(doc: &'a axon_axi::Document, mut line: &'b str) -> Result<Plan<'
         if wire.len() > IPC_BUFFER_BYTES {
             return Err(Status::NO_RESOURCES);
         }
-        if streaming {
+        if data_plane {
             use crate::stream_client::Operation;
             let op = Operation::parse(name, &wire)?;
+            if let Some(map) = &plan.mapping {
+                let (start, len) = match &op {
+                    Operation::Read(r) => (r.offset, u64::from(r.len)),
+                    Operation::Write(w) if map.writable => (w.offset, w.data.0.len() as u64),
+                    Operation::Write(_) => return Err(Status::ACCESS_DENIED),
+                };
+                if start > map.length || len > map.length - start {
+                    return Err(Status::INVALID_ARGS);
+                }
+            }
             if let Operation::Read(r) = &op {
                 read_bytes += r.len as usize;
             }
@@ -99,10 +111,21 @@ fn plan<'a, 'b>(doc: &'a axon_axi::Document, mut line: &'b str) -> Result<Plan<'
         let Some(rest) = next else {
             return Ok(plan);
         };
-        if streaming || (target == "Node" && name == "open_stream") {
-            // Stream operations use the Node read/write JSON schemas but
-            // travel over the returned Channel, never as further Slot calls.
-            streaming = true;
+        if data_plane || (target == "Node" && matches!(name, "open_stream" | "mmap")) {
+            // Both data planes reuse Node read/write JSON, but mapped offsets
+            // are relative to the granted window, not the entire file.
+            if !data_plane && name == "mmap" {
+                let map = crate::node::MmapRequest::decode_with_handles(&wire, 0)
+                    .map_err(|_| Status::INVALID_ARGS)?;
+                if map.length == 0
+                    || map.length > 65536
+                    || map.offset.checked_add(map.length).is_none()
+                {
+                    return Err(Status::INVALID_ARGS);
+                }
+                plan.mapping = Some(map);
+            }
+            data_plane = true;
             line = rest;
             continue;
         }
@@ -134,7 +157,11 @@ fn invoke(
 ) -> Result<String, Status> {
     let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.fs.axi"))
         .map_err(|_| Status::BAD_STATE)?;
-    let Plan { calls, batch } = plan(&doc, line)?;
+    let Plan {
+        calls,
+        batch,
+        mapping,
+    } = plan(&doc, line)?;
     let mut steps = calls.into_iter();
     let mut runtime = Runtime::new(scope)?;
     loop {
@@ -160,6 +187,16 @@ fn invoke(
                     .handles
                     .try_into()
                     .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+                if let Some(map) = mapping {
+                    return crate::mapped_batch::run(
+                        &mut runtime,
+                        region,
+                        target,
+                        end,
+                        map,
+                        &batch,
+                    );
+                }
                 return runtime.block_on(crate::stream_client::batch(
                     runtime.reactor(),
                     region,
