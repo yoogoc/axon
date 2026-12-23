@@ -10,6 +10,7 @@ use axon_kmem::accounted::BlockAllocator;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 struct Binding<A: BlockAllocator> {
+    irq: ScopedWeak<Irq<A>, A>,
     port: ScopedWeak<Port<A>, A>,
     key: u64,
     active: AtomicBool,
@@ -17,7 +18,15 @@ struct Binding<A: BlockAllocator> {
 
 impl<A: BlockAllocator + Send + Sync + 'static> EffectTarget for Binding<A> {
     fn undo(&self) {
-        self.active.store(false, Ordering::Release);
+        let Some(irq) = self.irq.upgrade() else {
+            return;
+        };
+        let retired = {
+            let mut state = irq.binding.lock();
+            self.active.store(false, Ordering::Release);
+            state.take_if(|(current, _)| core::ptr::eq(current.as_ref(), self))
+        };
+        drop(retired);
     }
 }
 
@@ -45,12 +54,16 @@ impl<A: BlockAllocator + Send + Sync + 'static> Irq<A> {
         key: u64,
     ) -> Result<(), Status> {
         let binding = owner.allocate_arc(Binding {
+            irq: alloc::sync::Arc::downgrade(this),
             port: alloc::sync::Arc::downgrade(port),
             key,
             active: AtomicBool::new(true),
         })?;
         let effect = owner.register_effect(EffectEntry::IrqBind(binding.clone()))?;
         let mut state = this.binding.lock();
+        if this.base().scope_closed() || !binding.active.load(Ordering::Acquire) {
+            return Err(Status::BAD_STATE);
+        }
         if state.is_some() {
             return Err(Status::ALREADY_EXISTS);
         }
@@ -98,6 +111,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for Irq<A> {
         self.header.base()
     }
     fn on_scope_dispose(&self) {
-        let _ = self.binding.lock().take();
+        let retired = self.binding.lock().take();
+        drop(retired);
     }
 }

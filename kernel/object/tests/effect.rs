@@ -80,6 +80,38 @@ fn irq_binding_rejects_duplicates_and_ack_fails_after_scope_disposal() {
         std::thread::yield_now();
     }
 }
+
+#[test]
+fn parent_irq_rebinds_after_driver_scope_disposal() {
+    let backend = TestAllocator::new();
+    let parent = owner(&backend);
+    let limit = Quota {
+        kernel_bytes: 1 << 18,
+        objects: 8,
+        handles: 8,
+        phys_pages: 0,
+    };
+    let irq = Irq::new(&parent, 44).unwrap();
+    let old_port = Port::new(&parent, 2).unwrap();
+    let new_port = Port::new(&parent, 2).unwrap();
+    let first = parent.child(limit).unwrap();
+    Irq::bind(&irq, &first, &old_port, 1).unwrap();
+    first.begin_dispose();
+    assert_eq!(first.info().quota.used, Quota::ZERO);
+    first.try_finish_dispose().unwrap();
+    assert_eq!(irq.ack(), Err(Status::NOT_FOUND));
+    let second = parent.child(limit).unwrap();
+    Irq::bind(&irq, &second, &new_port, 2).unwrap();
+    first.begin_dispose();
+    irq.trigger().unwrap();
+    assert_eq!(old_port.try_recv().err(), Some(Status::SHOULD_WAIT));
+    assert_eq!(new_port.try_recv().unwrap().key, 2);
+    second.begin_dispose();
+    second.try_finish_dispose().unwrap();
+    drop((first, second, irq, old_port, new_port));
+    finish(parent, &backend);
+}
+
 impl Trace {
     fn new(scope: &Arc<Owner>) -> Arc<Self> {
         Arc::new(Self {
