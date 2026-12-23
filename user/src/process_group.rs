@@ -592,15 +592,24 @@ impl<'boot> Group<'boot> {
                 return Err(Status::ACCESS_DENIED);
             }
             if !manifest.intercepts.is_empty() {
-                if !config.is_empty()
+                if (!config.is_empty() && config.len() != manifest.intercepts.len())
                     || !manifest.provides.is_empty()
                     || !manifest.injects.is_empty()
                     || !manifest.resources.is_empty()
-                    || manifest.intercepts.len() != 1
                 {
                     return Err(Status::ACCESS_DENIED);
                 }
-                interceptors.push(package);
+                let package = alloc::rc::Rc::new(package);
+                for (index, target) in manifest.intercepts.iter().enumerate() {
+                    if manifest.intercepts[..index]
+                        .iter()
+                        .any(|other| other.key == target.key)
+                    {
+                        return Err(Status::ALREADY_EXISTS);
+                    }
+                    let position = config.get(index).copied();
+                    interceptors.push((package.clone(), index, position));
+                }
                 continue;
             }
             let target = layers.process_package(&manifest.name);
@@ -629,6 +638,25 @@ impl<'boot> Group<'boot> {
                     return Err(Status::ALREADY_EXISTS);
                 }
             }
+        }
+        interceptors.sort_by(|(left, first, pos), (right, second, other)| {
+            left.manifest.intercepts[*first]
+                .key
+                .cmp(&right.manifest.intercepts[*second].key)
+                .then(pos.cmp(other))
+        });
+        let mut previous = None;
+        let mut rank = 0;
+        for (package, index, position) in &interceptors {
+            let key = &package.manifest.intercepts[*index].key;
+            if previous != Some(key) {
+                rank = 0;
+                previous = Some(key);
+            }
+            if rank >= 8 || position.is_some_and(|value| value != rank) {
+                return Err(Status::INVALID_ARGS);
+            }
+            rank += 1;
         }
         let mut group = Self {
             bootfs: Some(fs.clone()),
@@ -793,8 +821,8 @@ impl<'boot> Group<'boot> {
                 return Err(error);
             }
         }
-        for package in interceptors {
-            if let Err(error) = group.register_interceptor(parent, package, layers) {
+        for (package, index, _) in interceptors {
+            if let Err(error) = group.register_interceptor(parent, package, index, layers) {
                 let _ = group.stop(runtime);
                 return Err(error);
             }

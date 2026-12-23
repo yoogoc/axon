@@ -36,6 +36,8 @@ struct Launch {
     package: String,
     intercept_position: Option<u8>,
     #[serde(default)]
+    intercept_positions: std::collections::BTreeMap<String, u8>,
+    #[serde(default)]
     config: Vec<u8>,
 }
 
@@ -218,15 +220,35 @@ impl Composition {
             let Operation::Add { manifest } = operation else {
                 return Err("expected launch operation".into());
             };
-            match manifest.intercepts.as_slice() {
-                [] if item.intercept_position.is_none() => continue,
-                [target] => chains
-                    .entry(target.key.clone())
-                    .or_default()
-                    .push((index, item.intercept_position)),
-                _ => {
-                    return Err(format!("{}: expected one interceptor target", item.package).into());
-                }
+            if item.intercept_position.is_some()
+                && (manifest.intercepts.len() != 1 || !item.intercept_positions.is_empty())
+            {
+                return Err(
+                    format!("{}: intercept_position requires one target", item.package).into(),
+                );
+            }
+            if item
+                .intercept_positions
+                .keys()
+                .any(|key| !manifest.intercepts.iter().any(|target| target.key == *key))
+            {
+                return Err(format!("{}: undeclared interceptor target", item.package).into());
+            }
+            if !manifest.intercepts.is_empty() && !manifest.config.0.is_empty() {
+                return Err(format!(
+                    "{}: interceptor config is reserved for chain positions",
+                    item.package
+                )
+                .into());
+            }
+            for target in &manifest.intercepts {
+                chains.entry(target.key.clone()).or_default().push((
+                    index,
+                    item.intercept_positions
+                        .get(&target.key)
+                        .copied()
+                        .or(item.intercept_position),
+                ));
             }
         }
         for (key, chain) in chains {
@@ -239,7 +261,7 @@ impl Composition {
                     let slot = ordered
                         .get_mut(position as usize)
                         .ok_or_else(|| format!("{key}: interceptor position outside chain"))?;
-                    if slot.replace(operations[index].clone()).is_some() {
+                    if slot.replace(index).is_some() {
                         return Err(
                             format!("{key}: duplicate interceptor position {position}").into()
                         );
@@ -249,14 +271,21 @@ impl Composition {
             let mut remaining = chain
                 .iter()
                 .filter(|(_, pos)| pos.is_none())
-                .map(|(index, _)| operations[*index].clone());
-            for slot in &mut ordered {
-                if slot.is_none() {
-                    *slot = remaining.next();
-                }
-            }
-            for ((index, _), operation) in chain.into_iter().zip(ordered) {
-                operations[index] = operation.ok_or("incomplete interceptor chain")?;
+                .map(|(index, _)| *index);
+            for (position, slot) in ordered.into_iter().enumerate() {
+                let index = slot
+                    .or_else(|| remaining.next())
+                    .ok_or("incomplete interceptor chain")?;
+                let Operation::Add { manifest } = &mut operations[index] else {
+                    unreachable!()
+                };
+                let target = manifest
+                    .intercepts
+                    .iter()
+                    .position(|service| service.key == key)
+                    .ok_or("missing interceptor target")?;
+                manifest.config.0.resize(manifest.intercepts.len(), 0);
+                manifest.config.0[target] = position as u8;
             }
         }
         Ok(())
@@ -383,12 +412,51 @@ mod tests {
                 Operation::Add { manifest }
             })
             .collect();
-        let original = operations.clone();
-        plan.order_interceptors(&mut operations).unwrap();
+        let mut ordered = operations.clone();
+        plan.order_interceptors(&mut ordered).unwrap();
+        let positions = |operations: &[Operation]| {
+            operations
+                .iter()
+                .map(|op| match op {
+                    Operation::Add { manifest } => manifest.config.0.clone(),
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(positions(&ordered), [vec![1], vec![], vec![2], vec![0]]);
+        for index in [0, 3] {
+            let Operation::Add { manifest } = &mut operations[index] else {
+                unreachable!()
+            };
+            manifest.intercepts.push(
+                builtin::schema("net")
+                    .unwrap()
+                    .manifest()
+                    .provides
+                    .remove(0),
+            );
+        }
+        plan.launch[3].intercept_position = None;
+        plan.launch[3].intercept_positions.insert("fs".into(), 0);
+        plan.launch[3].intercept_positions.insert("net".into(), 1);
+        let mut ordered = operations.clone();
+        plan.order_interceptors(&mut ordered).unwrap();
         assert_eq!(
-            operations,
-            [3, 1, 0, 2].map(|index| original[index].clone())
+            positions(&ordered),
+            [vec![1, 0], vec![], vec![2], vec![0, 1]]
         );
+        plan.launch[3]
+            .intercept_positions
+            .insert("unknown".into(), 0);
+        assert!(plan.order_interceptors(&mut operations).is_err());
+        plan.launch[3].intercept_positions.remove("unknown");
+        plan.launch[3].intercept_positions.remove("net");
+        for index in [0, 3] {
+            let Operation::Add { manifest } = &mut operations[index] else {
+                unreachable!()
+            };
+            manifest.intercepts.pop();
+        }
         plan.launch[0].intercept_position = Some(0);
         assert!(plan.order_interceptors(&mut operations).is_err());
         plan.launch[0].intercept_position = Some(3);
