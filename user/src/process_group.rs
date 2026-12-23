@@ -44,6 +44,23 @@ struct Generation {
 }
 
 impl Generation {
+    fn reconfigure(
+        &self,
+        runtime: &mut Runtime,
+        config: &axon_axi::message::Bytes,
+    ) -> Result<(), Status> {
+        let request = self.client.reconfigure(ReconfigureRequest {
+            config: config.clone(),
+        });
+        match runtime.block_on(runtime.reactor().timeout(request, deadline()?))?? {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(LifecycleError::InvalidConfig)) => Err(Status::INVALID_ARGS),
+            Ok(Err(LifecycleError::Unsupported)) => Err(Status::NOT_SUPPORTED),
+            Ok(Err(LifecycleError::Timeout)) => Err(Status::TIMED_OUT),
+            _ => Err(Status::BAD_STATE),
+        }
+    }
+
     fn transfer_to(&self, target: &Self, runtime: &mut Runtime) -> Result<(), Status> {
         use axon_axi::rpc::Packet;
         let work = async {
@@ -947,6 +964,32 @@ impl<'boot> Group<'boot> {
             persist(runtime)?;
             running.config = next;
             return Ok(());
+        }
+        if running.package.hot_config {
+            let active = running.active.as_ref().ok_or(Status::BAD_STATE)?;
+            if let Err(error) = running.drain(runtime) {
+                running.resume()?;
+                return Err(error);
+            }
+            let update = active.reconfigure(runtime, &next);
+            let result = update.and_then(|_| persist(runtime));
+            let restored = if result.is_ok() {
+                running.config = next;
+                true
+            } else {
+                matches!(update, Err(Status::INVALID_ARGS | Status::NOT_SUPPORTED))
+                    || active.reconfigure(runtime, &running.config).is_ok()
+            };
+            if !restored || running.resume().is_err() {
+                running.pending = true;
+                let unbind = running.unbind();
+                let reclaim = running.active.take().unwrap().reclaim();
+                running.report_state(events);
+                if let Err(error) = unbind.and(reclaim) {
+                    axon_rt::println!("realmd: {name} hot config cleanup failed: {error:?}");
+                }
+            }
+            return result;
         }
         self.replace_config(name, false, Some(next), parent, runtime, events, persist)
             .map(|_| ())

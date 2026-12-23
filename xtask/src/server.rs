@@ -344,6 +344,10 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.exact(greet, original)?;
     term.exact(&format!("call --approve {set}"), r#"{"Ok":1}"#)?;
     term.exact(greet, updated)?;
+    term.check(
+        "realm ls",
+        "/hello-service    healthy generation=1 restarts=0",
+    )?;
     term.check("patch ls", "active=[1]")?;
     term.check("journal query apply", "apply id=1 ")?;
     term.check("cat /etc/motd", "Welcome to Axon")?;
@@ -356,6 +360,10 @@ pub fn test_plugins(release: bool) -> Result<()> {
     )?;
     term.exact("patch revert 1", "patch committed id=1")?;
     term.exact(greet, original)?;
+    term.check(
+        "realm ls",
+        "/hello-service    healthy generation=1 restarts=0",
+    )?;
     term.check("journal query revert", "revert id=1 ")?;
     let remove = format!(
         r#"realm apply_patch {{"realm":0,"patch":{{"layer":"runtime","operations":[{{"Remove":{{"instance":{instance}}}}}]}}}}"#

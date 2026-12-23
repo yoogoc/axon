@@ -6,6 +6,7 @@ use axon_sys::OwnedHandle;
 
 pub struct Package<'boot> {
     pub handoff: bool,
+    pub hot_config: bool,
     pub manifest: axon_realmd::manager::wire::Manifest,
     pub image: Elf<'boot>,
 }
@@ -34,7 +35,13 @@ impl<'boot> Package<'boot> {
             Some([1]) => true,
             Some(_) => return Err(Status::INVALID_ARGS),
         };
+        let hot_config = match fs.get(&alloc::format!("{name}.hot_config")) {
+            None => false,
+            Some([1]) if manifest.resources.is_empty() && manifest.intercepts.is_empty() => true,
+            _ => return Err(Status::INVALID_ARGS),
+        };
         Ok(Self {
+            hot_config,
             manifest,
             image,
             handoff,
