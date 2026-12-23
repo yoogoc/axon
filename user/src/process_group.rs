@@ -42,9 +42,12 @@ pub fn package_source(package: &str, version: u16) -> Option<&'static str> {
         .map(|entry| entry.source)
 }
 
+const HEALTH_INTERVAL_MS: i64 = 250;
+
 struct Generation {
     process: PluginProcess,
     client: InstanceClient<Slot>,
+    next_health_ms: i64,
 }
 
 impl Generation {
@@ -267,7 +270,11 @@ impl Running<'_> {
             .block_on(reactor.timeout(work, expires))
             .flatten()
             .flatten();
-        let candidate = Generation { process, client };
+        let candidate = Generation {
+            process,
+            client,
+            next_health_ms: crate::devices::now_ms()?.saturating_add(HEALTH_INTERVAL_MS),
+        };
         if let Err(error) = applied {
             let _ = candidate.stop(runtime);
             return Err(error);
@@ -375,12 +382,17 @@ impl Running<'_> {
             .transpose()?
             .flatten()
             .is_some();
-        let unhealthy = if crashed {
-            false
-        } else if let Some(active) = self.active.as_ref() {
+        let unhealthy = if !crashed
+            && let Some(active) = self.active.as_mut()
+            && crate::devices::now_ms()? >= active.next_health_ms
+        {
             let work = active.client.health(HealthRequest {});
             match runtime.block_on(runtime.reactor().timeout(work, deadline()?)) {
-                Ok(Ok(Ok(Health::Healthy))) => false,
+                Ok(Ok(Ok(Health::Healthy))) => {
+                    active.next_health_ms =
+                        crate::devices::now_ms()?.saturating_add(HEALTH_INTERVAL_MS);
+                    false
+                }
                 Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => true,
             }
         } else {
