@@ -1,3 +1,4 @@
+mod wire;
 use super::Ipv4;
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 
