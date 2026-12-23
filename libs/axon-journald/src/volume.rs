@@ -1,7 +1,7 @@
 //! Append-only journal over private vfsd files or a legacy boot disk. Each record
 //! occupies a sector. A flush separates record publication from the committed
 //! count. A partial sector or ambiguous commit requires offline recovery, never
-//! automatic truncation or reformatting. No heap allocation during recovery.
+//! automatic truncation or reformatting. Recovery uses one bounded read window.
 
 mod storage;
 use storage::Storage;

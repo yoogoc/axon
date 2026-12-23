@@ -97,9 +97,9 @@ impl<D: Device> Storage<D> {
             }
             _ => return Err(Error::Invalid),
         };
-        // Seven sectors fit one guest DMA page including virtio metadata.
-        // Never read through a file header or beyond the committed watermark.
-        let mut window = [[0; 512]; 7];
+        // Keep the scratch space off the init stack. The guest journal's
+        // four-page queue fits 31 sectors plus ring and request metadata.
+        let mut window = alloc::vec![[0; 512]; count.min(31) as usize];
         let mut seq = 0;
         while seq < count {
             let offset = seq % RECORDS_PER_FILE;

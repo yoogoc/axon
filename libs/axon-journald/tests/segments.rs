@@ -76,7 +76,7 @@ fn one_barrier_spans_two_real_64_mib_files() {
 #[test]
 fn recovery_folds_checked_batches_once_and_rejects_bad_rows() {
     let mut v = Volume::create_segments(Disk::default()).unwrap();
-    v.append_batch(&[ITEM; 16]).unwrap();
+    v.append_batch(&[ITEM; 64]).unwrap();
     let mut d = v.into_device();
     d.1.clear();
     let (v, seen) = Volume::open_with(d, 0, |seen, row| {
@@ -85,15 +85,15 @@ fn recovery_folds_checked_batches_once_and_rejects_bad_rows() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(seen, 16);
+    assert_eq!(seen, 64);
     let mut d = v.into_device();
     assert_eq!(
         &d.1[2..],
         &[
-            (FIRST + 1, 7),
-            (FIRST + 8, 7),
-            (FIRST + 15, 2),
-            (FIRST + 17, 1)
+            (FIRST + 1, 31),
+            (FIRST + 32, 31),
+            (FIRST + 63, 2),
+            (FIRST + 65, 1)
         ]
     );
     d.0.get_mut(&(FIRST + 12)).unwrap()[508] ^= 1;
