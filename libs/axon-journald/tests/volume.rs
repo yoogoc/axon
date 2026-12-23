@@ -259,3 +259,37 @@ fn full_log_cannot_overwrite_committed_records() {
     assert_eq!(v.append(ENTRY), Err(Error::Full));
     assert_eq!(Volume::open(v.into_device()).unwrap().count(), SECTORS - 1);
 }
+
+#[test]
+fn logical_retention_moves_the_visible_floor_without_rewriting_storage() {
+    let mut volume = Volume::open_or_create(Disk::blank()).unwrap();
+    for sequence in 0..5 {
+        volume
+            .append(Record {
+                time: sequence,
+                ..ENTRY
+            })
+            .unwrap();
+    }
+    volume.set_retention(Some(2));
+    assert_eq!(volume.retention(), Some(2));
+    assert_eq!(volume.first_visible(), 3);
+    let mut seen = Vec::new();
+    volume
+        .query(0, 32, None, |sequence, _| {
+            seen.push(sequence);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, [3, 4]);
+    volume.set_retention(None);
+    assert_eq!(volume.first_visible(), 0);
+    let mut all = Vec::new();
+    volume
+        .tail(32, |sequence, _| {
+            all.push(sequence);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(all, [0, 1, 2, 3, 4]);
+}

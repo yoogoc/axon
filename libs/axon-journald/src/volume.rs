@@ -55,6 +55,7 @@ pub const FLUSH_NS: u64 = 100_000_000;
 pub struct Volume<D> {
     device: Storage<D>,
     count: u64,
+    retention: Option<u64>,
     uncertain: bool,
     pending: alloc::vec::Vec<Sector>,
     deadline: u64,
@@ -165,6 +166,7 @@ impl<D: Device> Volume<D> {
         let volume = Self {
             device,
             count,
+            retention: None,
             uncertain: false,
             pending: alloc::vec::Vec::new(),
             deadline: 0,
@@ -174,6 +176,22 @@ impl<D: Device> Volume<D> {
 
     pub fn count(&self) -> u64 {
         self.count
+    }
+
+    /// Limit the visible history to the newest `records` committed entries.
+    /// This is a logical retention boundary; physical segment reclamation is
+    /// deliberately separate so readers never observe partially rewritten data.
+    pub fn set_retention(&mut self, records: Option<u64>) {
+        self.retention = records.filter(|&records| records != 0);
+    }
+
+    pub fn retention(&self) -> Option<u64> {
+        self.retention
+    }
+
+    pub fn first_visible(&self) -> u64 {
+        self.retention
+            .map_or(0, |records| self.count.saturating_sub(records))
     }
     /// High-water mark for a reader. After an ambiguous commit even an empty
     /// range must not be mistaken for a healthy end of the journal.
@@ -292,7 +310,11 @@ impl<D: Device> Volume<D> {
     ) -> Result<(), Error> {
         let mut left = limit;
         self.scan(
-            if limit == 0 { self.count } else { first },
+            if limit == 0 {
+                self.count
+            } else {
+                first.max(self.first_visible())
+            },
             |seq, record| {
                 if kind.is_none_or(|k| k == record.kind) {
                     visit(seq, record)?;
@@ -310,7 +332,7 @@ impl<D: Device> Volume<D> {
         first: u64,
         visit: impl FnMut(u64, Record<'_>) -> Result<bool, Error>,
     ) -> Result<(), Error> {
-        self.scan_until(first, self.count, visit)
+        self.scan_until(first.max(self.first_visible()), self.count, visit)
     }
 
     /// Bound read-ahead by the snapshot's exclusive end as well as the current commit.
@@ -320,6 +342,7 @@ impl<D: Device> Volume<D> {
         end: u64,
         mut visit: impl FnMut(u64, Record<'_>) -> Result<bool, Error>,
     ) -> Result<(), Error> {
+        let first = first.max(self.first_visible());
         let end = self.committed_count()?.min(end);
         if first >= end {
             return Ok(());
