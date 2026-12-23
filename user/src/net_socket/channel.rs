@@ -6,7 +6,7 @@ use axon_abi::{
     channel::{Layout, Side},
     signals,
 };
-use axon_axi::{Message, message::Bytes};
+use axon_axi::message::Bytes;
 use axon_netd::stack::StreamId;
 use axon_rt::channel::MappedChannel;
 use axon_sys::OwnedHandle;
@@ -16,30 +16,6 @@ type Entry = [u8; 480];
 
 fn layout() -> Result<Layout, Status> {
     Layout::new(4, size_of::<Entry>() as u64)
-}
-
-fn encode(message: &impl Message) -> Result<Entry, Status> {
-    let body = message
-        .encode_with_handles(0)
-        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
-    let mut entry = [0; size_of::<Entry>()];
-    entry[..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
-    entry[4..]
-        .get_mut(..body.len())
-        .ok_or(Status::INVALID_ARGS)?
-        .copy_from_slice(&body);
-    Ok(entry)
-}
-
-fn decode<T: Message>(entry: &Entry) -> Result<T, Status> {
-    let len = u32::from_le_bytes(entry[..4].try_into().unwrap()) as usize;
-    let (data, padding) = entry[4..]
-        .split_at_checked(len)
-        .ok_or(Status::PROTOCOL_MISMATCH)?;
-    if padding.iter().any(|&b| b != 0) {
-        return Err(Status::PROTOCOL_MISMATCH);
-    }
-    T::decode_with_handles(data, 0).map_err(|_| Status::PROTOCOL_MISMATCH)
 }
 
 pub(super) struct Lease {
@@ -96,14 +72,14 @@ impl Lease {
         }
         let mut ring = self.server.ring_buffer()?;
         let mut published = false;
+        let mut entry = [0; size_of::<Entry>()];
         for _ in 0..ring.writable()? {
             if self.pending.is_none() {
-                let mut entry = [0; size_of::<Entry>()];
-                match ring.pop(&mut entry) {
+                let op = match ring.pop_message(&mut entry) {
                     Err(Status::SHOULD_WAIT) => break,
                     result => result?,
-                }
-                self.pending = Some((decode(&entry)?, now.saturating_add(1000)));
+                };
+                self.pending = Some((op, now.saturating_add(1000)));
             }
             let (op, deadline) = self.pending.as_ref().unwrap();
             let done = match transfer(net, self.id, op) {
@@ -114,7 +90,7 @@ impl Lease {
                 },
                 Err(error) => IoDone::Failed { error },
             };
-            ring.push(&encode(&done)?)?;
+            ring.push_message(&done, &mut entry)?;
             self.pending = None;
             published = true;
         }
@@ -157,7 +133,9 @@ impl Client {
         }))
     }
     pub fn submit(&mut self, op: &IoOp) -> Result<(), Status> {
-        self.0.ring_buffer()?.push(&encode(op)?)?;
+        self.0
+            .ring_buffer()?
+            .push_message(op, &mut [0; size_of::<Entry>()])?;
         self.0.notify()
     }
     pub fn completion(&mut self) -> Result<Option<IoDone>, Status> {
@@ -168,12 +146,12 @@ impl Client {
             Ok(_) | Err(Status::SHOULD_WAIT) => (),
             Err(e) => return Err(e),
         }
-        match self.0.ring_buffer()?.pop(&mut entry) {
+        match self.0.ring_buffer()?.pop_message(&mut entry) {
             Err(Status::SHOULD_WAIT) => Ok(None),
             result => {
-                result?;
+                let done = result?;
                 self.0.notify()?;
-                decode(&entry).map(Some)
+                Ok(Some(done))
             }
         }
     }

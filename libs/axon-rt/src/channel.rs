@@ -141,6 +141,44 @@ impl<'a> Channel<'a> {
             .ok_or(Status::BAD_STATE)?;
         Ok((t, free))
     }
+    /// Frame one handle-free AXI body with a little-endian length and zero
+    /// padding. The scratch buffer must be exactly one trusted ring entry.
+    pub fn push_message(
+        &mut self,
+        message: &impl axon_axi::Message,
+        scratch: &mut [u8],
+    ) -> Result<(), Status> {
+        let body = message
+            .encode_with_handles(0)
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        let (len, payload) = scratch
+            .split_at_mut_checked(4)
+            .ok_or(Status::INVALID_ARGS)?;
+        let (out, padding) = payload
+            .split_at_mut_checked(body.len())
+            .ok_or(Status::INVALID_ARGS)?;
+        len.copy_from_slice(&(body.len() as u32).to_le_bytes());
+        out.copy_from_slice(&body);
+        padding.fill(0);
+        self.push(scratch)
+    }
+
+    /// Decode only the private snapshot, never the concurrently writable VMO.
+    pub fn pop_message<T: axon_axi::Message>(&mut self, scratch: &mut [u8]) -> Result<T, Status> {
+        if scratch.len() < 4 {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.pop(scratch)?;
+        let len = u32::from_le_bytes(scratch[..4].try_into().unwrap()) as usize;
+        let (body, padding) = scratch[4..]
+            .split_at_checked(len)
+            .ok_or(Status::PROTOCOL_MISMATCH)?;
+        if padding.iter().any(|&b| b != 0) {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        T::decode_with_handles(body, 0).map_err(|_| Status::PROTOCOL_MISMATCH)
+    }
+
     pub fn push(&mut self, entry: &[u8]) -> Result<(), Status> {
         if entry.len() != self.layout.entry_size() {
             return Err(Status::INVALID_ARGS);
@@ -187,6 +225,40 @@ mod tests {
     use super::*;
     #[repr(align(64))]
     struct Pages([u8; 4096]);
+    #[test]
+    fn framed_entries_reject_oversize_lengths_handles_and_nonzero_padding() {
+        use axon_axi::message::{Bytes, HandleIndex};
+        let mut mem = Pages([0; 4096]);
+        let ptr = mem.0.as_mut_ptr();
+        let l = Layout::new(2, 32).unwrap();
+        // SAFETY: both views expire before mem; only atomic accesses below.
+        let (mut a, mut b) = unsafe {
+            (
+                Channel::attach(ptr, 4096, l, Side::A).unwrap(),
+                Channel::attach(ptr, 4096, l, Side::B).unwrap(),
+            )
+        };
+        let mut buf = [255; 32];
+        assert_eq!(
+            a.push_message(&Bytes(alloc::vec![0; 32]), &mut buf),
+            Err(Status::INVALID_ARGS)
+        );
+        assert!(a.push_message(&HandleIndex(0), &mut buf).is_err());
+        assert_eq!(a.writable(), Ok(2));
+        let expected = Bytes(alloc::vec![0, 255, 1]);
+        a.push_message(&expected, &mut buf).unwrap();
+        assert_eq!(b.pop_message::<Bytes>(&mut buf), Ok(expected));
+        buf[31] = 1;
+        a.push(&buf).unwrap();
+        a.push(&[255; 32]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                b.pop_message::<Bytes>(&mut buf),
+                Err(Status::PROTOCOL_MISMATCH)
+            );
+        }
+    }
+
     #[test]
     fn wrap_full_corruption_and_bidirectional_roundtrips() {
         let mut mem = Pages([0; 4096]);
