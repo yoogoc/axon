@@ -136,6 +136,7 @@ fn injection(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
         .ok_or(Status::NOT_FOUND)?;
     fault(endpoint, PROTOCOL_ID as u32)?;
     let expires = deadline()?;
+    group.poll_until(parent, &mut runtime, &mut alloc::vec::Vec::new(), expires)?;
     while calls.get() == 1 {
         if unsafe { axon_sys::clock_get()? } >= expires {
             return Err(Status::TIMED_OUT);
@@ -216,11 +217,28 @@ fn supervision(
     fs: &axon_boot::BootFs<'_>,
     runtime: &mut Runtime,
 ) -> Result<(), Status> {
+    let before = super::scope_info(parent)?;
+    restart_provider(parent, fs, runtime)?;
+    let expires = deadline()?;
+    while super::scope_info(parent)? != before {
+        if unsafe { axon_sys::clock_get()? } >= expires {
+            return Err(Status::BAD_STATE);
+        }
+        runtime.block_on(runtime.reactor().sleep(1_000_000))??;
+    }
+    axon_rt::println!("realmd: telemetry Slot rebound 3 times, circuit open, Scope unchanged");
+    Ok(())
+}
+
+fn restart_provider(
+    parent: Handle,
+    fs: &axon_boot::BootFs<'_>,
+    runtime: &mut Runtime,
+) -> Result<(), Status> {
     use axon_abi::{Instant, Rights};
     use axon_axi::rpc::Slot as _;
     use axon_realmd::{RestartStatus, manager::wire::Operation};
     let manifest = Package::load(fs, "telemetry-provider")?.manifest;
-    let before = super::scope_info(parent)?;
     let mut group = crate::process_group::Group::apply(
         parent,
         fs,
@@ -253,14 +271,7 @@ fn supervision(
                 .ok_or(Status::NOT_FOUND)?,
             protocol,
         )?;
-        let expires = deadline()?;
-        while group.available("telemetry") {
-            if unsafe { axon_sys::clock_get()? } >= expires {
-                return Err(Status::TIMED_OUT);
-            }
-            runtime.block_on(reactor.sleep(1_000_000))??;
-            group.poll(parent, runtime, &mut events)?;
-        }
+        group.poll_until(parent, runtime, &mut events, deadline()?)?;
         if !matches!(events.as_slice(), [Notification::StateChanged(change)]
             if change.instance.id == id && change.instance.state == InstanceState::Failed
             && change.generation == attempt + 1)
@@ -289,12 +300,7 @@ fn supervision(
         }
     }
     drop(client);
-    group.stop(runtime)?;
-    if super::scope_info(parent)? != before {
-        return Err(Status::BAD_STATE);
-    }
-    axon_rt::println!("realmd: telemetry Slot rebound 3 times, circuit open, Scope unchanged");
-    Ok(())
+    group.stop(runtime)
 }
 
 fn rollback(

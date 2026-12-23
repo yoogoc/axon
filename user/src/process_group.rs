@@ -157,6 +157,7 @@ impl Running<'_> {
         &mut self,
         parent: Handle,
         runtime: &mut Runtime,
+        exception_deadline: axon_abi::Instant,
         resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
     ) -> Result<(), Status> {
         let policy = match self.package.manifest.restart {
@@ -173,7 +174,7 @@ impl Running<'_> {
         let crashed = self
             .active
             .as_ref()
-            .map(|active| active.process.exception(axon_abi::Instant(0)))
+            .map(|active| active.process.exception(exception_deadline))
             .transpose()?
             .flatten()
             .is_some();
@@ -509,12 +510,22 @@ impl<'boot> Group<'boot> {
         runtime: &mut Runtime,
         events: &mut Vec<Notification>,
     ) -> Result<(), Status> {
+        self.poll_until(parent, runtime, events, axon_abi::Instant(0))
+    }
+
+    pub fn poll_until(
+        &mut self,
+        parent: Handle,
+        runtime: &mut Runtime,
+        events: &mut Vec<Notification>,
+        exception_deadline: axon_abi::Instant,
+    ) -> Result<(), Status> {
         let parent = self.owner.as_ref().map_or(parent, OwnedHandle::as_handle);
         for index in 0..self.instances.len() {
             let (before, after) = self.instances.split_at_mut(index);
             let running = &mut after[0];
             let previous = (running.generation, running.active.is_some());
-            let result = running.poll(parent, runtime, |key| {
+            let result = running.poll(parent, runtime, exception_deadline, |key| {
                 before.iter().find_map(|item| item.slots.get(key))
             });
             let generation = running.generation;
