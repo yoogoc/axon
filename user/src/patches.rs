@@ -352,6 +352,21 @@ impl Services {
             .map_err(|_| Io::Io)
         };
         let mut journal = self.journal.borrow_mut();
+        if let Some(value) = args.strip_prefix("retention ") {
+            let value = value.trim();
+            let records = if value == "off" {
+                None
+            } else {
+                Some(value.parse::<u64>().map_err(|_| fmt::Error)?)
+            };
+            journal.set_retention(records);
+            return write!(
+                out,
+                "journal retention={:?} floor={}\r\n",
+                journal.retention(),
+                journal.first_visible()
+            );
+        }
         let result = match args {
             "tail" => journal.tail(16, show),
             "query apply" => journal.query(0, 32, Some(APPLY), show),
@@ -360,7 +375,7 @@ impl Services {
             "query log" => journal.query(0, 32, Some(axon_realmd::journal::LOG), show),
             _ => {
                 return out
-                    .write_str("usage: journal tail | journal query apply|revert|event|log\r\n");
+                    .write_str("usage: journal tail | journal query apply|revert|event|log | journal retention <count|off>\r\n");
             }
         };
         if let Err(e) = result {
