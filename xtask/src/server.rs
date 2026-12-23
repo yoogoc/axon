@@ -886,6 +886,8 @@ pub fn test_devices(release: bool) -> Result<()> {
         options.journal = Some(path.clone());
         let (mut term, child, boot) = launch(&options)?;
         check_devices(&mut term, &boot, profile == qemu::Profile::Server)?;
+        term.check("mmap /etc", "NotFile")?;
+        term.check("mmap /etc/motd", "readonly=ok eof=ok stream=ok")?;
         shutdown(term, child)?;
         std::fs::remove_file(path)?;
     }
