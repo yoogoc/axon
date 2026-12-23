@@ -1064,6 +1064,45 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             &format!(r#"{{"Ok":{chunk:?}}}"#).replace(' ', ""),
         )?;
     }
+    let resize = |target: &str, size: u64, mode: u32, time: u64| {
+        format!(
+            r#"{target} | setattr {{"update":{{"size":{size},"mode":{mode},"modified_ns":{time}}}}}"#
+        )
+    };
+    let ok = r#"{"Ok":null}"#;
+    verify(
+        &resize(&format!(r#"{ro} | lookup {{"name":"note"}}"#), 0, 384, 1),
+        denied,
+    )?;
+    verify(&resize(&file, 16369, 0, 99), full)?;
+    verify(
+        &format!("{file} | getattr {{}}"),
+        r#"{"Ok":{"inode":2,"kind":"File","size":16368,"mode":384,"modified_ns":0}}"#,
+    )?;
+    verify(&resize(&file, 2, 384, 7), ok)?;
+    let copy = format!(r#"{rw} | lookup {{"name":"copy.ap1"}}"#);
+    verify(&resize(&copy, 17, 384, 8), ok)?;
+    verify(&resize(&file, 16368, 384, 9), full)?;
+    verify(&resize(&copy, 16, 384, 10), ok)?;
+    verify(&resize(&file, 16368, 384, 11), ok)?;
+    verify(
+        &format!(r#"{file} | read {{"offset":0,"len":7}}"#),
+        r#"{"Ok":[65,88,0,0,0,0,0]}"#,
+    )?;
+    verify(
+        &format!(r#"{file} | read {{"offset":16367,"len":1}}"#),
+        r#"{"Ok":[0]}"#,
+    )?;
+    verify(&resize(&file, 2, 256, 12), ok)?;
+    verify(&resize(&file, 0, 384, 13), denied)?;
+    verify(
+        &format!(r#"{file} | write {{"offset":0,"data":[90]}}"#),
+        denied,
+    )?;
+    verify(
+        &format!("{file} | getattr {{}}"),
+        r#"{"Ok":{"inode":2,"kind":"File","size":2,"mode":256,"modified_ns":12}}"#,
+    )?;
     if term.command("pager")? != pager {
         return Err("tmpfs used disk pager".into());
     }
@@ -1108,6 +1147,10 @@ fn check_file_calls(term: &mut Terminal) -> Result<()> {
         ),
         (
             format!(r#"{file} | write {{"offset":0,"data":[1,2]}}"#),
+            r#"{"Err":"PermissionDenied"}"#,
+        ),
+        (
+            format!(r#"{file} | setattr {{"update":{{"size":0,"mode":384,"modified_ns":1}}}}"#),
             r#"{"Err":"PermissionDenied"}"#,
         ),
         (
