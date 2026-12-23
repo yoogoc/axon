@@ -59,6 +59,9 @@ events service/added
 exit
 ```
 
+`realm remove telemetry-provider` 从当前运行组撤下该进程，按依赖逆序停用必选消费者并使其进入 `pending`，
+可选消费者继续运行。`realm add telemetry-provider` 用原配置重新加入，按依赖顺序恢复消费者和保留的 Slot。
+这两个命令只改变当前启动会话，不能引入 profile 未启动的包，也不用于 `logd` 或持有硬件资源的进程。
 `realm replace telemetry-provider` 用原包和原配置启动新进程，健康检查通过后换绑已有 Slot，再释放旧实例。
 用 `realm ls` 查看代数和重启次数，用 `events service/rebound` 查看换绑事件。此命令不写入补丁层，
 默认不迁移状态，不支持声明硬件资源的进程。`realm replace net` 仍走网络服务专用路径。

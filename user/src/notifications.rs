@@ -104,6 +104,17 @@ impl<J> subscriber::SubscriberServer for Observer<J> {
 }
 
 impl Services {
+    pub fn process_membership(&mut self, name: &str, add: bool) -> Result<(), Status> {
+        let mut events = alloc::vec::Vec::new();
+        let result =
+            self.processes
+                .membership(name, add, self.scope, &mut self.runtime, &mut events);
+        for event in events {
+            self.notify(event);
+        }
+        result
+    }
+
     pub fn replace_process(&mut self, name: &str, handoff: bool) -> Result<u64, Status> {
         let mut events = alloc::vec::Vec::new();
         let generation =

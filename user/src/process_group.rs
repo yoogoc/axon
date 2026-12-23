@@ -5,7 +5,8 @@ use axon_axi::Message;
 use axon_boot::BootFs;
 use axon_plugin::lifecycle::wire::*;
 use axon_realmd::events::system::{
-    Instance, InstanceState, Notification, ServiceRebound, StateChanged,
+    Instance, InstanceState, Notification, ServiceAdded, ServiceRebound, ServiceRemoved,
+    StateChanged,
 };
 use axon_realmd::manager::wire::{Operation, Patch};
 use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus, Supervisor};
@@ -109,13 +110,27 @@ struct Running<'boot> {
     slot_scope: Option<OwnedHandle>,
     active: Option<Generation>,
     pending: bool,
+    removed: bool,
     generation: u64,
     restarts: u64,
     supervisor: Supervisor,
 }
 
 impl Running<'_> {
+    fn ready(&self, providers: &[Running<'_>]) -> bool {
+        self.package.manifest.injects.iter().all(|dependency| {
+            dependency.optional
+                || providers
+                    .iter()
+                    .find(|item| item.slots.contains_key(&dependency.service.key))
+                    .is_none_or(|item| item.active.is_some())
+        })
+    }
+
     fn state(&self) -> &'static str {
+        if self.removed {
+            return "removed";
+        }
         if self.pending {
             return "pending";
         }
@@ -259,19 +274,25 @@ impl Running<'_> {
                 }));
             }
         }
+        self.report_state(events);
+    }
+
+    fn report_state(&self, events: &mut Vec<Notification>) {
         events.push(Notification::StateChanged(StateChanged {
             instance: Instance {
                 id: self.id,
                 name: self.package.manifest.name.clone(),
-                state: if self.pending {
+                state: if self.removed {
+                    InstanceState::Disposed
+                } else if self.pending {
                     InstanceState::Pending
-                } else if active {
+                } else if self.active.is_some() {
                     InstanceState::Active
                 } else {
                     InstanceState::Failed
                 },
             },
-            generation,
+            generation: self.generation,
         }));
     }
 
@@ -381,25 +402,32 @@ impl<'boot> Group<'boot> {
     }
 
     pub fn instances(&self) -> impl DoubleEndedIterator<Item = (u64, &str, u64, Vec<String>)> {
-        self.instances.iter().map(|item| {
-            (
-                item.id,
-                item.package.manifest.name.as_str(),
-                item.generation,
-                item.slots.keys().cloned().collect(),
-            )
-        })
+        self.instances
+            .iter()
+            .filter(|item| !item.removed)
+            .map(|item| {
+                (
+                    item.id,
+                    item.package.manifest.name.as_str(),
+                    item.generation,
+                    item.slots.keys().cloned().collect(),
+                )
+            })
     }
 
     pub fn slots(&self) -> impl Iterator<Item = (&str, &axon_sys::OwnedHandle)> {
         self.instances
             .iter()
+            .filter(|item| !item.removed)
             .flat_map(|item| item.slots.iter())
             .map(|(key, slot)| (key.as_str(), slot))
     }
 
     pub fn slot(&self, key: &str) -> Option<&axon_sys::OwnedHandle> {
-        self.instances.iter().find_map(|item| item.slots.get(key))
+        self.instances
+            .iter()
+            .filter(|item| !item.removed)
+            .find_map(|item| item.slots.get(key))
     }
 
     pub fn supervision(&self, key: &str) -> Option<RestartStatus> {
@@ -596,6 +624,7 @@ impl<'boot> Group<'boot> {
                     slot_scope,
                     active: None,
                     pending: false,
+                    removed: false,
                     generation: 1,
                     restarts: 0,
                     supervisor: Supervisor::default(),
@@ -649,6 +678,104 @@ impl<'boot> Group<'boot> {
         Ok(group)
     }
 
+    pub fn membership(
+        &mut self,
+        name: &str,
+        add: bool,
+        parent: Handle,
+        runtime: &mut Runtime,
+        events: &mut Vec<Notification>,
+    ) -> Result<(), Status> {
+        let index = self
+            .instances
+            .iter()
+            .position(|item| item.package.manifest.name == name)
+            .ok_or(Status::NOT_FOUND)?;
+        let (before, rest) = self.instances.split_at_mut(index);
+        let target = &mut rest[0];
+        if !target.package.manifest.resources.is_empty() || target.package.manifest.name == "logd" {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        if target.removed != add {
+            return Err(if add {
+                Status::ALREADY_EXISTS
+            } else {
+                Status::NOT_FOUND
+            });
+        }
+        if add {
+            if !target.ready(before) {
+                return Err(Status::SHOULD_WAIT);
+            }
+            let owner = self.owner.as_ref().map_or(parent, OwnedHandle::as_handle);
+            target.launch(owner, runtime, |key| {
+                before.iter().find_map(|item| item.slots.get(key))
+            })?;
+            target.removed = false;
+            target.generation = target.generation.wrapping_add(1);
+            for key in target.slots.keys() {
+                events.push(Notification::ServiceAdded(ServiceAdded {
+                    key: key.clone(),
+                    instance: target.id,
+                    generation: target.generation,
+                }));
+            }
+            target.report_state(events);
+            return self.poll(parent, runtime, events);
+        }
+        let mut affected = alloc::vec![index];
+        for (offset, item) in self.instances.iter().enumerate().skip(index + 1) {
+            if item.active.is_some()
+                && item.package.manifest.injects.iter().any(|dependency| {
+                    !dependency.optional
+                        && affected.iter().any(|provider| {
+                            self.instances[*provider]
+                                .slots
+                                .contains_key(&dependency.service.key)
+                        })
+                })
+            {
+                if !item.package.manifest.resources.is_empty() {
+                    return Err(Status::NOT_SUPPORTED);
+                }
+                affected.push(offset);
+            }
+        }
+        for (position, &offset) in affected.iter().enumerate().rev() {
+            let item = &self.instances[offset];
+            if item.active.is_some()
+                && let Err(error) = item.drain(runtime)
+            {
+                for &paused in &affected[position..] {
+                    let _ = self.instances[paused].resume();
+                }
+                return Err(error);
+            }
+        }
+        let mut result = Ok(());
+        for offset in affected.into_iter().rev() {
+            let item = &mut self.instances[offset];
+            item.removed = offset == index;
+            item.pending = !item.removed;
+            if item.removed {
+                item.supervisor = Supervisor::default();
+                for key in item.slots.keys() {
+                    events.push(Notification::ServiceRemoved(ServiceRemoved {
+                        key: key.clone(),
+                        instance: item.id,
+                        generation: item.generation,
+                    }));
+                }
+            }
+            result = result.and(item.unbind());
+            if let Some(active) = item.active.take() {
+                result = result.and(active.stop(runtime));
+            }
+            item.report_state(events);
+        }
+        result
+    }
+
     pub fn stop(&mut self, runtime: &mut Runtime) -> Result<(), Status> {
         let mut result = Ok(());
         while let Some(running) = self.instances.pop() {
@@ -697,7 +824,7 @@ impl<'boot> Group<'boot> {
     pub fn process_name(&self, id: u64) -> Option<&str> {
         self.instances
             .iter()
-            .find(|item| item.id == id)
+            .find(|item| item.id == id && !item.removed)
             .map(|item| item.package.manifest.name.as_str())
     }
 
@@ -807,14 +934,11 @@ impl<'boot> Group<'boot> {
         for index in 0..self.instances.len() {
             let (before, after) = self.instances.split_at_mut(index);
             let running = &mut after[0];
+            if running.removed {
+                continue;
+            }
             let previous = (running.generation, running.active.is_some());
-            let ready = running.package.manifest.injects.iter().all(|dependency| {
-                dependency.optional
-                    || before
-                        .iter()
-                        .find(|item| item.slots.contains_key(&dependency.service.key))
-                        .is_none_or(|item| item.active.is_some())
-            });
+            let ready = running.ready(before);
             let result = running.poll(parent, runtime, exception_deadline, ready, |key| {
                 before.iter().find_map(|item| item.slots.get(key))
             });
