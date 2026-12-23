@@ -37,6 +37,31 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
         "call net addresses {}",
         r#"[{"V4":{"octets":[192,0,2,10]}}]"#,
     )?;
+    let bind = r#"call net.socket bind {"addr":{"ip":{"V4":{"octets":[0,0,0,0]}},"port":19001}}"#;
+    let send = r#"call net.socket send {"datagram":{"peer":{"ip":{"V4":{"octets":[192,0,2,53]}},"port":19002},"data":[0,255,65,88]}}"#;
+    let ok = r#"{"Ok":null}"#;
+    let closed = r#"{"Err":"Closed"}"#;
+    term.check("slot describe net.socket", "axon.net.Socket@1")?;
+    term.check("call net.socket local_addr {}", closed)?;
+    term.check(
+        r#"call net.socket set_option {"value":{"SendBuffer":{"size":4}}}"#,
+        ok,
+    )?;
+    term.check(
+        r#"call net.socket set_option {"value":{"ReceiveBuffer":{"size":512}}}"#,
+        ok,
+    )?;
+    term.check(bind, ok)?;
+    term.check(bind, r#"{"Err":"AddressInUse"}"#)?;
+    term.check(
+        "call net.socket local_addr {}",
+        r#"{"Ok":{"ip":{"V4":{"octets":[192,0,2,10]}},"port":19001}}"#,
+    )?;
+    term.check(
+        &send.replace("65,88", "65,88,89"),
+        r#"{"Err":"InvalidOption"}"#,
+    )?;
+    term.check(send, r#"{"Ok":4}"#)?;
     let lookup = |name: &str| format!(r#"call net.resolver lookup {{"name":"{name}"}}"#);
     let record = |last, ttl| {
         format!(
@@ -60,8 +85,28 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
     if term.command("realm scope")? != warm {
         return Err("Scope drift after repeated DNS query".into());
     }
+    term.check(r#"call net.socket shutdown {"direction":"Write"}"#, ok)?;
+    term.check(send, closed)?;
+    term.check(
+        r#"call net.socket recv {"limit":3}"#,
+        r#"{"Err":"InvalidOption"}"#,
+    )?;
+    let recv = r#"call net.socket recv {"limit":4}"#;
+    term.check(recv, r#"{"Ok":{"peer":{"ip":{"V4":{"octets":[192,0,2,53]}},"port":19002},"data":[88,65,255,0]}}"#)?;
+    term.check(recv, r#"{"Err":"TimedOut"}"#)?;
+    term.check(r#"call net.socket shutdown {"direction":"Read"}"#, ok)?;
+    term.check(recv, closed)?;
+    term.check(bind, ok)?;
+    term.check(r#"call net.socket shutdown {"direction":"Both"}"#, ok)?;
+    term.check("call net.socket local_addr {}", closed)?;
     shutdown(term, child)?;
     let counts = peer.join().map_err(|_| "Ethernet peer panicked")??;
+    if counts.application != 1 {
+        return Err(format!("wrong application datagram count: {counts:?}").into());
+    }
+    println!(
+        "UDP PASS: AXI bind, buffer limits, queued binary reply across DNS queries, half-close and rebind"
+    );
     if counts.positive != 2 || counts.zero != 2 || counts.negative != 1 || counts.silent != 4 {
         return Err(format!("unexpected DNS wire counts: {counts:?}").into());
     }
@@ -73,6 +118,7 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
 
 #[derive(Debug, Default)]
 struct Counts {
+    application: u8,
     positive: u8,
     zero: u8,
     negative: u8,
@@ -171,6 +217,13 @@ fn respond(input: &[u8], counts: &mut Counts) -> wire::Result<Option<Vec<u8>>> {
             }
             reply.extend_from_slice(&[51, 4, 0, 0, 1, 0, 255]);
             reply
+        }
+        (19001, 19002) if ip.src_addr() == GUEST && ip.dst_addr() == SERVER => {
+            if udp.payload() != [0, 255, 65, 88] || counts.application != 0 {
+                return Err(wire::Error);
+            }
+            counts.application += 1;
+            udp.payload().iter().rev().copied().collect()
         }
         (49152.., 53) if ip.src_addr() == GUEST && ip.dst_addr() == SERVER => {
             let Some(reply) = dns_reply(udp.payload(), counts)? else {
