@@ -223,8 +223,10 @@ impl Changes<'_> {
             }
         };
         let next = self.startup.resolve(change.next());
-        let (_, bytes) = change.record();
-        let id = PatchFile::decode(&bytes).unwrap().id;
+        let id = change.id();
+        if change.process_target().is_some() {
+            return Err(RealmError::InvalidPatch);
+        }
         let replacement = if next.net != old.net {
             Some(
                 self.network
@@ -343,11 +345,11 @@ impl Services {
                 REVERT if record.realm == DISK_ROOT => "revert",
                 _ => return Err(Io::Corrupt),
             };
-            let patch = PatchFile::decode(record.payload).map_err(|_| Io::Corrupt)?;
+            let id = axon_realmd::patch::record_id(record.payload).map_err(|_| Io::Corrupt)?;
             write!(
                 out,
                 "seq={seq} {op} id={} time={} realm={} scope={}\r\n",
-                patch.id, record.time, record.realm, record.scope
+                id, record.time, record.realm, record.scope
             )
             .map_err(|_| Io::Io)
         };

@@ -3,7 +3,7 @@
 use crate::{
     RealmId,
     events::durable::{DISK_ROOT, DURABLE_EVENT, decode_event},
-    patch::{APPLY, PatchFile, REVERT},
+    patch::{APPLY, REVERT, record_id},
 };
 use alloc::{rc::Rc, vec::Vec};
 use axon_abi::ipc::IPC_BUFFER_BYTES;
@@ -42,7 +42,7 @@ pub fn decode_log(record: Record<'_>) -> Result<axon_logd::sink::wire::Record, E
 fn checked_kind(record: Record<'_>) -> Result<EventKind, Error> {
     match record.kind {
         APPLY | REVERT if record.realm == DISK_ROOT => {
-            PatchFile::decode(record.payload).map_err(|_| Error::Corrupt)?;
+            record_id(record.payload).map_err(|_| Error::Corrupt)?;
             Ok(if record.kind == APPLY {
                 EventKind::PatchApplied
             } else {
