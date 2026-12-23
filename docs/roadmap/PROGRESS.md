@@ -1501,12 +1501,15 @@
 - **T2.9 / T2.12**：`cc589c7`、`0d2bd2b` 将只读根的 motd、ash `cat` 和 AP1 读取接入 EL0 pager。路径解析后按该挂载的 inode 和文件偏移缓存两个 16 KiB 窗口；私有 Port 单请求、同步 ext4 读块、末页补零，错误走 `vmo_fail`。`ead3c9e`、`da55148` 以 `cat -o` 验证跨页及跨窗口读取、EOF、8192 字节截断、路径别名和连续淘汰。`8536ca5`、`c346d86`、`39077c0` 为整页未命中增加一次同窗口预读，`vmo_prefetch`（64）只填充未被请求的空页，不替换数据、待处理请求或失败状态。
 - **回归**：`39077c0` 工作区 866 项、格式、工作区和双端 AArch64 严格 Clippy、架构检查（67 个核心文件）、AXI 对 main 基线通过。QEMU 内核 debug、release、SMP4 各 74/74；故障注入 75 通过、仅 1 项预期失败，后继用例通过且退出码 1。单核和四核 boot 均 UTEST PASS；一次 minimal、七次 server 均通过 PageRequest 校验和正常退出。minimal 与首次 server 各执行九轮窗口淘汰，预热后完整 Scope 一致，均为 `supplied=32 prefetched=1 hits=5`，补丁重放、启动覆盖、Entropy、链路和 TCP 恢复通过。
 - **T2.6 映射权限**：`771870d`、`23c7751`、`df60c9e` 将单次受检授权保存在映射组中，关闭句柄、分片和跨组 protect 不会扩大权限；CoW 克隆保留原 grant。`502b622` 从 EL0 验证同一 VMO 的不同授权。`23e33d6`、`253bbb5` 以 syscall 65 导出有界只读基线视图，不能供页，关闭视图不关闭源。`658f8e0` 复用 BootFS 中不可写 ELF 完整页，保留原有配额。
-- **T2.1 / T2.3 授权和截获**：`5af30f1`、`427e707`、`deeeadc` 用 syscall 66 派生同一撤销树下的权限子集，保留 badge 和到期时间。EL0 客户端的服务 Slot 只含 WRITE、INSPECT、TRANSFER，报告 Endpoint 只含 WRITE、TRANSFER。`36ef12a` 在 NEXT 返回后延迟上游回复，按原顺序转移回复附件；尚不转发带附件的请求。
+- **T2.1 / T2.3 授权和截获**：`5af30f1`、`427e707`、`deeeadc` 用 syscall 66 派生同一撤销树下的权限子集，保留 badge 和到期时间。EL0 客户端的服务 Slot 只含 WRITE、INSPECT、TRANSFER，报告 Endpoint 只含 WRITE、TRANSFER。`36ef12a` 在 NEXT 返回后延迟上游回复，按原顺序转移回复附件。
 - **T2.9 只读文件发现**：`df9f790`、`9e0c3fa` 的独立 EL0 读者最初直接领取 Node；`3f0020d`、`6256136` 改为只传入 Realm 的 fs Slot 和带偏移的路径，由客户端调用 Filesystem.mount → Directory.lookup → Node.getattr / mmap。mount 仅导出已有只读根，不重配设备。每个 mmap 命令临时服务一个根目录和一个普通文件，文件大小 1–65536 字节。`f760acb` 验证带 Slot 的回复经过计数器、摘除及连续三次重启。
 - **T2.9 读取与枚举**：`cf20d32`、`328d996` 让 Node.read 复用映射源。客户端先关视图句柄，再通过 CPU 触页，取消映射后用短读重算校验值；非零偏移额外读取冷页两次，只增加一次供页。`36c25ab`、`f0f13e6`、`a13c229` 按目录记录边界续读，逐项对照批读至 EOF，拒绝记录内部的 cookie。`b4e498d` 在 WSL 直接用 rustc 编译无外部依赖的 vfsd 与 ext4_image，真实 1 / 2 / 4 KiB 块镜像逐一恢复 322 项 HTree 目录，结果一致。
 - **回归**：`a13c229` 工作区 873 项、格式、工作区和双端 AArch64 严格 Clippy、架构边界 67 文件及 AXI 对 main 基线通过。QEMU 内核 debug、release、SMP4 各 75/75；故障注入 76 通过、仅预期 1 项失败，退出码 1，后继用例通过。单核与四核 boot 均 UTEST PASS，复用 209 页。一次 minimal、七次 server 均正常退出；两种服务 profile 的整文件、4096 和 16384 偏移分别触发 5、4、1 次 CPU 缺页，校验值与宿主一致，重复映射无 Scope 漂移，普通 pager 仍为 32/1/5。补丁重放、启动覆盖、KVD、Entropy、链路和 TCP 恢复通过。
 - **T2.9 目录项缓存**：`74e029c`、`663a07b`、`8ae4513` 在每个启用缓存的只读 ext4 挂载内按父 inode 和原始文件名保留 8 个正负结果，共用 LRU。仅正常扫描到 EOF 才记录缺失，瞬时设备错误可重试。vfsd 37+5 项和 WSL 三种真实镜像通过；minimal、server 均从 ash 和 EL0 观察到 `dentries` 的命中/负命中/淘汰依次为 47/0/0、48/0/0、48/0/8、48/1/8、48/1/9，Scope 不变。
-- **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、独立驱动 DMA 授权与停机回收、长期多文件服务与 Stream、共享写映射和脏页写回、其余文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
+- **T2.6 / T2.1 / T2.2 Channel**：`9249b61` 限制共享映射不可执行。QEMU release KTEST 75/75，关闭两端后 RO → RX 仍被拒绝，恢复 RW、取消映射后 VMAR 统计复原。`eee1d25` 让 MappedChannel 持有映射并提供有界原子环，消费请求前可检查完成队列容量。`bee77ff` 为 Channel 资源生成两个方向的 AXI 消息类型，资源本身仍为附件索引。
+- **T2.9 只读 Stream**：`b69b80c`、`ef4c592`、`b45085a` 在临时单文件会话中开放一个 `Node.open_stream(Read)`，与 mmap 和 Node.read 共用 pager。每向 4 项，每项 32 字节消息区和 448 字节数据区，偏移限于本项数据区。每代独立子 Scope 持有一页；命令共 256 页，客户端委派 255 页。minimal 和 server 实测受限 Channel、双向满队列、FIFO、越界、EOF、关闭重开，累计字节和映射校验值一致，无额外供页。
+- **T2.3 双向附件**：`9b7c205`、`5bae658` 让独立计数器按原顺序将请求附件转交 NEXT。单核、四核 boot 均核对 43 次 Instance 调用，含 16 轮双 VMO 导入导出；三个 EL0 进程间验证乱序索引、旧句柄失效、原对象别名和受限 Slot 不可复制或改绑。CI 要求两个串口标记。这是生命周期协议测试，不代表任意插件热升级已完成。
+- **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、独立驱动 DMA 授权与停机回收、长期多文件服务与可写 Stream、共享写映射和脏页写回、其余文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
 
