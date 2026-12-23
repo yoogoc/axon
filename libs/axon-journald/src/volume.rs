@@ -1,7 +1,11 @@
-//! A small append-only boot journal on a dedicated block device. Each record
+//! Append-only journal over private vfsd files or a legacy boot disk. Each record
 //! occupies a sector. A flush separates record publication from the committed
 //! count. A partial sector or ambiguous commit requires offline recovery, never
 //! automatic truncation or reformatting. No heap allocation during recovery.
+
+mod storage;
+use storage::Storage;
+pub use storage::{IMAGE_SECTORS, RECORDS_PER_FILE};
 
 pub type Sector = [u8; 512];
 pub const SECTORS: u64 = 256;
@@ -39,7 +43,7 @@ pub const BUFFER_SECTORS: usize = 8;
 pub const FLUSH_NS: u64 = 100_000_000;
 
 pub struct Volume<D> {
-    device: D,
+    device: Storage<D>,
     count: u64,
     uncertain: bool,
     pending: alloc::vec::Vec<Sector>,
@@ -111,25 +115,14 @@ impl<D: Device> Volume<D> {
         Self::open(device)
     }
 
-    /// Guest recovery is read-only and validates the whole volume before replay.
-    pub fn open(mut device: D) -> Result<Self, Error> {
-        if device.sectors() != SECTORS {
-            return Err(Error::Invalid);
-        }
-        let mut sector = [0; 512];
-        device.read(0, &mut sector)?;
-        let count = word(&sector, 8);
-        if count >= SECTORS || sector != header(count) {
-            return Err(Error::Corrupt);
-        }
-        for i in 1..SECTORS {
-            device.read(i, &mut sector)?;
-            if i <= count {
-                decode(&sector, i - 1)?;
-            } else if sector != [0; 512] {
-                return Err(Error::Corrupt);
-            }
-        }
+    /// Provision only on a new zero-filled image. Never convert legacy disks.
+    pub fn create_segments(device: D) -> Result<Self, Error> {
+        Self::open(Storage::create(device)?)
+    }
+
+    /// Guest recovery validates metadata and committed records without writes.
+    pub fn open(device: D) -> Result<Self, Error> {
+        let (device, count) = Storage::open(device)?;
         Ok(Self {
             device,
             count,
@@ -154,13 +147,13 @@ impl<D: Device> Volume<D> {
     /// Detach without I/O. Call flush before a clean shutdown; uncommitted
     /// buffered records are intentionally absent on crash recovery.
     pub fn into_device(self) -> D {
-        self.device
+        self.device.into_device()
     }
 
     /// Enqueue a non-durable record. A successful return is not a disk ACK.
     pub fn enqueue(&mut self, now: u64, record: Record<'_>) -> Result<(), Error> {
         let seq = self.committed_count()? + self.pending.len() as u64;
-        if seq >= SECTORS - 1 {
+        if seq >= self.device.capacity() {
             return Err(Error::Full);
         }
         if record.payload.len() > MAX_PAYLOAD {
@@ -170,7 +163,10 @@ impl<D: Device> Volume<D> {
             self.deadline = now.saturating_add(FLUSH_NS);
         }
         self.pending.push(Self::encode(seq, &record));
-        if self.pending.len() == BUFFER_SECTORS || seq == SECTORS - 2 || now >= self.deadline {
+        if self.pending.len() == BUFFER_SECTORS
+            || seq + 1 == self.device.capacity()
+            || now >= self.deadline
+        {
             self.flush()?;
         }
         Ok(())
@@ -205,23 +201,24 @@ impl<D: Device> Volume<D> {
 
     fn commit(&mut self, records: &[Record<'_>]) -> Result<u64, Error> {
         let first = self.committed_count()? + self.pending.len() as u64;
-        if records.len() as u64 > SECTORS - 1 - first {
+        if records.len() as u64 > self.device.capacity() - first {
             return Err(Error::Full);
         }
         if records.iter().any(|r| r.payload.len() > MAX_PAYLOAD) {
             return Err(Error::Invalid);
         }
         let end = first + records.len() as u64;
+        // Fail closed even on a failed preflight: a timed-out device cannot
+        // safely reuse its DMA buffer and a full pending page must not grow.
         self.uncertain = true;
+        self.device.prepare(self.count, end)?;
         for (seq, sector) in (self.count..first).zip(&self.pending) {
-            self.device.write(seq + 1, sector)?;
+            self.device.write(seq, sector)?;
         }
         for (seq, record) in (first..end).zip(records) {
-            self.device.write(seq + 1, &Self::encode(seq, record))?;
+            self.device.write(seq, &Self::encode(seq, record))?;
         }
-        self.device.flush()?;
-        self.device.write(0, &header(end))?;
-        self.device.flush()?;
+        self.device.publish(end)?;
         self.count = end;
         self.pending.clear();
         self.uncertain = false;
@@ -276,7 +273,7 @@ impl<D: Device> Volume<D> {
         let end = self.committed_count()?;
         let mut sector = [0; 512];
         for seq in first..end {
-            self.device.read(seq + 1, &mut sector)?;
+            self.device.read(seq, &mut sector)?;
             if !visit(seq, decode(&sector, seq)?)? {
                 break;
             }

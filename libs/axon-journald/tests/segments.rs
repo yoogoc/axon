@@ -1,0 +1,91 @@
+use axon_journald::volume::*;
+use std::collections::BTreeMap;
+
+// Allocate only written sectors; use real segment boundaries and real checksums.
+#[derive(Default)]
+struct Disk(BTreeMap<u64, Box<Sector>>);
+impl Device for Disk {
+    fn sectors(&self) -> u64 {
+        IMAGE_SECTORS
+    }
+    fn read(&mut self, sector: u64, out: &mut Sector) -> Result<(), Error> {
+        *out = self.0.get(&sector).map_or([0; 512], |b| **b);
+        Ok(())
+    }
+    fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error> {
+        assert!(sector < IMAGE_SECTORS);
+        self.0.insert(sector, Box::new(*data));
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+const ITEM: Record<'static> = Record {
+    time: 43,
+    scope: 1,
+    realm: 1,
+    kind: 4,
+    payload: b"row",
+};
+const FIRST: u64 = IMAGE_SECTORS - 2 * (RECORDS_PER_FILE + 1);
+
+#[test]
+fn one_barrier_spans_two_real_64_mib_files() {
+    let mut v = Volume::create_segments(Disk::default()).unwrap();
+    assert_eq!(RECORDS_PER_FILE, 131071);
+    while v.count() + 256 < RECORDS_PER_FILE {
+        v.append_batch(&[ITEM; 256]).unwrap();
+    }
+    while v.count() < RECORDS_PER_FILE - 1 {
+        v.append(ITEM).unwrap();
+    }
+    v.enqueue(1, ITEM).unwrap();
+    let last = Record {
+        payload: b"new segment",
+        ..ITEM
+    };
+    assert_eq!(v.append(last), Ok(RECORDS_PER_FILE));
+    let mut disk = v.into_device();
+    let second = FIRST + RECORDS_PER_FILE + 1;
+    assert_eq!(&disk.0[&second][..8], b"AXJNL002");
+    assert_eq!(&disk.0[&(second - 1)][..4], b"AXE1");
+    assert_eq!(&disk.0[&(second + 1)][..4], b"AXE1");
+    let mut v = Volume::open(disk).unwrap();
+    let mut seen = vec![];
+    v.tail(2, |seq, r| {
+        assert_eq!(r, if seq == RECORDS_PER_FILE { last } else { ITEM });
+        seen.push(seq);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, [RECORDS_PER_FILE - 1, RECORDS_PER_FILE]);
+    disk = v.into_device();
+    disk.0.get_mut(&second).unwrap()[508] ^= 1;
+    assert!(matches!(Volume::open(disk), Err(Error::Corrupt)));
+}
+
+#[test]
+fn corrupt_header_or_nonblank_future_data_is_never_overwritten() {
+    let mut disk = Volume::create_segments(Disk::default())
+        .unwrap()
+        .into_device();
+    disk.0.insert(FIRST + 2, Box::new([9; 512]));
+    let mut v = Volume::open(disk).unwrap();
+    assert_eq!(v.append_batch(&[ITEM; 2]), Err(Error::Corrupt));
+    assert_eq!(v.count(), 0);
+    assert_eq!(v.enqueue(2, ITEM), Err(Error::Uncertain));
+    let mut v = Volume::open(v.into_device()).unwrap();
+    assert_eq!(v.append(ITEM), Err(Error::Corrupt));
+    let mut disk = v.into_device();
+    assert!(!disk.0.contains_key(&(FIRST + 1)));
+    assert_eq!(*disk.0[&(FIRST + 2)], [9; 512]);
+    disk.0.get_mut(&FIRST).unwrap()[8] ^= 1;
+    assert!(matches!(Volume::open(disk), Err(Error::Corrupt)));
+    let mut disk = Volume::create_segments(Disk::default())
+        .unwrap()
+        .into_device();
+    disk.0.insert(FIRST + 1, Box::new([1; 512]));
+    assert!(matches!(Volume::open(disk), Err(Error::Corrupt)));
+}

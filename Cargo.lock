@@ -82,6 +82,9 @@ dependencies = [
 [[package]]
 name = "axon-journald"
 version = "0.1.0"
+dependencies = [
+ "axon-vfsd",
+]
 
 [[package]]
 name = "axon-kernel"
