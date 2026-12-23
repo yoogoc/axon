@@ -5,6 +5,7 @@ use axon_boot::elf::Elf;
 use axon_sys::OwnedHandle;
 
 pub struct Package<'boot> {
+    pub handoff: bool,
     pub manifest: axon_realmd::manager::wire::Manifest,
     pub image: Elf<'boot>,
 }
@@ -28,7 +29,16 @@ impl<'boot> Package<'boot> {
         }
         let bytes = fs.get(&manifest.plugin).ok_or(Status::NOT_FOUND)?;
         let image = Elf::parse(bytes, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
-        Ok(Self { manifest, image })
+        let handoff = match fs.get(&alloc::format!("{name}.handoff")) {
+            None => false,
+            Some([1]) => true,
+            Some(_) => return Err(Status::INVALID_ARGS),
+        };
+        Ok(Self {
+            manifest,
+            image,
+            handoff,
+        })
     }
 
     pub fn launch_instance<'slot>(

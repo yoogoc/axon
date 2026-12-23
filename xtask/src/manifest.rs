@@ -37,7 +37,9 @@ struct Plugin {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lifecycle {
-    restart: Restart,
+    restart: Option<Restart>,
+    #[serde(default)]
+    handoff: bool,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +109,13 @@ fn valid_component(name: &str) -> bool {
 
 pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     let data: Manifest = toml::from_str(source)?;
+    if data.lifecycle.as_ref().is_some_and(|policy| policy.handoff) {
+        return Err("handoff requires BootFS package metadata, not a standalone Manifest@1".into());
+    }
+    encode(data)
+}
+
+fn encode(data: Manifest) -> Result<Vec<u8>, Error> {
     let Plugin {
         name,
         version,
@@ -132,7 +141,12 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     if !plugin.split('/').all(valid_component) {
         return Err(format!("[plugin] invalid relative binary path {plugin:?}").into());
     }
-    let restart = match data.lifecycle.as_ref().map(|l| l.restart.policy.as_str()) {
+    let restart = match data
+        .lifecycle
+        .as_ref()
+        .and_then(|policy| policy.restart.as_ref())
+        .map(|restart| restart.policy.as_str())
+    {
         None | Some("never") => wire::RestartPolicy::Never,
         Some("on-failure") => wire::RestartPolicy::OnFailure,
         Some("always") => wire::RestartPolicy::Always,
@@ -189,14 +203,21 @@ pub fn check_packages(names: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-fn package_manifest(name: &str, source: &str) -> Result<(String, Vec<u8>), Error> {
-    let body = compile(source)?;
+fn package_manifest(name: &str, source: &str) -> Result<(String, Vec<u8>, bool), Error> {
+    let data: Manifest = toml::from_str(source)?;
+    let handoff = data.lifecycle.as_ref().is_some_and(|policy| policy.handoff);
+    if handoff
+        && (data.provide.len() > 1 || !data.resources.is_empty() || !data.intercept.is_empty())
+    {
+        return Err(format!("{name}: handoff requires a replaceable process").into());
+    }
+    let body = encode(data)?;
     let manifest = wire::Manifest::decode_with_handles(&body, 0)
         .map_err(|err| format!("invalid manifest for {name}: {err:?}"))?;
     if manifest.name != name || !valid_component(&manifest.plugin) {
         return Err(format!("{name}: expected matching name and a flat bootfs binary").into());
     }
-    Ok((manifest.plugin, body))
+    Ok((manifest.plugin, body, handoff))
 }
 
 pub fn package_files(
@@ -209,8 +230,11 @@ pub fn package_files(
     for name in names {
         let path = format!("user/{name}/plugin.toml");
         let source = fs::read_to_string(&path).map_err(|err| format!("{path}: {err}"))?;
-        let (binary, body) = package_manifest(name, &source)?;
+        let (binary, body, handoff) = package_manifest(name, &source)?;
         files.insert(format!("{name}.manifest"), body);
+        if handoff {
+            files.insert(format!("{name}.handoff"), vec![1]);
+        }
         binaries.insert(binary);
     }
     for binary in binaries {
@@ -321,6 +345,24 @@ mod tests {
             assert_eq!(manifest.plugin, "bin/netd");
             assert_eq!(manifest.restart, expected);
         }
+    }
+
+    #[test]
+    fn handoff_is_package_metadata_not_an_implicit_wire_change() {
+        let source = format!("{DEMO}\n[lifecycle]\nhandoff=true");
+        let (_, body, handoff) = package_manifest("demo-instance", &source).unwrap();
+        assert!(handoff);
+        assert_eq!(body, compile(DEMO).unwrap());
+        assert!(compile(&source).is_err());
+        assert!(!package_manifest("demo-instance", DEMO).unwrap().2);
+        assert!(package_manifest("demo-instance", &source.replace("true", "'yes'")).is_err());
+        assert!(
+            package_manifest(
+                "demo-instance",
+                &format!("{source}\n[intercept]\nfs='p.S@1'")
+            )
+            .is_err()
+        );
     }
 
     #[test]

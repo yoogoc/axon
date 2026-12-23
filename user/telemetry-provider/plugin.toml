@@ -3,6 +3,7 @@ name = "telemetry-provider"
 form = "process"
 
 [lifecycle]
+handoff = true
 restart = { policy = "on-failure" }
 
 [provide]

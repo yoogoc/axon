@@ -249,6 +249,7 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.check("slot describe telemetry", "increment(value: u64) -> u64")?;
     term.check("realm counter on", "status: -10")?;
     term.exact(r#"call telemetry increment {"value":41}"#, "42")?;
+    term.exact("call telemetry calls {}", "2")?;
     term.check("realm replace missing", "replace: Status(-10)")?;
     term.exact(
         "realm replace telemetry-provider",
@@ -267,14 +268,14 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.exact("call telemetry increment {}", "call: Status(-1)")?;
     term.exact("call telemetry unknown {}", "call: Status(-10)")?;
     term.exact(r#"call telemetry increment {"value":6}"#, "7")?;
-    term.exact("call telemetry calls {}", "1")?;
+    term.exact("call telemetry calls {}", "3")?;
     term.exact(
         "realm replace --handoff telemetry-provider",
         "telemetry-provider generation=3",
     )?;
-    term.exact("call telemetry calls {}", "1")?;
+    term.exact("call telemetry calls {}", "3")?;
     term.exact(r#"call telemetry increment {"value":10}"#, "11")?;
-    term.exact("call telemetry calls {}", "2")?;
+    term.exact("call telemetry calls {}", "4")?;
     term.exact(
         "realm replace --handoff hello-service",
         "replace: Status(-13)",

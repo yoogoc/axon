@@ -62,7 +62,9 @@ exit
 `realm replace telemetry-provider` 用原包和原配置启动新进程，健康检查通过后换绑已有 Slot，再释放旧实例。
 用 `realm ls` 查看代数和重启次数，用 `events service/rebound` 查看换绑事件。此命令不写入补丁层，
 默认不迁移状态，不支持多 Slot 或声明硬件资源的进程。`realm replace net` 仍走网络服务专用路径。
-`realm replace --handoff telemetry-provider` 暂时解绑 Slot，通过生命周期 RPC 将旧实例的 VMO 快照交给候选实例，
+在 `plugin.toml` 的 `[lifecycle]` 中声明 `handoff = true` 可让普通替换自动迁移状态，`telemetry-provider` 已启用。
+打包时策略写入 BootFS 的 `<name>.handoff`，不改变 `Manifest@1`；单独导出该格式无法携带策略，会报错。
+也可用 `realm replace --handoff <name>` 显式要求迁移。迁移时暂时解绑 Slot，通过生命周期 RPC 将旧实例的 VMO 快照交给候选实例，
 导入和健康检查成功后再发布。用 `call telemetry calls {}` 比较替换前后的计数。迁移期间新调用可返回
 `SHOULD_WAIT`，尚不保证排空已在途的并发调用。若插件不支持迁移（例如 `hello-service`），恢复原绑定并返回错误。
 `cargo xtask test-plugins --release` 自动验证交互、热替换、错误参数和退出时的服务移除。
