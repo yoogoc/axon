@@ -8,7 +8,7 @@ use crate::{
     services::Services,
 };
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
-use axon_abi::{Handle, Instant, Rights, Status};
+use axon_abi::{Handle, Instant, Status};
 use axon_axi::{
     Message,
     dynamic::{Codec, MethodCodec},
@@ -20,10 +20,7 @@ use axon_netd::{
     stack::{DatagramError, Stack, StreamError, StreamId, TcpOptions},
 };
 use axon_realmd::events::{Broker, Session, durable::VolumeJournal};
-use axon_rt::{
-    axi::Slot,
-    executor::{Endpoint as Server, Reactor},
-};
+use axon_rt::executor::{Endpoint as Server, Reactor};
 use axon_sys::OwnedHandle;
 use core::cell::Cell;
 
@@ -374,12 +371,7 @@ impl SocketResourceServer<OwnedHandle> for Provider<'_> {
 impl Services {
     pub fn socket_call(&mut self, codec: &MethodCodec<'_>, json: &str) -> Result<String, Status> {
         let reactor = self.runtime.reactor();
-        let grant = self
-            .realm
-            .slot("net.socket")
-            .ok_or(Status::NOT_FOUND)?
-            .restrict(Rights::WRITE | Rights::INSPECT)?;
-        let slot = Slot::new(reactor.clone(), grant);
+        let slot = self.socket_client.as_ref().ok_or(Status::NOT_FOUND)?;
         let endpoint = &self
             .realm
             .provider_mut("net.socket")

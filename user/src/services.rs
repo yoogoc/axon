@@ -43,6 +43,7 @@ pub struct Services {
     pub realm: Realm<Host>,
     // ash acquires this client handle only once, not on every replacement.
     pub net_client: Option<OwnedHandle>,
+    pub socket_client: Option<axon_rt::axi::Slot>,
     pub(super) scope: Handle,
     pub(super) region: Handle,
 }
@@ -263,6 +264,11 @@ impl Services {
             devices.bind_pending(instance)?;
         }
         let net_client = realm.slot("net").map(OwnedHandle::try_clone).transpose()?;
+        let socket_client = realm
+            .slot("net.socket")
+            .map(|slot| slot.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT))
+            .transpose()?
+            .map(|grant| axon_rt::axi::Slot::new(runtime.reactor(), grant));
         let counter = crate::counter::Counter::new(
             scope,
             realm.slot("fs").ok_or(Status::NOT_FOUND)?,
@@ -287,6 +293,7 @@ impl Services {
             region,
             counter,
             net_client,
+            socket_client,
             files: files.ok_or(Status::BAD_STATE)?,
             journal,
             events,
