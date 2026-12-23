@@ -9,6 +9,10 @@ use std::{collections::BTreeMap, fs, num::NonZeroU16};
 
 type Error = Box<dyn std::error::Error>;
 
+fn valid_resource_key(name: &str) -> bool {
+    matches!(name, "resource.dma" | "resource.irq")
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -173,13 +177,8 @@ fn encode(data: Manifest) -> Result<Vec<u8>, Error> {
     for (key, entry) in data.intercept {
         intercepts.push(entry.check("intercept", key)?.service);
     }
-    if data.resources.iter().any(|name| {
-        name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    }) {
-        return Err("[resources] invalid resource name".into());
+    if data.resources.iter().any(|name| !valid_resource_key(name)) {
+        return Err("[resources] unsupported resource authority".into());
     }
     wire::Manifest {
         name,
@@ -407,6 +406,8 @@ mod tests {
     fn unrepresentable_or_ambiguous_declarations_fail_closed() {
         assert!(compile(NETD).unwrap_err().to_string().contains("resources"));
         for suffix in [
+            "resources=['fs']",
+            "resources=['resource.mmio']",
             "[permissions]\nadmin=true",
             "[config]\nschema='axi/foo.axi#Config'",
             "[lifecycle]\nrestart={policy='sometimes'}",
