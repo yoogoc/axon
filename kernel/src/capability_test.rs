@@ -144,6 +144,29 @@ pub fn run() {
     )
     .unwrap();
     let root = tree.root();
+    // As with a long-lived fs Slot, the parent owns the reusable child
+    // registry, even when the temporary grant belongs to another Scope.
+    let cold = child_scope.info();
+    let mut warm = None;
+    for _ in 0..8 {
+        let client = CapNode::derive(
+            root,
+            &owner,
+            grant(Rights::WRITE | Rights::INSPECT | Rights::TRANSFER, 0),
+            crate::time::now(),
+        )
+        .unwrap();
+        drop(client);
+        assert_eq!(root.info().children, 0);
+        let after = child_scope.info();
+        assert_eq!(after.effects, cold.effects);
+        assert_eq!(after.pending_charges, cold.pending_charges + 1);
+        assert_eq!(
+            after.quota.used.kernel_bytes,
+            cold.quota.used.kernel_bytes + 256
+        );
+        assert_eq!(*warm.get_or_insert(after), after);
+    }
     let branch = CapNode::derive(
         root,
         &child_scope,
