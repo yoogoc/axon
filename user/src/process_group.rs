@@ -13,6 +13,8 @@ use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus, Supervisor};
 use axon_rt::{axi::Slot, executor::Runtime};
 use axon_sys::OwnedHandle;
 
+mod transaction;
+
 pub struct Schema {
     pub id: u64,
     pub package: &'static str,
@@ -262,6 +264,15 @@ impl Running<'_> {
 
     fn publish(&self, candidate: &Generation) -> Result<(), Status> {
         let mut pairs = Vec::with_capacity(self.slots.len());
+        self.collect_bindings(candidate, &mut pairs)?;
+        Self::publish_bindings(&pairs)
+    }
+
+    fn collect_bindings(
+        &self,
+        candidate: &Generation,
+        pairs: &mut Vec<[u32; 2]>,
+    ) -> Result<(), Status> {
         for (key, slot) in &self.slots {
             let endpoint = candidate
                 .process
@@ -270,7 +281,11 @@ impl Running<'_> {
                 .ok_or(Status::NOT_FOUND)?;
             pairs.push([slot.as_handle().as_raw(), endpoint.as_handle().as_raw()]);
         }
-        match pairs.as_slice() {
+        Ok(())
+    }
+
+    fn publish_bindings(pairs: &[[u32; 2]]) -> Result<(), Status> {
+        match pairs {
             [] => Ok(()),
             [[slot, endpoint]] => unsafe {
                 axon_sys::slot_rebind(Handle::from_raw(*slot), Handle::from_raw(*endpoint))

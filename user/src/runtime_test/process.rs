@@ -479,6 +479,41 @@ fn dependency_recovery(
         return Err(Status::BAD_STATE);
     }
     axon_rt::println!("realmd: explicit removal cascaded, original client recovered after add");
+    let membership = |present| {
+        [
+            axon_realmd::patch::ProcessEdit::Membership("stats-probe".into(), present),
+            axon_realmd::patch::ProcessEdit::Membership("telemetry-provider".into(), present),
+        ]
+    };
+    events.clear();
+    group.commit_batch(&membership(false), parent, runtime, &mut events, |_| Ok(()))?;
+    if group.slot("telemetry").is_some()
+        || group.slot("stats.snapshot").is_some()
+        || snapshot(runtime) != Err(Status::SHOULD_WAIT)
+        || !matches!(events.first(), Some(Notification::ServiceRemoved(item)) if item.key == "stats.snapshot")
+    {
+        return Err(Status::BAD_STATE);
+    }
+    events.clear();
+    if group.commit_batch(&membership(true), parent, runtime, &mut events, |_| {
+        Err(Status::CANCELED)
+    }) != Err(Status::CANCELED)
+        || !events.is_empty()
+        || group.slot("telemetry").is_some()
+        || snapshot(runtime) != Err(Status::SHOULD_WAIT)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    group.commit_batch(&membership(true), parent, runtime, &mut events, |_| Ok(()))?;
+    if snapshot(runtime)? != 0u64.to_le_bytes()
+        || group.instance_endpoint("lifecycle-probe") != Some(optional)
+        || !matches!(events.last(), Some(Notification::StateChanged(state)) if state.instance.name == "stats-probe" && state.instance.state == InstanceState::Active)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    axon_rt::println!(
+        "realmd: AP4 removed consumers first, rejected staged add, restored original client"
+    );
     drop(client);
     group.stop(runtime)
 }
@@ -585,10 +620,16 @@ fn config_rollback(
     use axon_realmd::manager::wire::Operation;
     let mut manifest = Package::load(fs, "hello-service")?.manifest;
     manifest.config = Bytes(0u64.to_le_bytes().to_vec());
+    let telemetry = Package::load(fs, "telemetry-provider")?.manifest;
     let mut group = crate::process_group::Group::apply(
         parent,
         fs,
-        alloc::vec![Operation::Add { manifest }],
+        alloc::vec![
+            Operation::Add { manifest },
+            Operation::Add {
+                manifest: telemetry
+            }
+        ],
         runtime,
         |_| None,
     )?;
@@ -644,10 +685,31 @@ fn config_rollback(
             return Err(Status::BAD_STATE);
         }
     }
+    use axon_realmd::patch::ProcessEdit;
+    let provider = group
+        .provider_endpoint("telemetry")
+        .ok_or(Status::NOT_FOUND)?;
+    let edits = [
+        ProcessEdit::Config("hello-service".into(), Some(1u64.to_le_bytes().to_vec())),
+        ProcessEdit::Membership("telemetry-provider".into(), false),
+    ];
+    let failed = group.commit_batch(&edits, parent, runtime, &mut events, |_| {
+        Err(Status::CANCELED)
+    });
+    let reply =
+        runtime.block_on(reactor.timeout(client.call(protocol, 0, &payload), deadline()?))???;
+    if failed != Err(Status::CANCELED)
+        || !events.is_empty()
+        || group.provider_endpoint("telemetry") != Some(provider)
+        || group.provider_endpoint("hello") != Some(endpoint)
+        || alloc::string::String::decode(&reply).as_deref() != Ok("Hello, Axon!")
+    {
+        return Err(Status::BAD_STATE);
+    }
     drop(client);
     group.stop(runtime)?;
     axon_rt::println!(
-        "realmd: hot config, revert and failed journal commit preserved original process and Slot"
+        "realmd: hot config and AP4 persistence failure restored original processes and Slots"
     );
     Ok(())
 }
