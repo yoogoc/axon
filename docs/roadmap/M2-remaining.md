@@ -50,7 +50,7 @@
 
 1. **独立 driver DMA Resource**：当前 virtio 队列使用 init 预留的固定连续 DMA 映射；尚未按独立驱动 Realm 签发、限制和撤销 `Resource(DMA)`。现有宿主路径已保证队列绑定失败不消耗 DMA 页，并在设备销毁时避免 reset 错误导致 panic。
 2. **DMA 关闭回收**：驱动停止、崩溃、替换或 Scope disposal 后的 DMA VMO、pin、queue 和物理页回收尚未形成独立驱动生命周期验收；内核 `DmaPin` 已有 last-close、Scope disposal、保留 lease 和分配失败回收测试，virtio 宿主也已保证队列绑定失败不消耗 DMA 页。
-3. **设备 IRQ 内核接口的完整使用路径**：已有基础 syscall/对象能力，且内核测试覆盖重复绑定、Scope disposal 撤销、触发停止和 `ack` 失败；尚未把 IRQ 授权、绑定、转移、屏蔽和撤销接到独立驱动运行模型。
+3. **设备 IRQ 内核接口的完整使用路径**：已有基础 syscall/对象能力，且内核测试覆盖重复绑定、Scope disposal 撤销、触发停止和 `ack` 失败；尚未把 IRQ 授权、绑定、转移、屏蔽和撤销接到独立驱动运行模型。`test-plugins --release` 与 `test-builtin-interceptors --release` 已在 QEMU 验证现有 init-host 路径正常退出。
 
 ### T2.7 devmgr
 
