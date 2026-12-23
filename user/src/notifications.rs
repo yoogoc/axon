@@ -217,29 +217,8 @@ impl Services {
                 self.binding_event(item.service, ServiceChange::Added);
             }
         }
-        let processes: alloc::vec::Vec<_> = self
-            .processes
-            .instances()
-            .map(|(id, name, generation, keys)| {
-                (id, alloc::string::String::from(name), generation, keys)
-            })
-            .collect();
-        for (id, name, generation, keys) in processes {
-            for key in keys {
-                self.notify(Notification::ServiceAdded(ServiceAdded {
-                    key,
-                    instance: id,
-                    generation,
-                }));
-            }
-            self.notify(Notification::StateChanged(StateChanged {
-                instance: Instance {
-                    id,
-                    name,
-                    state: InstanceState::Active,
-                },
-                generation,
-            }));
+        for event in self.processes.startup_events() {
+            self.notify(event);
         }
         let mounts: alloc::vec::Vec<_> = self.files.namespace.mounts().copied().collect();
         for mount in mounts {

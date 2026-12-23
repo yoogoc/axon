@@ -24,9 +24,11 @@ impl ChildBackend for crate::PlanOnly {
 }
 
 /// Only these validated root operations can reach the trusted commit path.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum PatchCommand {
     Apply(crate::builtin::Overrides),
+    AddProcess(alloc::boxed::Box<wire::Manifest>),
+    RemoveProcess(u64),
     SetProcess {
         instance: u64,
         config: axon_axi::message::Bytes,
@@ -215,6 +217,19 @@ impl<B: ChildBackend> ManagerServer for Manager<'_, B> {
         self.patch(request.realm, |tree| {
             if request.patch.layer != "runtime" {
                 return Err(RealmError::InvalidPatch);
+            }
+            match request.patch.operations.as_slice() {
+                [wire::Operation::Add { manifest }] => {
+                    return Ok(PatchCommand::AddProcess(alloc::boxed::Box::new(
+                        manifest.clone(),
+                    )));
+                }
+                [wire::Operation::Remove { instance }]
+                    if instance & (1 << 63) != 0 && *instance != crate::builtin::FS_COUNTER =>
+                {
+                    return Ok(PatchCommand::RemoveProcess(*instance));
+                }
+                _ => {}
             }
             if let [wire::Operation::Set { instance, config }] = request.patch.operations.as_slice()
                 && instance & (1 << 63) != 0

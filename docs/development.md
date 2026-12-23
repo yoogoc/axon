@@ -85,7 +85,17 @@ patch revert 1
 
 示例假设 `hello-service` 的 ID 如上、补丁返回 ID 1；实际以本次启动和提交结果为准。配置 1 将 `Hello` 改为 `Welcome`。
 AP2 日志按包名保存配置，撤销恢复上一层或 profile 默认值。重启只应用最终配置，不重放历史进程启动。
-`cargo xtask test-plugins --release` 用同一日志盘启动三次，验证交互、热替换、配置重放、撤销和正常退出。
+与临时 `realm remove/add` 不同，审批后的单操作 `Remove` 和 `Add` 用 AP3 按包名保存成员状态。
+`Remove` 使用本次启动的实例 ID；`Add` 只接受与 BootFS 原始清单完全相同的已撤下成员，配置仍由 profile 和 AP2 决定。
+例如在上述组合中（先用 `events instance/state` 核对 ID）：
+
+```text
+call --approve realm apply_patch {"realm":0,"patch":{"layer":"runtime","operations":[{"Remove":{"instance":9223372036854775808}}]}}
+call --approve realm apply_patch {"realm":0,"patch":{"layer":"runtime","operations":[{"Add":{"manifest":{"name":"hello-service","plugin":"hello-service","provides":[{"key":"hello","protocol":"example.Hello@1"}],"injects":[],"restart":"Never","config":[],"intercepts":[],"resources":[]}}}]}}
+```
+
+用 `patch revert <补丁 ID>` 撤销一层。启动时只应用最终成员状态；未启动的成员代数为 0，必选消费者等待依赖恢复。
+`cargo xtask test-plugins --release` 用同一日志盘启动四次，验证交互、热替换、配置和成员重放、撤销及正常退出。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
 `user/Cargo.toml` 中注册二进制，使用 `#[axon_plugin::plugin]`、`axon_plugin::main!` 和
