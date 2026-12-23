@@ -175,6 +175,37 @@ fn publication(
         if axon_rt::axi::protocol_id(slot)? != axon_axi::protocol_id("example", "Telemetry", 1) {
             return Err(Status::PROTOCOL_MISMATCH);
         }
+        use axon_axi::rpc::Slot as _;
+        let protocol = axon_rt::axi::protocol_id(slot)? as u32;
+        let reactor = runtime.reactor();
+        let retained = Slot::new(
+            reactor.clone(),
+            slot.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT)?,
+        );
+        let consumer = group
+            .instance_endpoint("lifecycle-probe")
+            .ok_or(Status::NOT_FOUND)?;
+        let previous = group
+            .provider_endpoint("telemetry")
+            .ok_or(Status::NOT_FOUND)?;
+        let generation = group.replace(
+            "telemetry-provider",
+            parent,
+            runtime,
+            &mut alloc::vec::Vec::new(),
+        )?;
+        let reply = runtime.block_on(reactor.timeout(
+            retained.call(protocol, 0, &41u64.to_le_bytes()),
+            deadline()?,
+        ))???;
+        if generation != 2
+            || reply != 42u64.to_le_bytes()
+            || group.instance_endpoint("lifecycle-probe") != Some(consumer)
+            || group.provider_endpoint("telemetry") == Some(previous)
+        {
+            return Err(Status::BAD_STATE);
+        }
+        drop(retained);
         group.stop(runtime)?;
         let after = super::scope_info(parent)?;
         if group.slot("telemetry").is_some() || after != before {

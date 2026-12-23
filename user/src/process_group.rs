@@ -74,6 +74,7 @@ struct Running<'boot> {
     slot_scope: Option<OwnedHandle>,
     active: Option<Generation>,
     generation: u64,
+    restarts: u64,
     supervisor: Supervisor,
 }
 
@@ -107,12 +108,37 @@ impl Running<'_> {
         if self.active.is_some() {
             return Err(Status::BAD_STATE);
         }
+        let candidate = self.prepare(parent, runtime, resolve)?;
+        if let Err(error) = self.publish(&candidate) {
+            let unbind = self.unbind();
+            let stop = candidate.stop(runtime);
+            return Err::<(), Status>(error).and(unbind).and(stop);
+        }
+        self.active = Some(candidate);
+        axon_rt::println!("realmd: process {} healthy", self.package.manifest.name);
+        Ok(())
+    }
+
+    fn prepare<'slot>(
+        &self,
+        parent: Handle,
+        runtime: &mut Runtime,
+        resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
+    ) -> Result<Generation, Status> {
+        let expires = deadline()?;
         let process = self.package.launch_instance(parent, |key| {
             resolve(key).or_else(|| self.external.get(key))
         })?;
         let reactor = runtime.reactor();
+        let slot = match process.instance_slot() {
+            Ok(slot) => slot,
+            Err(error) => {
+                let _ = process.dispose_unbound();
+                return Err(error);
+            }
+        };
         let client = InstanceClient {
-            slot: Slot::new(reactor.clone(), process.instance_slot()?),
+            slot: Slot::new(reactor.clone(), slot),
         };
         let config = self.config.clone();
         let work = async {
@@ -124,42 +150,52 @@ impl Running<'_> {
             Ok(())
         };
         let applied = runtime
-            .block_on(reactor.timeout(work, deadline()?))
+            .block_on(reactor.timeout(work, expires))
             .flatten()
             .flatten();
-        if let Err(error) = applied {
-            let dispose = (|| {
-                let expires = deadline()?;
-                let request = DisposeRequest {
-                    deadline_ns: expires.0,
-                };
-                let work = client.dispose(request);
-                if runtime.block_on(reactor.timeout(work, expires))?? != Ok(Ok(())) {
-                    return Err(Status::BAD_STATE);
-                }
-                Ok(())
-            })();
-            drop(client);
-            let reclaim = process.dispose_unbound();
-            return Err::<(), Status>(error).and(dispose).and(reclaim);
-        }
         let candidate = Generation { process, client };
-        let publish = self.slots.iter().try_for_each(|(key, slot)| {
+        if let Err(error) = applied {
+            let _ = candidate.stop(runtime);
+            return Err(error);
+        }
+        Ok(candidate)
+    }
+
+    fn publish(&self, candidate: &Generation) -> Result<(), Status> {
+        self.slots.iter().try_for_each(|(key, slot)| {
             let endpoint = candidate
                 .process
                 .exports
                 .get(key)
                 .ok_or(Status::NOT_FOUND)?;
             unsafe { axon_sys::slot_rebind(slot.as_handle(), endpoint.as_handle()) }
-        });
-        if let Err(error) = publish {
-            let unbind = self.unbind();
-            let stop = candidate.stop(runtime);
-            return Err::<(), Status>(error).and(unbind).and(stop);
+        })
+    }
+
+    fn report(&self, events: &mut Vec<Notification>) {
+        let generation = self.generation;
+        let active = self.active.is_some();
+        if active {
+            for key in self.slots.keys() {
+                events.push(Notification::ServiceRebound(ServiceRebound {
+                    key: key.clone(),
+                    instance: self.id,
+                    generation,
+                }));
+            }
         }
-        self.active = Some(candidate);
-        axon_rt::println!("realmd: process {} healthy", self.package.manifest.name);
-        Ok(())
+        events.push(Notification::StateChanged(StateChanged {
+            instance: Instance {
+                id: self.id,
+                name: self.package.manifest.name.clone(),
+                state: if active {
+                    InstanceState::Active
+                } else {
+                    InstanceState::Failed
+                },
+            },
+            generation,
+        }));
     }
 
     fn poll<'slot>(
@@ -212,6 +248,7 @@ impl Running<'_> {
             .is_some()
         {
             self.generation = self.generation.wrapping_add(1);
+            self.restarts = self.restarts.saturating_add(1);
             if let Err(error) = self.launch(parent, runtime, resolve) {
                 axon_rt::println!(
                     "realmd: process {} launch failed: {:?}",
@@ -289,12 +326,13 @@ impl<'boot> Group<'boot> {
             .map_or("unknown", Running::state)
     }
 
-    pub fn process_states(&self) -> impl Iterator<Item = (&str, &'static str, u64)> {
+    pub fn process_states(&self) -> impl Iterator<Item = (&str, &'static str, u64, u64)> {
         self.instances.iter().map(|item| {
             (
                 item.package.manifest.name.as_str(),
                 item.state(),
                 item.generation,
+                item.restarts,
             )
         })
     }
@@ -373,10 +411,10 @@ impl<'boot> Group<'boot> {
             Some(unsafe {
                 OwnedHandle::from_raw(axon_sys::scope_create(
                     parent,
-                    ((count * 5) << 20) + (exports << 16),
-                    count * 80 + exports * 2,
-                    count * 48 + exports,
-                    count * 256,
+                    (((count + 1) * 5) << 20) + (exports << 16),
+                    (count + 1) * 80 + exports * 2,
+                    (count + 1) * 48 + exports,
+                    (count + 1) * 256,
                 )?)
             })
         };
@@ -385,7 +423,9 @@ impl<'boot> Group<'boot> {
         for (package, config) in packages {
             let result = (|| {
                 let mut external = BTreeMap::new();
-                if package.manifest.restart != axon_realmd::manager::wire::RestartPolicy::Never {
+                if package.manifest.restart != axon_realmd::manager::wire::RestartPolicy::Never
+                    || package.manifest.resources.is_empty()
+                {
                     for dependency in &package.manifest.injects {
                         let key = &dependency.service.key;
                         if group.slot(key).is_none()
@@ -438,6 +478,7 @@ impl<'boot> Group<'boot> {
                     slot_scope,
                     active: None,
                     generation: 1,
+                    restarts: 0,
                     supervisor: Supervisor::default(),
                 };
                 let launch = running.launch(parent, runtime, |key| {
@@ -523,6 +564,44 @@ impl<'boot> Group<'boot> {
         result
     }
 
+    pub fn replace(
+        &mut self,
+        name: &str,
+        parent: Handle,
+        runtime: &mut Runtime,
+        events: &mut Vec<Notification>,
+    ) -> Result<u64, Status> {
+        let parent = self.owner.as_ref().map_or(parent, OwnedHandle::as_handle);
+        let index = self
+            .instances
+            .iter()
+            .position(|item| item.package.manifest.name == name)
+            .ok_or(Status::NOT_FOUND)?;
+        let (before, after) = self.instances.split_at_mut(index);
+        let running = &mut after[0];
+        if running.slots.len() > 1 || !running.package.manifest.resources.is_empty() {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        if running.active.is_none() {
+            return Err(Status::BAD_STATE);
+        }
+        let candidate = running.prepare(parent, runtime, |key| {
+            before.iter().find_map(|item| item.slots.get(key))
+        })?;
+        if let Err(error) = running.publish(&candidate) {
+            let _ = candidate.stop(runtime);
+            return Err(error);
+        }
+        let previous = running.active.replace(candidate).unwrap();
+        running.generation = running.generation.wrapping_add(1);
+        running.supervisor = Supervisor::default();
+        running.report(events);
+        if let Err(error) = previous.stop(runtime) {
+            axon_rt::println!("realmd: replaced {name}, old generation cleanup failed: {error:?}");
+        }
+        Ok(running.generation)
+    }
+
     pub fn poll(
         &mut self,
         parent: Handle,
@@ -550,27 +629,7 @@ impl<'boot> Group<'boot> {
             let generation = running.generation;
             let active = running.active.is_some();
             if previous != (generation, active) {
-                if active {
-                    for key in running.slots.keys() {
-                        events.push(Notification::ServiceRebound(ServiceRebound {
-                            key: key.clone(),
-                            instance: running.id,
-                            generation,
-                        }));
-                    }
-                }
-                events.push(Notification::StateChanged(StateChanged {
-                    instance: Instance {
-                        id: running.id,
-                        name: running.package.manifest.name.clone(),
-                        state: if active {
-                            InstanceState::Active
-                        } else {
-                            InstanceState::Failed
-                        },
-                    },
-                    generation,
-                }));
+                running.report(events);
             }
             result?;
         }

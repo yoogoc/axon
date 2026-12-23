@@ -249,6 +249,21 @@ pub fn test_plugins(release: bool) -> Result<()> {
     term.check("slot describe telemetry", "increment(value: u64) -> u64")?;
     term.check("realm counter on", "status: -10")?;
     term.exact(r#"call telemetry increment {"value":41}"#, "42")?;
+    term.check("realm replace missing", "replace: Status(-10)")?;
+    term.exact(
+        "realm replace telemetry-provider",
+        "telemetry-provider generation=2",
+    )?;
+    term.check("events service/rebound", "service/rebound telemetry id=")?;
+    term.check("events instance/state", "generation=2 Active")?;
+    term.check(
+        "realm ls",
+        "/telemetry-provider healthy generation=2 restarts=0",
+    )?;
+    term.check(
+        "realm ls",
+        "/lifecycle-probe  healthy generation=1 restarts=0",
+    )?;
     term.exact("call telemetry increment {}", "call: Status(-1)")?;
     term.exact("call telemetry unknown {}", "call: Status(-10)")?;
     term.exact(r#"call telemetry increment {"value":6}"#, "7")?;

@@ -372,6 +372,14 @@ impl Services {
                 Err(e) => write!(self.console, "replace: {e:?}\r\n"),
             };
         }
+        if cmd == "realm"
+            && let Some(name) = args.strip_prefix("replace ")
+        {
+            return match self.replace_process(name) {
+                Ok(generation) => write!(self.console, "{name} generation={generation}\r\n"),
+                Err(error) => write!(self.console, "replace: {error:?}\r\n"),
+            };
+        }
         if (cmd, args) == ("realm", "scope") {
             return match self.scope_info() {
                 Ok(s) => write!(
@@ -446,11 +454,10 @@ impl Services {
                     )?;
                 }
                 if id == axon_realmd::RealmId::ROOT {
-                    for (name, state, generation) in self.processes.process_states() {
+                    for (name, state, generation, restarts) in self.processes.process_states() {
                         write!(
                             out,
-                            "/{name:<16} {state} generation={generation} restarts={}\r\n",
-                            generation - 1
+                            "/{name:<16} {state} generation={generation} restarts={restarts}\r\n"
                         )?;
                     }
                 }
