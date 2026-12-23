@@ -7,6 +7,31 @@ use axon_plugin::lifecycle::wire::*;
 use axon_realmd::manager::wire::{Operation, Patch, RestartPolicy};
 use axon_rt::{axi::Slot, executor::Runtime};
 
+pub struct Schema {
+    pub id: u64,
+    pub package: &'static str,
+    pub version: u16,
+    pub protocol: &'static str,
+    pub source: &'static str,
+}
+
+include!(concat!(env!("OUT_DIR"), "/schemas.rs"));
+
+pub fn schema(slot: &axon_sys::OwnedHandle) -> Result<&'static Schema, Status> {
+    let id = axon_rt::axi::protocol_id(slot)?;
+    SCHEMAS
+        .iter()
+        .find(|entry| entry.id == id)
+        .ok_or(Status::PROTOCOL_MISMATCH)
+}
+
+pub fn package_source(package: &str, version: u16) -> Option<&'static str> {
+    SCHEMAS
+        .iter()
+        .find(|entry| entry.package == package && entry.version == version)
+        .map(|entry| entry.source)
+}
+
 struct Running {
     name: String,
     process: PluginProcess,
@@ -17,6 +42,13 @@ struct Running {
 pub struct Group(Vec<Running>);
 
 impl Group {
+    pub fn slots(&self) -> impl Iterator<Item = (&str, &axon_sys::OwnedHandle)> {
+        self.0
+            .iter()
+            .flat_map(|item| item.process.exports.iter())
+            .map(|(key, slot)| (key.as_str(), slot))
+    }
+
     pub fn slot(&self, key: &str) -> Option<&axon_sys::OwnedHandle> {
         self.0.iter().find_map(|item| item.process.exports.get(key))
     }
@@ -48,6 +80,13 @@ impl Group {
             resolve(key).map(axon_rt::axi::protocol_id).transpose()
         })?;
         for mut manifest in ordered {
+            if manifest
+                .provides
+                .iter()
+                .any(|service| axon_realmd::builtin::schema(&service.key).is_some())
+            {
+                return Err(Status::ACCESS_DENIED);
+            }
             if manifest.restart != RestartPolicy::Never {
                 return Err(Status::INVALID_ARGS);
             }

@@ -18,9 +18,17 @@ fn main() {
         .collect();
     let imports: Vec<_> = docs.iter().collect();
     let mut modules = String::new();
-    for doc in &docs {
+    let mut schemas = String::from("static SCHEMAS: &[Schema] = &[\n");
+    let mut ids = std::collections::BTreeSet::new();
+    for (doc, path) in docs.iter().zip(&files) {
+        let source = fs::read_to_string(path).unwrap();
         for protocol in &doc.protocols {
             let name = &protocol.name;
+            assert!(ids.insert(protocol.id), "duplicate protocol ID for {name}");
+            schemas.push_str(&format!(
+                "Schema {{ id: {}, package: {:?}, version: {}, protocol: {name:?}, source: {source:?} }},\n",
+                protocol.id, doc.package, doc.package_version
+            ));
             let code = doc
                 .generate_rust_with_imports(name, &imports)
                 .unwrap_or_else(|| panic!("cannot generate {}.{name}", doc.package));
@@ -41,4 +49,6 @@ fn main() {
         }
     }
     fs::write(out.join("bindings.rs"), modules).unwrap();
+    schemas.push_str("];\n");
+    fs::write(out.join("schemas.rs"), schemas).unwrap();
 }

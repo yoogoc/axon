@@ -15,13 +15,6 @@ use axon_vfsd::BlockDevice;
 use core::cell::RefCell;
 use core::fmt::{self, Write};
 
-pub fn package_source(package: &str, version: u16) -> Option<&'static str> {
-    CATALOG
-        .iter()
-        .find(|s| s.package == package && version == 1)
-        .map(|s| s.source)
-}
-
 pub struct Services {
     pub processes: crate::process_group::Group,
     pub runtime: axon_rt::executor::Runtime,
@@ -459,9 +452,31 @@ impl Services {
                     let s = schema(key).unwrap();
                     write!(out, "{key:<16} {}.{}@1\r\n", s.package, s.protocol)?;
                 }
+                for (key, slot) in self.processes.slots() {
+                    match crate::process_group::schema(slot) {
+                        Ok(entry) => write!(
+                            out,
+                            "{key:<16} {}.{}@{}\r\n",
+                            entry.package, entry.protocol, entry.version
+                        )?,
+                        Err(error) => write!(out, "{key:<16} {error:?}\r\n")?,
+                    }
+                }
             }
             ("slot", args) if args.starts_with("describe ") => {
                 let key = args[9..].trim();
+                if let Some(slot) = self.processes.slot(key) {
+                    let entry = match crate::process_group::schema(slot) {
+                        Ok(entry) => entry,
+                        Err(error) => return write!(out, "slot: {error:?}\r\n"),
+                    };
+                    write!(
+                        out,
+                        "{key}: {}.{}@{} ({:#010x})\r\n",
+                        entry.package, entry.protocol, entry.version, entry.id as u32
+                    )?;
+                    return out.write_str(&entry.source.replace('\n', "\r\n"));
+                }
                 let Some(slot) = self.realm.slot(key) else {
                     return out.write_str("slot: not found\r\n");
                 };
