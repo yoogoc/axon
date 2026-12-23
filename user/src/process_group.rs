@@ -411,9 +411,9 @@ impl<'boot> Group<'boot> {
             Some(unsafe {
                 OwnedHandle::from_raw(axon_sys::scope_create(
                     parent,
-                    (((count + 1) * 5) << 20) + (exports << 16),
-                    (count + 1) * 80 + exports * 2,
-                    (count + 1) * 48 + exports,
+                    ((count * 5 + 4) << 20) + (exports << 16),
+                    count * 80 + exports * 2 + 64,
+                    count * 48 + exports + 32,
                     (count + 1) * 256,
                 )?)
             })
