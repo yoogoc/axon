@@ -161,6 +161,19 @@ impl<P: Plugin, S: State> Instance<P, S> {
 }
 
 impl<P: Plugin, S: State> InstanceResourceServer<OwnedHandle> for Instance<P, S> {
+    async fn reconfigure(&self, req: Owned<ReconfigureRequest>) -> Owned<ReconfigureResponse> {
+        let Some(ctx) = self.active() else {
+            return plain(Err(LifecycleError::InvalidState));
+        };
+        let Ok(config) = P::Config::decode_with_handles(&req.body.config.0, 0) else {
+            return plain(Err(LifecycleError::InvalidConfig));
+        };
+        plain(P::reconfigure(&ctx, config).map_err(|error| match error {
+            Error::InvalidConfig => LifecycleError::InvalidConfig,
+            Error::Unsupported => LifecycleError::Unsupported,
+            _ => LifecycleError::InvalidState,
+        }))
+    }
     async fn apply(&self, req: Owned<ApplyRequest>) -> Owned<ApplyResponse> {
         plain(self.start(&req.body.config.0).await)
     }

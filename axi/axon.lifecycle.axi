@@ -10,4 +10,5 @@ protocol Instance {
     @effect(read) export_state() -> Result<Handoff, LifecycleError>;
     @effect(write) import_state(snapshot: Handoff) -> Result<(), LifecycleError>;
     @effect(read) @idempotent health() -> Health;
+    @effect(write) reconfigure(config: bytes) -> Result<(), LifecycleError>;
 }

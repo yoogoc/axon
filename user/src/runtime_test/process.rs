@@ -21,8 +21,26 @@ fn generation(
         .block_on(reactor.timeout(
             async {
                 let config = Bytes(generation.encode().map_err(|_| Status::INVALID_ARGS)?);
+                let update = || {
+                    client.reconfigure(ReconfigureRequest {
+                        config: config.clone(),
+                    })
+                };
                 if client.health(HealthRequest {}).await != Ok(Health::Starting)
-                    || client.apply(ApplyRequest { config }).await != Ok(Ok(()))
+                    || update().await != Ok(Err(LifecycleError::InvalidState))
+                    || client
+                        .apply(ApplyRequest {
+                            config: config.clone(),
+                        })
+                        .await
+                        != Ok(Ok(()))
+                    || update().await != Ok(Err(LifecycleError::Unsupported))
+                    || client
+                        .reconfigure(ReconfigureRequest {
+                            config: Bytes(alloc::vec![0]),
+                        })
+                        .await
+                        != Ok(Err(LifecycleError::InvalidConfig))
                     || client.health(HealthRequest {}).await != Ok(Health::Healthy)
                     || client
                         .dispose(DisposeRequest {
@@ -30,6 +48,7 @@ fn generation(
                         })
                         .await
                         != Ok(Ok(()))
+                    || update().await != Ok(Err(LifecycleError::InvalidState))
                     || !matches!(
                         client.health(HealthRequest {}).await,
                         Ok(Health::Failed { .. })
