@@ -34,7 +34,7 @@ pub unsafe fn start_init(
     // SAFETY: the trusted entry contract covers both process-lifetime resources.
     unsafe {
         console::install(record.log)?;
-        heap.init(record.scope, record.region)?;
+        heap.map(record.scope, record.region, true)?;
     }
     Ok(record)
 }

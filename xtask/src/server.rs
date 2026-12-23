@@ -687,43 +687,6 @@ fn settled_scope(term: &mut Terminal) -> Result<String> {
     Err("Scope did not settle after Realm disposal".into())
 }
 
-fn scope_number(scope: &str, marker: &str) -> Result<u64> {
-    scope
-        .split_once(marker)
-        .ok_or_else(|| format!("missing Scope field {marker:?}"))?
-        .1
-        .split(|c: char| !c.is_ascii_digit())
-        .next()
-        .ok_or_else(|| format!("missing Scope value {marker:?}"))?
-        .parse()
-        .map_err(|_| format!("invalid Scope value {marker:?}").into())
-}
-
-fn assert_realm_high_water(before: &str, after: &str) -> Result<()> {
-    for marker in [
-        "children=",
-        "accounts=",
-        "effects=",
-        "objects: ",
-        "handles: ",
-    ] {
-        if scope_number(before, marker)? != scope_number(after, marker)? {
-            return Err(format!("unexpected Realm Scope high-water change in {marker}").into());
-        }
-    }
-    for (marker, increment) in [
-        ("pending=", 2),
-        ("kernel_bytes: ", 256),
-        ("phys_pages: ", 1),
-    ] {
-        let expected = scope_number(before, marker)? + increment;
-        if scope_number(after, marker)? != expected {
-            return Err(format!("unexpected Realm Scope high-water change in {marker}").into());
-        }
-    }
-    Ok(())
-}
-
 fn check_mount_realms(term: &mut Terminal) -> Result<()> {
     let rw = r#"fs mount {"device":"tmpfs","read_only":false}"#;
     let ro = r#"fs mount {"device":"tmpfs","read_only":true}"#;
@@ -855,8 +818,7 @@ fn check_mount_realms(term: &mut Terminal) -> Result<()> {
             stable_after_dispose = Some(settled);
         }
         if team == 9 {
-            let high_water = term.command("realm scope")?;
-            assert_realm_high_water(&baseline, &high_water)?;
+            term.exact("realm scope", &baseline)?;
         }
     }
     println!(

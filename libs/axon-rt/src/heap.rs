@@ -37,6 +37,15 @@ impl Heap {
     /// Call once before allocations. `scope` and `region` must authorize a
     /// fresh RW mapping in this process, retained for its entire lifetime.
     pub unsafe fn init(&self, scope: Handle, region: Handle) -> Result<(), Status> {
+        unsafe { self.map(scope, region, false) }
+    }
+
+    pub(crate) unsafe fn map(
+        &self,
+        scope: Handle,
+        region: Handle,
+        prefault: bool,
+    ) -> Result<(), Status> {
         if self.base.load(Acquire) != 0 {
             return Err(Status::BAD_STATE);
         }
@@ -48,6 +57,11 @@ impl Heap {
         let base = usize::try_from(address).map_err(|_| Status::INVALID_ADDRESS)?;
         if base == 0 || base % UNIT != 0 || base.checked_add(BYTES).is_none() {
             return Err(Status::INVALID_ADDRESS);
+        }
+        if prefault {
+            for offset in (0..BYTES).step_by(4096) {
+                unsafe { core::ptr::write_volatile((base + offset) as *mut u8, 0) };
+            }
         }
         self.base
             .compare_exchange(0, base, Release, Relaxed)
