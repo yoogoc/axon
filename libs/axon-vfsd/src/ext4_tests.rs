@@ -204,7 +204,12 @@ fn early_profile_is_private_and_does_not_follow_the_root_switch() {
             Err(crate::ResolveError::NotFound)
         );
     }
-    assert_eq!(fs.open_regular("/tmp/../file").unwrap().number, 12);
+    assert_eq!(
+        fs.open_regular(&fs.namespace.clone(), "/tmp/../file")
+            .unwrap()
+            .number,
+        12
+    );
 }
 
 #[test]
@@ -342,8 +347,7 @@ fn server_reader_only_receives_resolved_root_inodes() {
         server.tmp.create(&alloc::format!("f{id}"), &[]).unwrap();
     }
     assert_eq!(server.tmp.insert("file", 0o600, b"local"), Ok(12));
-    server
-        .namespace
+    alloc::sync::Arc::make_mut(&mut server.namespace)
         .mount(crate::Mount {
             path: "/alias",
             filesystem: files::TMP_DEVICE,
@@ -356,7 +360,11 @@ fn server_reader_only_receives_resolved_root_inodes() {
         assert_eq!(server.read_file(path, 0, &mut buf), Ok(5));
         assert_eq!(&buf[..5], b"local");
         assert!(server.read_root_file(path, 0, &mut buf).is_err());
-        assert!(server.open_regular(path).is_err());
+        assert!(
+            server
+                .open_regular(&server.namespace.clone(), path)
+                .is_err()
+        );
     }
     let mut out = alloc::string::String::new();
     server.command("mount", "", &mut out).unwrap();
@@ -371,9 +379,19 @@ fn server_reader_only_receives_resolved_root_inodes() {
     assert!(out.ends_with("      12  file\r\n/\r\n"));
     assert!(server.read_file("file/../file", 0, &mut buf).is_err());
     assert!(server.read_file("missing", 0, &mut buf).is_err());
-    assert!(server.open_regular("/").is_err());
-    assert!(server.open_regular("file/../file").is_err());
-    assert_eq!(server.open_regular("/./file").unwrap().number, 12);
+    assert!(server.open_regular(&server.namespace.clone(), "/").is_err());
+    assert!(
+        server
+            .open_regular(&server.namespace.clone(), "file/../file")
+            .is_err()
+    );
+    assert_eq!(
+        server
+            .open_regular(&server.namespace.clone(), "/./file")
+            .unwrap()
+            .number,
+        12
+    );
     assert!(server.reader.0.is_empty());
     assert_eq!(server.read_file("/./file", u64::MAX, &mut buf), Ok(0));
     assert_eq!(server.reader.0, [(12, u64::MAX, 8)]);
@@ -409,8 +427,7 @@ fn server_walks_links_and_bind_mounts_before_applying_dotdot() {
     // Cover /file, but not /outer/file. Lexical cancellation of jump/.. or
     // dropping the visible mount prefix from cwd would select the wrong node.
     for path in ["/outer", "/outer/inner", "/file"] {
-        files
-            .namespace
+        alloc::sync::Arc::make_mut(&mut files.namespace)
             .mount(Mount {
                 path,
                 filesystem: "dev.blk.0",
@@ -454,8 +471,7 @@ fn server_walks_links_and_bind_mounts_before_applying_dotdot() {
     files.command("pwd", "", &mut out).unwrap();
     assert_eq!(out, "cd: missing/..: NotFound\r\n/outer\r\n");
 
-    files
-        .namespace
+    alloc::sync::Arc::make_mut(&mut files.namespace)
         .mount(Mount {
             path: "/outer/file",
             filesystem: "other",

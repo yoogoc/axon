@@ -26,7 +26,7 @@ const PAGE: u64 = 4096;
 
 enum Job<'a> {
     Map { path: &'a str, offset: u64 },
-    Call(&'a str),
+    Call(axon_realmd::RealmId, &'a str),
 }
 
 enum Outcome {
@@ -38,8 +38,13 @@ enum Outcome {
 
 fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result<Outcome, Status> {
     let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
-    let (protocol, payload, offset) = match job {
-        Job::Call(line) => (crate::file_call::PROTOCOL, line.as_bytes().to_vec(), 0),
+    let (realm, protocol, payload, offset) = match job {
+        Job::Call(realm, line) => (
+            realm,
+            crate::file_call::PROTOCOL,
+            line.as_bytes().to_vec(),
+            0,
+        ),
         Job::Map { path, offset } => {
             // Anchor relative input at ash's cwd; only Directory.lookup resolves it.
             let absolute = host.files.path(path);
@@ -50,10 +55,10 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
             }
             let mut payload = offset.to_le_bytes().to_vec();
             payload.extend_from_slice(name.as_bytes());
-            (CLIENT, payload, offset)
+            (axon_realmd::RealmId::ROOT, CLIENT, payload, offset)
         }
     };
-    let session = Session::new(host, group)?;
+    let session = Session::new(host, group, realm)?;
     let mut runtime = Runtime::new(group)?;
     let reactor = runtime.reactor();
     let fs = Endpoint::new(&reactor, &session.filesystem, 1)?;
@@ -182,8 +187,13 @@ fn scoped(host: &mut Services, image: &[u8], job: Job<'_>) -> Result<Outcome, St
     result
 }
 
-pub fn call(host: &mut Services, image: &[u8], line: &str) -> Result<String, Status> {
-    match scoped(host, image, Job::Call(line))? {
+pub fn call(
+    host: &mut Services,
+    image: &[u8],
+    realm: axon_realmd::RealmId,
+    line: &str,
+) -> Result<String, Status> {
+    match scoped(host, image, Job::Call(realm, line))? {
         Outcome::Json(text) => Ok(text),
         _ => Err(Status::PROTOCOL_MISMATCH),
     }

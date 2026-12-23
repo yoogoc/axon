@@ -302,6 +302,10 @@ impl Services {
             .session(axon_realmd::RealmId::ROOT)
             .map_err(|_| Status::BAD_STATE)?;
         let observer = crate::notifications::Observer::new(scope, &mut runtime, listener)?;
+        let files = files.ok_or(Status::BAD_STATE)?;
+        realm
+            .install_namespace(files.namespace.clone())
+            .map_err(failure)?;
         Ok(Self {
             observer,
             committed: None,
@@ -322,7 +326,7 @@ impl Services {
             bus_client,
             journal_client,
             subscription: None,
-            files: files.ok_or(Status::BAD_STATE)?,
+            files,
             journal,
             events,
             patches,
@@ -385,6 +389,32 @@ impl Services {
         }
         let out = &mut self.console;
         match (cmd, args) {
+            ("realm", args) if args.starts_with("mounts ") => {
+                let path = args[7..].trim();
+                let Some(view) = self
+                    .realm
+                    .resolve_path(axon_realmd::RealmId::ROOT, path)
+                    .and_then(|id| self.realm.namespace(id))
+                else {
+                    return out.write_str("realm: not found\r\n");
+                };
+                return crate::files::show_mounts(view, out);
+            }
+            ("realm", args) if args.starts_with("remount-ro ") => {
+                let Some((path, mount)) = args[11..].trim().split_once(' ') else {
+                    return out.write_str("usage: realm remount-ro <child> <mount>\r\n");
+                };
+                let Some(id) = self.realm.resolve_path(axon_realmd::RealmId::ROOT, path) else {
+                    return out.write_str("realm: not found\r\n");
+                };
+                if id == axon_realmd::RealmId::ROOT {
+                    return out.write_str("realm: child required\r\n");
+                }
+                if self.realm.remount_read_only(id, mount.trim()).is_err() {
+                    return out.write_str("realm: mount not found\r\n");
+                }
+                return out.write_str("realm: read-only\r\n");
+            }
             ("realm", args) if args == "ls" || args.starts_with("ls ") => {
                 let path = args[2..].trim();
                 let Some(id) = self.realm.resolve_path(axon_realmd::RealmId::ROOT, path) else {

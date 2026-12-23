@@ -16,6 +16,19 @@ pub fn filesystem_type(device: &str) -> &'static str {
     }
 }
 
+pub fn show_mounts(namespace: &Namespace, out: &mut impl Write) -> core::fmt::Result {
+    for mount in namespace.mounts() {
+        let mode = if mount.read_only { "ro" } else { "rw" };
+        let kind = filesystem_type(mount.filesystem);
+        write!(
+            out,
+            "{} on {} type {kind} ({mode})\r\n",
+            mount.filesystem, mount.path
+        )?;
+    }
+    Ok(())
+}
+
 pub fn offset_path(arg: &str) -> Option<(u64, &str)> {
     let Some(args) = arg.strip_prefix("-o ") else {
         return Some((0, arg));
@@ -56,7 +69,7 @@ impl<D: BlockDevice> FileReader<D> for Direct {
 pub struct Files<D, R = Direct> {
     pub root: Ext4Fs<D>,
     pub tmp: Tmpfs,
-    pub namespace: Namespace,
+    pub namespace: alloc::sync::Arc<Namespace>,
     pub reader: R,
     cwd: String,
 }
@@ -99,7 +112,7 @@ impl EarlyRoot {
             root,
             // Leave room for the block cache, pager and IPC on init's 256 KiB heap.
             tmp: Tmpfs::with_limits(16, 16 * 1024),
-            namespace,
+            namespace: alloc::sync::Arc::new(namespace),
             reader: Direct,
             cwd: String::from("/"),
         })
@@ -134,9 +147,16 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
     }
 
     fn resolve(&mut self, arg: &str) -> Result<ResolvedPath, ResolveError> {
-        let path = self.path(arg);
-        self.namespace.resolve_path(
-            path,
+        self.resolve_in(&self.namespace.clone(), arg)
+    }
+
+    fn resolve_in(
+        &mut self,
+        namespace: &Namespace,
+        arg: &str,
+    ) -> Result<ResolvedPath, ResolveError> {
+        namespace.resolve_path(
+            self.path(arg),
             &mut [(ROOT_DEVICE, &mut self.root), (TMP_DEVICE, &mut self.tmp)],
         )
     }
@@ -149,8 +169,12 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
         u32::try_from(resolved.id).map_err(|_| Ext4Error::InvalidInode.into())
     }
 
-    pub fn open_regular(&mut self, arg: &str) -> Result<axon_vfsd::Inode, ResolveError> {
-        let number = Self::root_inode(&self.resolve(arg)?)?;
+    pub fn open_regular(
+        &mut self,
+        namespace: &Namespace,
+        arg: &str,
+    ) -> Result<axon_vfsd::Inode, ResolveError> {
+        let number = Self::root_inode(&self.resolve_in(namespace, arg)?)?;
         let file = self.root.inode(number)?;
         if !file.is_file() {
             return Err(Ext4Error::NotFile.into());
@@ -216,18 +240,7 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
     pub fn command(&mut self, cmd: &str, arg: &str, out: &mut impl Write) -> core::fmt::Result {
         let result = match cmd {
             "pwd" if arg.is_empty() => return write!(out, "{}\r\n", self.cwd.escape_debug()),
-            "mount" if arg.is_empty() => {
-                for mount in self.namespace.mounts() {
-                    let mode = if mount.read_only { "ro" } else { "rw" };
-                    let kind = filesystem_type(mount.filesystem);
-                    write!(
-                        out,
-                        "{} on {} type {kind} ({mode})\r\n",
-                        mount.filesystem, mount.path
-                    )?;
-                }
-                return Ok(());
-            }
+            "mount" if arg.is_empty() => return show_mounts(&self.namespace, out),
             "cd" => self.cd(arg),
             "ls" => {
                 let mut output = Ok(());

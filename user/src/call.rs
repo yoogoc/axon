@@ -79,6 +79,19 @@ impl ResourceCall<'_, '_> {
 
 impl Services {
     pub fn call(&mut self, args: &str, file_client: &[u8]) -> fmt::Result {
+        let (realm, args) = if let Some(rest) = args.strip_prefix("--realm ") {
+            let Some((path, args)) = rest.trim_start().split_once(' ') else {
+                return self
+                    .console
+                    .write_str("usage: call --realm <path> fs mount <json>\r\n");
+            };
+            let Some(id) = self.realm.resolve_path(axon_realmd::RealmId::ROOT, path) else {
+                return self.console.write_str("realm: not found\r\n");
+            };
+            (Some(id), args.trim_start())
+        } else {
+            (None, args)
+        };
         let (approval, args) = match args.strip_prefix("--approve ") {
             Some(args) => (Approval::Runtime, args.trim_start()),
             None => (Approval::Denied, args),
@@ -100,7 +113,16 @@ impl Services {
                 .write_str("call: --approve requires a realm patch or disposal\r\n");
         }
         let result = if key == "fs" && method == "mount" {
-            crate::mmap::call(self, file_client, args.trim_start())
+            crate::mmap::call(
+                self,
+                file_client,
+                realm.unwrap_or(axon_realmd::RealmId::ROOT),
+                args.trim_start(),
+            )
+        } else if realm.is_some() {
+            return self
+                .console
+                .write_str("call: --realm requires fs mount\r\n");
         } else {
             self.invoke(key, method, json.trim(), approval)
         };

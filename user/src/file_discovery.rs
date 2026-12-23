@@ -79,6 +79,8 @@ pub struct Session<'a> {
     tmp_pager: RefCell<Option<crate::tmp_pager::TmpPager>>,
     group: Handle,
     host: RefCell<&'a mut Services>,
+    realm: axon_realmd::RealmId,
+    namespace: alloc::sync::Arc<axon_vfsd::Namespace>,
     pub filesystem: OwnedHandle,
     pub directory: Publication,
     pub node: Publication,
@@ -87,15 +89,32 @@ pub struct Session<'a> {
     pub lookup_error: Cell<Option<ResolveError>>,
 }
 impl<'a> Session<'a> {
-    pub fn new(host: &'a mut Services, group: Handle) -> Result<Self, Status> {
+    pub fn new(
+        host: &'a mut Services,
+        group: Handle,
+        realm: axon_realmd::RealmId,
+    ) -> Result<Self, Status> {
+        // The trusted launcher chooses the caller, not the mount payload.
+        // Only the root provider serves this host's disk and tmpfs data.
+        let namespace = host
+            .realm
+            .namespace(realm)
+            .ok_or(Status::NOT_FOUND)?
+            .clone();
+        let route = host.realm.resolve(realm, "fs").ok_or(Status::NOT_FOUND)?;
+        if route.realm != axon_realmd::RealmId::ROOT {
+            return Err(Status::NOT_SUPPORTED);
+        }
         let filesystem = host
             .realm
-            .provider_mut("fs")
+            .provider_in(route.realm, "fs")
             .ok_or(Status::NOT_FOUND)?
             .endpoint
             .try_clone()?;
         Ok(Self {
             group,
+            realm,
+            namespace,
             stream: RefCell::default(),
             tmp_pager: RefCell::default(),
             host: RefCell::new(host),
@@ -190,8 +209,9 @@ impl<'a> Session<'a> {
             self.host
                 .borrow()
                 .realm
-                .slot("fs")
-                .ok_or(Status::NOT_FOUND)?,
+                .resolve(self.realm, "fs")
+                .ok_or(Status::NOT_FOUND)?
+                .slot,
         )
     }
     fn disk(&self) -> Option<&DiskFile> {
@@ -309,9 +329,7 @@ impl fs::FilesystemResourceServer<OwnedHandle> for Session<'_> {
         let read_only = req.body.read_only;
         let view = match req.body.device.as_deref() {
             Some(TMP_DEVICE) => {
-                let host = self.host.borrow();
-                let Some(mount) = host
-                    .files
+                let Some(mount) = self
                     .namespace
                     .mounts()
                     .find(|m| m.path == "/tmp" && m.filesystem == TMP_DEVICE)
@@ -372,7 +390,12 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             return export(&self.node.slot, FsError::NoSpace);
         }
         let path = alloc::format!("/{name}");
-        let file = match self.host.borrow_mut().files.open_regular(&path) {
+        let file = match self
+            .host
+            .borrow_mut()
+            .files
+            .open_regular(&self.namespace, &path)
+        {
             Ok(file) => file,
             Err(error) => {
                 self.lookup_error.set(Some(error));
