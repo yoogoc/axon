@@ -178,7 +178,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             "axon-events: five Bus modes, 9 cross-process callbacks and scoped unsubscribe passed"
         );
         axon_rt::println!(
-            "axon-axi: three EL0 processes, 16 Instance handoffs with two VMOs passed"
+            "axon-axi: three EL0 processes, 16 typed and 1 JSON Instance handoffs with two VMOs passed"
         );
         axon_rt::println!("utest-runner: handles, clock, IPC page, futex and SIMD passed");
         *stage = 9;

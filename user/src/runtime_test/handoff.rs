@@ -36,7 +36,7 @@ impl State for Provider {
         if self.0.borrow().is_some()
             || snapshot.handles != [HandleIndex(1), HandleIndex(0)]
             || ctx.config::<u32>() != Ok(&42)
-            || snapshot.version >= 16
+            || snapshot.version > 16
         {
             return Err(LifecycleError::InvalidState);
         }
@@ -240,12 +240,12 @@ pub(crate) fn serve(
         }
         return Err(Status::BAD_STATE);
     }
-    // Six setup calls, two sibling health probes, sixteen import/export pairs,
-    // and three disposal checks. No retries or out-of-band Instance calls.
+    // Six setup calls, two sibling probes, sixteen typed pairs, one JSON pair
+    // and three disposal checks. The malformed JSON table must never reach NEXT.
     let calls = crate::counter::count(counter.endpoint.as_handle(), PROTOCOL_ID as u32)?;
     drop(binding);
     counter.dispose_unbound()?;
-    if calls != 6 + 2 + 16 * 2 + 3 {
+    if calls != 6 + 2 + 16 * 2 + 2 + 3 {
         return Err(Status::BAD_STATE);
     }
     axon_rt::println!(

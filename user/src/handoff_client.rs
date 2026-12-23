@@ -175,6 +175,7 @@ pub fn run(report: Handle) -> Result<(), Status> {
                 }
             }
         }
+        dynamic_handoff(&client.slot, &originals).await?;
         let deadline = unsafe { axon_sys::clock_get()? }
             .0
             .saturating_add(1_000_000_000);
@@ -186,4 +187,77 @@ pub fn run(report: Handle) -> Result<(), Status> {
         }
         Ok(())
     })?
+}
+
+async fn dynamic_handoff(
+    slot: &axon_rt::axi::Slot,
+    originals: &[OwnedHandle; 2],
+) -> Result<(), Status> {
+    use axon_axi::{
+        dynamic::{Error, MethodCodec},
+        rpc::CallError,
+    };
+    let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.lifecycle.axi"))
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    let method =
+        |name| MethodCodec::new(&doc, &[], "Instance", name).map_err(|_| Status::PROTOCOL_MISMATCH);
+    let import = method("import_state")?;
+    let export = method("export_state")?;
+    let entries = || Ok::<_, Status>(vec![originals[1].try_clone()?, originals[0].try_clone()?]);
+    // A duplicate index must close both entries without reaching the counter.
+    let handles = entries()?;
+    let rejected = [handles[0].as_handle(), handles[1].as_handle()];
+    let bad = Packet {
+        body: r#"{"snapshot":{"version":16,"state":[],"handles":[0,0]}}"#,
+        handles,
+    };
+    if !matches!(
+        import.invoke(slot, bad).await,
+        Err(CallError::Body(Error::InvalidWire))
+    ) || rejected
+        .iter()
+        .any(|&h| unsafe { axon_sys::handle_close(h) } != Err(Status::BAD_HANDLE))
+    {
+        return Err(Status::BAD_STATE);
+    }
+    for (i, original) in originals.iter().enumerate() {
+        let word = (32 + i as u32).to_le_bytes();
+        unsafe { axon_sys::vmo_write(original.as_handle(), 0, word.as_ptr() as u64, 4)? };
+    }
+    let request = Packet {
+        body: r#"{"snapshot":{"version":16,"state":[0,42,0],"handles":[1,0]}}"#,
+        handles: entries()?,
+    };
+    let ack = import
+        .invoke(slot, request)
+        .await
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    if ack.body != r#"{"Ok":null}"# || !ack.handles.is_empty() {
+        return Err(Status::BAD_STATE);
+    }
+    let reply = export
+        .invoke(
+            slot,
+            Packet {
+                body: "{}",
+                handles: Vec::new(),
+            },
+        )
+        .await
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    if reply.body != r#"{"Ok":{"version":16,"state":[0,42,0],"handles":[1,0]}}"#
+        || reply.handles.len() != 2
+    {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    for (i, original) in originals.iter().enumerate() {
+        for handle in [original, &reply.handles[1 - i]] {
+            let mut word = [0; 4];
+            unsafe { axon_sys::vmo_read(handle.as_handle(), 0, word.as_mut_ptr() as u64, 4)? };
+            if u32::from_le_bytes(word) != !(32 + i as u32) {
+                return Err(Status::BAD_STATE);
+            }
+        }
+    }
+    Ok(())
 }
