@@ -1,6 +1,7 @@
 //! Root ash retains the restricted B end of the most recent TCP Stream. The
 //! provider holds only A, and the kernel transports B in the actual Slot reply.
 mod channel;
+mod policy;
 use crate::{
     devices::{Rng, now_ms},
     network::Nic,
@@ -86,6 +87,7 @@ pub struct SocketState {
     client: Option<channel::Client>,
     lease: Option<channel::Lease>,
     options: TcpOptions,
+    rule: Option<policy::Rule>,
 }
 
 impl SocketState {
@@ -139,12 +141,11 @@ impl Context<'_> {
             .encode_with_handles(0)
             .map_err(|_| NetError::InvalidOption)?;
         let policy = self.broker.pre_connect(self.source, Bytes(addr));
-        let approved = self
-            .reactor
-            .timeout(policy, Instant((deadline as u64).saturating_mul(1_000_000)))
-            .await
-            .map_err(|_| NetError::TimedOut)?
-            .map_err(|_| NetError::Refused)?;
+        let callbacks = policy::serve(self.state.rule.as_ref(), &self.reactor);
+        let approved = axon_rt::select! {
+            result = self.reactor.timeout(policy, Instant((deadline as u64).saturating_mul(1_000_000))) => result.map_err(|_| NetError::TimedOut)?.map_err(|_| NetError::Refused)?,
+            _ = callbacks => return Err(NetError::Refused),
+        };
         let addr =
             SocketAddr::decode_with_handles(&approved.0, 0).map_err(|_| NetError::Refused)?;
         let peer = endpoint(addr)?;
@@ -391,13 +392,28 @@ impl Services {
         self.socket.poll(net, ms);
         // Leave the transport's watchdog outside the requested wait, including
         // long connects and accepts. The provider reports the network timeout.
-        let args = codec.arguments().encode_with_handles(json, 0).map_err(|_| Status::INVALID_ARGS)?;
+        let args = codec
+            .arguments()
+            .encode_with_handles(json, 0)
+            .map_err(|_| Status::INVALID_ARGS)?;
         let wait = match codec.ordinal() {
-            0 => ConnectRequest::decode(&args).map_err(|_| Status::INVALID_ARGS)?.timeout_ms,
-            3 => AcceptRequest::decode(&args).map_err(|_| Status::INVALID_ARGS)?.timeout_ms,
+            0 => {
+                ConnectRequest::decode(&args)
+                    .map_err(|_| Status::INVALID_ARGS)?
+                    .timeout_ms
+            }
+            3 => {
+                AcceptRequest::decode(&args)
+                    .map_err(|_| Status::INVALID_ARGS)?
+                    .timeout_ms
+            }
             _ => 0,
         };
-        let deadline = Instant(crate::plugin_process::deadline()?.0.saturating_add(u64::from(wait) * 1_000_000));
+        let deadline = Instant(
+            crate::plugin_process::deadline()?
+                .0
+                .saturating_add(u64::from(wait) * 1_000_000),
+        );
         let provider = Provider(Cell::new(Some(Context {
             net,
             state: &mut self.socket,
@@ -420,7 +436,9 @@ impl Services {
                     .map_err(|_| Status::PROTOCOL_MISMATCH)
             }
         });
-        if slot.protocol_id()? != codec.protocol_id() || codec.protocol_id() != PROTOCOL_ID { return Err(Status::PROTOCOL_MISMATCH); }
+        if slot.protocol_id()? != codec.protocol_id() || codec.protocol_id() != PROTOCOL_ID {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
         let call = slot.call_resources(PROTOCOL_ID as u32, codec.ordinal(), plain(args));
         let work = async {
             axon_rt::select! {
@@ -428,8 +446,13 @@ impl Services {
                 result = serving => result.and(Err(Status::BAD_STATE)),
             }
         };
-        let mut reply = self.runtime.block_on(Box::pin(reactor.timeout(work, deadline)))???;
-        let result = codec.result().decode_with_handles(&reply.body, reply.handles.len()).map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        let mut reply = self
+            .runtime
+            .block_on(Box::pin(reactor.timeout(work, deadline)))???;
+        let result = codec
+            .result()
+            .decode_with_handles(&reply.body, reply.handles.len())
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?;
         if let Some(end) = reply.handles.pop() {
             if !reply.handles.is_empty() || self.socket.client.is_some() {
                 return Err(Status::PROTOCOL_MISMATCH);

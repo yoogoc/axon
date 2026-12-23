@@ -27,7 +27,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
-                    host.console.send(b"help  ls [path]  cat [-o offset] path  mmap [-o offset] path  cd [path]  pwd  mount  pager  dentries  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\nafter net.socket connect or accept: stream {\"Send\":{\"data\":[65]}}  stream {\"Receive\":{\"limit\":448}}  stream close\r\ncall fs mount <json> [| lookup <json> | read <json>]  (attachments close at end)\r\ncall fs mount {\"device\":\"tmpfs\",\"read_only\":false} | create {\"name\":\"note\",\"kind\":\"File\",\"mode\":384} | write {\"offset\":0,\"data\":[65]}\r\nafter lookup: | open_stream {\"mode\":\"ReadWrite\"} | write <json> | read <json>  (FIFO, max 4 ops, 448 bytes each)\r\nafter lookup: | mmap {\"offset\":0,\"length\":4096,\"writable\":true} | write <json> | read <json>  (view-relative, same limits)\r\ncall --approve realm apply_patch|revert_patch <json>\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\n")?
+                    host.console.send(b"help  ls [path]  cat [-o offset] path  mmap [-o offset] path  cd [path]  pwd  mount  pager  dentries  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\ncall <key> <method> <json>\r\nafter net.socket connect or accept: stream {\"Send\":{\"data\":[65]}}  stream {\"Receive\":{\"limit\":448}}  stream close\r\ncall fs mount <json> [| lookup <json> | read <json>]  (attachments close at end)\r\ncall fs mount {\"device\":\"tmpfs\",\"read_only\":false} | create {\"name\":\"note\",\"kind\":\"File\",\"mode\":384} | write {\"offset\":0,\"data\":[65]}\r\nafter lookup: | open_stream {\"mode\":\"ReadWrite\"} | write <json> | read <json>  (FIFO, max 4 ops, 448 bytes each)\r\nafter lookup: | mmap {\"offset\":0,\"length\":4096,\"writable\":true} | write <json> | read <json>  (view-relative, same limits)\r\ncall --approve realm apply_patch|revert_patch <json>\r\nrealm egress deny <port>|redirect <port> <new-port>|off  (temporary TCP rule)\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\n")?
                 }
                 "mmap" => crate::mmap::command(&mut host, mmap, arg.trim()).map_err(|_| Status::BAD_STATE)?,
                 "dentries" if arg.is_empty() => {
@@ -49,6 +49,13 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                     match host.stream(arg.trim()) {
                         Ok(done) => write!(host.console, "{done}\r\n"),
                         Err(error) => write!(host.console, "stream: {error:?}\r\n"),
+                    }.map_err(|_| Status::BAD_STATE)?;
+                }
+                "realm" if arg.starts_with("egress ") => {
+                    use core::fmt::Write;
+                    match host.egress(arg[7..].trim()) {
+                        Ok(()) => host.console.write_str("egress: ok\r\n"),
+                        Err(error) => write!(host.console, "egress: {error:?}\r\n"),
                     }.map_err(|_| Status::BAD_STATE)?;
                 }
                 "realm" if arg.starts_with("counter ") => host.counter.command(arg[8..].trim(), &mut host.console).map_err(|_| Status::BAD_STATE)?,
