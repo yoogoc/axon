@@ -65,6 +65,16 @@ pub(crate) fn run(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Stat
         injection(parent, fs)?;
         if fs.get("telemetry-provider.manifest").is_some() {
             publication(parent, fs, &mut runtime)?;
+            if fs.get("stats-probe.manifest").is_some() {
+                let before = super::scope_info(parent)?;
+                dependency_recovery(parent, fs, &mut runtime)?;
+                if settled_scope(parent, &mut runtime, before)? != before {
+                    return Err(Status::BAD_STATE);
+                }
+                axon_rt::println!(
+                    "realmd: required consumer resumed on original Slot, optional consumer unchanged, Scope unchanged"
+                );
+            }
             supervision(parent, fs, &mut runtime)?;
         }
         rollback(parent, fs, &mut runtime)?;
@@ -297,6 +307,77 @@ fn settled_scope(
         }
         runtime.block_on(runtime.reactor().sleep(1_000_000))??;
     }
+}
+
+fn dependency_recovery(
+    parent: Handle,
+    fs: &axon_boot::BootFs<'_>,
+    runtime: &mut Runtime,
+) -> Result<(), Status> {
+    use axon_abi::{Instant, Rights};
+    use axon_axi::rpc::Slot as _;
+    use axon_realmd::{
+        RestartStatus,
+        events::system::{InstanceState, Notification},
+        manager::wire::Operation,
+    };
+    let provider = Package::load(fs, "telemetry-provider")?.manifest;
+    let mut optional = Package::load(fs, "lifecycle-probe")?.manifest;
+    optional.config = Bytes(43u8.encode().map_err(|_| Status::INVALID_ARGS)?);
+    let required = Package::load(fs, "stats-probe")?.manifest;
+    let operations = [optional, required, provider]
+        .into_iter()
+        .map(|manifest| Operation::Add { manifest })
+        .collect();
+    let mut group = crate::process_group::Group::apply(parent, fs, operations, runtime, |_| None)?;
+    let optional = group
+        .instance_endpoint("lifecycle-probe")
+        .ok_or(Status::NOT_FOUND)?;
+    let grant = group
+        .slot("stats.snapshot")
+        .ok_or(Status::NOT_FOUND)?
+        .restrict(Rights::WRITE | Rights::INSPECT)?;
+    let protocol = axon_rt::axi::protocol_id(&grant)? as u32;
+    let reactor = runtime.reactor();
+    let client = Slot::new(reactor.clone(), grant);
+    let snapshot = |runtime: &mut Runtime| {
+        runtime.block_on(reactor.timeout(client.call(protocol, 0, &[]), deadline()?))??
+    };
+    if snapshot(runtime)? != 1u64.to_le_bytes() {
+        return Err(Status::BAD_STATE);
+    }
+    let mut events = alloc::vec::Vec::new();
+    fault(
+        group
+            .provider_endpoint("telemetry")
+            .ok_or(Status::NOT_FOUND)?,
+        axon_axi::protocol_id("example", "Telemetry", 1) as u32,
+    )?;
+    group.poll_until(parent, runtime, &mut events, deadline()?)?;
+    if group.slot_state("stats.snapshot") != "pending"
+        || snapshot(runtime) != Err(Status::SHOULD_WAIT)
+        || group.instance_endpoint("lifecycle-probe") != Some(optional)
+        || !matches!(events.last(), Some(Notification::StateChanged(state)) if state.instance.name == "stats-probe" && state.instance.state == InstanceState::Pending)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    let Some(RestartStatus::Waiting { deadline }) = group.supervision("telemetry") else {
+        return Err(Status::BAD_STATE);
+    };
+    runtime.block_on(reactor.sleep_until(Instant(deadline * 1_000_000)))??;
+    events.clear();
+    group.poll(parent, runtime, &mut events)?;
+    if snapshot(runtime)? != 0u64.to_le_bytes()
+        || group.instance_endpoint("lifecycle-probe") != Some(optional)
+        || !group
+            .process_states()
+            .any(|state| state == ("stats-probe", "healthy", 2, 0))
+        || !matches!(events.last(), Some(Notification::StateChanged(state)) if state.instance.name == "stats-probe" && state.instance.state == InstanceState::Active)
+    {
+        return Err(Status::BAD_STATE);
+    }
+    drop(client);
+    group.stop(runtime)
 }
 
 fn supervision(

@@ -1,0 +1,9 @@
+[plugin]
+name = "stats-probe"
+form = "process"
+
+[inject]
+"telemetry.stats" = "example.Statistics@1"
+
+[provide]
+"stats.snapshot" = "example.Statistics@1"
