@@ -131,7 +131,12 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
     println!(
         "UDP PASS: AXI bind, buffer limits, queued binary reply across DNS queries, half-close and rebind"
     );
-    if counts.positive != 2 || counts.zero != 2 || counts.negative != 1 || counts.silent != 4 {
+    if counts.positive != 2
+        || counts.zero != 2
+        || counts.negative != 1
+        || counts.silent != 4
+        || counts.rebound != 1
+    {
         return Err(format!("unexpected DNS wire counts: {counts:?}").into());
     }
     println!(
@@ -145,6 +150,7 @@ struct Counts {
     ipv6: ipv6::Probe,
     application: u8,
     positive: u8,
+    rebound: u8,
     zero: u8,
     negative: u8,
     silent: u8,
@@ -344,6 +350,10 @@ fn dns_reply(query: &[u8], counts: &mut Counts) -> wire::Result<Option<Vec<u8>>>
         b"\x04axon" => {
             counts.positive += 1;
             (counts.positive, 1)
+        }
+        b"\x07rebound" => {
+            counts.rebound += 1;
+            (53, 30)
         }
         b"\x04zero" => {
             counts.zero += 1;

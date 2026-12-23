@@ -60,8 +60,31 @@ pub(super) fn check(term: &mut Terminal) -> Result<()> {
     term.check("realm egress redirect 19009 19003", "egress: ok")?;
     exchange(term, 19009)?;
     term.check("realm egress off", "egress: ok")?;
+    let before = super::graph_snapshot(term)?;
     term.check("realm replace net", "net generation=2 client=")?;
     exchange(term, 19003)?;
+    term.check(
+        r#"call net.resolver lookup {"name":"rebound.test"}"#,
+        r#"{"Ok":[{"address":{"V4":{"octets":[192,0,2,53]}},"ttl_seconds":30}]}"#,
+    )?;
+    let after = super::graph_snapshot(term)?;
+    let ([old], [new]) = (before.as_slice(), after.as_slice()) else {
+        return Err("missing root graph during netd replacement".into());
+    };
+    if old.bindings != new.bindings
+        || old.realm != new.realm
+        || old.scopes.len() != old.bindings.len() + 1
+        || old.scopes.len() != new.scopes.len()
+        || old.scopes[0] != new.scopes[0]
+    {
+        return Err("netd replacement changed declarations or root Scope".into());
+    }
+    for (i, binding) in old.bindings.iter().enumerate() {
+        let changed = old.scopes[i + 1].id != new.scopes[i + 1].id;
+        if changed != axon_realmd::builtin::NETD.contains(&binding.key.as_str()) {
+            return Err(format!("unexpected Scope transition for {}", binding.key).into());
+        }
+    }
     let warm = term.command("realm scope")?;
     exchange(term, 19003)?;
     let after = term.command("realm scope")?;
