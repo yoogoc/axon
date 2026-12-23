@@ -1,10 +1,10 @@
 use alloc::{vec, vec::Vec};
+use axon_hal::slab::SlabAllocator;
 use axon_hal::{
     Arch, Cpu,
     interrupt::{IpiKind, IpiTarget, IrqController, IrqNum},
     sync::{Once, SpinLock},
 };
-use axon_kmem::slab::SlabAllocator;
 use axon_object::scope::{ScopedArc, ScopedWeak};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
