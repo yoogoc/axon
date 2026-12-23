@@ -2,25 +2,26 @@
 //! provider holds only A, and the kernel transports B in the actual Slot reply.
 mod channel;
 mod policy;
+use crate::call::{Owned, ResourceCall, plain};
 use crate::{
     devices::{Rng, now_ms},
     network::Nic,
     services::Services,
 };
-use alloc::{boxed::Box, string::String, vec, vec::Vec};
+use alloc::{string::String, vec};
 use axon_abi::{Handle, Instant, Status};
 use axon_axi::{
     Message,
     dynamic::{Codec, MethodCodec},
     message::{Bytes, HandleIndex},
-    rpc::{Inspect, Packet, ResourceSlot},
+    rpc::Packet,
 };
 use axon_netd::{
     Endpoint, Ipv4,
     stack::{DatagramError, Stack, StreamError, StreamId, TcpOptions},
 };
 use axon_realmd::events::{Broker, Session, durable::VolumeJournal};
-use axon_rt::executor::{Endpoint as Server, Reactor};
+use axon_rt::executor::Reactor;
 use axon_sys::OwnedHandle;
 use core::cell::Cell;
 
@@ -30,14 +31,7 @@ mod wire {
 }
 use wire::*;
 
-type Owned<T> = Packet<T, OwnedHandle>;
 type Journal = VolumeJournal<crate::disk::JournalDisk>;
-fn plain<T>(body: T) -> Owned<T> {
-    Packet {
-        body,
-        handles: Vec::new(),
-    }
-}
 
 fn error(error: DatagramError) -> NetError {
     match error {
@@ -377,7 +371,12 @@ impl Services {
             .provider_mut("net.socket")
             .ok_or(Status::BAD_STATE)?
             .endpoint;
-        let server = Server::new(&reactor, endpoint, 1)?;
+        let rpc = ResourceCall {
+            codec,
+            protocol: PROTOCOL_ID,
+            slot,
+            endpoint,
+        };
         let net = self.network.as_mut().ok_or(Status::BAD_STATE)?;
         let ms = now_ms()?;
         net.poll(ms);
@@ -416,7 +415,7 @@ impl Services {
             broker: &self.broker,
             source: &self.events,
         })));
-        let serving = server.serve_resources(|req| {
+        let mut reply = rpc.run(&mut self.runtime, args, deadline, |req| {
             let provider = &provider;
             async move {
                 let packet = Packet {
@@ -427,24 +426,8 @@ impl Services {
                     .await
                     .map_err(|_| Status::PROTOCOL_MISMATCH)
             }
-        });
-        if slot.protocol_id()? != codec.protocol_id() || codec.protocol_id() != PROTOCOL_ID {
-            return Err(Status::PROTOCOL_MISMATCH);
-        }
-        let call = slot.call_resources(PROTOCOL_ID as u32, codec.ordinal(), plain(args));
-        let work = async {
-            axon_rt::select! {
-                reply = call => reply,
-                result = serving => result.and(Err(Status::BAD_STATE)),
-            }
-        };
-        let mut reply = self
-            .runtime
-            .block_on(Box::pin(reactor.timeout(work, deadline)))???;
-        let result = codec
-            .result()
-            .decode_with_handles(&reply.body, reply.handles.len())
-            .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        })?;
+        let result = reply.body;
         if let Some(end) = reply.handles.pop() {
             if !reply.handles.is_empty() || self.socket.client.is_some() {
                 return Err(Status::PROTOCOL_MISMATCH);

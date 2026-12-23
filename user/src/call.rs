@@ -10,8 +10,72 @@ use axon_abi::{
     ipc::{IPC_BUFFER_BYTES, MAX_FRAME},
 };
 use axon_axi::dynamic::{Codec, Error, MethodCodec};
+use axon_axi::rpc::{Inspect, Packet, ResourceSlot};
 use axon_rt::ipc;
+use axon_rt::{
+    axi::Slot,
+    executor::{Endpoint, Request, Runtime},
+};
+use axon_sys::OwnedHandle;
 use core::fmt::{self, Write};
+
+pub type Owned<T> = Packet<T, OwnedHandle>;
+
+pub fn plain<T>(body: T) -> Owned<T> {
+    Packet {
+        body,
+        handles: alloc::vec::Vec::new(),
+    }
+}
+
+/// One colocated resource RPC. Serve the actual Endpoint and let the kernel
+/// transfer the reply attachments before validating the JSON result.
+pub struct ResourceCall<'a, 'd> {
+    pub codec: &'a MethodCodec<'d>,
+    pub protocol: u64,
+    pub slot: &'a Slot,
+    pub endpoint: &'a OwnedHandle,
+}
+
+impl ResourceCall<'_, '_> {
+    pub fn run<F>(
+        self,
+        runtime: &mut Runtime,
+        args: alloc::vec::Vec<u8>,
+        deadline: Instant,
+        dispatch: impl FnMut(Request) -> F,
+    ) -> Result<Owned<String>, Status>
+    where
+        F: core::future::Future<Output = Result<Owned<alloc::vec::Vec<u8>>, Status>>,
+    {
+        if self.slot.protocol_id()? != self.protocol || self.codec.protocol_id() != self.protocol {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let reactor = runtime.reactor();
+        let server = Endpoint::new(&reactor, self.endpoint, 1)?;
+        let serving = server.serve_resources(dispatch);
+        let call =
+            self.slot
+                .call_resources(self.protocol as u32, self.codec.ordinal(), plain(args));
+        let work = async {
+            axon_rt::select! {
+                reply = call => reply,
+                result = serving => result.and(Err(Status::BAD_STATE)),
+            }
+        };
+        let reply =
+            runtime.block_on(alloc::boxed::Box::pin(reactor.timeout(work, deadline)))???;
+        let body = self
+            .codec
+            .result()
+            .decode_with_handles(&reply.body, reply.handles.len())
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        Ok(Packet {
+            body,
+            handles: reply.handles,
+        })
+    }
+}
 
 impl Services {
     pub fn call(&mut self, args: &str, file_client: &[u8]) -> fmt::Result {
