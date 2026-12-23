@@ -46,6 +46,9 @@ impl Drop for Rollback {
 pub trait Plugin: Sized + 'static {
     type Config: Message + Default + 'static;
     fn apply(ctx: &Ctx, config: Self::Config) -> impl Future<Output = Result<(), Error>>;
+    fn reconfigure(_ctx: &Ctx, _config: Self::Config) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
 }
 
 pub struct Host<P> {
