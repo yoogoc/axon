@@ -10,3 +10,7 @@ struct Greeting { message: string }
 protocol Hello {
     @effect(read) @idempotent greet(name: string) -> Greeting;
 }
+
+protocol Statistics {
+    @effect(read) @idempotent total() -> u64;
+}

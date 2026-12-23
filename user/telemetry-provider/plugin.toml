@@ -8,3 +8,4 @@ restart = { policy = "on-failure" }
 
 [provide]
 telemetry = "example.Telemetry@1"
+"telemetry.stats" = "example.Statistics@1"

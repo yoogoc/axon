@@ -206,9 +206,7 @@ pub fn check_packages(names: &[String]) -> Result<(), Error> {
 fn package_manifest(name: &str, source: &str) -> Result<(String, Vec<u8>, bool), Error> {
     let data: Manifest = toml::from_str(source)?;
     let handoff = data.lifecycle.as_ref().is_some_and(|policy| policy.handoff);
-    if handoff
-        && (data.provide.len() > 1 || !data.resources.is_empty() || !data.intercept.is_empty())
-    {
+    if handoff && (!data.resources.is_empty() || !data.intercept.is_empty()) {
         return Err(format!("{name}: handoff requires a replaceable process").into());
     }
     let body = encode(data)?;

@@ -142,9 +142,9 @@ impl Running<'_> {
     }
 
     fn resume(&self) -> Result<(), Status> {
-        self.slots
-            .values()
-            .try_for_each(|slot| unsafe { axon_sys::slot_quiesce(slot.as_handle(), 0) })
+        self.slots.values().fold(Ok(()), |result, slot| {
+            result.and(unsafe { axon_sys::slot_quiesce(slot.as_handle(), 0) })
+        })
     }
 
     fn unbind(&self) -> Result<(), Status> {
@@ -221,14 +221,22 @@ impl Running<'_> {
     }
 
     fn publish(&self, candidate: &Generation) -> Result<(), Status> {
-        self.slots.iter().try_for_each(|(key, slot)| {
+        let mut pairs = Vec::with_capacity(self.slots.len());
+        for (key, slot) in &self.slots {
             let endpoint = candidate
                 .process
                 .exports
                 .get(key)
                 .ok_or(Status::NOT_FOUND)?;
-            unsafe { axon_sys::slot_rebind(slot.as_handle(), endpoint.as_handle()) }
-        })
+            pairs.push([slot.as_handle().as_raw(), endpoint.as_handle().as_raw()]);
+        }
+        match pairs.as_slice() {
+            [] => Ok(()),
+            [[slot, endpoint]] => unsafe {
+                axon_sys::slot_rebind(Handle::from_raw(*slot), Handle::from_raw(*endpoint))
+            },
+            _ => unsafe { axon_sys::slot_rebind_batch(pairs.as_ptr() as u64, pairs.len() as u64) },
+        }
     }
 
     fn report(&self, events: &mut Vec<Notification>) {
@@ -639,7 +647,7 @@ impl<'boot> Group<'boot> {
             .ok_or(Status::NOT_FOUND)?;
         let (before, after) = self.instances.split_at_mut(index);
         let running = &mut after[0];
-        if running.slots.len() > 1 || !running.package.manifest.resources.is_empty() {
+        if !running.package.manifest.resources.is_empty() {
             return Err(Status::NOT_SUPPORTED);
         }
         let current = running.active.as_ref().ok_or(Status::BAD_STATE)?;

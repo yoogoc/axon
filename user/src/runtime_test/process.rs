@@ -182,6 +182,19 @@ fn publication(
             reactor.clone(),
             slot.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT)?,
         );
+        let stats = group.slot("telemetry.stats").ok_or(Status::NOT_FOUND)?;
+        let stats_protocol = axon_axi::protocol_id("example", "Statistics", 1) as u32;
+        let observer = Slot::new(
+            reactor.clone(),
+            stats.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT)?,
+        );
+        let total = |runtime: &mut Runtime| {
+            runtime
+                .block_on(reactor.timeout(observer.call(stats_protocol, 0, &[]), deadline()?))??
+        };
+        if total(runtime)? != 1u64.to_le_bytes() {
+            return Err(Status::BAD_STATE);
+        }
         let consumer = group
             .instance_endpoint("lifecycle-probe")
             .ok_or(Status::NOT_FOUND)?;
@@ -223,12 +236,14 @@ fn publication(
         ))???;
         if generation != 2
             || reply != 42u64.to_le_bytes()
+            || total(runtime)? != 34u64.to_le_bytes()
             || group.instance_endpoint("lifecycle-probe") != Some(consumer)
             || group.provider_endpoint("telemetry") == Some(previous)
         {
             return Err(Status::BAD_STATE);
         }
         drop(retained);
+        drop(observer);
         group.stop(runtime)?;
         let after = super::scope_info(parent)?;
         if group.slot("telemetry").is_some() || after != before {
@@ -345,8 +360,9 @@ fn restart_provider(
             Some(RestartStatus::Waiting { deadline }) if attempt < 3 => {
                 runtime.block_on(reactor.sleep_until(Instant(deadline * 1_000_000)))??;
                 group.poll(parent, runtime, &mut events)?;
-                if !matches!(events.as_slice(), [Notification::ServiceRebound(binding), Notification::StateChanged(change)]
+                if !matches!(events.as_slice(), [Notification::ServiceRebound(binding), Notification::ServiceRebound(stats), Notification::StateChanged(change)]
                     if binding.key == "telemetry" && binding.instance == id && binding.generation == attempt + 2
+                    && stats.key == "telemetry.stats" && stats.instance == id && stats.generation == binding.generation
                     && change.instance.id == id && change.instance.state == InstanceState::Active
                     && change.generation == binding.generation)
                 {

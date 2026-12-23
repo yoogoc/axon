@@ -61,7 +61,9 @@ exit
 
 `realm replace telemetry-provider` 用原包和原配置启动新进程，健康检查通过后换绑已有 Slot，再释放旧实例。
 用 `realm ls` 查看代数和重启次数，用 `events service/rebound` 查看换绑事件。此命令不写入补丁层，
-默认不迁移状态，不支持多 Slot 或声明硬件资源的进程。`realm replace net` 仍走网络服务专用路径。
+默认不迁移状态，不支持声明硬件资源的进程。`realm replace net` 仍走网络服务专用路径。
+同一进程提供多个服务时，`slot_rebind_batch` 一次提交所有绑定；任一校验失败都不发布候选端点。
+可用 `call telemetry.stats total {}` 从独立的只读统计接口核对 `telemetry` 的调用计数。
 在 `plugin.toml` 的 `[lifecycle]` 中声明 `handoff = true` 可让普通替换自动迁移状态，`telemetry-provider` 已启用。
 打包时策略写入 BootFS 的 `<name>.handoff`，不改变 `Manifest@1`；单独导出该格式无法携带策略，会报错。
 也可用 `realm replace --handoff <name>` 显式要求迁移。替换时用 `slot_quiesce(slot, 1)` 暂停新路由，
