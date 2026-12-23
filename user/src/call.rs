@@ -184,13 +184,29 @@ impl Services {
                 .arguments()
                 .encode_with_handles(json, 0)
                 .map_err(|_| Status::INVALID_ARGS)?;
+            if key == "log" && axon_logd::sink::decode_submission(&body).is_none() {
+                return Err(Status::INVALID_ARGS);
+            }
             let reactor = self.runtime.reactor();
             let grant = slot.restrict(axon_abi::Rights::WRITE | axon_abi::Rights::INSPECT)?;
             let client = Slot::new(reactor.clone(), grant);
             let call = client.call(id as u32, codec.ordinal(), &body);
-            let reply = self
-                .runtime
-                .block_on(reactor.timeout(call, crate::plugin_process::deadline()?))???;
+            let reply = if key == "log" {
+                self.processes
+                    .log_outputs
+                    .as_ref()
+                    .ok_or(Status::BAD_STATE)?
+                    .call(
+                        &mut self.runtime,
+                        &self.journal,
+                        self.log_scope,
+                        &mut self.console,
+                        call,
+                    )?
+            } else {
+                self.runtime
+                    .block_on(reactor.timeout(call, crate::plugin_process::deadline()?))???
+            };
             return codec
                 .result()
                 .decode_with_handles(&reply, 0)

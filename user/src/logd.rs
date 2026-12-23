@@ -100,8 +100,8 @@ async fn write(state: Rc<RefCell<State>>, request: Request) -> Result<Vec<u8>, S
             entry: journal::Entry {
                 seq: 0,
                 time: record.timestamp,
-                realm: 1,
-                scope: 1,
+                realm: 0,
+                scope: 0,
                 kind: journal::EventKind::Log,
                 payload: Bytes(payload),
             },
@@ -110,8 +110,8 @@ async fn write(state: Rc<RefCell<State>>, request: Request) -> Result<Vec<u8>, S
         .map_err(|_| Status::BAD_STATE)?
         .map_err(|_| Status::BAD_STATE)?;
     let line = format!(
-        "[{:?}] {}: {}\r\n",
-        record.level, record.target, record.message
+        "[{:?}] {}: {:?} {:?}\r\n",
+        record.level, record.target, record.message, record.fields
     );
     state
         .console
@@ -142,7 +142,15 @@ impl Plugin for Logd {
             journal,
             console,
         }));
-        ctx.provide_remote("log", move |request| write(state.clone(), request))
+        ctx.provide_remote("log", move |request| {
+            let state = state.clone();
+            async move {
+                match write(state, request).await {
+                    Ok(reply) => Ok(reply),
+                    Err(_) => Ok(Vec::new()),
+                }
+            }
+        })
     }
 }
 

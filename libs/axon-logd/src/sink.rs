@@ -174,6 +174,10 @@ pub fn decode_payload(bytes: &[u8]) -> Option<wire::Record> {
     (validated_payload(&record)? == bytes).then_some(record)
 }
 
+pub fn decode_submission(bytes: &[u8]) -> Option<wire::Record> {
+    decode_payload(bytes).filter(|record| record.target != "kernel")
+}
+
 fn validated_payload(record: &wire::Record) -> Option<Vec<u8>> {
     if !name(&record.target, MAX_TARGET_BYTES)
         || !text(&record.message, MAX_MESSAGE_BYTES)

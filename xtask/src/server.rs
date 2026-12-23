@@ -16,6 +16,8 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const MINIMAL_BUILTINS: usize = 9;
+const SERVER_BUILTINS: usize = 13;
 
 struct Terminal {
     input: ChildStdin,
@@ -118,13 +120,22 @@ fn echo(addr: SocketAddr) -> Result<()> {
 }
 
 pub fn run(release: bool) -> Result<()> {
+    crate::build(release)?;
+    mount_profiles(release)?;
+    minimal(release)?;
+    network_sessions(release)
+}
+
+pub fn test_network(release: bool) -> Result<()> {
+    crate::build(release)?;
+    network_sessions(release)
+}
+
+fn network_sessions(release: bool) -> Result<()> {
     let mut options = qemu::Options::parse(&[])?;
     options.profile = qemu::Profile::Server;
     options.release = release;
     options.cmdline = "log=info".into();
-    crate::build(release)?;
-    mount_profiles(release)?;
-    minimal(release)?;
     crate::image::prepare(release, &options.cmdline, options.profile)?;
     let path = format!("target/test-server-{}.journal", std::process::id());
     crate::journal::provision(&path, true)?;
@@ -676,43 +687,6 @@ fn settled_scope(term: &mut Terminal) -> Result<String> {
     Err("Scope did not settle after Realm disposal".into())
 }
 
-fn scope_number(scope: &str, marker: &str) -> Result<u64> {
-    scope
-        .split_once(marker)
-        .ok_or_else(|| format!("missing Scope field {marker:?}"))?
-        .1
-        .split(|c: char| !c.is_ascii_digit())
-        .next()
-        .ok_or_else(|| format!("missing Scope value {marker:?}"))?
-        .parse()
-        .map_err(|_| format!("invalid Scope value {marker:?}").into())
-}
-
-fn assert_realm_high_water(before: &str, after: &str) -> Result<()> {
-    for marker in [
-        "children=",
-        "accounts=",
-        "effects=",
-        "objects: ",
-        "handles: ",
-    ] {
-        if scope_number(before, marker)? != scope_number(after, marker)? {
-            return Err(format!("unexpected Realm Scope high-water change in {marker}").into());
-        }
-    }
-    for (marker, increment) in [
-        ("pending=", 2),
-        ("kernel_bytes: ", 256),
-        ("phys_pages: ", 1),
-    ] {
-        let expected = scope_number(before, marker)? + increment;
-        if scope_number(after, marker)? != expected {
-            return Err(format!("unexpected Realm Scope high-water change in {marker}").into());
-        }
-    }
-    Ok(())
-}
-
 fn check_mount_realms(term: &mut Terminal) -> Result<()> {
     let rw = r#"fs mount {"device":"tmpfs","read_only":false}"#;
     let ro = r#"fs mount {"device":"tmpfs","read_only":true}"#;
@@ -844,8 +818,7 @@ fn check_mount_realms(term: &mut Terminal) -> Result<()> {
             stable_after_dispose = Some(settled);
         }
         if team == 9 {
-            let high_water = term.command("realm scope")?;
-            assert_realm_high_water(&baseline, &high_water)?;
+            term.exact("realm scope", &baseline)?;
         }
     }
     println!(
@@ -862,13 +835,29 @@ fn prepare_minimal(release: bool) -> Result<qemu::Options> {
 
 pub fn test_devices(release: bool) -> Result<()> {
     crate::build(release)?;
-    let mut options = prepare_minimal(release)?;
-    let path = format!("target/test-devices-{}.journal", std::process::id());
-    crate::journal::provision(&path, true)?;
-    options.journal = Some(path);
-    let (mut term, child, boot) = open_terminal(&options, false, None)?;
-    check_devices(&mut term, &boot, false)?;
-    shutdown(term, child)?;
+    for profile in [qemu::Profile::Minimal, qemu::Profile::Server] {
+        let mut options = minimal_options(release)?;
+        options.profile = profile;
+        crate::image::prepare(release, &options.cmdline, profile)?;
+        let path = format!(
+            "target/test-devices-{}-{}.journal",
+            profile.name(),
+            std::process::id()
+        );
+        crate::journal::provision(&path, true)?;
+        options.journal = Some(path.clone());
+        let (mut term, child, boot) = launch(&options)?;
+        check_devices(&mut term, &boot, profile == qemu::Profile::Server)?;
+        term.check("mmap /etc", "NotFile")?;
+        term.check("mmap /etc/motd", "readonly=ok eof=ok stream=ok")?;
+        term.exact("mmap /pages.txt", "mmap offset=0 bytes=16389 faults=5 fnv1a=245069af06b47aab readonly=ok eof=ok stream=ok")?;
+        if profile == qemu::Profile::Server {
+            check_log_write(&mut term, BOOT)?;
+            check_kvd(&mut term, || Ok(()))?;
+        }
+        shutdown(term, child)?;
+        std::fs::remove_file(path)?;
+    }
     println!("DEVICES PASS");
     Ok(())
 }
@@ -881,7 +870,9 @@ fn minimal(release: bool) -> Result<()> {
     options.journal = Some(path.clone());
     let (mut term, child, boot) = launch(&options)?;
     if !boot.contains("init: profile minimal")
-        || !boot.contains("realmd: AXI profile planned 10 services")
+        || !boot.contains(&format!(
+            "realmd: AXI profile planned {MINIMAL_BUILTINS} services"
+        ))
         || boot.contains("netd: DHCPv4 lease ")
     {
         return Err("wrong minimal composition".into());
@@ -894,7 +885,7 @@ fn minimal(release: bool) -> Result<()> {
     term.check("slot describe dev.net.0", "slot: not found")?;
     term.check("call net addresses {}", "call: Status(-10)")?;
     term.check(r#"call realm list {"parent":0}"#, r#"{"Ok":[]}"#)?;
-    journal::backfill(&mut term, &boot, 0, 10)?;
+    journal::backfill(&mut term, &boot, 0, MINIMAL_BUILTINS)?;
     journal::fill(&mut term)?;
     shutdown(term, child)?;
     crate::journal::verify_full(&path)?;
@@ -906,7 +897,11 @@ fn minimal(release: bool) -> Result<()> {
         return Err("full journal prevented recovery or hid missing backfill".into());
     }
     term.check("journal tail", "seq=254 event name=ash/fill bytes=1 ")?;
-    term.check(&format!("call log write {LOG_REQUEST}"), "call: Status(-6)")?;
+    term.exact("slot describe log", "slot: not found")?;
+    term.exact(
+        r#"call events publish {"event":{"name":"ash/overflow","realm":0,"payload":[],"durable":true},"mode":"Emit"}"#,
+        r#"{"Err":"Disconnected"}"#,
+    )?;
     term.check("realm counter on", "fs counter on calls=0")?;
     term.check(
         "realm counter crash",
@@ -917,7 +912,7 @@ fn minimal(release: bool) -> Result<()> {
         return Err("full journal changed on reboot".into());
     }
     println!(
-        "FULL RECOVERY PASS: complete history readable, boot and log writes left disk unchanged"
+        "FULL RECOVERY PASS: complete history readable, boot logs and rejected durable append left disk unchanged"
     );
     std::fs::remove_file(path)?;
     println!("MINIMAL PASS: storage and Realm services without network Slots");
@@ -936,7 +931,7 @@ fn rollover(mut options: qemu::Options) -> Result<()> {
     crate::journal::history(&path, first)?;
     options.journal = Some(path.clone());
     let (mut term, child, boot) = launch(&options)?;
-    journal::backfill(&mut term, &boot, first, 10)?;
+    journal::backfill(&mut term, &boot, first, MINIMAL_BUILTINS)?;
     term.check(r#"call events publish {"event":{"name":"ash/rollover","realm":0,"payload":[0,255,7],"durable":true},"mode":"Emit"}"#, r#"{"Ok":[]}"#)?;
     let page = journal::range(&mut term, first, 6)?;
     if page.len() != 5 || page[4].kind != axon_realmd::journal::wire::EventKind::DurableEvent {
@@ -945,7 +940,7 @@ fn rollover(mut options: qemu::Options) -> Result<()> {
     shutdown(term, child)?;
     crate::journal::verify_boundary(&path)?;
     let (mut term, child, boot) = launch(&options)?;
-    journal::backfill(&mut term, &boot, first + 5, 10)?;
+    journal::backfill(&mut term, &boot, first + 5, MINIMAL_BUILTINS)?;
     if journal::range(&mut term, first, 5)? != page {
         return Err("rollover history changed after reboot".into());
     }
@@ -1061,7 +1056,11 @@ fn check_startup(
         return Err("invalid root switch or nonempty public tmpfs".into());
     }
     let network = options.profile == qemu::Profile::Server;
-    let expected = if network { 14 } else { 10 };
+    let expected = if network {
+        SERVER_BUILTINS + 1
+    } else {
+        MINIMAL_BUILTINS
+    };
     let events = term.command("events")?;
     let mut lines: Vec<_> = events.lines().collect();
     if counter && lines.pop() != Some(counter_event(1, "Active").as_str()) {
@@ -1089,13 +1088,14 @@ fn check_startup(
         let body = pair[0]
             .strip_prefix("service/added ")
             .ok_or("missing addition")?;
-        if pair[1] != format!("instance/state {body} Active")
-            || !seen.insert(body.split_once(' ').ok_or("missing instance")?.0)
-        {
+        let (key, identity) = body.split_once(' ').ok_or("missing instance")?;
+        let provider = if key == "log" { "logd" } else { key };
+        if pair[1] != format!("instance/state {provider} {identity} Active") || !seen.insert(key) {
             return Err(format!("wrong activation: {pair:?}").into());
         }
     }
-    if seen.contains("net") != network
+    if seen.contains("log") != network
+        || seen.contains("net") != network
         || seen.contains("net.resolver") != network
         || seen.contains("net.socket") != network
         || !seen.contains("fs")
@@ -1179,7 +1179,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     }
     for marker in [
         "init: profile server",
-        "realmd: AXI profile planned 14 services",
+        &format!("realmd: AXI profile planned {SERVER_BUILTINS} services"),
         "(ext4, ro), /etc/motd verified",
         "netd: DHCPv4 lease ",
     ] {
@@ -1190,7 +1190,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
     if !boot.contains(&format!("journald: replayed {records} records")) {
         return Err("unexpected journal length".into());
     }
-    journal::backfill(&mut term, &boot, records, 14)?;
+    journal::backfill(&mut term, &boot, records, SERVER_BUILTINS)?;
     let event = &format!("seq={} event name=ash/checkpoint bytes=3 ", FIRST_PATCH + 1);
     if records == BOOT {
         check_server(&mut term, addr)?;
@@ -1282,26 +1282,13 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             term.check("patch revert 1", "patch committed id=1")?;
             term.check("patch revert 1", "not active")?;
             term.check("patch ls", base)?;
-            term.check("slot describe log", "axon.log.Sink@1")?;
-            let prior = term.command("journal query log")?;
-            term.check(r#"call log write {"record":{"level":"Error","target":"bad target","message":"skip","fields":{}}}"#, "call: Status(-1)")?;
-            term.check(r#"call log write {"record":{"level":"Warn","target":"kernel","message":"supervised EL0 exception: Breakpoint","fields":{"seq":"2"}}}"#, "call: Status(-1)")?;
-            if term.command("journal query log")? != prior {
-                return Err("invalid log was persisted".into());
-            }
-            journal::follow_log(&mut term)?;
-            term.check(
-                &format!("call log write {LOG_REQUEST}"),
-                r#"[Warn] driver.test: "retry" {"iface": "eth0", "reason": "late"}"#,
-            )?;
-            journal::wait_log(&mut term)?;
-            check_log(&mut term)?;
+            check_log_write(&mut term, DRIVER_LOG)?;
         }
         APPROVE => {
             if boot.contains("driver.test: ") {
                 return Err("re-emitted historical log".into());
             }
-            check_log(&mut term)?;
+            check_log(&mut term, DRIVER_LOG)?;
             term.check("patch ls", base)?;
             term.check("realm counter status", "fs counter off")?;
             for (filter, expected) in [
@@ -1373,7 +1360,7 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             )?;
             journal::replay(&mut term)?;
             term.check("realm counter status", "fs counter off")?;
-            check_log(&mut term)?;
+            check_log(&mut term, DRIVER_LOG)?;
         }
         _ => unreachable!(),
     }
@@ -1417,7 +1404,22 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
 
 const LOG_REQUEST: &str = r#"{"record":{"level":"Warn","target":"driver.test","message":"retry","fields":{"iface":"eth0","reason":"late"}}}"#;
 
-fn check_log(term: &mut Terminal) -> Result<()> {
+fn check_log_write(term: &mut Terminal, sequence: u64) -> Result<()> {
+    term.check("slot describe log", "axon.log.Sink@1")?;
+    let prior = term.command("journal query log")?;
+    term.exact(r#"call log write {"record":{"level":"Error","target":"bad target","message":"skip","fields":{}}}"#, "call: Status(-1)")?;
+    term.exact(r#"call log write {"record":{"level":"Warn","target":"kernel","message":"supervised EL0 exception: Breakpoint","fields":{"seq":"2"}}}"#, "call: Status(-1)")?;
+    term.exact("journal query log", &prior)?;
+    journal::follow_log(term, sequence)?;
+    term.check(
+        &format!("call log write {LOG_REQUEST}"),
+        r#"[Warn] driver.test: "retry" {"iface": "eth0", "reason": "late"}"#,
+    )?;
+    journal::wait_log(term, sequence)?;
+    check_log(term, sequence)
+}
+
+fn check_log(term: &mut Terminal, sequence: u64) -> Result<()> {
     use axon_axi::{
         Message,
         dynamic::{self, Part},
@@ -1427,7 +1429,7 @@ fn check_log(term: &mut Terminal) -> Result<()> {
         .map_err(|_| "bad log schema")?;
     let expected = dynamic::encode(&doc, "Sink", "write", Part::Arguments, LOG_REQUEST)
         .map_err(|_| "invalid sample log")?;
-    let rows = term.command(&format!(r#"call journal query {{"filter":{{"realm":0,"scope":null,"kind":"Log"}},"range":{{"first_seq":{DRIVER_LOG},"limit":1}}}}"#))?;
+    let rows = term.command(&format!(r#"call journal query {{"filter":{{"realm":0,"scope":null,"kind":"Log"}},"range":{{"first_seq":{sequence},"limit":1}}}}"#))?;
     let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.journal.axi"))
         .map_err(|_| "bad journal schema")?;
     let body = dynamic::encode(&doc, "Journal", "query", Part::Return, &rows)
@@ -1435,13 +1437,15 @@ fn check_log(term: &mut Terminal) -> Result<()> {
     let records = QueryResponse::decode(&body)
         .map_err(|_| "bad journal bytes")?
         .map_err(|_| "failed log query")?;
-    if !matches!(records.as_slice(), [entry] if entry.seq == DRIVER_LOG && entry.realm == 0 && entry.scope != 0 && entry.time != 0 && entry.kind == EventKind::Log && entry.payload.0 == expected)
+    if !matches!(records.as_slice(), [entry] if entry.seq == sequence && entry.realm == 0 && entry.scope != 0 && entry.time != 0 && entry.kind == EventKind::Log && entry.payload.0 == expected)
     {
         return Err(format!("bad persisted log: {rows}").into());
     }
     term.check(
         "journal query log",
-        &format!(r#"seq={DRIVER_LOG} log Warn driver.test: "retry" {{"iface": "eth0", "reason": "late"}}"#),
+        &format!(
+            r#"seq={sequence} log Warn driver.test: "retry" {{"iface": "eth0", "reason": "late"}}"#
+        ),
     )
 }
 
@@ -2433,17 +2437,7 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
     if !baseline.starts_with("children=") {
         return Err("missing Scope counters".into());
     }
-    term.input.write_all(b"realm kvd stress\r")?;
-    term.expect("realm kvd stress\r\n", TIMEOUT)?;
-    echo(addr)?;
-    let report = term.expect("ash> ", Duration::from_secs(90))?;
-    if !report.contains("demo-kvd upgrades=16 rollbacks=1 keys=512 errors=0") {
-        return Err(format!("demo-kvd handoff failed: {report}").into());
-    }
-    let after_kvd = term.command("realm scope")?;
-    if after_kvd != baseline {
-        return Err(format!("demo-kvd scope drift: {baseline} -> {after_kvd}").into());
-    }
+    check_kvd(term, || echo(addr))?;
     term.check("realm counter on", "fs counter on calls=0 generation=2")?;
     for attempt in 1..=3 {
         term.check(
@@ -2511,6 +2505,18 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn check_kvd(term: &mut Terminal, concurrent: impl FnOnce() -> Result<()>) -> Result<()> {
+    let baseline = term.command("realm scope")?;
+    term.input.write_all(b"realm kvd stress\r")?;
+    term.expect("realm kvd stress\r\n", TIMEOUT)?;
+    concurrent()?;
+    let report = term.expect("ash> ", Duration::from_secs(90))?;
+    if !report.contains("demo-kvd upgrades=16 rollbacks=1 keys=512 errors=0") {
+        return Err(format!("demo-kvd handoff failed: {report}").into());
+    }
+    term.exact("realm scope", &baseline)
 }
 
 fn shutdown(mut term: Terminal, mut child: ChildGuard) -> Result<()> {

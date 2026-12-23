@@ -16,13 +16,11 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
             host.console.wait_input(Instant(deadline))?;
             continue;
         }
-        for &byte in &input[..count] {
-            let Some(line) = editor
-                .input(byte, &mut host.console)
-                .map_err(|_| Status::BAD_STATE)?
-            else {
-                continue;
-            };
+        let mut pending = &input[..count];
+        while let Some(line) = editor
+            .input_batch(&mut pending, &mut host.console)
+            .map_err(|_| Status::BAD_STATE)?
+        {
             let line = line.trim();
             let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
             match cmd {

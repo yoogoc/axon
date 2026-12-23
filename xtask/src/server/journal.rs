@@ -218,19 +218,19 @@ pub(super) fn follow(term: &mut Terminal) -> Result<()> {
     term.check("journal next", "pending")
 }
 
-pub(super) fn follow_log(term: &mut Terminal) -> Result<()> {
+pub(super) fn follow_log(term: &mut Terminal, sequence: u64) -> Result<()> {
     term.check(FOLLOW, GRANT)?;
-    submit(term, DRIVER_LOG, 1)?;
+    submit(term, sequence, 1)?;
     term.check("journal next", "pending")
 }
 
-pub(super) fn wait_log(term: &mut Terminal) -> Result<()> {
+pub(super) fn wait_log(term: &mut Terminal, sequence: u64) -> Result<()> {
     // No query, durable write or shutdown may force the batch out here.
     let deadline = std::time::Instant::now() + super::TIMEOUT;
     loop {
         let row = term.command("journal next")?;
         if row != "pending" {
-            compare(term, DRIVER_LOG, row)?;
+            compare(term, sequence, row)?;
             term.check("journal next", "eof")?;
             println!("LOG FLUSH PASS: follow delivered the timed batch before any storage barrier");
             return Ok(());

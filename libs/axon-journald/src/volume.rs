@@ -214,6 +214,10 @@ impl<D: Device> Volume<D> {
 
     /// Enqueue a non-durable record. A successful return is not a disk ACK.
     pub fn enqueue(&mut self, now: u64, record: Record<'_>) -> Result<(), Error> {
+        self.enqueue_sequence(now, record).map(|_| ())
+    }
+
+    pub fn enqueue_sequence(&mut self, now: u64, record: Record<'_>) -> Result<u64, Error> {
         let seq = self.committed_count()? + self.pending.len() as u64;
         if seq >= self.device.capacity() {
             return Err(Error::Full);
@@ -231,7 +235,7 @@ impl<D: Device> Volume<D> {
         {
             self.flush()?;
         }
-        Ok(())
+        Ok(seq)
     }
 
     pub fn flush_due(&mut self, now: u64) -> Result<(), Error> {

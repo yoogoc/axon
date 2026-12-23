@@ -12,6 +12,44 @@ fn feed(editor: &mut Editor, bytes: &[u8], output: &mut String) -> Vec<String> {
 }
 
 #[test]
+fn batch_echo_matches_bytewise_editing_across_packet_boundaries() {
+    let mut bytes = b"abc\x1b[Dxyz\x1b[F\r\n\x1b[A\x7f!\rnext\n\xff".to_vec();
+    bytes.extend([b'x'; 515]);
+    bytes.extend(b"\r\n");
+    let mut expected = String::new();
+    let lines = feed(&mut Editor::new(), &bytes, &mut expected);
+    for size in [1, 2, 7, 16, 256, bytes.len()] {
+        let mut editor = Editor::new();
+        let mut output = String::new();
+        let mut submitted = Vec::new();
+        for mut chunk in bytes.chunks(size) {
+            while let Some(line) = editor.input_batch(&mut chunk, &mut output).unwrap() {
+                submitted.push(line);
+            }
+            assert!(chunk.is_empty());
+        }
+        assert_eq!(output, expected);
+        assert_eq!(submitted, lines);
+    }
+}
+
+#[test]
+fn printable_packet_uses_one_console_write() {
+    #[derive(Default)]
+    struct Writes(Vec<String>);
+    impl core::fmt::Write for Writes {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            self.0.push(text.to_owned());
+            Ok(())
+        }
+    }
+    let mut output = Writes::default();
+    let mut packet = b"call events publish".as_slice();
+    assert_eq!(Editor::new().input_batch(&mut packet, &mut output), Ok(None));
+    assert_eq!(output.0, ["call events publish"]);
+}
+
+#[test]
 fn echoes_ascii_and_submits_once_per_line_ending() {
     let mut editor = Editor::new();
     let mut output = String::new();

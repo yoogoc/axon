@@ -219,8 +219,8 @@ pub fn run(
     let archive_pages = archive.len().div_ceil(PAGE) as u64;
     let quota = Quota {
         kernel_bytes: 36 << 20,
-        objects: 576,
-        handles: 544,
+        objects: 608,
+        handles: 576,
         phys_pages: 2304 + archive_pages,
     };
     let root = Scope::root(quota, SlabAllocator)?;
@@ -229,7 +229,7 @@ pub fn run(
         Quota {
             kernel_bytes: 12 << 20,
             objects: 128,
-            handles: 128,
+            handles: 160,
             phys_pages: 512 + archive_pages,
         },
         "init",

@@ -2,10 +2,167 @@
 use crate::{console::Console, disk::JournalDisk, services::Services};
 use alloc::vec::Vec;
 use axon_abi::{MsgHeader, Status};
+use axon_axi::Message;
 use axon_journald::volume::{Record, Volume};
 use axon_logd::sink::{Backend, Error, Sink, wire};
 use axon_realmd::{events::durable::DISK_ROOT, journal::LOG};
+use axon_rt::executor::{Endpoint, Request};
+use axon_sys::OwnedHandle;
 use core::{cell::RefCell, fmt::Write};
+
+#[allow(dead_code)]
+mod console_wire {
+    include!(concat!(env!("OUT_DIR"), "/axon_dev_console.rs"));
+}
+
+pub(crate) struct LogOutputs {
+    journal: OwnedHandle,
+    console: OwnedHandle,
+    frame: Vec<u8>,
+}
+
+impl LogOutputs {
+    pub fn new(
+        scope: axon_abi::Handle,
+        grants: &mut alloc::collections::BTreeMap<alloc::string::String, OwnedHandle>,
+    ) -> Result<Self, Status> {
+        let mut publish = |key: &str, protocol: u64| -> Result<OwnedHandle, Status> {
+            let (endpoint, slot) = unsafe {
+                let endpoint = OwnedHandle::from_raw(axon_sys::endpoint_create(
+                    scope,
+                    protocol as u32 as u64,
+                )?);
+                let slot = OwnedHandle::from_raw(axon_sys::slot_create(
+                    scope,
+                    axon_axi::protocol_id("logd", key, 1),
+                    protocol,
+                )?);
+                axon_sys::slot_rebind(slot.as_handle(), endpoint.as_handle())?;
+                (endpoint, slot)
+            };
+            grants.insert(key.into(), slot);
+            Ok(endpoint)
+        };
+        Ok(Self {
+            journal: publish("journal", axon_realmd::journal::wire::PROTOCOL_ID)?,
+            console: publish("dev.console.0", console_wire::PROTOCOL_ID)?,
+            frame: alloc::vec![0; axon_abi::ipc::MAX_FRAME],
+        })
+    }
+
+    fn append(
+        request: Request,
+        volume: &RefCell<Volume<JournalDisk>>,
+        scope: u64,
+    ) -> Result<Vec<u8>, Status> {
+        use axon_realmd::journal::wire::{self as journal, JournalError};
+        if request.header.protocol != journal::PROTOCOL_ID as u32
+            || request.header.method != 0
+            || !request.handles.is_empty()
+        {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let entry = journal::AppendRequest::decode_with_handles(&request.payload, 0)
+            .map_err(|_| Status::INVALID_ARGS)?
+            .entry;
+        let response = if entry.kind != journal::EventKind::Log
+            || entry.realm != 0
+            || entry.scope != 0
+            || entry.seq != 0
+            || axon_logd::sink::decode_submission(&entry.payload.0).is_none()
+        {
+            Err(JournalError::PermissionDenied)
+        } else {
+            let time = now()?;
+            volume
+                .try_borrow_mut()
+                .map_err(|_| Status::BAD_STATE)?
+                .enqueue_sequence(
+                    time,
+                    Record {
+                        time,
+                        realm: DISK_ROOT,
+                        scope,
+                        kind: LOG,
+                        payload: &entry.payload.0,
+                    },
+                )
+                .map_err(|_| JournalError::Io)
+        };
+        response.encode().map_err(|_| Status::BAD_STATE)
+    }
+
+    fn display(request: Request, console: &mut Console) -> Result<Vec<u8>, Status> {
+        if request.header.protocol != console_wire::PROTOCOL_ID as u32
+            || request.header.method != 1
+            || !request.handles.is_empty()
+        {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let data = console_wire::WriteRequest::decode_with_handles(&request.payload, 0)
+            .map_err(|_| Status::INVALID_ARGS)?
+            .data
+            .0;
+        let response = console
+            .send(&data)
+            .map(|_| data.len() as u32)
+            .map_err(|_| console_wire::DeviceError::NotReady);
+        response.encode().map_err(|_| Status::BAD_STATE)
+    }
+
+    fn poll(
+        &mut self,
+        reactor: &axon_rt::executor::Reactor,
+        volume: &RefCell<Volume<JournalDisk>>,
+        scope: u64,
+        console: &mut Console,
+    ) -> Result<(), Status> {
+        for (handle, journal) in [(&self.journal, true), (&self.console, false)] {
+            let endpoint = Endpoint::new(reactor, handle, 1)?;
+            let (request, reply) = match endpoint.try_receive(&mut self.frame) {
+                Err(Status::TIMED_OUT | Status::CANCELED) => continue,
+                result => result?,
+            };
+            let header = request.header;
+            let response = if journal {
+                Self::append(request, volume, scope)
+            } else {
+                Self::display(request, console)
+            };
+            if let (Ok(body), Some(reply)) = (response, reply) {
+                reply.send(header, crate::call::plain(body))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn call(
+        &self,
+        runtime: &mut axon_rt::executor::Runtime,
+        volume: &RefCell<Volume<JournalDisk>>,
+        scope: u64,
+        console: &mut Console,
+        call: impl Future<Output = Result<Vec<u8>, Status>>,
+    ) -> Result<Vec<u8>, Status> {
+        let reactor = runtime.reactor();
+        let journal = Endpoint::new(&reactor, &self.journal, 1)?;
+        let terminal = Endpoint::new(&reactor, &self.console, 1)?;
+        let writing =
+            journal.serve(|request| core::future::ready(Self::append(request, volume, scope)));
+        let printing =
+            terminal.serve(|request| core::future::ready(Self::display(request, console)));
+        let work = async {
+            axon_rt::select! {
+                reply = call => reply,
+                result = writing => result.and(Err(Status::BAD_STATE)),
+                result = printing => result.and(Err(Status::BAD_STATE)),
+            }
+        };
+        runtime.block_on(alloc::boxed::Box::pin(
+            reactor.timeout(work, crate::plugin_process::deadline()?),
+        ))??
+    }
+}
 
 fn now() -> Result<u64, Status> {
     // SAFETY: no pointer arguments.
@@ -209,6 +366,14 @@ impl Services {
         let time = now()?;
         if time >= self.kernel_log.next_poll {
             self.kernel_log.next_poll = time.saturating_add(10_000_000);
+            if let Some(outputs) = self.processes.log_outputs.as_mut() {
+                outputs.poll(
+                    &self.runtime.reactor(),
+                    &self.journal,
+                    self.log_scope,
+                    &mut self.console,
+                )?;
+            }
             self.pull_kernel_logs(4)?;
         }
         self.journal.borrow_mut().flush_due(time).map_err(|error| {
