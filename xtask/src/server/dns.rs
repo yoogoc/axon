@@ -21,6 +21,8 @@ use std::{
 const MAC: EthernetAddress = EthernetAddress([0x02, 0, 0, 0, 0, 53]);
 const SERVER: Ipv4Address = Ipv4Address::new(192, 0, 2, 53);
 const GUEST: Ipv4Address = Ipv4Address::new(192, 0, 2, 10);
+const POSITIVE_TTL: u8 = 2;
+const TIMEOUT_QUERIES: u8 = 3;
 
 pub(super) fn check(options: &qemu::Options) -> Result<()> {
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
@@ -76,9 +78,9 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
         )
     };
     let query = lookup("axon.test");
-    term.check(&query, &record(1, 1))?;
+    term.check(&query, &record(1, POSITIVE_TTL))?;
     let hit = term.command(&lookup("AXON.TEST."))?;
-    if hit != record(1, 0) && hit != record(1, 1) {
+    if !(0..=POSITIVE_TTL).any(|remaining| hit == record(1, remaining)) {
         return Err(format!("expected cached answer, got {hit}").into());
     }
     term.check(
@@ -87,10 +89,10 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
     )?;
     term.check(&lookup("tcp.test"), &record(77, 5))?;
     term.check(&lookup("missing.test"), r#"{"Err":"NotFound"}"#)?;
-    term.check(&lookup("silent.test"), r#"{"Err":"TimedOut"}"#)?;
-    // Use a second network timeout as guest monotonic time, not host sleep.
-    term.check(&lookup("silent.test"), r#"{"Err":"TimedOut"}"#)?;
-    term.check(&query, &record(2, 1))?;
+    for _ in 0..TIMEOUT_QUERIES {
+        term.check(&lookup("silent.test"), r#"{"Err":"TimedOut"}"#)?;
+    }
+    term.check(&query, &record(2, POSITIVE_TTL))?;
     term.check(&lookup("zero.test"), &record(3, 0))?;
     let warm = term.command("realm scope")?;
     term.check(&lookup("zero.test"), &record(4, 0))?;
@@ -143,7 +145,7 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
         || counts.dns_tcp != 1
         || counts.zero != 2
         || counts.negative != 1
-        || counts.silent != 4
+        || counts.silent != 2 * TIMEOUT_QUERIES
         || counts.rebound != 1
     {
         return Err(format!("unexpected DNS wire counts: {counts:?}").into());
@@ -369,7 +371,7 @@ fn dns_reply(query: &[u8], counts: &mut Counts) -> wire::Result<Option<Vec<u8>>>
     let (last, ttl) = match name {
         b"\x04axon" if query_type == b"\0\x01\0\x01" => {
             counts.positive += 1;
-            (counts.positive, 1)
+            (counts.positive, POSITIVE_TTL)
         }
         b"\x02v6" if query_type == b"\0\x1c\0\x01" => {
             counts.aaaa += 1;
