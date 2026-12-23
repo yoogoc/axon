@@ -86,11 +86,15 @@ pub fn protocol_id(protocol: &str) -> Result<u64, Status> {
 }
 
 fn match_imports(declared: Imports, keys: &[String]) -> Result<Vec<(&'static str, u64)>, Status> {
+    let protocols = declared
+        .iter()
+        .map(|&(_, protocol, _)| protocol_id(protocol))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut remaining = keys.iter().peekable();
     let mut bindings = Vec::new();
-    for &(key, protocol, optional) in declared {
+    for (&(key, _, optional), &protocol) in declared.iter().zip(protocols.iter()) {
         if remaining.next_if(|name| name.as_str() == key).is_some() {
-            bindings.push((key, protocol_id(protocol)?));
+            bindings.push((key, protocol));
         } else if !optional {
             return Err(Status::NOT_FOUND);
         }
