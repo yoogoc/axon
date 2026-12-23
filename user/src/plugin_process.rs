@@ -98,6 +98,27 @@ fn valid_package_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
+#[cfg(test)]
+mod package_name_tests {
+    use super::valid_package_name;
+
+    #[test]
+    fn accepts_safe_single_segment_names() {
+        assert!(valid_package_name("demo-instance"));
+        assert!(valid_package_name("axon.plugin_v2"));
+    }
+
+    #[test]
+    fn rejects_empty_dot_and_path_names() {
+        assert!(!valid_package_name(""));
+        assert!(!valid_package_name("."));
+        assert!(!valid_package_name(".."));
+        assert!(!valid_package_name("../plugin"));
+        assert!(!valid_package_name("dir/plugin"));
+        assert!(!valid_package_name("plugin name"));
+    }
+}
+
 pub fn deadline() -> Result<Instant, Status> {
     // SAFETY: no pointer arguments.
     Ok(Instant(
