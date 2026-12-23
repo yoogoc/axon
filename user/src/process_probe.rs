@@ -1,7 +1,12 @@
 #![no_std]
 #![no_main]
-use axon_axi::{Message, rpc::Slot};
+extern crate alloc;
 use axon_plugin::{Ctx, Error, Plugin};
+
+#[allow(dead_code)]
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/example_telemetry.rs"));
+}
 
 #[axon_plugin::plugin(
     name = "lifecycle-probe",
@@ -16,14 +21,14 @@ impl Plugin for Probe {
 
     async fn apply(ctx: &Ctx, config: u8) -> Result<(), Error> {
         if config == 43 {
-            let slot = ctx.remote_slot("telemetry")?;
-            let protocol = axon_axi::protocol_id("example", "Telemetry", 1);
-            let body = 41u64.encode().map_err(|_| Error::InvalidConfig)?;
-            let reply = slot
-                .call(protocol as u32, 0, &body)
+            let client = wire::TelemetryClient {
+                slot: ctx.remote_slot("telemetry")?,
+            };
+            let reply = client
+                .increment(wire::IncrementRequest { value: 41 })
                 .await
                 .map_err(|_| Error::ProtocolMismatch)?;
-            if u64::decode(&reply) != Ok(42) || ctx.get("fs") != Err(Error::NotFound) {
+            if reply != 42 || ctx.get("fs") != Err(Error::NotFound) {
                 return Err(Error::ProtocolMismatch);
             }
             return Ok(());

@@ -15,6 +15,13 @@ pub trait Inspect {
     fn protocol_id(&self) -> Result<u64, Self::Error>;
 }
 
+impl<T: Inspect + ?Sized> Inspect for &T {
+    type Error = T::Error;
+    fn protocol_id(&self) -> Result<u64, Self::Error> {
+        T::protocol_id(*self)
+    }
+}
+
 pub trait Reflect {
     type Error;
     fn schema(&self) -> Result<&'static crate::schema::ProtocolSchema, CallError<Self::Error>>;
@@ -30,6 +37,13 @@ pub fn describe<S: Reflect>(slot: &S) -> Result<crate::ProtocolSchema, CallError
 pub trait Slot {
     type Error;
     async fn call(&self, protocol: u32, ordinal: u16, body: &[u8]) -> Result<Vec<u8>, Self::Error>;
+}
+
+impl<T: Slot + ?Sized> Slot for &T {
+    type Error = T::Error;
+    async fn call(&self, protocol: u32, ordinal: u16, body: &[u8]) -> Result<Vec<u8>, Self::Error> {
+        T::call(*self, protocol, ordinal, body).await
+    }
 }
 
 /// A body and its owned attachment table. Body indices refer to this table only.
@@ -71,6 +85,19 @@ pub trait ResourceSlot {
         ordinal: u16,
         packet: Packet<Vec<u8>, Self::Handle>,
     ) -> Result<Packet<Vec<u8>, Self::Handle>, Self::Error>;
+}
+
+impl<T: ResourceSlot + ?Sized> ResourceSlot for &T {
+    type Handle = T::Handle;
+    type Error = T::Error;
+    async fn call_resources(
+        &self,
+        protocol: u32,
+        ordinal: u16,
+        packet: Packet<Vec<u8>, Self::Handle>,
+    ) -> Result<Packet<Vec<u8>, Self::Handle>, Self::Error> {
+        T::call_resources(*self, protocol, ordinal, packet).await
+    }
 }
 
 pub async fn invoke_resources<S: ResourceSlot, A: Message, R: Message>(
