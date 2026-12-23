@@ -1,6 +1,6 @@
 //! Per-generation process host. Only a duplicate of the server endpoint
 //! crosses proc_start. The supervisor owns the exception Port and controller.
-use axon_abi::{Handle, Instant, Rights, Status};
+use axon_abi::{ExceptionReport, Handle, Instant, PacketKind, PortPacket, Rights, Status};
 use axon_boot::elf::Elf;
 use axon_sys::OwnedHandle;
 
@@ -84,11 +84,27 @@ enum Startup<'a> {
 pub struct PluginProcess {
     pub exports: alloc::collections::BTreeMap<alloc::string::String, OwnedHandle>,
     pub endpoint: OwnedHandle,
-    pub exceptions: OwnedHandle,
+    exceptions: OwnedHandle,
     scope: OwnedHandle,
 }
 
 impl PluginProcess {
+    pub fn exception(&self, until: Instant) -> Result<Option<ExceptionReport>, Status> {
+        let packet = unsafe { axon_sys::port_wait(self.exceptions.as_handle(), until) };
+        let (key, kind, signals, first, second, third, fourth) = match packet {
+            Err(Status::TIMED_OUT) => return Ok(None),
+            result => result?,
+        };
+        ExceptionReport::from_packet(PortPacket {
+            key,
+            kind: PacketKind::from_raw(kind).ok_or(Status::BAD_STATE)?,
+            signals,
+            data: [first, second, third, fourth],
+        })
+        .map(Some)
+        .ok_or(Status::BAD_STATE)
+    }
+
     pub fn launch(
         parent: Handle,
         image: &Elf<'_>,
@@ -215,13 +231,7 @@ impl PluginProcess {
                             scope.as_handle(),
                             protocol as u32 as u64,
                         )?);
-                        let slot = OwnedHandle::from_raw(axon_sys::slot_create(
-                            scope.as_handle(),
-                            axon_axi::protocol_id("service", key, 1),
-                            protocol,
-                        )?);
-                        axon_sys::slot_rebind(slot.as_handle(), service.as_handle())?;
-                        if exports.insert(key.clone(), slot).is_some() {
+                        if exports.insert(key.clone(), service.try_clone()?).is_some() {
                             return Err(Status::ALREADY_EXISTS);
                         }
                         providers.push((alloc::format!("{key}:{}", declaration.protocol), service));
@@ -267,7 +277,7 @@ impl PluginProcess {
         drop(self.endpoint);
         drop(self.exceptions);
         // SAFETY: this process generation owns the child Scope controller.
-        unsafe { axon_sys::scope_dispose(self.scope.as_handle(), Instant(0)) }
+        unsafe { axon_sys::scope_dispose(self.scope.as_handle(), deadline()?) }
     }
 }
 
@@ -298,8 +308,8 @@ impl ProcessInterceptor {
         self.process.endpoint.as_handle()
     }
 
-    pub(crate) fn exceptions(&self) -> Handle {
-        self.process.exceptions.as_handle()
+    pub(crate) fn exception(&self, until: Instant) -> Result<Option<ExceptionReport>, Status> {
+        self.process.exception(until)
     }
 
     pub(crate) fn protocol(&self) -> u32 {

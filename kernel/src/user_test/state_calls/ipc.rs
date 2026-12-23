@@ -811,6 +811,10 @@ fn slot_case(
             .map_err(|_| "old reply")?;
         client.finish(pending, Status::OK)?;
     }
+    client.invoke(calls::slot_unbind(slot), Status::OK)?;
+    client.invoke(calls::slot_unbind(slot), Status::NOT_FOUND)?;
+    client.invoke(call, Status::SHOULD_WAIT)?;
+    client.invoke(calls::slot_rebind(slot, b), Status::OK)?;
     let p = client.start(calls::slot_intercept(slot, a, 0))?;
     let id = response::slot_intercept(client.reply(p, Status::OK)?).map_err(|_| "intercept")?;
     let provider = resources

@@ -650,3 +650,11 @@ args = [{ name = "log", type = "handle" }, { name = "first_seq", type = "u64" },
 returns = []
 rights = [{ arg = "log", flags = ["READ"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT"]
+
+[[syscall]]
+number = 72
+name = "slot_unbind"
+args = [{ name = "slot", type = "handle" }]
+returns = []
+rights = [{ arg = "slot", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NOT_FOUND", "PEER_CLOSED"]

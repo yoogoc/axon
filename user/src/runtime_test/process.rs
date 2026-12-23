@@ -153,7 +153,18 @@ fn publication(
             return Err(Status::PROTOCOL_MISMATCH);
         }
         group.stop(runtime)?;
-        if group.slot("telemetry").is_some() || super::scope_info(parent)? != before {
+        let after = super::scope_info(parent)?;
+        if group.slot("telemetry").is_some() || after != before {
+            for info in [before, after] {
+                axon_rt::println!(
+                    "publication: children={} effects={} pending={} used={:?} delegated={:?}",
+                    info.children,
+                    info.effects,
+                    info.pending_charges,
+                    info.used,
+                    info.delegated
+                );
+            }
             return Err(Status::BAD_STATE);
         }
     }
@@ -179,7 +190,16 @@ fn rollback(
         let before = super::scope_info(parent)?;
         let result =
             crate::process_group::Group::apply(parent, fs, operations.clone(), runtime, |_| None);
-        if !matches!(result, Err(Status::BAD_STATE)) || super::scope_info(parent)? != before {
+        let after = super::scope_info(parent)?;
+        if !matches!(result, Err(Status::BAD_STATE)) || after != before {
+            axon_rt::println!(
+                "rollback: {:?}, before={:?} after={:?} children={} pending={}",
+                result.err(),
+                before.used,
+                after.used,
+                after.children,
+                after.pending_charges
+            );
             return Err(Status::BAD_STATE);
         }
     }

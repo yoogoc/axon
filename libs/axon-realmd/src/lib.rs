@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 mod lifecycle;
 pub use lifecycle::{
     HandoffBackend, Instance, Lifecycle, LifecycleBackend, PlanOnly, Realm, RealmId,
-    ResolvedService, RestartLimits, RestartStatus, ServiceChange, Stage,
+    ResolvedService, RestartLimits, RestartStatus, ServiceChange, Stage, Supervisor,
 };
 pub mod builtin;
 pub mod events;

@@ -1,11 +1,13 @@
 use crate::plugin_process::{Package, PluginProcess, deadline};
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use axon_abi::{Handle, Status};
 use axon_axi::Message;
 use axon_boot::BootFs;
 use axon_plugin::lifecycle::wire::*;
-use axon_realmd::manager::wire::{Operation, Patch, RestartPolicy};
+use axon_realmd::manager::wire::{Operation, Patch};
+use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus, Supervisor};
 use axon_rt::{axi::Slot, executor::Runtime};
+use axon_sys::OwnedHandle;
 
 pub struct Schema {
     pub id: u64,
@@ -32,41 +34,189 @@ pub fn package_source(package: &str, version: u16) -> Option<&'static str> {
         .map(|entry| entry.source)
 }
 
-struct Running {
-    id: u64,
-    name: String,
+struct Generation {
     process: PluginProcess,
     client: InstanceClient<Slot>,
 }
 
-#[derive(Default)]
-pub struct Group(Vec<Running>);
+impl Generation {
+    fn stop(self, runtime: &mut Runtime) -> Result<(), Status> {
+        let dispose = (|| {
+            let expires = deadline()?;
+            let request = DisposeRequest {
+                deadline_ns: expires.0,
+            };
+            let work = self.client.dispose(request);
+            if runtime.block_on(runtime.reactor().timeout(work, expires))?? != Ok(Ok(())) {
+                return Err(Status::BAD_STATE);
+            }
+            Ok(())
+        })();
+        drop(self.client);
+        dispose.and(self.process.dispose_unbound())
+    }
+}
 
-impl Group {
+struct Running<'boot> {
+    id: u64,
+    package: Package<'boot>,
+    config: axon_axi::message::Bytes,
+    slots: BTreeMap<String, OwnedHandle>,
+    slot_scope: Option<OwnedHandle>,
+    active: Option<Generation>,
+    generation: u64,
+    supervisor: Supervisor,
+}
+
+impl Running<'_> {
+    fn unbind(&self) -> Result<(), Status> {
+        let mut result = Ok(());
+        for slot in self.slots.values() {
+            match unsafe { axon_sys::slot_unbind(slot.as_handle()) } {
+                Ok(()) | Err(Status::NOT_FOUND) => (),
+                Err(error) => result = Err(error),
+            }
+        }
+        result
+    }
+
+    fn launch<'slot>(
+        &mut self,
+        parent: Handle,
+        runtime: &mut Runtime,
+        resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
+    ) -> Result<(), Status> {
+        if self.active.is_some() {
+            return Err(Status::BAD_STATE);
+        }
+        let process = self.package.launch_instance(parent, resolve)?;
+        let reactor = runtime.reactor();
+        let client = InstanceClient {
+            slot: Slot::new(reactor.clone(), process.instance_slot()?),
+        };
+        let config = self.config.clone();
+        let work = async {
+            if client.apply(ApplyRequest { config }).await != Ok(Ok(()))
+                || client.health(HealthRequest {}).await != Ok(Health::Healthy)
+            {
+                return Err(Status::BAD_STATE);
+            }
+            Ok(())
+        };
+        let applied = runtime
+            .block_on(reactor.timeout(work, deadline()?))
+            .flatten()
+            .flatten();
+        if let Err(error) = applied {
+            let dispose = (|| {
+                let expires = deadline()?;
+                let request = DisposeRequest {
+                    deadline_ns: expires.0,
+                };
+                let work = client.dispose(request);
+                if runtime.block_on(reactor.timeout(work, expires))?? != Ok(Ok(())) {
+                    return Err(Status::BAD_STATE);
+                }
+                Ok(())
+            })();
+            drop(client);
+            let reclaim = process.dispose_unbound();
+            return Err::<(), Status>(error).and(dispose).and(reclaim);
+        }
+        let candidate = Generation { process, client };
+        let publish = self.slots.iter().try_for_each(|(key, slot)| {
+            let endpoint = candidate
+                .process
+                .exports
+                .get(key)
+                .ok_or(Status::NOT_FOUND)?;
+            unsafe { axon_sys::slot_rebind(slot.as_handle(), endpoint.as_handle()) }
+        });
+        if let Err(error) = publish {
+            self.unbind()?;
+            candidate.stop(runtime)?;
+            return Err(error);
+        }
+        self.active = Some(candidate);
+        axon_rt::println!("realmd: process {} healthy", self.package.manifest.name);
+        Ok(())
+    }
+
+    fn poll<'slot>(
+        &mut self,
+        parent: Handle,
+        runtime: &mut Runtime,
+        resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
+    ) -> Result<(), Status> {
+        let policy = match self.package.manifest.restart {
+            axon_realmd::manager::wire::RestartPolicy::Always => RestartPolicy::Always,
+            axon_realmd::manager::wire::RestartPolicy::OnFailure => RestartPolicy::OnFailure,
+            axon_realmd::manager::wire::RestartPolicy::Never => RestartPolicy::Never,
+        };
+        let limits = RestartLimits {
+            policy,
+            max_retries: 3,
+            initial_delay: 10,
+            max_delay: 1000,
+        };
+        if self
+            .active
+            .as_ref()
+            .map(|active| active.process.exception(axon_abi::Instant(0)))
+            .transpose()?
+            .flatten()
+            .is_some()
+        {
+            self.unbind()?;
+            if let Some(active) = self.active.take() {
+                let _ = active.stop(runtime);
+            }
+            self.supervisor
+                .report_exit(true, crate::devices::now_ms()? as u64, limits);
+        }
+        if self
+            .supervisor
+            .take_due(crate::devices::now_ms()? as u64)
+            .is_some()
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.launch(parent, runtime, resolve)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Group<'boot> {
+    instances: Vec<Running<'boot>>,
+    owner: Option<OwnedHandle>,
+}
+
+impl<'boot> Group<'boot> {
     pub fn instances(&self) -> impl DoubleEndedIterator<Item = (u64, &str, Vec<String>)> {
-        self.0.iter().map(|item| {
+        self.instances.iter().map(|item| {
             (
                 item.id,
-                item.name.as_str(),
-                item.process.exports.keys().cloned().collect(),
+                item.package.manifest.name.as_str(),
+                item.slots.keys().cloned().collect(),
             )
         })
     }
 
     pub fn slots(&self) -> impl Iterator<Item = (&str, &axon_sys::OwnedHandle)> {
-        self.0
+        self.instances
             .iter()
-            .flat_map(|item| item.process.exports.iter())
+            .flat_map(|item| item.slots.iter())
             .map(|(key, slot)| (key.as_str(), slot))
     }
 
     pub fn slot(&self, key: &str) -> Option<&axon_sys::OwnedHandle> {
-        self.0.iter().find_map(|item| item.process.exports.get(key))
+        self.instances.iter().find_map(|item| item.slots.get(key))
     }
 
     pub fn start<'slot>(
         parent: Handle,
-        fs: &BootFs<'_>,
+        fs: &BootFs<'boot>,
         profile: axon_realmd::Profile,
         runtime: &mut Runtime,
         resolve: impl Fn(&str) -> Option<&'slot axon_sys::OwnedHandle>,
@@ -81,7 +231,7 @@ impl Group {
 
     pub(crate) fn apply<'slot>(
         parent: Handle,
-        fs: &BootFs<'_>,
+        fs: &BootFs<'boot>,
         operations: Vec<Operation>,
         runtime: &mut Runtime,
         resolve: impl Fn(&str) -> Option<&'slot axon_sys::OwnedHandle>,
@@ -98,9 +248,6 @@ impl Group {
             {
                 return Err(Status::ACCESS_DENIED);
             }
-            if manifest.restart != RestartPolicy::Never {
-                return Err(Status::INVALID_ARGS);
-            }
             let package = Package::load(fs, &manifest.name)?;
             let config = core::mem::take(&mut manifest.config.0);
             if package.manifest != manifest {
@@ -109,33 +256,88 @@ impl Group {
             packages.push((package, axon_axi::message::Bytes(config)));
         }
         let mut group = Self::default();
+        if packages.is_empty() {
+            return Ok(group);
+        }
+        let count = packages.len() as u64;
+        let exports = packages
+            .iter()
+            .map(|(package, _)| package.manifest.provides.len() as u64)
+            .sum::<u64>();
+        let parent_scope = if exports == 0 {
+            None
+        } else {
+            Some(unsafe {
+                OwnedHandle::from_raw(axon_sys::scope_create(
+                    parent,
+                    ((count * 5) << 20) + (exports << 16),
+                    count * 80 + exports * 2,
+                    count * 48 + exports,
+                    count * 256,
+                )?)
+            })
+        };
+        let parent = parent_scope.as_ref().map_or(parent, OwnedHandle::as_handle);
+        group.owner = parent_scope;
         for (package, config) in packages {
             let result = (|| {
-                let process = package
-                    .launch_instance(parent, |key| group.slot(key).or_else(|| resolve(key)))?;
-                let reactor = runtime.reactor();
-                let client = InstanceClient {
-                    slot: Slot::new(reactor.clone(), process.instance_slot()?),
+                let mut slots = BTreeMap::new();
+                let count = package.manifest.provides.len() as u64;
+                let slot_scope = if count == 0 {
+                    None
+                } else {
+                    Some(unsafe {
+                        OwnedHandle::from_raw(axon_sys::scope_create(
+                            parent,
+                            (count + 1) << 16,
+                            2 * count + 2,
+                            count + 2,
+                            0,
+                        )?)
+                    })
                 };
-                group.0.push(Running {
-                    id: (1u64 << 63) | group.0.len() as u64,
-                    name: package.manifest.name,
-                    process,
-                    client,
+                for service in &package.manifest.provides {
+                    let protocol = axon_plugin::process::protocol_id(&service.protocol)?;
+                    let key = axon_axi::protocol_id("service", &service.key, 1);
+                    let slot = unsafe {
+                        OwnedHandle::from_raw(axon_sys::slot_create(
+                            slot_scope.as_ref().unwrap().as_handle(),
+                            key,
+                            protocol,
+                        )?)
+                    };
+                    slots.insert(service.key.clone(), slot);
+                }
+                let mut running = Running {
+                    id: (1u64 << 63) | group.instances.len() as u64,
+                    package,
+                    config,
+                    slots,
+                    slot_scope,
+                    active: None,
+                    generation: 1,
+                    supervisor: Supervisor::default(),
+                };
+                let launch = running.launch(parent, runtime, |key| {
+                    group.slot(key).or_else(|| resolve(key))
                 });
-                let running = group.0.last().unwrap();
-                runtime.block_on(reactor.timeout(
-                    async {
-                        if running.client.apply(ApplyRequest { config }).await != Ok(Ok(()))
-                            || running.client.health(HealthRequest {}).await != Ok(Health::Healthy)
-                        {
-                            return Err(Status::BAD_STATE);
-                        }
-                        Ok(())
-                    },
-                    deadline()?,
-                ))???;
-                axon_rt::println!("realmd: process {} healthy", running.name);
+                if let Err(error) = launch {
+                    let _ = running.unbind();
+                    if let Some(active) = running.active.take() {
+                        let _ = active.stop(runtime);
+                    }
+                    drop(running.slots);
+                    if let Some(scope) = running.slot_scope.take() {
+                        let _ = unsafe {
+                            axon_sys::scope_dispose(
+                                scope.as_handle(),
+                                deadline().unwrap_or(axon_abi::Instant(0)),
+                            )
+                        };
+                    }
+                    return Err(error);
+                }
+                group.instances.push(running);
                 Ok(())
             })();
             if let Err(error) = result {
@@ -148,25 +350,44 @@ impl Group {
 
     pub fn stop(&mut self, runtime: &mut Runtime) -> Result<(), Status> {
         let mut result = Ok(());
-        while let Some(running) = self.0.pop() {
-            let dispose = (|| {
-                let expires = deadline()?;
-                let request = DisposeRequest {
-                    deadline_ns: expires.0,
-                };
-                let work = running.client.dispose(request);
-                if runtime.block_on(runtime.reactor().timeout(work, expires))?? != Ok(Ok(())) {
-                    return Err(Status::BAD_STATE);
+        while let Some(running) = self.instances.pop() {
+            result = result.and(running.unbind());
+            if let Some(active) = running.active {
+                let dispose = active.stop(runtime);
+                if dispose.is_ok() {
+                    axon_rt::println!("realmd: process {} disposed", running.package.manifest.name);
                 }
-                Ok(())
-            })();
-            drop(running.client);
-            let reclaim = running.process.dispose_unbound();
-            if dispose.is_ok() && reclaim.is_ok() {
-                axon_rt::println!("realmd: process {} disposed", running.name);
+                result = result.and(dispose);
             }
-            result = result.and(dispose).and(reclaim);
+            drop(running.slots);
+            if let Some(scope) = running.slot_scope {
+                result = result.and(unsafe {
+                    axon_sys::scope_dispose(
+                        scope.as_handle(),
+                        deadline().unwrap_or(axon_abi::Instant(0)),
+                    )
+                });
+            }
+        }
+        if let Some(scope) = self.owner.take() {
+            result = result.and(unsafe {
+                axon_sys::scope_dispose(
+                    scope.as_handle(),
+                    deadline().unwrap_or(axon_abi::Instant(0)),
+                )
+            });
         }
         result
+    }
+
+    pub fn poll(&mut self, parent: Handle, runtime: &mut Runtime) -> Result<(), Status> {
+        for index in 0..self.instances.len() {
+            let (before, after) = self.instances.split_at_mut(index);
+            let running = &mut after[0];
+            running.poll(parent, runtime, |key| {
+                before.iter().find_map(|item| item.slots.get(key))
+            })?;
+        }
+        Ok(())
     }
 }

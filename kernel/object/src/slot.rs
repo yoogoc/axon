@@ -243,6 +243,19 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
         this.changes.flush();
         Ok(if position.is_some() { id } else { generation })
     }
+    pub fn unbind(&self) -> Result<(), Status> {
+        let mut state = self.state.lock();
+        if state.closed {
+            return Err(Status::PEER_CLOSED);
+        }
+        let old = state.provider.take().ok_or(Status::NOT_FOUND)?;
+        state.generation = state.generation.saturating_add(1);
+        self.mark_change();
+        drop(state);
+        drop(old);
+        self.changes.flush();
+        Ok(())
+    }
     pub fn detach(&self, id: u64) -> Result<(), Status> {
         if self.remove(id, false) {
             Ok(())
