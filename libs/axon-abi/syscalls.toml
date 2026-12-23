@@ -640,3 +640,13 @@ args = [{ name = "vmo", type = "handle" }, { name = "offset", type = "u64" }, { 
 returns = []
 rights = [{ arg = "vmo", flags = ["MANAGE", "WRITE"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NOT_FOUND", "SHOULD_WAIT", "PEER_CLOSED"]
+
+# Non-consuming snapshot at or after first_seq. Exact debuglog::SIZE output;
+# advance the caller-owned cursor only after a successful copy.
+[[syscall]]
+number = 71
+name = "debuglog_read"
+args = [{ name = "log", type = "handle" }, { name = "first_seq", type = "u64" }, { name = "output", type = "u64" }, { name = "size", type = "u64" }]
+returns = []
+rights = [{ arg = "log", flags = ["READ"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "INVALID_ADDRESS", "NO_MEMORY", "NO_RESOURCES", "SHOULD_WAIT"]

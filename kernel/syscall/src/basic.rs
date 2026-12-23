@@ -576,6 +576,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
     fn ipc_buffer(&mut self) -> Result<u64, Status> {
         Err(Status::BAD_STATE)
     }
+    fn debuglog_read(&mut self, _: Handle, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn debuglog_write(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }

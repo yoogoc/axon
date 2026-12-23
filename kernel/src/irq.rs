@@ -54,7 +54,7 @@ pub fn dispatch() {
             handler();
         } else {
             chip.disable(irq).expect("unsupported interrupt");
-            log::warn!("masked unhandled IRQ {}", irq.0);
+            log::warn!(target: "kernel.logd", "masked unhandled IRQ {}", irq.0);
         }
         chip.eoi(irq);
     }

@@ -281,7 +281,7 @@ pub fn run(
             )?;
         }
     }
-    log::info!("init: {shared} immutable ELF pages shared with bootfs");
+    log::info!(target: "kernel.logd", "init: {shared} immutable ELF pages shared with bootfs");
     map(&child, SP - 65536, 65536, 0, &[], MapFlags::USER_RW)?;
     let thread = crate::user::create(&child.scope, &child.process, "init", 20)?;
     let endpoint = Endpoint::new(&child.scope)?;

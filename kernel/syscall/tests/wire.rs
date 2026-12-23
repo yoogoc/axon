@@ -53,6 +53,28 @@ fn dma_wire_preserves_wide_arguments_and_rejects_truncated_handles() {
     assert!(response::vmo_pin(Reply::success([1 << 32, 1, 0, 0, 0, 0, 0])).is_err());
 }
 
+#[test]
+fn debuglog_snapshot_preserves_cursor_and_rejects_wide_handles() {
+    let mut backend = Backend::default();
+    let log = Handle::from_raw(0x8000_0001);
+    let mut call = request::debuglog_read(log, u64::MAX, 1 << 50, axon_abi::debuglog::SIZE as u64);
+    assert_eq!(
+        response::debuglog_read(dispatch(&mut backend, call)),
+        Ok(())
+    );
+    backend.error = Some(Status::SHOULD_WAIT);
+    assert_eq!(
+        dispatch(&mut backend, call),
+        Reply::error(Status::SHOULD_WAIT)
+    );
+    call.args[0] |= 1 << 32;
+    assert_eq!(
+        dispatch(&mut backend, call),
+        Reply::error(Status::INVALID_ARGS)
+    );
+    assert_eq!(backend.calls, [("debuglog_read", log); 2]);
+}
+
 #[derive(Default)]
 struct Backend {
     calls: Vec<(&'static str, Handle)>,
@@ -474,6 +496,20 @@ impl Handler for Backend {
     fn ipc_buffer(&mut self) -> Result<u64, Status> {
         Ok(0x4000)
     }
+    fn debuglog_read(
+        &mut self,
+        log: Handle,
+        first: u64,
+        output: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        self.operation("debuglog_read", log)?;
+        assert_eq!(
+            (first, output, size),
+            (u64::MAX, 1 << 50, axon_abi::debuglog::SIZE as u64)
+        );
+        Ok(())
+    }
     fn debuglog_write(&mut self, _: Handle, _: u64, _: u64) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }
@@ -772,15 +808,18 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::VMO_PAGER_WRITE_VIEW,
             number::VMO_WRITEBACK_BEGIN,
             number::VMO_WRITEBACK_END,
+            number::DEBUGLOG_READ,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
             46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
-            68, 69, 70
+            68, 69, 70, 71
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 71);
+    assert_eq!(syscall::CALLS.len(), 72);
+    assert_eq!(syscall::CALLS[71].rights[0].rights, Rights::READ);
+    assert_eq!(syscall::CALLS[49].rights[0].rights, Rights::WRITE);
     assert_eq!(syscall::CALLS[67].rights[0].rights, Rights::MANAGE);
     assert_eq!(
         syscall::CALLS[68].rights[0].rights,

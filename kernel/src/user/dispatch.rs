@@ -653,6 +653,26 @@ impl<H: Handler> Handler for Running<'_, H> {
         axon_abi::ipc::buffer_address(crate::sched::slot_index(crate::sched::current().0))
             .ok_or(Status::BAD_STATE)
     }
+    fn debuglog_read(
+        &mut self,
+        log: Handle,
+        first_seq: u64,
+        output: u64,
+        size: u64,
+    ) -> Result<(), Status> {
+        use axon_syscall::UserMemory;
+        self.table.lookup_object::<crate::init::DebugLog>(
+            log,
+            crate::time::now(),
+            axon_abi::Rights::READ,
+        )?;
+        if size != axon_abi::debuglog::SIZE as u64 {
+            return Err(Status::INVALID_ARGS);
+        }
+        // Never hold the IRQ-safe ring lock across a faultable user copy.
+        let bytes = crate::console::snapshot(first_seq)?;
+        self.scope_memory.write(output, &bytes)
+    }
     fn debuglog_write(&mut self, log: Handle, buffer: u64, size: u64) -> Result<(), Status> {
         use axon_syscall::UserMemory;
         self.table.lookup_object::<crate::init::DebugLog>(
