@@ -121,8 +121,9 @@ fn mixed_reboot_preserves_patch_order_and_does_not_republish_history() {
     }
     drop(sink);
     let disk = Rc::into_inner(volume).unwrap().into_inner().into_device();
-    let mut v = Volume::open(disk).unwrap();
-    assert_eq!(recover(&mut v).unwrap().effective().net, Some(99));
+    let (mut v, layers) = axon_realmd::events::durable::open_and_recover(disk).unwrap();
+    assert_eq!(layers.effective().net, Some(99));
+    assert_eq!(recover(&mut v).unwrap(), layers);
     v.query(1, 2, None, |seq, r| {
         let e = bus::Event {
             realm: seq - 1,
@@ -513,5 +514,10 @@ fn valid_sector_crc_does_not_authorize_bad_records() {
         let (v, _) = volume(usize::MAX);
         v.borrow_mut().append(bad).unwrap();
         assert_eq!(recover(&mut v.borrow_mut()), Err(Error::Corrupt));
+        let disk = Rc::into_inner(v).unwrap().into_inner().into_device();
+        assert!(matches!(
+            axon_realmd::events::durable::open_and_recover(disk),
+            Err(Error::Corrupt)
+        ));
     }
 }

@@ -14,7 +14,7 @@ use axon_netd::stack::Stack;
 use axon_realmd::{
     Error, Realm, RealmId,
     builtin::{FS_COUNTER, Overrides, schema},
-    events::durable::{DISK_ROOT, DURABLE_EVENT, decode_event, recover},
+    events::durable::{DISK_ROOT, DURABLE_EVENT, decode_event},
     manager::{
         Manager, PatchCommand,
         wire::{self, Operation, RealmError},
@@ -29,9 +29,9 @@ impl Services {
         &mut self,
         startup: axon_realmd::builtin::Overrides,
     ) -> Result<(), Status> {
-        let layers = recover(&mut self.journal.borrow_mut()).map_err(|_| Status::BAD_STATE)?;
+        // Disk recovery already validated and folded every committed record.
         // Do not launch superseded providers or run historical side effects.
-        let view = startup.resolve(layers.effective());
+        let view = startup.resolve(self.patches.effective());
         self.startup = startup;
         if view.net.is_some() {
             self.replace_net()?;
@@ -39,7 +39,6 @@ impl Services {
         if view.fs_counter {
             self.counter.set(true).map_err(|_| Status::BAD_STATE)?;
         }
-        self.patches = layers;
         Ok(())
     }
 

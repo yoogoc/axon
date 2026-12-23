@@ -229,12 +229,11 @@ impl Services {
                 "dev.console.0" => console = Some(Console::open(devices)?),
                 "journal" => {
                     // The boot disk must have claimed the first block device.
-                    journal = Some(Rc::new(RefCell::new(crate::disk::JournalDisk::open(
-                        devices,
-                    )?)));
+                    let (volume, layers) = crate::disk::JournalDisk::open(devices)?;
+                    journal = Some((Rc::new(RefCell::new(volume)), layers));
                 }
                 "events" => {
-                    let journal = journal.as_ref().ok_or(Status::BAD_STATE)?;
+                    let (journal, _) = journal.as_ref().ok_or(Status::BAD_STATE)?;
                     let owner = scope_info(scope)?.koid.as_raw();
                     let sink = VolumeJournal::new(journal.clone(), owner, || {
                         // SAFETY: no pointer arguments.
@@ -291,7 +290,7 @@ impl Services {
             realm.slot("fs").ok_or(Status::NOT_FOUND)?,
             counter_image,
         )?;
-        let journal = journal.ok_or(Status::BAD_STATE)?;
+        let (journal, patches) = journal.ok_or(Status::BAD_STATE)?;
         let (broker, events) = bus.ok_or(Status::BAD_STATE)?;
         let listener = broker
             .session(axon_realmd::RealmId::ROOT)
@@ -318,7 +317,7 @@ impl Services {
             files: files.ok_or(Status::BAD_STATE)?,
             journal,
             events,
-            patches: Default::default(),
+            patches,
             startup: Default::default(),
             console: console.ok_or(Status::BAD_STATE)?,
             network,

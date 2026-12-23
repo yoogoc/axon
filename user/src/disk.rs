@@ -123,10 +123,12 @@ use axon_journald::volume::{self, Error, Sector};
 /// Only this newtype can submit writes. The root disk stays read-only.
 pub struct JournalDisk(Disk);
 impl JournalDisk {
-    pub fn open(devices: &mut Devices) -> Result<volume::Volume<Self>, Status> {
+    pub fn open(
+        devices: &mut Devices,
+    ) -> Result<(volume::Volume<Self>, axon_realmd::patch::PatchLayers), Status> {
         const FLUSH: u64 = 1 << 9;
         let disk = Disk::attach(devices, FLUSH)?;
-        volume::Volume::open(Self(disk)).map_err(|error| {
+        axon_realmd::events::durable::open_and_recover(Self(disk)).map_err(|error| {
             axon_rt::println!("journald: cannot open volume: {error:?}");
             Status::BAD_STATE
         })

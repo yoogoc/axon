@@ -1,4 +1,4 @@
-//! AXJNL001 uses one-based Realm numbers (legacy AP1 root = 1). AXI uses
+//! Both volume formats use one-based Realm numbers (legacy AP1 root = 1). AXI uses
 //! zero-based RealmIds, including inside the canonical `axon.events.Event` body.
 use super::{
     Journal,
@@ -155,13 +155,25 @@ pub fn decode_event(record: Record<'_>) -> Result<Event, Error> {
 /// but even non-patch entries must validate before publishing the new tree.
 pub fn recover<D: Device>(volume: &mut Volume<D>) -> Result<PatchLayers, Error> {
     let mut layers = PatchLayers::default();
-    volume.query(0, volume.count(), None, |_, record| match record.kind {
+    volume.query(0, volume.count(), None, |_, record| {
+        replay(&mut layers, record)
+    })?;
+    Ok(layers)
+}
+
+/// Recover the private patch layer while opening the disk, before the guest
+/// can expose any service or issue a write against partially checked history.
+pub fn open_and_recover<D: Device>(device: D) -> Result<(Volume<D>, PatchLayers), Error> {
+    Volume::open_with(device, PatchLayers::default(), replay)
+}
+
+fn replay(layers: &mut PatchLayers, record: Record<'_>) -> Result<(), Error> {
+    match record.kind {
         APPLY | REVERT if record.realm == DISK_ROOT => layers
             .replay(record.kind, record.payload)
             .map_err(|_| Error::Corrupt),
         DURABLE_EVENT => decode_event(record).map(|_| ()),
         crate::journal::LOG => crate::journal::decode_log(record).map(|_| ()),
         _ => Err(Error::Corrupt),
-    })?;
-    Ok(layers)
+    }
 }
