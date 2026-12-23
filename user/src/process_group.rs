@@ -5,7 +5,7 @@ use axon_axi::Message;
 use axon_boot::BootFs;
 use axon_plugin::lifecycle::wire::*;
 use axon_realmd::manager::wire::{Operation, Patch};
-use axon_realmd::{RestartLimits, RestartPolicy, Supervisor};
+use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus, Supervisor};
 use axon_rt::{axi::Slot, executor::Runtime};
 use axon_sys::OwnedHandle;
 
@@ -238,6 +238,13 @@ impl<'boot> Group<'boot> {
 
     pub fn slot(&self, key: &str) -> Option<&axon_sys::OwnedHandle> {
         self.instances.iter().find_map(|item| item.slots.get(key))
+    }
+
+    pub fn supervision(&self, key: &str) -> Option<RestartStatus> {
+        self.instances
+            .iter()
+            .find(|item| item.slots.contains_key(key))
+            .map(|item| item.supervisor.status())
     }
 
     pub fn start<'slot>(
