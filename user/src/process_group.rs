@@ -191,14 +191,14 @@ impl Running<'_> {
                 .take()
                 .map(|active| active.stop(runtime))
                 .unwrap_or(Ok(()));
+            self.supervisor
+                .report_exit(true, crate::devices::now_ms()? as u64, limits);
             if let Err(error) = unbind {
                 if stop.is_ok() {
                     return Err(error);
                 }
             }
             stop?;
-            self.supervisor
-                .report_exit(true, crate::devices::now_ms()? as u64, limits);
         }
         if self
             .supervisor
