@@ -105,7 +105,14 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         .map_err(|_| Status::NO_RESOURCES)?;
     let manifest = early.read("/profile").map_err(|_| Status::BAD_STATE)?;
     let profile = axon_realmd::Profile::from_manifest(manifest).ok_or(Status::INVALID_ARGS)?;
+    // SAFETY: the kernel grants this endpoint and its mappings only to init.
+    let (mut devices, reader) = unsafe { devices::Devices::receive(record.drivers)? };
     let mut logs = logging::EarlyLog::new();
+    if profile == axon_realmd::Profile::Boot || seconds != 0 {
+        runtime_test::debuglog(&reader, record.log, record.bootfs)?;
+    }
+    let mut kernel_log = logging::KernelLog::new(reader);
+    logs.kernel(&mut kernel_log)?;
     logs.info("vfsd", "loaded /profile from early tmpfs root".into())?;
     axon_rt::println!("init: profile {}", profile.name());
     let layer = fs.get("realm.patch").ok_or(Status::NOT_FOUND)?;
@@ -123,12 +130,17 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         "realmd",
         alloc::format!("AXI profile planned {} services", plan.len()),
     )?;
-    // SAFETY: the kernel grants this endpoint and its mappings only to init.
-    let (mut devices, reader) = unsafe { devices::Devices::receive(record.drivers)? };
     if profile != axon_realmd::Profile::Boot && seconds == 0 {
         let counter = fs.get("demo-counter").ok_or(Status::NOT_FOUND)?;
-        let mut host =
-            services::Services::start(scope, record.region, plan, early, &mut devices, counter)?;
+        let mut host = services::Services::start(
+            scope,
+            record.region,
+            plan,
+            early,
+            &mut devices,
+            counter,
+            kernel_log,
+        )?;
         host.replay_patches(startup)?;
         host.announce();
         axon_rt::println!(
@@ -147,8 +159,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         );
     }
     // The self-test profile has no persistent driver host.
-    runtime_test::debuglog(&reader, record.log, record.bootfs)?;
-    drop(reader);
+    drop(kernel_log);
     devices::Rng::open(&mut devices)?.seed()?;
     runtime_test::run(scope)?;
     runtime_test::process::run(scope, &fs)?;

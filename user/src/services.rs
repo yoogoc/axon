@@ -32,6 +32,8 @@ pub struct Services {
     pub startup: axon_realmd::builtin::Overrides,
     pub inventory: axon_devmgr::DeviceTree,
     pub logger: axon_logd::Logger,
+    pub kernel_log: crate::logging::KernelLog,
+    pub log_scope: u64,
     pub console: Console,
     pub network: Option<Stack<Nic>>,
     pub socket: crate::net_socket::SocketState,
@@ -185,6 +187,7 @@ impl Services {
         early: crate::files::EarlyRoot,
         devices: &mut Devices,
         counter_image: &'static [u8],
+        kernel_log: crate::logging::KernelLog,
     ) -> Result<Self, Status> {
         let failure = |e| {
             axon_rt::println!("realmd: {e:?}");
@@ -301,6 +304,8 @@ impl Services {
             committed: None,
             carrier: None,
             logger: axon_logd::Logger::new(16),
+            kernel_log,
+            log_scope: scope_info(scope)?.koid.as_raw(),
             inventory: devices.finish_inventory(),
             rng: rng.ok_or(Status::BAD_STATE)?,
             broker,

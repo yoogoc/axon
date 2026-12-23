@@ -252,6 +252,8 @@ impl Services {
     }
 
     pub fn shutdown(&mut self) -> Result<(), Status> {
+        // Bypass the polling interval, but don't let new IRQs delay exit forever.
+        self.pull_kernel_logs(32)?;
         self.journal
             .borrow_mut()
             .flush()
