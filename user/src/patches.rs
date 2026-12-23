@@ -12,7 +12,7 @@ use axon_axi::Message;
 use axon_journald::volume::{Error as Io, Record, Volume};
 use axon_netd::stack::Stack;
 use axon_realmd::{
-    Error, Realm, RealmId,
+    Realm, RealmId,
     builtin::{FS_COUNTER, Overrides, schema},
     events::durable::{DISK_ROOT, DURABLE_EVENT, decode_event},
     manager::{
@@ -52,6 +52,8 @@ impl Services {
         let scope = self.scope_info()?.koid.as_raw();
         let mut changes = Changes {
             scope,
+            owner: self.scope,
+            runtime: &mut self.runtime,
             patches: &mut self.patches,
             startup: self.startup,
             network: &mut self.network,
@@ -70,13 +72,13 @@ impl Services {
             Approval::Denied => manager,
             _ => manager.approve_once(&mut commit),
         };
-        self.runtime
-            .block_on(wire::dispatch(
-                &manager,
-                header.protocol,
-                header.method,
-                body,
-            ))?
+        // Manager methods are synchronous. Reserve the Port driver exclusively
+        // for the private Journal RPC inside the approved commit callback.
+        axon_rt::executor::Executor::new()
+            .drive(
+                wire::dispatch(&manager, header.protocol, header.method, body),
+                |_| Err(Status::BAD_STATE),
+            )?
             .map_err(|_| Status::PROTOCOL_MISMATCH)
     }
 
@@ -175,6 +177,8 @@ pub enum Approval {
 
 struct Changes<'a> {
     scope: u64,
+    owner: axon_abi::Handle,
+    runtime: &'a mut axon_rt::executor::Runtime,
     patches: &'a mut PatchLayers,
     startup: Overrides,
     network: &'a mut Option<Stack<Nic>>,
@@ -189,11 +193,6 @@ impl Changes<'_> {
         command: PatchCommand,
         approval: &Approval,
     ) -> Result<u64, RealmError> {
-        let scope = self.scope;
-        // SAFETY: no pointer arguments.
-        let time = unsafe { axon_sys::clock_get() }
-            .map_err(|_| RealmError::Busy)?
-            .0;
         let old = self.startup.resolve(self.patches.effective());
         let change = match command {
             PatchCommand::Apply(ops) => {
@@ -220,7 +219,7 @@ impl Changes<'_> {
             }
         };
         let next = self.startup.resolve(change.next());
-        let (kind, bytes) = change.record();
+        let (_, bytes) = change.record();
         let id = PatchFile::decode(&bytes).unwrap().id;
         let replacement = if next.net != old.net {
             Some(
@@ -238,18 +237,19 @@ impl Changes<'_> {
         }
         // Start an added process before persisting, but defer destroying a
         // removed one until success so an abort preserves the old count.
-        let persist = || {
-            self.journal
-                .borrow_mut()
-                .append(Record {
-                    time,
-                    realm: DISK_ROOT,
-                    scope,
-                    kind,
-                    payload: &bytes,
-                })
-                .map(|_| ())
-                .map_err(|_| Error::Persistence)
+        let mut persist = || {
+            let writer = axon_realmd::journal::PatchWriter::new(
+                self.journal,
+                self.scope,
+                || {
+                    // SAFETY: no pointer arguments.
+                    unsafe { axon_sys::clock_get() }
+                        .map(|time| time.0)
+                        .map_err(|_| axon_realmd::journal::wire::JournalError::Io)
+                },
+                &change,
+            );
+            crate::durable::persist_patch(self.owner, self.runtime, &writer)
         };
         let outcome = if replacement.is_some() {
             realm.replace_group_in(RealmId::ROOT, axon_realmd::builtin::NETD, persist)
