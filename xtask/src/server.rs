@@ -919,7 +919,11 @@ fn minimal(release: bool) -> Result<()> {
         return Err("full journal prevented recovery or hid missing backfill".into());
     }
     term.check("journal tail", "seq=254 event name=ash/fill bytes=1 ")?;
-    term.check(&format!("call log write {LOG_REQUEST}"), "call: Status(-6)")?;
+    term.exact("slot describe log", "slot: not found")?;
+    term.exact(
+        r#"call events publish {"event":{"name":"ash/overflow","realm":0,"payload":[],"durable":true},"mode":"Emit"}"#,
+        r#"{"Err":"Disconnected"}"#,
+    )?;
     term.check("realm counter on", "fs counter on calls=0")?;
     term.check(
         "realm counter crash",
@@ -930,7 +934,7 @@ fn minimal(release: bool) -> Result<()> {
         return Err("full journal changed on reboot".into());
     }
     println!(
-        "FULL RECOVERY PASS: complete history readable, boot and log writes left disk unchanged"
+        "FULL RECOVERY PASS: complete history readable, boot logs and rejected durable append left disk unchanged"
     );
     std::fs::remove_file(path)?;
     println!("MINIMAL PASS: storage and Realm services without network Slots");
