@@ -422,15 +422,25 @@ mod tests {
     fn selected_bundles_pack_and_resolve_before_consumers() {
         for (profile, count) in [
             (Profile::Boot, 0),
-            (Profile::Minimal, 10),
-            (Profile::Server, 14),
+            (Profile::Minimal, 9),
+            (Profile::Server, 13),
         ] {
-            let bytes = compile(profile).unwrap();
+            let composition = compose(profile, profile_source(profile)).unwrap();
+            assert_eq!(
+                composition
+                    .launch
+                    .iter()
+                    .filter(|item| item.package == "logd")
+                    .count(),
+                usize::from(profile == Profile::Server)
+            );
+            let bytes = composition.realm;
             let archive = crate::bootfs::pack(&mut [("realm.patch", &bytes)]).unwrap();
             let fs = axon_boot::BootFs::parse(&archive).unwrap();
             let plan = builtin::load(profile, fs.get("realm.patch").unwrap()).unwrap();
             let keys: Vec<_> = plan.iter().copied().collect();
             assert_eq!(keys.len(), count);
+            assert!(!keys.contains(&"log"));
             assert_eq!(keys.contains(&"dev.rng.0"), profile != Profile::Boot);
             assert_eq!(keys.contains(&"net.resolver"), profile == Profile::Server);
             assert_eq!(keys.contains(&"net.socket"), profile == Profile::Server);
