@@ -75,6 +75,8 @@ pub fn prepare_composition(
     let instance = fs::read(bin.join("demo-instance"))?;
     let counter = fs::read(bin.join("demo-counter"))?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
+    let counter_manifest =
+        crate::manifest::compile(include_str!("../../user/demo-counter/plugin.toml"))?;
     for (name, bytes) in [
         ("init", &init),
         ("utest-runner", &runner),
@@ -104,6 +106,7 @@ pub fn prepare_composition(
         ("profile", &profile_manifest),
         ("realm.patch", &realm_patch),
         ("demo-instance.manifest", &instance_manifest),
+        ("demo-counter.manifest", &counter_manifest),
     ];
     if let Some(bytes) = startup.as_deref() {
         entries.push(("startup.patch", bytes));

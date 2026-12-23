@@ -6,6 +6,7 @@ use axon_abi::{
     ipc::{MAX_FRAME, RegisterMessage},
     syscall::number,
 };
+use axon_axi::Message;
 use axon_boot::elf::Elf;
 use axon_realmd::{Instance, Lifecycle, LifecycleBackend, Realm, RealmPlan, Service};
 use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus};
@@ -36,11 +37,21 @@ struct Backend {
     parent: Handle,
     fs: OwnedHandle,
     image: Elf<'static>,
+    manifest: axon_realmd::manager::wire::Manifest,
 }
 impl Backend {
     fn launch(&self) -> Result<Process, Status> {
+        let target = self
+            .manifest
+            .intercepts
+            .iter()
+            .find(|service| service.key == "fs")
+            .ok_or(Status::ACCESS_DENIED)?;
         let protocol = schema("fs").ok_or(Status::NOT_FOUND)?.id();
-        let process = Process::launch(self.parent, &self.image, NAME, protocol)?;
+        if target.protocol != "axon.fs.Filesystem@1" {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let process = Process::launch(self.parent, &self.image, &self.manifest.name, protocol)?;
         if count(process.endpoint(), process.protocol())? != 0 {
             return Err(Status::BAD_STATE);
         }
@@ -71,8 +82,24 @@ impl LifecycleBackend for Backend {
 
 pub struct Counter(Realm<Backend>);
 impl Counter {
-    pub fn new(parent: Handle, fs: &OwnedHandle, bytes: &'static [u8]) -> Result<Self, Status> {
+    pub fn new(
+        parent: Handle,
+        fs: &OwnedHandle,
+        bytes: &'static [u8],
+        manifest: &'static [u8],
+    ) -> Result<Self, Status> {
         let image = Elf::parse(bytes, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
+        let manifest = axon_realmd::manager::wire::Manifest::decode_with_handles(manifest, 0)
+            .map_err(|_| Status::INVALID_ARGS)?;
+        if manifest.name != NAME
+            || manifest.plugin != NAME
+            || manifest.provides.len() != 0
+            || manifest.injects.len() != 0
+            || manifest.intercepts.len() != 1
+            || manifest.restart != axon_realmd::manager::wire::RestartPolicy::OnFailure
+        {
+            return Err(Status::ACCESS_DENIED);
+        }
         let plan = RealmPlan::build(&[Service {
             name: NAME,
             dependencies: &[],
@@ -84,6 +111,7 @@ impl Counter {
                 parent,
                 fs: fs.try_clone()?,
                 image,
+                manifest,
             },
         )
         .map(Self)

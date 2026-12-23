@@ -173,6 +173,7 @@ mod tests {
     use super::*;
 
     const DEMO: &str = include_str!("../../user/demo-instance/plugin.toml");
+    const COUNTER: &str = include_str!("../../user/demo-counter/plugin.toml");
     const NETD: &str = include_str!("../../libs/axon-plugin-macros/tests/netd/plugin.toml");
 
     #[test]
@@ -222,6 +223,19 @@ mod tests {
     }
 
     #[test]
+    fn process_interceptor_manifest_declares_exact_target() {
+        let manifest = wire::Manifest::decode(&compile(COUNTER).unwrap()).unwrap();
+        assert_eq!(manifest.name, "demo-counter");
+        assert_eq!(manifest.plugin, "demo-counter");
+        assert!(manifest.provides.is_empty());
+        assert!(manifest.injects.is_empty());
+        assert_eq!(manifest.restart, wire::RestartPolicy::OnFailure);
+        assert_eq!(manifest.intercepts.len(), 1);
+        assert_eq!(manifest.intercepts[0].key, "fs");
+        assert_eq!(manifest.intercepts[0].protocol, "axon.fs.Filesystem@1");
+    }
+
+    #[test]
     fn explicit_binary_and_restart_policy() {
         for (policy, expected) in [
             ("never", wire::RestartPolicy::Never),
@@ -254,6 +268,7 @@ mod tests {
             "[lifecycle]\nrestart={policy='sometimes'}",
             "[lifecycle]\nrestart={policy='never', backoff='exp'}",
             "[provide]\nx={protocol='p.S@1',optional=false}",
+            "[intercept]\nfs={protocol='p.S@1',optional=true}",
             "[inject]\nx={protocol='p.S@1',optionl=true}",
             "[inject]\nx={protocol='p.S@1',optional='false'}",
             "[inject]\nx='p.S@1'\nx='p.S@2'",

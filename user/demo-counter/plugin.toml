@@ -1,0 +1,11 @@
+[plugin]
+name = "demo-counter"
+version = "0.1.0"
+form = "process"
+binary = "demo-counter"
+
+[lifecycle]
+restart = { policy = "on-failure" }
+
+[intercept]
+fs = "axon.fs.Filesystem@1"

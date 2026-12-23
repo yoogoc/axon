@@ -190,6 +190,7 @@ impl Services {
         early: crate::files::EarlyRoot,
         devices: &mut Devices,
         counter_image: &'static [u8],
+        counter_manifest: &'static [u8],
         kernel_log: crate::logging::KernelLog,
     ) -> Result<Self, Status> {
         let failure = |e| {
@@ -295,6 +296,7 @@ impl Services {
             scope,
             realm.slot("fs").ok_or(Status::NOT_FOUND)?,
             counter_image,
+            counter_manifest,
         )?;
         let (journal, patches) = journal.ok_or(Status::BAD_STATE)?;
         let (broker, events) = bus.ok_or(Status::BAD_STATE)?;
