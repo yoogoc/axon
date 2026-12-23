@@ -172,12 +172,17 @@ fn startup_override(options: &qemu::Options) -> Result<()> {
     Ok(())
 }
 
-fn minimal(release: bool) -> Result<()> {
+fn prepare_minimal(release: bool) -> Result<qemu::Options> {
     let mut options = qemu::Options::parse(&[])?;
     options.profile = qemu::Profile::Minimal;
     options.release = release;
     options.cmdline = "log=info".into();
     crate::image::prepare(release, &options.cmdline, options.profile)?;
+    Ok(options)
+}
+
+fn minimal(release: bool) -> Result<()> {
+    let mut options = prepare_minimal(release)?;
     let path = format!("target/test-minimal-{}.journal", std::process::id());
     // Also exercise compatibility, exhaustion and recovery of old boot disks.
     crate::journal::legacy_test_disk(&path)?;
@@ -219,6 +224,39 @@ fn minimal(release: bool) -> Result<()> {
     );
     std::fs::remove_file(path)?;
     println!("MINIMAL PASS: storage and Realm services without network Slots");
+    rollover(options)
+}
+
+pub fn test_rollover(release: bool) -> Result<()> {
+    crate::build(release)?;
+    rollover(prepare_minimal(release)?)
+}
+
+fn rollover(mut options: qemu::Options) -> Result<()> {
+    let path = format!("target/test-rollover-{}.journal", std::process::id());
+    let first = crate::journal::near_boundary(&path)?;
+    options.journal = Some(path.clone());
+    let (mut term, child, boot) = launch(&options)?;
+    journal::backfill(&mut term, &boot, first, 10)?;
+    term.check(r#"call events publish {"event":{"name":"ash/rollover","realm":0,"payload":[0,255,7],"durable":true},"mode":"Emit"}"#, r#"{"Ok":[]}"#)?;
+    let range = format!(
+        r#"call journal query {{"filter":{{"realm":0,"scope":null,"kind":null}},"range":{{"first_seq":{first},"limit":3}}}}"#
+    );
+    let page = term.command(&range)?;
+    if !page.contains(r#""kind":"DurableEvent""#) {
+        return Err(format!("missing checkpoint: {page}").into());
+    }
+    shutdown(term, child)?;
+    crate::journal::verify_boundary(&path)?;
+    let (mut term, child, boot) = launch(&options)?;
+    journal::backfill(&mut term, &boot, first + 3, 10)?;
+    if term.command(&range)? != page {
+        return Err("rollover history changed after reboot".into());
+    }
+    journal::boundary(&mut term, first)?;
+    shutdown(term, child)?;
+    std::fs::remove_file(path)?;
+    println!("SEGMENT PASS: guest backfill crossed 64 MiB, durable append and cold Channel replay");
     Ok(())
 }
 

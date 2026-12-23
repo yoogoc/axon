@@ -68,6 +68,90 @@ pub fn provision(path: &str, fresh: bool) -> io::Result<()> {
         .map_err(|e| io::Error::other(format!("journal {path}: {e:?}")))
 }
 
+/// Build a valid history ending one record before rollover. Only the guest
+/// writes the boundary batch and the subsequent durable checkpoint.
+pub fn near_boundary(path: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    use axon_axi::dynamic::Codec;
+    use axon_journald::volume::{RECORDS_PER_FILE, Record};
+    use axon_realmd::{events::durable::DISK_ROOT, journal::LOG};
+    let doc = axon_axi::parse_and_validate(include_str!("../../axi/axon.log.axi"))
+        .map_err(|_| "invalid log schema")?;
+    let bytes = Codec::for_type(&doc, &[], "Record")
+        .map_err(|_| "invalid log codec")?
+        .encode(r#"{"level":"Info","target":"test.history","message":"prior","fields":{}}"#)
+        .map_err(|_| "bad history record")?;
+    let row = Record {
+        time: 1,
+        realm: DISK_ROOT,
+        scope: 1,
+        kind: LOG,
+        payload: &bytes,
+    };
+    provision(path, true)?;
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut v = Volume::open(Image(file)).map_err(|_| "cannot open new journal")?;
+    let batch = [row; 512];
+    let target = RECORDS_PER_FILE - 1;
+    while v.count() < target {
+        let n = batch.len().min((target - v.count()) as usize);
+        v.append_batch(&batch[..n])
+            .map_err(|e| format!("history write: {e:?}"))?;
+    }
+    Ok(target)
+}
+
+pub fn verify_boundary(path: &str) -> io::Result<()> {
+    use axon_journald::volume::RECORDS_PER_FILE;
+    use axon_realmd::{events::durable::decode_event, journal::decode_log};
+    let mut image = Image(File::open(path)?);
+    // Check the physical split independently of Volume's sequence mapping.
+    let second = IMAGE_SECTORS - (RECORDS_PER_FILE + 1);
+    for (sector, seq) in [
+        (second - 1, RECORDS_PER_FILE - 1),
+        (second + 1, RECORDS_PER_FILE),
+        (second + 2, RECORDS_PER_FILE + 1),
+    ] {
+        let mut data = [0; 512];
+        image
+            .read(sector, &mut data)
+            .map_err(|_| io::Error::other("reading guest segment"))?;
+        if &data[..4] != b"AXE1" || data[8..16] != seq.to_le_bytes() {
+            return Err(io::Error::other(format!("wrong record at sector {sector}")));
+        }
+    }
+    let mut volume =
+        Volume::open(image).map_err(|e| io::Error::other(format!("bad rollover: {e:?}")))?;
+    if volume.count() != RECORDS_PER_FILE + 2 {
+        return Err(io::Error::other("wrong guest commit boundary"));
+    }
+    volume
+        .tail(3, |seq, row| {
+            if row.time == 0 || row.scope == 0 {
+                return Err(Error::Corrupt);
+            }
+            if seq <= RECORDS_PER_FILE {
+                let target = if seq == RECORDS_PER_FILE {
+                    "realmd"
+                } else {
+                    "vfsd"
+                };
+                if decode_log(row)?.target != target {
+                    return Err(Error::Corrupt);
+                }
+            } else {
+                let event = decode_event(row)?;
+                if event.realm != 0
+                    || event.name != "ash/rollover"
+                    || event.payload.0 != [0, 255, 7]
+                {
+                    return Err(Error::Corrupt);
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| io::Error::other(format!("bad guest rollover data: {e:?}")))
+}
+
 /// Reopen the real guest disk after shutdown; every acknowledged publish must
 /// occur exactly once, in order, with its original AXI body.
 pub fn verify_full(path: &str) -> io::Result<()> {

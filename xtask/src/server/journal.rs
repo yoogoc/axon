@@ -189,6 +189,18 @@ fn compare(term: &mut Terminal, seq: u64, row: String) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn boundary(term: &mut Terminal, first: u64) -> Result<()> {
+    term.check(SNAPSHOT, GRANT)?;
+    term.check(
+        &format!(r#"journal range {{"first_seq":{first},"limit":6}}"#),
+        "submitted",
+    )?;
+    for seq in first..first + 5 {
+        next(term, seq)?;
+    }
+    term.check("journal next", "eof")
+}
+
 pub(super) fn freeze(term: &mut Terminal) -> Result<()> {
     term.check(SNAPSHOT, GRANT)
 }
