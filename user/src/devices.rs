@@ -23,7 +23,59 @@ pub struct Devices {
     pending: Option<alloc::string::String>,
     pages: u8,
 }
-pub struct Device(pub Transport<Mmio>, pub axon_sys::OwnedHandle, pub usize);
+pub struct Device(
+    pub Transport<Mmio>,
+    pub axon_sys::OwnedHandle,
+    pub usize,
+    Option<DmaPage>,
+);
+
+struct DmaPage {
+    region: Handle,
+    address: u64,
+    physical: u64,
+    _pin: axon_sys::OwnedHandle,
+}
+
+impl DmaPage {
+    fn allocate(region: Handle, issuer: Handle) -> Result<Self, Status> {
+        use axon_sys::OwnedHandle;
+        let size = DriverMemory::PAGE;
+        let mut physical = 0u64;
+        unsafe {
+            let vmo = OwnedHandle::from_raw(axon_sys::vmo_create_contiguous(issuer, size, size)?);
+            let (pin, count) = axon_sys::vmo_pin(
+                issuer,
+                vmo.as_handle(),
+                0,
+                size,
+                core::ptr::addr_of_mut!(physical) as u64,
+                1,
+            )?;
+            let pin = OwnedHandle::from_raw(pin);
+            if count != 1 {
+                return Err(Status::BAD_STATE);
+            }
+            let address = axon_sys::vmar_map(region, vmo.as_handle(), 0, 0, size, 1)?;
+            Ok(Self {
+                region,
+                address,
+                physical,
+                _pin: pin,
+            })
+        }
+    }
+}
+
+impl Drop for DmaPage {
+    fn drop(&mut self) {
+        if let Err(error) =
+            unsafe { axon_sys::vmar_unmap(self.region, self.address, DriverMemory::PAGE) }
+        {
+            axon_rt::println!("virtio: DMA unmap failed: {error:?}");
+        }
+    }
+}
 pub struct DeviceCaps {
     pub mmio: u64,
     pub irq: u16,
@@ -34,6 +86,9 @@ impl Drop for Device {
     fn drop(&mut self) {
         // Do not reclaim the driver's DMA pages while its queues are live.
         if let Err(error) = self.0.reset() {
+            if let Some(page) = self.3.take() {
+                core::mem::forget(page);
+            }
             axon_rt::println!("virtio: reset during device cleanup failed: {error:?}");
         }
     }
@@ -153,7 +208,7 @@ impl Devices {
             "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
             self.layout.irqs[i]
         );
-        Ok(Device(transport, irq, i))
+        Ok(Device(transport, irq, i, None))
     }
 
     pub fn bind_irq(
@@ -223,10 +278,19 @@ pub struct Rng {
 }
 
 impl Rng {
-    pub fn open(devices: &mut Devices) -> Result<Self, Status> {
+    pub fn open(devices: &mut Devices, region: Handle) -> Result<Self, Status> {
         let mut device = devices.take(RNG_DEVICE_ID, 0, 0)?;
         let irq_port = devices.irq_port(&device, 1)?;
-        let queue = devices.queue(&mut device, 0)?;
+        let issuer = unsafe {
+            axon_sys::OwnedHandle::from_raw(axon_sys::dma_resource_restrict(
+                devices.dma_resource.as_handle(),
+            )?)
+        };
+        let page = DmaPage::allocate(region, issuer.as_handle())?;
+        let queue =
+            unsafe { Queue::attach(&mut device.0, 0, page.address as usize, page.physical) }
+                .map_err(driver_error)?;
+        device.3 = Some(page);
         device.0.driver_ready().map_err(driver_error)?;
         Ok(Self {
             device,
