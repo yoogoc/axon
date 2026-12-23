@@ -866,7 +866,77 @@ fn check_file_pager(term: &mut Terminal) -> Result<()> {
         "PAGER PASS: ext4 page-in, alias hits, truncation, EOF and stable Scope across evictions"
     );
     check_mmap(term)?;
-    check_dentries(term)
+    check_dentries(term)?;
+    check_file_calls(term)
+}
+
+const ROOT_CALL: &str = r#"call fs mount {"device":null,"read_only":true}"#;
+
+fn check_file_calls(term: &mut Terminal) -> Result<()> {
+    let root = ROOT_CALL;
+    let file = format!(r#"{root} | lookup {{"name":"pages.txt"}}"#);
+    let closed = r#"{"result":{"Ok":0},"closed":1}"#;
+    let baseline = term.command("realm scope")?;
+    for (line, expected) in [
+        (root.to_owned(), closed),
+        (
+            r#"call fs mount {"device":null,"read_only":false} | lookup {"name":"pages.txt"}"#
+                .into(),
+            r#"{"Err":"PermissionDenied"}"#,
+        ),
+        (
+            format!(r#"{root} | lookup {{"name":"no | such"}} | getattr {{}}"#),
+            r#"{"Err":"NotFound"}"#,
+        ),
+        (
+            format!(r#"{root} | unlink {{"name":"pages.txt"}}"#),
+            "call: Status(-3)",
+        ),
+        (
+            format!(r#"{root} | link {{"name":"bad","target":0}}"#),
+            "call: Status(-1)",
+        ),
+        (format!("{root} | read {{}}"), "call: Status(-10)"),
+        (format!("{root} |"), "call: Status(-1)"),
+        (file.clone(), closed),
+        (
+            format!(r#"{file} | read {{"offset":0,"len":511}}"#),
+            "call: Status(-5)",
+        ),
+        (
+            format!(r#"{file} | write {{"offset":0,"data":[1,2]}}"#),
+            r#"{"Err":"PermissionDenied"}"#,
+        ),
+        (
+            format!(r#"{file} | read {{"offset":4094,"len":4}}"#),
+            r#"{"Ok":[65,65,66,66]}"#,
+        ),
+        (
+            format!(r#"{file} | read {{"offset":16382,"len":32}}"#),
+            r#"{"Ok":[68,68,116,97,105,108,10]}"#,
+        ),
+        (
+            format!(r#"{file} | mmap {{"offset":0,"length":4096,"writable":false}}"#),
+            closed,
+        ),
+        (format!(r#"{file} | open_stream {{"mode":"Read"}}"#), closed),
+        (
+            format!(r#"{file} | open_stream {{"mode":"Write"}}"#),
+            r#"{"Err":"PermissionDenied"}"#,
+        ),
+    ] {
+        let actual = term.command(&line)?;
+        if actual != expected {
+            return Err(format!("{line}: expected {expected:?}, got {actual:?}").into());
+        }
+        if term.command("realm scope")? != baseline {
+            return Err(format!("Scope drift after {line}").into());
+        }
+    }
+    println!(
+        "FILE CALL PASS: dynamic Slot chains, cross-page reads, denied writes and scoped attachment cleanup"
+    );
+    Ok(())
 }
 
 fn check_dentries(term: &mut Terminal) -> Result<()> {
@@ -1047,6 +1117,11 @@ fn check_server(term: &mut Terminal, addr: SocketAddr) -> Result<()> {
         term.check("mmap /etc/motd", mapped)?;
     }
     term.check("realm counter status", "fs counter on calls=15 ")?;
+    term.check(
+        &format!(r#"{ROOT_CALL} | lookup {{"name":"etc/motd"}} | read {{"offset":0,"len":3}}"#),
+        r#"{"Ok":[87,101,108]}"#,
+    )?;
+    term.check("realm counter status", "fs counter on calls=16 ")?;
     term.check("realm counter off", "fs counter off")?;
     term.check("mmap /etc/motd", mapped)?;
     if term.command(fs_binding)? != bare {
