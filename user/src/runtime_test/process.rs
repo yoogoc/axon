@@ -136,12 +136,13 @@ fn injection(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
         .ok_or(Status::NOT_FOUND)?;
     fault(endpoint, PROTOCOL_ID as u32)?;
     let expires = deadline()?;
+    group.poll_until(parent, &mut runtime, &mut alloc::vec::Vec::new(), expires)?;
     while calls.get() == 1 {
         if unsafe { axon_sys::clock_get()? } >= expires {
             return Err(Status::TIMED_OUT);
         }
         runtime.block_on(runtime.reactor().sleep(1_000_000))??;
-        group.poll(parent, &mut runtime)?;
+        group.poll(parent, &mut runtime, &mut alloc::vec::Vec::new())?;
     }
     if calls.get() != 2 || group.instance_endpoint("lifecycle-probe").is_none() {
         return Err(Status::BAD_STATE);
@@ -216,11 +217,28 @@ fn supervision(
     fs: &axon_boot::BootFs<'_>,
     runtime: &mut Runtime,
 ) -> Result<(), Status> {
+    let before = super::scope_info(parent)?;
+    restart_provider(parent, fs, runtime)?;
+    let expires = deadline()?;
+    while super::scope_info(parent)? != before {
+        if unsafe { axon_sys::clock_get()? } >= expires {
+            return Err(Status::BAD_STATE);
+        }
+        runtime.block_on(runtime.reactor().sleep(1_000_000))??;
+    }
+    axon_rt::println!("realmd: telemetry Slot rebound 3 times, circuit open, Scope unchanged");
+    Ok(())
+}
+
+fn restart_provider(
+    parent: Handle,
+    fs: &axon_boot::BootFs<'_>,
+    runtime: &mut Runtime,
+) -> Result<(), Status> {
     use axon_abi::{Instant, Rights};
     use axon_axi::rpc::Slot as _;
     use axon_realmd::{RestartStatus, manager::wire::Operation};
     let manifest = Package::load(fs, "telemetry-provider")?.manifest;
-    let before = super::scope_info(parent)?;
     let mut group = crate::process_group::Group::apply(
         parent,
         fs,
@@ -240,6 +258,9 @@ fn supervision(
             reactor.timeout(client.call(protocol, 0, &41u64.to_le_bytes()), deadline()?),
         )??
     };
+    use axon_realmd::events::system::{InstanceState, Notification};
+    let id = group.instances().next().ok_or(Status::NOT_FOUND)?.0;
+    let mut events = alloc::vec::Vec::new();
     for attempt in 0..=3 {
         if call(runtime)? != 42u64.to_le_bytes() {
             return Err(Status::PROTOCOL_MISMATCH);
@@ -250,33 +271,36 @@ fn supervision(
                 .ok_or(Status::NOT_FOUND)?,
             protocol,
         )?;
-        let expires = deadline()?;
-        while group.available("telemetry") {
-            if unsafe { axon_sys::clock_get()? } >= expires {
-                return Err(Status::TIMED_OUT);
-            }
-            runtime.block_on(reactor.sleep(1_000_000))??;
-            group.poll(parent, runtime)?;
+        group.poll_until(parent, runtime, &mut events, deadline()?)?;
+        if !matches!(events.as_slice(), [Notification::StateChanged(change)]
+            if change.instance.id == id && change.instance.state == InstanceState::Failed
+            && change.generation == attempt + 1)
+        {
+            return Err(Status::BAD_STATE);
         }
+        events.clear();
         if group.available("telemetry") || call(runtime) != Err(Status::SHOULD_WAIT) {
             return Err(Status::BAD_STATE);
         }
         match group.supervision("telemetry") {
             Some(RestartStatus::Waiting { deadline }) if attempt < 3 => {
                 runtime.block_on(reactor.sleep_until(Instant(deadline * 1_000_000)))??;
-                group.poll(parent, runtime)?;
+                group.poll(parent, runtime, &mut events)?;
+                if !matches!(events.as_slice(), [Notification::ServiceRebound(binding), Notification::StateChanged(change)]
+                    if binding.key == "telemetry" && binding.instance == id && binding.generation == attempt + 2
+                    && change.instance.id == id && change.instance.state == InstanceState::Active
+                    && change.generation == binding.generation)
+                {
+                    return Err(Status::BAD_STATE);
+                }
+                events.clear();
             }
             Some(RestartStatus::CircuitOpen) if attempt == 3 => (),
             _ => return Err(Status::BAD_STATE),
         }
     }
     drop(client);
-    group.stop(runtime)?;
-    if super::scope_info(parent)? != before {
-        return Err(Status::BAD_STATE);
-    }
-    axon_rt::println!("realmd: telemetry Slot rebound 3 times, circuit open, Scope unchanged");
-    Ok(())
+    group.stop(runtime)
 }
 
 fn rollback(
