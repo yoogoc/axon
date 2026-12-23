@@ -118,12 +118,12 @@ impl<D: Device> Tail<D> {
         let mut found = None;
         if range.first_seq < end {
             volume
-                .scan(range.first_seq, |seq, record| {
+                .scan_until(range.first_seq, end, |seq, record| {
                     if record.realm.checked_sub(1) == Some(realm) {
                         found = Some(project(seq, realm, record, checked_kind(record)?));
                     }
                     range.first_seq = seq + 1;
-                    Ok(found.is_none() && range.first_seq < end)
+                    Ok(found.is_none())
                 })
                 .map_err(|_| JournalError::Io)?;
         }

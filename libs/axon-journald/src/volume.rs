@@ -308,17 +308,29 @@ impl<D: Device> Volume<D> {
     pub fn scan(
         &mut self,
         first: u64,
+        visit: impl FnMut(u64, Record<'_>) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        self.scan_until(first, self.count, visit)
+    }
+
+    /// Bound read-ahead by the snapshot's exclusive end as well as the current commit.
+    pub fn scan_until(
+        &mut self,
+        first: u64,
+        end: u64,
         mut visit: impl FnMut(u64, Record<'_>) -> Result<bool, Error>,
     ) -> Result<(), Error> {
-        let end = self.committed_count()?;
-        let mut sector = [0; 512];
-        for seq in first..end {
-            self.device.read(seq, &mut sector)?;
-            if !visit(seq, decode(&sector, seq)?)? {
-                break;
-            }
+        let end = self.committed_count()?.min(end);
+        if first >= end {
+            return Ok(());
         }
-        Ok(())
+        // A tail poll or a limit-one hit needs no heap window or read-ahead.
+        let mut sector = [0; 512];
+        self.device.read(first, &mut sector)?;
+        if !visit(first, decode(&sector, first)?)? {
+            return Ok(());
+        }
+        self.device.scan_batches(first + 1, end, visit)
     }
     pub fn tail(
         &mut self,

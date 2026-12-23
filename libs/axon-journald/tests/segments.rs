@@ -73,7 +73,23 @@ fn one_barrier_spans_two_real_64_mib_files() {
     })
     .unwrap();
     assert_eq!(seen, [RECORDS_PER_FILE - 1, RECORDS_PER_FILE]);
+    let snapshot = v.count();
+    v.append_batch(&[ITEM; 5]).unwrap();
+    seen.clear();
+    v.scan_until(RECORDS_PER_FILE - 3, snapshot, |seq, row| {
+        seen.push(seq);
+        assert_eq!(row, if seq == RECORDS_PER_FILE { last } else { ITEM });
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(seen, (RECORDS_PER_FILE - 3..snapshot).collect::<Vec<_>>());
+    v.scan(u64::MAX, |_, _| panic!()).unwrap();
+    v.query(0, 0, None, |_, _| panic!()).unwrap();
     disk = v.into_device();
+    assert!(
+        disk.1
+            .ends_with(&[(second - 3, 1), (second - 2, 2), (second + 1, 1)])
+    );
     disk.0.get_mut(&second).unwrap()[508] ^= 1;
     assert!(matches!(Volume::open(disk), Err(Error::Corrupt)));
 }
@@ -171,6 +187,38 @@ fn interrupted_rollover_never_publishes_only_one_side_or_retries() {
             }
         }
     }
+}
+
+#[test]
+fn sparse_queries_batch_only_after_the_first_miss_and_stop_at_the_match() {
+    let mut v = Volume::create_segments(Disk::default()).unwrap();
+    let mut rows = [ITEM; 96];
+    rows[35].kind = 3;
+    v.append_batch(&rows).unwrap();
+    let mut disk = v.into_device();
+    disk.1.clear();
+    let mut v = Volume::open(disk).unwrap();
+    // Each tail poll and limit-one hit should still need just one sector.
+    v.scan(3, |seq, _| {
+        assert_eq!(seq, 3);
+        Ok(false)
+    })
+    .unwrap();
+    let mut seen = Vec::new();
+    v.query(2, 1, Some(3), |seq, row| {
+        assert_eq!(row, rows[35]);
+        seen.push(seq);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, [35]);
+    let disk = v.into_device();
+    assert!(disk.1.ends_with(&[
+        (FIRST + 4, 1),
+        (FIRST + 3, 1),
+        (FIRST + 4, 31),
+        (FIRST + 35, 31)
+    ]));
 }
 
 #[test]

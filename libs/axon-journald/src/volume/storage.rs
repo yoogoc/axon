@@ -97,29 +97,10 @@ impl<D: Device> Storage<D> {
             }
             _ => return Err(Error::Invalid),
         };
-        // Keep the scratch space off the init stack. The guest journal's
-        // four-page queue fits 31 sectors plus ring and request metadata.
-        let mut window = alloc::vec![[0; 512]; count.min(31) as usize];
-        let mut seq = 0;
-        while seq < count {
-            let offset = seq % RECORDS_PER_FILE;
-            let n = (count - seq)
-                .min(RECORDS_PER_FILE - offset)
-                .min(window.len() as u64);
-            let rows = &mut window[..n as usize];
-            match &mut store {
-                Self::Boot(d) => d.read_many(seq + 1, rows)?,
-                Self::Segments(files) => files
-                    .file(seq / RECORDS_PER_FILE)
-                    .map_err(error)?
-                    .read_many(offset + 1, rows)
-                    .map_err(error)?,
-            }
-            for row in rows {
-                visit(decode(row, seq)?)?;
-                seq += 1;
-            }
-        }
+        store.scan_batches(0, count, |_, row| {
+            visit(row)?;
+            Ok(true)
+        })?;
         // The legacy volume checks the entire unused tail. For the large files
         // check the frontier now and preflight every new extent before writing.
         let end = match store {
@@ -128,6 +109,46 @@ impl<D: Device> Storage<D> {
         };
         store.blank(count, end)?;
         Ok((store, count))
+    }
+    pub fn scan_batches(
+        &mut self,
+        mut seq: u64,
+        end: u64,
+        mut visit: impl FnMut(u64, super::Record<'_>) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        // The guest's four-page queue fits 31 sectors plus ring and request
+        // metadata. Under heap pressure fall back to the single-sector path.
+        let size = end.saturating_sub(seq).min(31) as usize;
+        let mut window = alloc::vec::Vec::new();
+        let mut single = [0; 512];
+        let window = if size > 1 && window.try_reserve_exact(size).is_ok() {
+            window.resize(size, [0; 512]);
+            window.as_mut_slice()
+        } else {
+            core::slice::from_mut(&mut single)
+        };
+        while seq < end {
+            let offset = seq % RECORDS_PER_FILE;
+            let n = (end - seq)
+                .min(RECORDS_PER_FILE - offset)
+                .min(window.len() as u64);
+            let rows = &mut window[..n as usize];
+            match self {
+                Self::Boot(d) => d.read_many(seq + 1, rows)?,
+                Self::Segments(files) => files
+                    .file(seq / RECORDS_PER_FILE)
+                    .map_err(error)?
+                    .read_many(offset + 1, rows)
+                    .map_err(error)?,
+            }
+            for row in rows {
+                if !visit(seq, decode(row, seq)?)? {
+                    return Ok(());
+                }
+                seq += 1;
+            }
+        }
+        Ok(())
     }
     pub fn capacity(&self) -> u64 {
         match self {
