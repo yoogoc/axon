@@ -13,11 +13,17 @@ impl<'boot> Package<'boot> {
     pub fn load(fs: &axon_boot::BootFs<'boot>, name: &str) -> Result<Self, Status> {
         use axon_axi::Message;
         use axon_realmd::manager::wire::Manifest;
+        if !valid_package_name(name) {
+            return Err(Status::INVALID_ARGS);
+        }
         let body = fs
             .get(&alloc::format!("{name}.manifest"))
             .ok_or(Status::NOT_FOUND)?;
         let manifest = Manifest::decode_with_handles(body, 0).map_err(|_| Status::INVALID_ARGS)?;
-        if manifest.name != name || name.is_empty() {
+        if manifest.name != name
+            || !valid_package_name(&manifest.name)
+            || !valid_package_name(&manifest.plugin)
+        {
             return Err(Status::INVALID_ARGS);
         }
         let bytes = fs.get(&manifest.plugin).ok_or(Status::NOT_FOUND)?;
@@ -81,6 +87,13 @@ impl<'boot> Package<'boot> {
             Startup::Instance(imports, resources, &manifest.provides),
         )
     }
+}
+
+fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
 pub fn deadline() -> Result<Instant, Status> {
