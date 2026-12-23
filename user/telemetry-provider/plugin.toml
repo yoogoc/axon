@@ -2,5 +2,8 @@
 name = "telemetry-provider"
 form = "process"
 
+[lifecycle]
+restart = { policy = "on-failure" }
+
 [provide]
 telemetry = "example.Telemetry@1"
