@@ -80,7 +80,6 @@ pub fn register_user(
     irq: IrqNum,
     object: &ScopedArc<axon_object::irq::Irq<SlabAllocator>, SlabAllocator>,
 ) -> Result<(), &'static str> {
-    let chip = chip();
     let mut table = USER_IRQS.lock();
     let slot = table.get_mut(irq.0 as usize).ok_or("IRQ out of range")?;
     if slot.as_ref().is_some_and(|entry| entry.strong_count() != 0) {

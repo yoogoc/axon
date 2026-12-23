@@ -5,7 +5,7 @@ use axon_axi::Message;
 use axon_boot::BootFs;
 use axon_plugin::lifecycle::wire::*;
 use axon_realmd::manager::wire::{Operation, Patch};
-use axon_realmd::{RestartLimits, RestartPolicy, RestartStatus, Supervisor};
+use axon_realmd::{RestartLimits, RestartPolicy, Supervisor};
 use axon_rt::{axi::Slot, executor::Runtime};
 use axon_sys::OwnedHandle;
 
