@@ -50,12 +50,17 @@ impl<'boot> Package<'boot> {
             let grant = slot.restrict(Rights::WRITE | Rights::INSPECT | Rights::TRANSFER)?;
             imports.push((key.clone(), grant));
         }
+        let mut resources = alloc::vec::Vec::new();
+        for key in &manifest.resources {
+            let resource = resolve(key).ok_or(Status::NOT_FOUND)?;
+            resources.push(resource.restrict(Rights::MANAGE | Rights::TRANSFER)?);
+        }
         PluginProcess::start(
             parent,
             &self.image,
             &manifest.name,
             axon_plugin::lifecycle::wire::PROTOCOL_ID,
-            Startup::Instance(imports, &manifest.provides),
+            Startup::Instance(imports, resources, &manifest.provides),
         )
     }
 }
@@ -73,6 +78,7 @@ enum Startup<'a> {
     Provider,
     Instance(
         alloc::vec::Vec<(alloc::string::String, OwnedHandle)>,
+        alloc::vec::Vec<OwnedHandle>,
         &'a [axon_realmd::manager::wire::Service],
     ),
     Client {
@@ -222,7 +228,7 @@ impl PluginProcess {
                     if ack.header != (axon_abi::MsgHeader { len: 0, ..header }) {
                         return Err(Status::PROTOCOL_MISMATCH);
                     }
-                } else if let Startup::Instance(imports, declarations) = startup {
+                } else if let Startup::Instance(imports, resources, declarations) = startup {
                     let mut providers = alloc::vec::Vec::new();
                     for declaration in declarations {
                         let key = &declaration.key;
@@ -243,7 +249,7 @@ impl PluginProcess {
                         endpoint.try_clone()?,
                         imports,
                         providers,
-                        Vec::new(),
+                        resources,
                         deadline()?,
                     )?;
                 }
