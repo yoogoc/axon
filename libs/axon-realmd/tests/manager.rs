@@ -95,6 +95,75 @@ fn subtree_authority_hides_ancestors_and_siblings_and_revokes_descendants_first(
 }
 
 #[test]
+fn child_mount_views_snapshot_the_parent_and_retire_with_the_subtree() {
+    use axon_vfsd::{Mount, Namespace};
+    use std::sync::Arc;
+
+    let mut tree = Realm::from_plan(&RealmPlan::build(SERVICES).unwrap());
+    tree.start("fs").unwrap();
+    assert!(tree.install_namespace(Arc::new(Namespace::new())).is_err());
+    let mut ns = Namespace::with_root("dev.blk.0", true);
+    ns.mount(Mount {
+        path: "/tmp",
+        filesystem: "tmpfs",
+        read_only: false,
+    })
+    .unwrap();
+    let root = Arc::new(ns);
+    tree.install_namespace(root.clone()).unwrap();
+    assert!(tree.install_namespace(root.clone()).is_err());
+    assert!(tree.remount_read_only(ROOT, "/tmp").is_err());
+    let add = |tree: &mut Realm, parent: RealmId, name: &str| {
+        let manager = Manager::new(tree, ROOT, &|_| {});
+        ready(manager.create_child_realm(create(parent.as_u64(), name))).unwrap();
+        tree.resolve_path(parent, name).unwrap()
+    };
+    let team = add(&mut tree, ROOT, "team");
+    let early = add(&mut tree, team, "early");
+    let sibling = add(&mut tree, ROOT, "other");
+    for bad in ["/tmp/", "/tmp/file", "/tmp/../tmp", "tmp", ""] {
+        assert!(tree.remount_read_only(team, bad).is_err());
+        assert!(Arc::ptr_eq(tree.namespace(team).unwrap(), &root));
+    }
+    tree.remount_read_only(team, "/tmp").unwrap();
+    let late = add(&mut tree, team, "late");
+    let checked = |tree: &Realm, id| {
+        tree.namespace(id)
+            .unwrap()
+            .resolve("/tmp/file")
+            .unwrap()
+            .read_only
+    };
+    for id in [ROOT, early, sibling] {
+        assert!(!checked(&tree, id));
+    }
+    for id in [team, late] {
+        assert!(checked(&tree, id));
+        assert_eq!(tree.resolve(id, "fs").unwrap().realm, ROOT);
+    }
+    let local = Arc::downgrade(tree.namespace(team).unwrap());
+    let manager = Manager::new(&mut tree, ROOT, &|_| {});
+    let req = wire::DisposeRealmRequest {
+        realm: team.as_u64(),
+    };
+    assert_eq!(
+        ready(manager.dispose_realm(req.clone())),
+        Err(RealmError::PermissionDenied)
+    );
+    assert!(local.upgrade().is_some());
+    ready(manager.approve_disposal_once(req.realm).dispose_realm(req)).unwrap();
+    assert!(local.upgrade().is_none());
+    for id in [team, early, late] {
+        assert!(tree.namespace(id).is_none());
+        assert!(tree.remount_read_only(id, "/tmp").is_err());
+    }
+    let new = add(&mut tree, ROOT, "team");
+    assert_ne!(team, new);
+    assert!(!checked(&tree, new));
+    assert!(!checked(&tree, sibling));
+}
+
+#[test]
 fn unapproved_disposal_never_revokes_a_visible_child() {
     let mut tree = Realm::from_plan(&RealmPlan::build(SERVICES).unwrap());
     let child = tree.create_child_realm(ROOT, SERVICES, PlanOnly).unwrap();

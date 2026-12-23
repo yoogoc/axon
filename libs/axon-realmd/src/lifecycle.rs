@@ -1,6 +1,8 @@
 use crate::{Error, RealmPlan, RestartPolicy, Service};
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use axon_vfsd::Namespace;
 
 /// Stable within one tree. Disposing a subtree never recycles its IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -202,6 +204,7 @@ struct Node<B> {
     name: alloc::string::String,
     parent: Option<RealmId>,
     services: BTreeMap<&'static str, usize>,
+    namespace: Option<Arc<Namespace>>,
     backend: B,
 }
 
@@ -315,6 +318,9 @@ impl<B: LifecycleBackend> Realm<B> {
                 supervisor: Supervisor::default(),
             });
         }
+        // A child snapshots the current view. Copies share only immutable
+        // mount metadata until a local remount, never a mutable ancestor.
+        let namespace = parent.and_then(|id| self.namespace(id).cloned());
         self.entries.extend(entries);
         self.nodes.insert(
             realm,
@@ -322,12 +328,51 @@ impl<B: LifecycleBackend> Realm<B> {
                 name,
                 parent,
                 services,
+                namespace,
                 backend,
             },
         );
         self.next_id = next_id;
         self.next_instance = next_instance;
         Ok(realm)
+    }
+
+    /// Install the boot host's actual view once, before any child is admitted.
+    pub fn install_namespace(&mut self, namespace: Arc<Namespace>) -> Result<(), Error> {
+        if self.nodes.len() != 1 || namespace.resolve("/").is_err() {
+            return Err(Error::InvalidState);
+        }
+        let root = self.nodes.get_mut(&RealmId::ROOT).unwrap();
+        if root.namespace.is_some() {
+            return Err(Error::InvalidState);
+        }
+        root.namespace = Some(namespace);
+        Ok(())
+    }
+
+    pub fn namespace(&self, realm: RealmId) -> Option<&Arc<Namespace>> {
+        self.nodes.get(&realm)?.namespace.as_ref()
+    }
+
+    /// Narrow an exact binding for subsequent sessions in one child only.
+    /// Existing descendants keep their snapshots, as do already opened views.
+    pub fn remount_read_only(
+        &mut self,
+        realm: RealmId,
+        path: &str,
+    ) -> Result<(), axon_vfsd::Error> {
+        if realm == RealmId::ROOT {
+            return Err(axon_vfsd::Error::InvalidPath);
+        }
+        let view = self
+            .nodes
+            .get_mut(&realm)
+            .and_then(|node| node.namespace.as_mut())
+            .ok_or(axon_vfsd::Error::NotFound)?;
+        if view.resolve(path)?.path != path {
+            return Err(axon_vfsd::Error::NotFound);
+        }
+        Arc::make_mut(view).remount_read_only(path)
     }
 
     pub fn name(&self, realm: RealmId) -> Option<&str> {
