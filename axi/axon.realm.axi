@@ -7,7 +7,7 @@ struct Service { key: string, protocol: string }
 struct Dependency { service: Service, optional: bool }
 struct Manifest {
     name: string, plugin: string, provides: vec<Service>, injects: vec<Dependency>,
-    restart: RestartPolicy, config: bytes, intercepts: vec<Service>
+    restart: RestartPolicy, config: bytes, intercepts: vec<Service>, resources: vec<string>
 }
 struct Instance { id: u64, name: string, state: InstanceState }
 struct Realm { id: u64, parent: option<u64>, name: string, instances: vec<Instance> }

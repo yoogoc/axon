@@ -20,6 +20,8 @@ struct Manifest {
     provide: BTreeMap<String, Service>,
     #[serde(default)]
     intercept: BTreeMap<String, Service>,
+    #[serde(default)]
+    resources: Vec<String>,
     lifecycle: Option<Lifecycle>,
 }
 
@@ -148,6 +150,14 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     for (key, entry) in data.intercept {
         intercepts.push(entry.check("intercept", key)?.service);
     }
+    if data.resources.iter().any(|name| {
+        name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }) {
+        return Err("[resources] invalid resource name".into());
+    }
     wire::Manifest {
         name,
         plugin,
@@ -156,6 +166,7 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
         restart,
         config: Bytes(Vec::new()),
         intercepts,
+        resources: data.resources,
     }
     .encode_with_handles(0)
     .map_err(|e| format!("cannot encode axon.realm.Manifest@1: {e:?}").into())
