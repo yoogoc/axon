@@ -4,7 +4,7 @@ use crate::{
     patches::Approval,
     services::{Services, schema},
 };
-use alloc::{format, string::String, vec};
+use alloc::{format, string::String, vec, vec::Vec};
 use axon_abi::{
     Handle, Instant, MsgHeader, Status,
     ipc::{IPC_BUFFER_BYTES, MAX_FRAME},
@@ -313,7 +313,9 @@ impl Services {
         let mut frame = vec![0; MAX_FRAME];
         // An out-of-process interceptor must run and forward through NEXT
         // before the colocated provider can receive, then relay its reply.
-        let deadline = if key == "fs" && self.counter.active() {
+        let deadline = if (key == "fs" && self.counter.active())
+            || !self.processes.interceptor_binding(key).is_empty()
+        {
             expires
         } else {
             Instant(0)
@@ -423,8 +425,10 @@ impl Services {
         } else if key == "sysgraph" {
             let root = axon_realmd::RealmId::ROOT;
             let interceptors = |owner, service: &str| {
-                if owner == root && service == "fs" {
-                    self.counter.binding().into_iter().collect()
+                if owner == root {
+                    let mut result = self.counter.binding().into_iter().collect::<Vec<_>>();
+                    result.extend(self.processes.interceptor_binding(service));
+                    result
                 } else {
                     vec![]
                 }

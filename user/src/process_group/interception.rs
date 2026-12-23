@@ -27,8 +27,12 @@ impl Interceptor<'_> {
     pub(super) fn identity(&self) -> (u64, &str, u64, Vec<String>) {
         (self.id, self.label.as_str(), self.generation, Vec::new())
     }
-    fn key(&self) -> &str {
+    pub(super) fn key(&self) -> &str {
         &self.package.manifest.intercepts[self.target].key
+    }
+
+    pub(super) fn binding(&self) -> Option<u64> {
+        self.active.as_ref().map(|_| self.id)
     }
 
     pub(super) fn state(&self) -> (&str, &'static str, u64, u64) {
@@ -177,14 +181,16 @@ impl<'boot> Group<'boot> {
         }
     }
 
-    pub(super) fn register_interceptor(
+    pub(super) fn register_interceptor<'slot>(
         &mut self,
         parent: Handle,
         package: alloc::rc::Rc<Package<'boot>>,
         index: usize,
         layers: &axon_realmd::patch::PatchLayers,
+        resolve: impl Fn(&str) -> Option<&'slot OwnedHandle>,
     ) -> Result<(), Status> {
         let target = &package.manifest.intercepts[index];
+        let key = target.key.clone();
         let label = if package.manifest.intercepts.len() == 1 {
             package.manifest.name.clone()
         } else {
@@ -193,17 +199,29 @@ impl<'boot> Group<'boot> {
         let slot = self
             .instances
             .iter()
-            .find_map(|item| item.slots.get(&target.key))
+            .find_map(|item| item.slots.get(&key))
+            .or_else(|| {
+                // Only statically declared, exchange-capable builtins may be
+                // intercepted.  This keeps resources and control-plane slots
+                // out of the process interceptor namespace.
+                let schema = axon_realmd::builtin::schema(&key)?;
+                match key.as_str() {
+                    "fs" | "devmgr" | "net" | "net.resolver" => {}
+                    _ => return None,
+                }
+                let slot = resolve(&key)?;
+                (axon_rt::axi::protocol_id(slot).ok()? == schema.protocol_id()).then_some(slot)
+            })
             .ok_or(Status::NOT_FOUND)?;
         let protocol = axon_plugin::process::protocol_id(&target.protocol)?;
         if axon_rt::axi::protocol_id(slot)? != protocol {
             return Err(Status::PROTOCOL_MISMATCH);
         }
-        let enabled = layers.interception(&package.manifest.name, &target.key);
+        let enabled = layers.interception(&package.manifest.name, &key);
         let position = self
             .interceptors
             .iter()
-            .filter(|item| item.key() == target.key && item.active.is_some())
+            .filter(|item| item.key() == key && item.active.is_some())
             .count() as u64;
         let mut interceptor = Interceptor {
             target: index,
