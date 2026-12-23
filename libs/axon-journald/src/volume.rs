@@ -25,6 +25,16 @@ pub enum Error {
 pub trait Device {
     fn sectors(&self) -> u64;
     fn read(&mut self, sector: u64, out: &mut Sector) -> Result<(), Error>;
+    fn read_many(&mut self, sector: u64, out: &mut [Sector]) -> Result<(), Error> {
+        let capacity = self.sectors();
+        if sector > capacity || out.len() as u64 > capacity - sector {
+            return Err(Error::Invalid);
+        }
+        for (i, buf) in out.iter_mut().enumerate() {
+            self.read(sector + i as u64, buf)?;
+        }
+        Ok(())
+    }
     fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error>;
     fn flush(&mut self) -> Result<(), Error>;
 }
@@ -122,14 +132,25 @@ impl<D: Device> Volume<D> {
 
     /// Guest recovery validates metadata and committed records without writes.
     pub fn open(device: D) -> Result<Self, Error> {
-        let (device, count) = Storage::open(device)?;
-        Ok(Self {
+        Self::open_with(device, (), |_, _| Ok(())).map(|(volume, ())| volume)
+    }
+
+    /// Fold validated records into private state in one pass. Do not perform
+    /// external effects here: later records or the frontier may still be corrupt.
+    pub fn open_with<T>(
+        device: D,
+        mut state: T,
+        mut fold: impl FnMut(&mut T, Record<'_>) -> Result<(), Error>,
+    ) -> Result<(Self, T), Error> {
+        let (device, count) = Storage::open(device, |row| fold(&mut state, row))?;
+        let volume = Self {
             device,
             count,
             uncertain: false,
             pending: alloc::vec::Vec::new(),
             deadline: 0,
-        })
+        };
+        Ok((volume, state))
     }
 
     pub fn count(&self) -> u64 {

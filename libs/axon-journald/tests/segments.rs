@@ -3,13 +3,20 @@ use std::collections::BTreeMap;
 
 // Allocate only written sectors; use real segment boundaries and real checksums.
 #[derive(Default)]
-struct Disk(BTreeMap<u64, Box<Sector>>);
+struct Disk(BTreeMap<u64, Box<Sector>>, Vec<(u64, usize)>);
 impl Device for Disk {
     fn sectors(&self) -> u64 {
         IMAGE_SECTORS
     }
     fn read(&mut self, sector: u64, out: &mut Sector) -> Result<(), Error> {
         *out = self.0.get(&sector).map_or([0; 512], |b| **b);
+        Ok(())
+    }
+    fn read_many(&mut self, sector: u64, out: &mut [Sector]) -> Result<(), Error> {
+        self.1.push((sector, out.len()));
+        for (i, row) in out.iter_mut().enumerate() {
+            self.read(sector + i as u64, row)?;
+        }
         Ok(())
     }
     fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error> {
@@ -64,6 +71,39 @@ fn one_barrier_spans_two_real_64_mib_files() {
     disk = v.into_device();
     disk.0.get_mut(&second).unwrap()[508] ^= 1;
     assert!(matches!(Volume::open(disk), Err(Error::Corrupt)));
+}
+
+#[test]
+fn recovery_folds_checked_batches_once_and_rejects_bad_rows() {
+    let mut v = Volume::create_segments(Disk::default()).unwrap();
+    v.append_batch(&[ITEM; 16]).unwrap();
+    let mut d = v.into_device();
+    d.1.clear();
+    let (v, seen) = Volume::open_with(d, 0, |seen, row| {
+        assert_eq!(row, ITEM);
+        *seen += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, 16);
+    let mut d = v.into_device();
+    assert_eq!(
+        &d.1[2..],
+        &[
+            (FIRST + 1, 7),
+            (FIRST + 8, 7),
+            (FIRST + 15, 2),
+            (FIRST + 17, 1)
+        ]
+    );
+    d.0.get_mut(&(FIRST + 12)).unwrap()[508] ^= 1;
+    let mut count = 0;
+    let result = Volume::open_with(d, (), |_, _| {
+        count += 1;
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::Corrupt)));
+    assert_eq!(count, 11);
 }
 
 #[test]

@@ -179,6 +179,11 @@ impl volume::Device for JournalDisk {
     fn read(&mut self, sector: u64, out: &mut Sector) -> Result<(), Error> {
         self.0.read_sectors(sector, out).map_err(|_| Error::Io)
     }
+    fn read_many(&mut self, sector: u64, out: &mut [Sector]) -> Result<(), Error> {
+        self.0
+            .read_sectors(sector, out.as_flattened_mut())
+            .map_err(|_| Error::Io)
+    }
     fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error> {
         self.submit(sector, Some(data))
     }

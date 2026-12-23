@@ -16,6 +16,9 @@ impl<D: Device> fat::Media for Disk<D> {
     fn read(&mut self, sector: u64, out: &mut Sector) -> Result<(), Error> {
         self.0.read(sector, out)
     }
+    fn read_many(&mut self, sector: u64, out: &mut [Sector]) -> Result<(), Error> {
+        self.0.read_many(sector, out)
+    }
     fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error> {
         self.0.write(sector, data)
     }
@@ -57,7 +60,10 @@ impl<D: Device> Storage<D> {
         files.sync()?;
         Ok(files.into_device().0)
     }
-    pub fn open(mut device: D) -> Result<(Self, u64), Error> {
+    pub fn open(
+        mut device: D,
+        mut visit: impl FnMut(super::Record<'_>) -> Result<(), Error>,
+    ) -> Result<(Self, u64), Error> {
         let mut sector = [0; 512];
         let (mut store, count) = match device.sectors() {
             SECTORS => {
@@ -91,9 +97,28 @@ impl<D: Device> Storage<D> {
             }
             _ => return Err(Error::Invalid),
         };
-        for seq in 0..count {
-            store.read(seq, &mut sector)?;
-            decode(&sector, seq)?;
+        // Seven sectors fit one guest DMA page including virtio metadata.
+        // Never read through a file header or beyond the committed watermark.
+        let mut window = [[0; 512]; 7];
+        let mut seq = 0;
+        while seq < count {
+            let offset = seq % RECORDS_PER_FILE;
+            let n = (count - seq)
+                .min(RECORDS_PER_FILE - offset)
+                .min(window.len() as u64);
+            let rows = &mut window[..n as usize];
+            match &mut store {
+                Self::Boot(d) => d.read_many(seq + 1, rows)?,
+                Self::Segments(files) => files
+                    .file(seq / RECORDS_PER_FILE)
+                    .map_err(error)?
+                    .read_many(offset + 1, rows)
+                    .map_err(error)?,
+            }
+            for row in rows {
+                visit(decode(row, seq)?)?;
+                seq += 1;
+            }
         }
         // The legacy volume checks the entire unused tail. For the large files
         // check the frontier now and preflight every new extent before writing.
