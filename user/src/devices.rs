@@ -15,6 +15,7 @@ use axon_virtio::{
 pub struct Devices {
     memory: DriverMemory,
     dma_resource: axon_sys::OwnedHandle,
+    irq_resource: axon_sys::OwnedHandle,
     layout: VirtioLayout,
     available: [Option<MatchedTransport<Mmio>>; 32],
     inventory: axon_devmgr::DeviceTree,
@@ -40,7 +41,7 @@ impl Devices {
     pub unsafe fn receive(endpoint: Handle) -> Result<(Self, axon_sys::OwnedHandle), Status> {
         let mut buf = alloc::vec![0; MAX_FRAME];
         let record = axon_sys::ipc::reply_recv(endpoint, None, &mut buf, Instant(0))?;
-        let (memory, layout, reader, dma_resource) =
+        let (memory, layout, reader, dma_resource, irq_resource) =
             VirtioLayout::unpack(record.header, record.payload)?;
         // SAFETY: a distinct entry installed by the kernel for this one-shot receiver.
         let reader = unsafe { axon_sys::OwnedHandle::from_raw(reader) };
@@ -81,10 +82,12 @@ impl Devices {
             }
         }
         let _dma_resource = unsafe { axon_sys::OwnedHandle::from_raw(dma_resource) };
+        let irq_resource = unsafe { axon_sys::OwnedHandle::from_raw(irq_resource) };
         Ok((
             Self {
                 memory,
                 dma_resource: _dma_resource,
+                irq_resource,
                 layout,
                 available,
                 inventory,
