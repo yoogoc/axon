@@ -1,5 +1,6 @@
 //! End-to-end checks: drive the same virtconsole and TCP backend as `run`.
 mod dns;
+mod streams;
 use crate::{qemu, test::ChildGuard};
 use std::{
     error::Error,

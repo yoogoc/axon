@@ -100,8 +100,22 @@ pub(super) fn check(options: &qemu::Options) -> Result<()> {
     term.check(bind, ok)?;
     term.check(r#"call net.socket shutdown {"direction":"Both"}"#, ok)?;
     term.check("call net.socket local_addr {}", closed)?;
+    super::streams::check(&mut term)?;
     shutdown(term, child)?;
     let counts = peer.join().map_err(|_| "Ethernet peer panicked")??;
+    if counts.tcp_exchanges != 3
+        || counts.tcp_triggers != 1
+        || counts.tcp_accepts != 1
+        || counts.tcp_syn.get(&19003) != Some(&3)
+        || counts.tcp_syn.get(&19004) != Some(&1)
+        || counts.tcp_syn.get(&19005) != Some(&1)
+        || counts.tcp_syn.len() != 3
+    {
+        return Err(format!("unexpected TCP wire counts: {counts:?}").into());
+    }
+    println!(
+        "TCP STREAM PASS: Channel grants, short writes, FIN, timeout, RST, listen/accept, stable Scope and no SYN to denied or redirected port"
+    );
     if counts.application != 1 {
         return Err(format!("wrong application datagram count: {counts:?}").into());
     }
