@@ -138,10 +138,38 @@ pub(super) fn follow(term: &mut Terminal) -> Result<()> {
     term.check("journal next", "pending")
 }
 
+pub(super) fn follow_log(term: &mut Terminal) -> Result<()> {
+    term.check(FOLLOW, GRANT)?;
+    term.check(r#"journal range {"first_seq":13,"limit":1}"#, "submitted")?;
+    term.check("journal next", "pending")
+}
+
+pub(super) fn wait_log(term: &mut Terminal) -> Result<()> {
+    // No query, durable write or shutdown may force the batch out here.
+    let deadline = std::time::Instant::now() + super::TIMEOUT;
+    loop {
+        let row = term.command("journal next")?;
+        if row != "pending" {
+            compare(term, 13, row)?;
+            term.check("journal next", "eof")?;
+            println!("LOG FLUSH PASS: follow delivered the timed batch before any storage barrier");
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("unflushed journal log".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub(super) fn next(term: &mut Terminal, seq: u64) -> Result<()> {
+    let row = term.command("journal next")?;
+    compare(term, seq, row)
+}
+
+fn compare(term: &mut Terminal, seq: u64, row: String) -> Result<()> {
     let doc = axon_axi::parse_and_validate(include_str!("../../../axi/axon.journal.axi"))
         .map_err(|_| "bad journal schema")?;
-    let row = term.command("journal next")?;
     let bytes = Codec::for_type(&doc, &[], "Entry")
         .map_err(|_| "bad Entry schema")?
         .encode(&row)

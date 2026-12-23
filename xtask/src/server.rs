@@ -200,6 +200,22 @@ fn minimal(release: bool) -> Result<()> {
     journal::fill(&mut term)?;
     shutdown(term, child)?;
     crate::journal::verify_full(&path)?;
+    let before = std::fs::read(&path)?;
+    let (mut term, child, boot) = launch(&options)?;
+    if !boot.contains("journald: replayed 255 records")
+        || !boot.contains("journald: volume full, 2 early logs in memory only")
+    {
+        return Err("full journal prevented recovery or hid missing backfill".into());
+    }
+    term.check("journal tail", "seq=254 event name=ash/fill bytes=1 ")?;
+    term.check(&format!("call log write {LOG_REQUEST}"), "call: Status(-6)")?;
+    shutdown(term, child)?;
+    if std::fs::read(&path)? != before {
+        return Err("full journal changed on reboot".into());
+    }
+    println!(
+        "FULL RECOVERY PASS: complete history readable, boot and log writes left disk unchanged"
+    );
     std::fs::remove_file(path)?;
     println!("MINIMAL PASS: storage and Realm services without network Slots");
     Ok(())
@@ -429,10 +445,12 @@ fn session(options: &mut qemu::Options, records: u64) -> Result<()> {
             if term.command("journal query log")? != prior {
                 return Err("invalid log was persisted".into());
             }
+            journal::follow_log(&mut term)?;
             term.check(
                 &format!("call log write {LOG_REQUEST}"),
                 r#"[Warn] driver.test: "retry" {"iface": "eth0", "reason": "late"}"#,
             )?;
+            journal::wait_log(&mut term)?;
             check_log(&mut term)?;
         }
         14 => {
