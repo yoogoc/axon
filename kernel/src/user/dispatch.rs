@@ -341,6 +341,9 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn slot_create(&mut self, scope: Handle, key: u64, protocol_id: u64) -> Result<Handle, Status> {
         self.basic.slot_create(scope, key, protocol_id)
     }
+    fn slot_quiesce(&mut self, slot: Handle, pause: u64) -> Result<(), Status> {
+        self.basic.slot_quiesce(slot, pause)
+    }
     fn slot_unbind(&mut self, slot: Handle) -> Result<(), Status> {
         self.basic.slot_unbind(slot)
     }

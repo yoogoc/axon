@@ -42,6 +42,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> EffectTarget for Removal<A> {
 /// Immutable snapshot. Advancing consumes the current hop; no lookup of the
 /// live slot is needed after publication, even across detach or replacement.
 pub struct Route<A: BlockAllocator> {
+    pub(crate) admission: ScopedArc<(), A>,
     pub generation: u64,
     provider: Hop<A>,
     chain: [Option<Hop<A>>; MAX_INTERCEPTORS],
@@ -63,6 +64,7 @@ impl<A: BlockAllocator> Route<A> {
     pub(crate) fn continuation(&self) -> Option<Self> {
         self.chain.get(self.position)?.as_ref()?;
         Some(Self {
+            admission: self.admission.clone(),
             generation: self.generation,
             provider: self.provider.clone(),
             chain: core::array::from_fn(|i| {
@@ -83,6 +85,7 @@ impl<A: BlockAllocator> Route<A> {
     }
 }
 struct State<A: BlockAllocator> {
+    paused: bool,
     generation: u64,
     serial: u64,
     closed: bool,
@@ -90,6 +93,7 @@ struct State<A: BlockAllocator> {
     chain: [Option<Binding<A>>; MAX_INTERCEPTORS],
 }
 pub struct Slot<A: BlockAllocator> {
+    admission: ScopedArc<(), A>,
     header: ObjectHeader<A>,
     changes: ScopedArc<crate::notification::Notification<A>, A>,
     key: u64,
@@ -107,6 +111,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             ObjKind::Slot,
             |header| {
                 Ok(Self {
+                    admission: owner.allocate_arc(())?,
                     changes: crate::notification::Notification::companion(
                         owner,
                         header.base().info().koid,
@@ -115,6 +120,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
                     key,
                     protocol,
                     state: SpinLock::new(State {
+                        paused: false,
                         generation: 0,
                         serial: 0,
                         chain: core::array::from_fn(|_| None),
@@ -234,6 +240,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
             state.chain[pos] = Some(binding);
             None
         } else {
+            state.paused = false;
             state.provider.replace(binding)
         };
         state.generation = generation;
@@ -243,6 +250,21 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
         this.changes.flush();
         Ok(if position.is_some() { id } else { generation })
     }
+    pub fn quiesce(&self, pause: bool) -> Result<(), Status> {
+        let mut state = self.state.lock();
+        if state.closed {
+            return Err(Status::PEER_CLOSED);
+        }
+        if state.provider.is_none() {
+            return Err(Status::NOT_FOUND);
+        }
+        state.paused = pause;
+        if pause && Arc::strong_count(&self.admission) != 1 {
+            return Err(Status::SHOULD_WAIT);
+        }
+        Ok(())
+    }
+
     pub fn unbind(&self) -> Result<(), Status> {
         let mut state = self.state.lock();
         if state.closed {
@@ -299,7 +321,11 @@ impl<A: BlockAllocator + Send + Sync + 'static> Slot<A> {
         if state.closed {
             return Err(Status::PEER_CLOSED);
         }
+        if state.paused {
+            return Err(Status::SHOULD_WAIT);
+        }
         Ok(Route {
+            admission: self.admission.clone(),
             generation: state.generation,
             provider: state
                 .provider

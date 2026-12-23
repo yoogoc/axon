@@ -181,6 +181,7 @@ pub(crate) trait ReplyTarget<A: BlockAllocator>: Send + Sync {
 enum Phase<A: BlockAllocator> {
     Idle,
     Queued {
+        admission: Option<ScopedArc<(), A>>,
         message: Message<A>,
         badge: u64,
         next: Option<Route<A>>,
@@ -210,6 +211,7 @@ pub struct Call<A: BlockAllocator> {
     sequence: u64,
 }
 pub struct Reply<A: BlockAllocator> {
+    _admission: Option<ScopedArc<(), A>>,
     next: Option<Route<A>>,
     badge: u64,
     endpoint: ScopedArc<Endpoint<A>, A>,
@@ -304,13 +306,13 @@ impl<A: BlockAllocator> Endpoint<A> {
         if message.header.flags & MsgHeader::ONEWAY != 0 {
             return Err(Status::INVALID_ARGS);
         }
-        Self::enqueue(route.endpoint(), badge, message, route.continuation(), None)
+        Self::enqueue(route.endpoint(), badge, message, Some(route), None)
     }
     pub(crate) fn submit_async(
         this: &ScopedArc<Self, A>,
         badge: u64,
         message: Message<A>,
-        next: Option<Route<A>>,
+        route: Option<&Route<A>>,
         completion: &ScopedArc<dyn ReplyTarget<A>, A>,
     ) -> Result<Call<A>, Status> {
         if message.header.flags & MsgHeader::ONEWAY != 0 {
@@ -319,15 +321,20 @@ impl<A: BlockAllocator> Endpoint<A> {
         if message.header.protocol != this.protocol {
             return Err(Status::PROTOCOL_MISMATCH);
         }
-        let (call, _) =
-            Self::enqueue(this, badge, message, next, Some(Arc::downgrade(completion)))?;
+        let (call, _) = Self::enqueue(
+            this,
+            badge,
+            message,
+            route,
+            Some(Arc::downgrade(completion)),
+        )?;
         call.ok_or(Status::BAD_STATE)
     }
     fn enqueue(
         this: &ScopedArc<Self, A>,
         badge: u64,
         message: Message<A>,
-        next: Option<Route<A>>,
+        route: Option<&Route<A>>,
         completion: Option<ScopedWeak<dyn ReplyTarget<A>, A>>,
     ) -> Result<(Option<Call<A>>, Option<u64>), Status> {
         let mut state = this.state.lock();
@@ -346,7 +353,8 @@ impl<A: BlockAllocator> Endpoint<A> {
         state.phase = Phase::Queued {
             message,
             badge,
-            next,
+            next: route.and_then(Route::continuation),
+            admission: route.map(|route| route.admission.clone()),
         };
         // Serialize the level snapshot at bind with publication of this edge.
         // Only close() can retire the subscriptions, under the same state lock.
@@ -394,6 +402,7 @@ impl<A: BlockAllocator> Endpoint<A> {
             return Err(Status::NOT_SUPPORTED);
         }
         let Phase::Queued {
+            admission,
             message,
             badge,
             next,
@@ -411,6 +420,7 @@ impl<A: BlockAllocator> Endpoint<A> {
         } else {
             state.phase = Phase::Delivered;
             Some(Reply {
+                _admission: admission,
                 next,
                 badge,
                 endpoint: this.clone(),

@@ -122,9 +122,8 @@ impl<A: BlockAllocator + Send + Sync + 'static> HandleTable<A> {
             list.try_reserve(1).map_err(|_| Status::NO_MEMORY)?;
             list.push(completion.clone());
         }
-        let next = route.as_ref().and_then(Route::continuation);
         let target: ScopedArc<dyn ReplyTarget<A>, A> = completion.clone();
-        match Endpoint::submit_async(&ep, cap.grant().badge, message, next, &target) {
+        match Endpoint::submit_async(&ep, cap.grant().badge, message, route.as_ref(), &target) {
             Ok(call) => {
                 let mut state = completion.state.lock();
                 if matches!(*state, State::Starting) {

@@ -344,6 +344,18 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         )?;
         Ok(slot.protocol_id())
     }
+    fn slot_quiesce(&mut self, slot: Handle, pause: u64) -> Result<(), Status> {
+        if pause > 1 {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.table
+            .lookup_object::<axon_object::slot::Slot<A>>(
+                slot,
+                (self.clock)(),
+                axon_abi::Rights::MANAGE,
+            )?
+            .quiesce(pause == 1)
+    }
     fn slot_unbind(&mut self, slot: Handle) -> Result<(), Status> {
         self.table
             .lookup_object::<axon_object::slot::Slot<A>>(

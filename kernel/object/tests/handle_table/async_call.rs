@@ -280,6 +280,30 @@ fn deferred_attachments_survive_retry_and_close_on_discard_or_cancellation() {
 }
 
 #[test]
+fn quiesce_tracks_deferred_reply_after_async_caller_cancels() {
+    let backend = TestAllocator::new();
+    let owner = scope(&backend, 12);
+    {
+        let table = Table::new(&owner, 2).unwrap();
+        let slot = Slot::new_with(&owner, 9, 0, |slot| Ok(slot.clone())).unwrap();
+        let endpoint = Endpoint::new(&owner).unwrap();
+        Slot::rebind(&slot, &owner, endpoint.clone()).unwrap();
+        let dest = publish(&owner, &table, slot.clone());
+        let port = publish(&owner, &table, Port::new(&owner, 2).unwrap());
+        table
+            .ipc_call_async(&owner, dest, msg(), port, 8, NOW)
+            .unwrap();
+        let reply = Endpoint::receive(&endpoint).unwrap().reply.unwrap();
+        reply.defer().unwrap();
+        table.close(port).unwrap();
+        assert_eq!(slot.quiesce(true), Err(Status::SHOULD_WAIT));
+        assert_eq!(reply.send(msg()), Err(Status::CANCELED));
+        slot.quiesce(true).unwrap();
+    }
+    reclaimed(&backend, owner);
+}
+
+#[test]
 fn slot_rebind_preserves_pending_route_and_releases_it_on_reply() {
     let backend = TestAllocator::new();
     let owner = scope(&backend, 12);

@@ -799,6 +799,8 @@ fn slot_case(
     for (old, new) in [(a, b), (b, a), (a, b)] {
         let pending = client.start(call)?;
         blocked(&pending.thread)?;
+        client.invoke(calls::slot_quiesce(slot, 1), Status::SHOULD_WAIT)?;
+        client.invoke(call, Status::SHOULD_WAIT)?;
         client.invoke(calls::slot_rebind(slot, new), Status::OK)?;
         let ep = resources
             .handles
@@ -811,7 +813,12 @@ fn slot_case(
             .map_err(|_| "old reply")?;
         client.finish(pending, Status::OK)?;
     }
+    client.invoke(calls::slot_quiesce(slot, 2), Status::INVALID_ARGS)?;
+    client.invoke(calls::slot_quiesce(slot, 1), Status::OK)?;
+    client.invoke(call, Status::SHOULD_WAIT)?;
+    client.invoke(calls::slot_quiesce(slot, 0), Status::OK)?;
     client.invoke(calls::slot_unbind(slot), Status::OK)?;
+    client.invoke(calls::slot_quiesce(slot, 1), Status::NOT_FOUND)?;
     client.invoke(calls::slot_unbind(slot), Status::NOT_FOUND)?;
     client.invoke(call, Status::SHOULD_WAIT)?;
     client.invoke(calls::slot_rebind(slot, b), Status::OK)?;
