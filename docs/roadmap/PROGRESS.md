@@ -1528,6 +1528,9 @@
 - **T2.10 IPv6**：`7fbf66d`、`0375d1c`、`800f4e9`。Interface 通过生成的 AXI 服务返回双栈地址及直连路由。宿主验证 IPv4 租约过期仍保留链路本地地址；QEMU 对端校验邻居通告、ICMPv6 校验和及二进制回显。未覆盖全局 IPv6、IPv6 应用套接字或 AAAA。
 - **T2.10 替换**：`b3bcff7`、`7b24899`、`31d5ab5`。单线程暂停接收请求期间一起替换 `net`、`net.socket`、`net.resolver`，包括补丁、回滚和启动重放。宿主注入 apply、末项 rebind 和持久化失败，旧路由及代数保持。QEMU 用 sysgraph 验证仅三个端点 Scope 更换，声明不变，已持有的受限 Slot 可立即新建 TCP 连接和查询未缓存域名。沿用同一 NIC 和协议栈，不是跨进程存量 TCP 状态迁移。
 - **回归 `31d5ab5`**：工作区 908 通过、0 忽略；格式、严格 Clippy、架构 68 文件、AXI 对 main 本地检查通过。QEMU minimal 一次、server 八次正常退出。内核 debug、release、SMP4 各 75/75；故障注入仅 `framework::injected_failure` 失败，后继通过，76/1、退出码 1。boot 单核及四核均 UTEST PASS，跨进程双 VMO 交付正常。
+- **T2.11 / T2.12 订阅**：`dc843e9`、`44cb4a3`、`8635420`、`93e823e`、`ff4f86f`。`call journal tail` 通过受限 Slot 返回真实 Channel；root ash 同时保留一条订阅，每方向 2 × 576 B，接收一次 `journal range`。`next` 只读同 Realm 已提交记录；快照固定打开时边界，跟随空闲返回 pending，关闭先排空再 EOF。TCP 和 Journal 共用 AXI 帧校验。QEMU 比对实时记录、打开后回滚的冻结快照、两项队列读七条与 query 完全一致，重复关闭后 Scope 稳定。
+- **T2.11 写入**：`b27a5a2`、`10566b7`、`6247e26`。外层 Bus 延迟回复，Broker 通过私有 JournalClient 调用绑定 root 的 EventWriter，双 flush 成功才允许分发，不重试丢失的确认。公开 Slot 拒绝相同的合法 DurableEvent；私有写端不能指定序号、时间、Scope，不能跨 Realm 或写入补丁、日志和保留事件。仍为同进程端点和 256 扇区独立启动卷，不是 vfsd 分段文件。
+- **回归 `2fc4cb8`**：工作区 912 通过、0 忽略；格式、工作区和 AArch64 用户态严格 Clippy、架构 68 文件、AXI 对 main 本地检查通过。QEMU minimal 写入 255 条后两次发布均返回 Disconnected，follow 仍 pending；关机后宿主只读重开测试盘，逐序号校验全部事件。八次 server 启动保留原有网络、文件、启动临时层逐字节不变及混合 journal 重放验收。九次 init 均正常退出。
 - **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、通用资源型动态调用、独立驱动 DMA 授权与停机回收、长期多文件服务与多路并发 Stream、独立回写线程、其余文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
