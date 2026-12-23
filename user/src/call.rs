@@ -92,11 +92,12 @@ impl Services {
             return self.console.write_str("call: expected JSON arguments\r\n");
         };
         if matches!(approval, Approval::Runtime)
-            && !(key == "realm" && matches!(method, "apply_patch" | "revert_patch"))
+            && !(key == "realm"
+                && matches!(method, "apply_patch" | "revert_patch" | "dispose_realm"))
         {
             return self
                 .console
-                .write_str("call: --approve is only for realm patch methods\r\n");
+                .write_str("call: --approve requires a realm patch or disposal\r\n");
         }
         let result = if key == "fs" && method == "mount" {
             crate::mmap::call(self, file_client, args.trim_start())
@@ -152,6 +153,16 @@ impl Services {
         let payload = args
             .encode_with_handles(json, 0)
             .map_err(|_| Status::INVALID_ARGS)?;
+        // Bind the grant to the console's typed request, not the received IPC frame.
+        let approval = if matches!(approval, Approval::Runtime) && method == "dispose_realm" {
+            use axon_axi::Message;
+            let request =
+                axon_realmd::manager::wire::DisposeRealmRequest::decode_with_handles(&payload, 0)
+                    .map_err(|_| Status::INVALID_ARGS)?;
+            Approval::Dispose(request.realm)
+        } else {
+            approval
+        };
         let reply = self.exchange(
             key,
             codec.ordinal().into(),

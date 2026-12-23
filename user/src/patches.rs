@@ -70,7 +70,8 @@ impl Services {
         let manager = Manager::new(&mut self.realm, RealmId::ROOT, &revoke);
         let manager = match approval {
             Approval::Denied => manager,
-            _ => manager.approve_once(&mut commit),
+            Approval::Dispose(id) => manager.approve_disposal_once(id),
+            Approval::Runtime | Approval::File(_) => manager.approve_once(&mut commit),
         };
         // Manager methods are synchronous. Reserve the Port driver exclusively
         // for the private Journal RPC inside the approved commit callback.
@@ -173,6 +174,7 @@ pub enum Approval {
     Denied,
     Runtime,
     File(u64),
+    Dispose(u64),
 }
 
 struct Changes<'a> {
@@ -199,7 +201,9 @@ impl Changes<'_> {
                 let id = match approval {
                     Approval::File(id) => *id,
                     Approval::Runtime => self.patches.next_id().map_err(|_| RealmError::Busy)?,
-                    Approval::Denied => return Err(RealmError::PermissionDenied),
+                    Approval::Denied | Approval::Dispose(_) => {
+                        return Err(RealmError::PermissionDenied);
+                    }
                 };
                 let file = PatchFile {
                     id,
