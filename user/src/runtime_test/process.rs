@@ -789,6 +789,59 @@ fn config_rollback(
     }
     group.set_interceptor(name, "hello", false, runtime, &mut events, |_| Ok(()))?;
     greet(runtime)?;
+    let mixed = |enabled| {
+        [
+            ProcessEdit::Intercept(name.into(), "hello".into(), enabled),
+            ProcessEdit::Config(
+                "hello-service".into(),
+                Some(u64::from(enabled).to_le_bytes().to_vec()),
+            ),
+        ]
+    };
+    for enabled in [true, false] {
+        events.clear();
+        let edits = mixed(enabled);
+        if group.commit_batch(&edits, parent, runtime, &mut events, |_| {
+            Err(Status::CANCELED)
+        }) != Err(Status::CANCELED)
+            || !events.is_empty()
+            || alloc::string::String::decode(&greet(runtime)?).as_deref()
+                != Ok(if enabled {
+                    "Hello, Axon!"
+                } else {
+                    "Welcome, Axon!"
+                })
+            || group.interceptor_count(name)
+                != if enabled {
+                    Err(Status::NOT_FOUND)
+                } else {
+                    Ok(2)
+                }
+        {
+            return Err(Status::BAD_STATE);
+        }
+        group.commit_batch(&edits, parent, runtime, &mut events, |_| Ok(()))?;
+        if events.len() != 1
+            || group.provider_endpoint("hello") != Some(endpoint)
+            || alloc::string::String::decode(&greet(runtime)?).as_deref()
+                != Ok(if enabled {
+                    "Welcome, Axon!"
+                } else {
+                    "Hello, Axon!"
+                })
+            || group.interceptor_count(name)
+                != if enabled {
+                    Ok(1)
+                } else {
+                    Err(Status::NOT_FOUND)
+                }
+        {
+            return Err(Status::BAD_STATE);
+        }
+    }
+    axon_rt::println!(
+        "realmd: mixed interceptor and Set commit and rollback preserved live client"
+    );
     drop(client);
     group.stop(runtime)?;
     axon_rt::println!(

@@ -236,11 +236,12 @@ impl<B: ChildBackend> ManagerServer for Manager<'_, B> {
                     .all(|operation| match operation {
                         wire::Operation::Add { .. } => true,
                         wire::Operation::Remove { instance }
+                        | wire::Operation::Intercept { instance, .. }
+                        | wire::Operation::Unintercept { instance, .. }
                         | wire::Operation::Replace { instance, .. }
                         | wire::Operation::Set { instance, .. } => {
                             instance & (1 << 63) != 0 && *instance != crate::builtin::FS_COUNTER
                         }
-                        _ => false,
                     })
             {
                 return Ok(PatchCommand::ProcessBatch(request.patch.operations));

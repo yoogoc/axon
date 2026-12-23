@@ -115,7 +115,7 @@ call hello greet {"name":"Axon"}
 目标包必须保持相同的服务、依赖、重启和 handoff 策略，不能引入硬件权限或拦截器，不支持替换 logd。
 声明 handoff 的进程在线替换时通过 VMO 迁移状态；日志只保存包选择和配置，不保存易失状态。
 
-把针对不同包的 `Set`、`Remove`、`Add`、`Replace` 放入同一个 `operations` 数组即可申请进程批量补丁。
+把针对不同包的 `Set`、`Remove`、`Add`、`Replace`、`Intercept`、`Unintercept` 放入同一个 `operations` 数组即可申请进程批量补丁。
 整批只审批一次，写入一条 AP4 记录（含头和校验最多 468 字节），返回一个 ID，按该 ID 整批撤销。
 同一包重复出现、混入内建操作、目标不受支持或记录过大时整批拒绝。先准备候选进程，再按依赖逆序暂停服务；
 写盘失败会恢复原配置并丢弃候选进程。写盘成功后按已提交状态恢复运行，依赖未就绪的消费者进入 `pending`。
@@ -131,9 +131,11 @@ realm count hello-counter
 call --approve realm apply_patch {"realm":0,"patch":{"layer":"runtime","operations":[{"Unintercept":{"key":"hello","instance":13835058055282163712}}]}}
 ```
 
-AP5 按包名和服务键保存挂载意图，支持 `patch revert <ID>`，不保存进程内计数。多个拦截器按声明顺序排列，
+单操作 AP5 和批量 AP4 按提交顺序解析同一包名和服务键的挂载意图，支持 `patch revert <ID>`，不保存进程内计数。
+例如将 `hello-counter` 的 `Intercept` 和 `hello-service` 的 `Set` 放入同一补丁，写盘失败会同时恢复原配置和路由，
+重启时两者也会一起重放。多个拦截器按声明顺序排列，
 重启时重新分配绑定 ID。`realm ls` 显示状态和重启次数；`realm count` 只适用于 `demo-counter` 二进制。
-`cargo xtask test-plugins --release` 用同一日志盘启动七次，验证交互、跨包替换、配置和成员重放、批量撤销、拦截器及正常退出。
+`cargo xtask test-plugins --release` 用同一日志盘启动八次，验证交互、跨包替换、配置和成员重放、批量撤销、拦截器混合事务及正常退出。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
 `user/Cargo.toml` 中注册二进制，使用 `#[axon_plugin::plugin]`、`axon_plugin::main!` 和
