@@ -2,6 +2,8 @@
 
 mod datagram;
 pub use datagram::DatagramError;
+mod stream;
+pub use stream::{StreamError, StreamId, TcpOptions};
 mod lookup;
 pub use lookup::Lookup;
 #[cfg(test)]
@@ -140,6 +142,7 @@ pub struct Stack<D> {
     echo: SocketHandle,
     dns: lookup::Dns,
     datagram: datagram::DatagramSocket,
+    streams: stream::Streams,
 }
 
 impl<D: Ethernet> Stack<D> {
@@ -164,6 +167,7 @@ impl<D: Ethernet> Stack<D> {
         let dns = lookup::Dns::new(&mut sockets);
         Self {
             datagram: datagram::DatagramSocket::default(),
+            streams: stream::Streams::default(),
             dns,
             adapter,
             iface,
@@ -208,6 +212,7 @@ impl<D: Ethernet> Stack<D> {
         if !self.adapter.io_enabled {
             self.dns.invalidate(&mut self.sockets);
             self.datagram.close(&mut self.sockets);
+            self.streams.clear(&mut self.sockets);
         }
         // Keep timers and the caller making progress even under continuous RX.
         for _ in 0..RX_BUDGET {
@@ -219,6 +224,7 @@ impl<D: Ethernet> Stack<D> {
                 break;
             }
         }
+        self.streams.poll(&mut self.sockets, now_ms);
         self.poll_echo();
         self.iface
             .poll_egress(now, &mut self.adapter, &mut self.sockets);
@@ -228,6 +234,7 @@ impl<D: Ethernet> Stack<D> {
         let address = self.iface.ipv4_addr();
         if previous != address {
             self.datagram.close(&mut self.sockets);
+            self.streams.clear(&mut self.sockets);
         }
         let echo = self.sockets.get_mut::<tcp::Socket>(self.echo);
         if previous != address {

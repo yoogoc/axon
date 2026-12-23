@@ -374,6 +374,82 @@ fn dns_cancellation_timeout_and_lease_loss_close_the_socket() {
     );
 }
 
+fn endpoint(ip: Ipv4Address, port: u16) -> crate::Endpoint {
+    crate::Endpoint {
+        address: crate::Ipv4 {
+            octets: ip.octets(),
+        },
+        port,
+    }
+}
+
+#[test]
+fn outbound_stream_backpressure_fin_and_stale_id() {
+    let mut stack = acquire_lease();
+    let (mut peer, mut iface) = ethernet_peer();
+    let mut sockets = SocketSet::new(Vec::new());
+    let mut server = echo_socket();
+    server.listen((SERVER, 9000)).unwrap();
+    let handle = sockets.add(server);
+    let remote = endpoint(SERVER, 9000);
+    let options = TcpOptions {
+        tx: 4,
+        rx: 128,
+        no_delay: true,
+    };
+    let id = stack.tcp_connect(remote, 0, options).unwrap();
+    assert_eq!(stack.tcp_local(id), Ok(endpoint(CLIENT, 49152)));
+    let mut sent = false;
+    let mut got = false;
+    let mut eof = false;
+    for ms in 5..500 {
+        iface.poll(Instant::from_millis(ms), &mut peer, &mut sockets);
+        let server = sockets.get_mut::<tcp::Socket>(handle);
+        if server.can_recv() {
+            let mut buf = [0; 8];
+            assert_eq!(server.recv_slice(&mut buf), Ok(4));
+            assert_eq!(&buf[..4], b"axon");
+            server.send_slice(b"ok").unwrap();
+            server.close();
+        }
+        stack.adapter.device.rx.append(&mut peer.device.tx);
+        stack.poll(ms);
+        peer.device.rx.append(&mut stack.adapter.device.tx);
+        if !sent && stack.tcp_connected(id).unwrap() {
+            assert_eq!(stack.tcp_send(id, b"axon!"), Ok(Some(4)));
+            assert_eq!(stack.tcp_send(id, b"!"), Ok(None));
+            stack.tcp_shutdown(id, false, true).unwrap();
+            assert_eq!(stack.tcp_send(id, b"!"), Err(StreamError::Closed));
+            sent = true;
+        }
+        if sent {
+            let mut data = [0; 8];
+            match stack.tcp_recv(id, &mut data).unwrap() {
+                Some(0) => {
+                    eof = true;
+                    break;
+                }
+                Some(n) => {
+                    assert_eq!(&data[..n], b"ok");
+                    got = true;
+                }
+                None => (),
+            }
+        }
+    }
+    assert!(got && eof);
+    stack.tcp_release(id, 500);
+    assert_eq!(stack.tcp_local(id), Err(StreamError::Closed));
+    stack.poll(2501);
+    let next = stack.tcp_connect(remote, 0, options).unwrap();
+    assert_ne!(next, id);
+    stack.tcp_cancel(id);
+    assert_eq!(stack.tcp_connected(next), Ok(false));
+    stack.adapter.device.carrier = Some(false);
+    stack.poll(2502);
+    assert_eq!(stack.tcp_local(next), Err(StreamError::Closed));
+}
+
 #[test]
 fn replacement_keeps_the_live_lease_and_accepts_a_new_client() {
     let mut stack = acquire_lease();
