@@ -1,5 +1,5 @@
-//! T2.4 boot patches for the guest's net provider and fs interceptor only.
-//! This small binary format is not the general AXI patch schema.
+//! Durable root layers: AP1 built-ins and AP2 process configuration.
+use alloc::{string::String, vec::Vec};
 
 /// AP1: magic (3), target flags (1), nonzero id (8), CRC-32 (4), little endian.
 pub const PATCH_LEN: usize = 16;
@@ -123,9 +123,87 @@ fn crc32(bytes: &[u8]) -> u32 {
 pub const APPLY: u16 = 0;
 pub const REVERT: u16 = 1;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Layer {
+    Builtin(PatchFile),
+    Process {
+        id: u64,
+        name: String,
+        config: Vec<u8>,
+    },
+}
+
+impl Layer {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Builtin(file) => file.id,
+            Self::Process { id, .. } => *id,
+        }
+    }
+
+    fn process(id: u64, name: &str, config: &[u8]) -> Result<Self, Error> {
+        if id == 0 {
+            return Err(Error::InvalidId);
+        }
+        if matches!(name, "" | "." | "..")
+            || name.len() > u8::MAX as usize
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            || !config.len().is_multiple_of(8)
+            || config.len() > axon_journald::volume::MAX_PAYLOAD - PATCH_LEN - name.len()
+        {
+            return Err(Error::InvalidData);
+        }
+        Ok(Self::Process {
+            id,
+            name: name.into(),
+            config: config.into(),
+        })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Builtin(file) => file.encode().expect("validated patch").to_vec(),
+            Self::Process { id, name, config } => {
+                let mut bytes = Vec::with_capacity(PATCH_LEN + name.len() + config.len());
+                bytes.extend_from_slice(b"AP2");
+                bytes.push(name.len() as u8);
+                bytes.extend_from_slice(&id.to_le_bytes());
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.extend_from_slice(config);
+                bytes.extend_from_slice(&crc32(&bytes).to_le_bytes());
+                bytes
+            }
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if !bytes.starts_with(b"AP2") {
+            return PatchFile::decode(bytes).map(Self::Builtin);
+        }
+        if !(PATCH_LEN..=axon_journald::volume::MAX_PAYLOAD).contains(&bytes.len()) {
+            return Err(Error::InvalidData);
+        }
+        let (id, len) = decode_header(bytes, b"AP2", bytes.len())?;
+        let (name, config) = bytes[12..bytes.len() - 4]
+            .split_at_checked(len as usize)
+            .ok_or(Error::InvalidData)?;
+        Self::process(
+            id,
+            core::str::from_utf8(name).map_err(|_| Error::InvalidData)?,
+            config,
+        )
+    }
+}
+
+pub fn record_id(bytes: &[u8]) -> Result<u64, Error> {
+    Layer::decode(bytes).map(|layer| layer.id())
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct PatchLayers {
-    active: alloc::vec::Vec<PatchFile>,
+    active: Vec<Layer>,
     high_water: u64,
 }
 
@@ -139,7 +217,7 @@ pub struct Effective {
 /// transaction. No allocation is needed after journal publication.
 pub struct Change<'a> {
     layers: &'a mut PatchLayers,
-    patch: PatchFile,
+    patch: Layer,
     remove: Option<usize>,
     next: Effective,
 }
@@ -150,14 +228,23 @@ impl PatchLayers {
         self.high_water.checked_add(1).ok_or(Error::Full)
     }
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.active.iter().map(|p| p.id)
+        self.active.iter().map(Layer::id)
     }
     pub fn effective(&self) -> Effective {
         Self::resolve(self.active.iter())
     }
-    fn resolve<'a>(layers: impl Iterator<Item = &'a PatchFile>) -> Effective {
+    pub fn process_config(&self, package: &str) -> Option<&[u8]> {
+        self.active.iter().rev().find_map(|layer| match layer {
+            Layer::Process { name, config, .. } if name == package => Some(config.as_slice()),
+            _ => None,
+        })
+    }
+    fn resolve<'a>(layers: impl Iterator<Item = &'a Layer>) -> Effective {
         let mut view = Effective::default();
         for layer in layers {
+            let Layer::Builtin(layer) = layer else {
+                continue;
+            };
             if layer.replace_net {
                 view.net = Some(layer.id);
             }
@@ -168,8 +255,13 @@ impl PatchLayers {
         view
     }
     pub fn apply(&mut self, data: &[u8]) -> Result<Change<'_>, Error> {
-        let patch = PatchFile::decode(data)?;
-        if self.ids().any(|id| id == patch.id) {
+        self.stage(Layer::decode(data)?)
+    }
+    pub fn set_process(&mut self, name: &str, config: &[u8]) -> Result<Change<'_>, Error> {
+        self.stage(Layer::process(self.next_id()?, name, config)?)
+    }
+    fn stage(&mut self, patch: Layer) -> Result<Change<'_>, Error> {
+        if self.ids().any(|id| id == patch.id()) {
             return Err(Error::Duplicate);
         }
         self.active.try_reserve(1).map_err(|_| Error::Full)?;
@@ -185,7 +277,7 @@ impl PatchLayers {
         let i = self.ids().position(|n| n == id).ok_or(Error::NotFound)?;
         let next = Self::resolve(self.active[..i].iter().chain(&self.active[i + 1..]));
         Ok(Change {
-            patch: self.active[i],
+            patch: self.active[i].clone(),
             layers: self,
             remove: Some(i),
             next,
@@ -195,8 +287,8 @@ impl PatchLayers {
         match kind {
             APPLY => self.apply(data)?.commit(),
             REVERT => {
-                let patch = PatchFile::decode(data)?;
-                let change = self.revert(patch.id)?;
+                let patch = Layer::decode(data)?;
+                let change = self.revert(patch.id())?;
                 if change.patch != patch {
                     return Err(Error::InvalidData);
                 }
@@ -211,15 +303,41 @@ impl Change<'_> {
     pub fn next(&self) -> Effective {
         self.next
     }
-    pub fn record(&self) -> (u16, [u8; PATCH_LEN]) {
-        let bytes = self.patch.encode().expect("validated patch");
+    pub fn id(&self) -> u64 {
+        self.patch.id()
+    }
+    pub fn process_target(&self) -> Option<(&str, Option<&[u8]>)> {
+        let Layer::Process { name, config, .. } = &self.patch else {
+            return None;
+        };
+        let Some(remove) = self.remove else {
+            return Some((name, Some(config)));
+        };
+        let next =
+            self.layers
+                .active
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, layer)| match layer {
+                    Layer::Process {
+                        name: other,
+                        config,
+                        ..
+                    } if index != remove && other == name => Some(config.as_slice()),
+                    _ => None,
+                });
+        Some((name, next))
+    }
+    pub fn record(&self) -> (u16, Vec<u8>) {
+        let bytes = self.patch.encode();
         (if self.remove.is_some() { REVERT } else { APPLY }, bytes)
     }
     pub fn commit(self) {
         if let Some(i) = self.remove {
             self.layers.active.remove(i);
         } else {
-            self.layers.high_water = self.layers.high_water.max(self.patch.id);
+            self.layers.high_water = self.layers.high_water.max(self.patch.id());
             self.layers.active.push(self.patch);
         }
     }
@@ -229,6 +347,66 @@ impl Change<'_> {
 mod tests {
     use super::Action::*;
     use super::*;
+
+    #[test]
+    fn process_layers_mix_with_ap1_and_revert_by_exact_record() {
+        let mut live = PatchLayers::default();
+        let mut replay = PatchLayers::default();
+        let builtin = encode_patch(7, &[SetFsCounter(true)]).unwrap();
+        for layers in [&mut live, &mut replay] {
+            layers.replay(APPLY, &builtin).unwrap();
+        }
+        let first = 41u64.to_le_bytes();
+        let second = 42u64.to_le_bytes();
+        for config in [first, second] {
+            let change = live.set_process("worker", &config).unwrap();
+            let (kind, bytes) = change.record();
+            assert_eq!(
+                change.process_target(),
+                Some(("worker", Some(config.as_slice())))
+            );
+            change.commit();
+            replay.replay(kind, &bytes).unwrap();
+            assert_eq!(replay, live);
+        }
+        assert_eq!(
+            live.revert(9).unwrap().process_target(),
+            Some(("worker", Some(first.as_slice())))
+        );
+        assert_eq!(
+            live.revert(8).unwrap().process_target(),
+            Some(("worker", Some(second.as_slice())))
+        );
+        let wrong = Layer::process(8, "worker", &second).unwrap().encode();
+        assert_eq!(replay.replay(REVERT, &wrong), Err(Error::InvalidData));
+        for id in [8, 9] {
+            let change = live.revert(id).unwrap();
+            let (kind, bytes) = change.record();
+            change.commit();
+            replay.replay(kind, &bytes).unwrap();
+            assert_eq!(replay, live);
+        }
+        assert_eq!(live.process_config("worker"), None);
+        assert!(live.effective().fs_counter);
+        assert_eq!(live.next_id(), Ok(10));
+    }
+
+    #[test]
+    fn malformed_process_records_never_commit() {
+        let mut layers = PatchLayers::default();
+        for name in ["", ".", "..", "../worker"] {
+            assert!(layers.set_process(name, &[]).is_err());
+        }
+        assert!(layers.set_process("worker", &[1]).is_err());
+        assert!(layers.set_process("worker", &[0; 464]).is_err());
+        let (_, mut bytes) = layers.set_process("worker", &[0; 8]).unwrap().record();
+        for len in 0..bytes.len() {
+            assert!(layers.replay(APPLY, &bytes[..len]).is_err());
+        }
+        bytes[13] ^= 1;
+        assert!(layers.replay(APPLY, &bytes).is_err());
+        assert_eq!(layers, PatchLayers::default());
+    }
 
     #[test]
     fn shadowed_reverts_abort_and_replay() {
@@ -254,7 +432,7 @@ mod tests {
                 live.revert(patch.id)
             }
             .unwrap();
-            assert_eq!(change.record(), (kind, bytes));
+            assert_eq!(change.record(), (kind, bytes.to_vec()));
             let expected = change.next();
             change.commit();
             replay.replay(kind, &bytes).unwrap();

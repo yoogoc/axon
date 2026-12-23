@@ -42,7 +42,7 @@ impl<'a, D> PatchWriter<'a, D> {
                 } else {
                     EventKind::PatchReverted
                 },
-                payload: Bytes(bytes.to_vec()),
+                payload: Bytes(bytes),
             },
         }
     }
