@@ -295,6 +295,14 @@ fn logical_retention_moves_the_visible_floor_without_rewriting_storage() {
 }
 
 #[test]
+fn retention_is_bounded_by_storage_capacity() {
+    let mut volume = Volume::open_or_create(Disk::blank()).unwrap();
+    volume.set_retention(Some(u64::MAX));
+    assert_eq!(volume.retention(), Some(SECTORS - 1));
+    assert_eq!(volume.first_visible(), 0);
+}
+
+#[test]
 fn retention_does_not_expose_buffered_records_before_commit() {
     let mut volume = Volume::open_or_create(Disk::blank()).unwrap();
     for sequence in 0..3 {
