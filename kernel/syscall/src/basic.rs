@@ -531,6 +531,15 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             },
         )
     }
+    fn dma_resource_restrict(&mut self, resource: Handle) -> Result<Handle, Status> {
+        let now = (self.clock)();
+        let authority = self.table.lookup(resource, now, axon_abi::Rights::MANAGE)?;
+        let object = (authority.object().as_ref() as &dyn core::any::Any)
+            .downcast_ref::<axon_object::resource::DmaResource<A>>()
+            .ok_or(Status::BAD_HANDLE)?;
+        let restricted = object.restrict(self.owner, &authority, now)?;
+        self.publish(self.owner, restricted, now)
+    }
     fn proc_bind_exception_port(&mut self, _: Handle, _: Handle) -> Result<(), Status> {
         Err(Status::BAD_STATE)
     }

@@ -347,6 +347,9 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn slot_rebind(&mut self, slot: Handle, provider: Handle) -> Result<(), Status> {
         self.basic.slot_rebind(slot, provider)
     }
+    fn dma_resource_restrict(&mut self, resource: Handle) -> Result<Handle, Status> {
+        self.basic.dma_resource_restrict(resource)
+    }
     fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
         self.basic.endpoint_create(scope, protocol_id)
     }

@@ -34,6 +34,16 @@ impl<A: BlockAllocator + Send + Sync + 'static> DmaResource<A> {
         resource.budget.check_active()?;
         Ok(resource.koid())
     }
+
+    pub fn restrict(
+        &self,
+        owner: &Scope<A>,
+        authority: &CapRef<A>,
+        now: Instant,
+    ) -> Result<ScopedArc<Self, A>, Status> {
+        Self::authorize(authority, now)?;
+        Self::bootstrap(owner)
+    }
 }
 impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for DmaResource<A> {
     fn base(&self) -> &ObjectBase {
