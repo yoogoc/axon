@@ -4,6 +4,8 @@ use axon_hal::{
     interrupt::{IpiKind, IpiTarget, IrqController, IrqNum},
     sync::{Once, SpinLock},
 };
+use axon_kmem::slab::SlabAllocator;
+use axon_object::scope::{ScopedArc, ScopedWeak};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 type IrqChip = <Cpu as Arch>::IrqChip;
@@ -14,6 +16,8 @@ static CHIP: Once<IrqChip> = Once::new();
 static SGI_COUNT: AtomicUsize = AtomicUsize::new(0);
 static IRQ_DEPTH: [AtomicUsize; axon_hal::devices::MAX_CPUS] =
     [const { AtomicUsize::new(0) }; axon_hal::devices::MAX_CPUS];
+type UserIrq = ScopedWeak<axon_object::irq::Irq<SlabAllocator>, SlabAllocator>;
+static USER_IRQS: SpinLock<Vec<Option<UserIrq>>> = SpinLock::new(Vec::new());
 
 pub fn in_handler() -> bool {
     IRQ_DEPTH[axon_hal::diagnostics::cpu_id() as usize].load(Ordering::Relaxed) != 0
@@ -22,6 +26,7 @@ pub fn in_handler() -> bool {
 pub fn init(boot: &<Cpu as Arch>::BootInfo) {
     let chip = IrqChip::initialize(boot);
     *HANDLERS.lock() = vec![None; chip.irq_count() as usize];
+    *USER_IRQS.lock() = vec![None; chip.irq_count() as usize];
     log::info!(
         "GICv3: {} interrupt IDs, CPU interface enabled",
         chip.irq_count()
@@ -53,12 +58,36 @@ pub fn dispatch() {
         if let Some(handler) = handler {
             handler();
         } else {
-            chip.disable(irq).expect("unsupported interrupt");
-            log::warn!(target: "kernel.logd", "masked unhandled IRQ {}", irq.0);
+            let user = USER_IRQS
+                .lock()
+                .get(irq.0 as usize)
+                .and_then(|entry| entry.as_ref().and_then(ScopedWeak::upgrade));
+            if let Some(user) = user {
+                if user.trigger().is_err() {
+                    chip.disable(irq).expect("disable stale IRQ");
+                }
+            } else {
+                chip.disable(irq).expect("unsupported interrupt");
+                log::warn!(target: "kernel.logd", "masked unhandled IRQ {}", irq.0);
+            }
         }
         chip.eoi(irq);
     }
     IRQ_DEPTH[axon_hal::diagnostics::cpu_id() as usize].fetch_sub(1, Ordering::Relaxed);
+}
+
+pub fn register_user(
+    irq: IrqNum,
+    object: &ScopedArc<axon_object::irq::Irq<SlabAllocator>, SlabAllocator>,
+) -> Result<(), &'static str> {
+    let chip = chip();
+    let mut table = USER_IRQS.lock();
+    let slot = table.get_mut(irq.0 as usize).ok_or("IRQ out of range")?;
+    if slot.as_ref().is_some_and(|entry| entry.strong_count() != 0) {
+        return Err("IRQ already registered");
+    }
+    *slot = Some(alloc::sync::Arc::downgrade(object));
+    chip.enable(irq).map_err(|_| "IRQ enable failed")
 }
 fn sgi_probe() {
     SGI_COUNT.fetch_add(1, Ordering::Relaxed);

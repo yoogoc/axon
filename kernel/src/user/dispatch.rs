@@ -351,7 +351,21 @@ impl<H: Handler> Handler for Running<'_, H> {
         self.basic.dma_resource_restrict(resource)
     }
     fn irq_create(&mut self, resource: Handle, number: u64) -> Result<Handle, Status> {
-        self.basic.irq_create(resource, number)
+        let handle = self.basic.irq_create(resource, number)?;
+        let object = self
+            .table
+            .lookup_object::<axon_object::irq::Irq<SlabAllocator>>(
+                handle,
+                crate::time::now(),
+                axon_abi::Rights::MANAGE,
+            )?;
+        if let Err(_) =
+            crate::irq::register_user(axon_hal::interrupt::IrqNum(object.number()), &object)
+        {
+            let _ = self.table.close(handle);
+            return Err(Status::ACCESS_DENIED);
+        }
+        Ok(handle)
     }
     fn irq_bind(&mut self, irq: Handle, port: Handle, key: u64) -> Result<(), Status> {
         self.basic.irq_bind(irq, port, key)
