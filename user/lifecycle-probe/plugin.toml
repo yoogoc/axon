@@ -4,5 +4,8 @@ version = "0.1.0"
 form = "process"
 binary = "process-probe"
 
+[lifecycle]
+restart = { policy = "on-failure" }
+
 [inject]
 telemetry = { protocol = "example.Telemetry@1", optional = true }

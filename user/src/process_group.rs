@@ -1,6 +1,6 @@
 use crate::plugin_process::{Package, PluginProcess, deadline};
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use axon_abi::{Handle, Status};
+use axon_abi::{Handle, Rights, Status};
 use axon_axi::Message;
 use axon_boot::BootFs;
 use axon_plugin::lifecycle::wire::*;
@@ -67,6 +67,7 @@ struct Running<'boot> {
     package: Package<'boot>,
     config: axon_axi::message::Bytes,
     slots: BTreeMap<String, OwnedHandle>,
+    external: BTreeMap<String, OwnedHandle>,
     slot_scope: Option<OwnedHandle>,
     active: Option<Generation>,
     generation: u64,
@@ -94,7 +95,9 @@ impl Running<'_> {
         if self.active.is_some() {
             return Err(Status::BAD_STATE);
         }
-        let process = self.package.launch_instance(parent, resolve)?;
+        let process = self.package.launch_instance(parent, |key| {
+            resolve(key).or_else(|| self.external.get(key))
+        })?;
         let reactor = runtime.reactor();
         let client = InstanceClient {
             slot: Slot::new(reactor.clone(), process.instance_slot()?),
@@ -217,6 +220,14 @@ pub struct Group<'boot> {
 }
 
 impl<'boot> Group<'boot> {
+    pub(crate) fn instance_endpoint(&self, name: &str) -> Option<Handle> {
+        let running = self
+            .instances
+            .iter()
+            .find(|item| item.package.manifest.name == name)?;
+        Some(running.active.as_ref()?.process.endpoint.as_handle())
+    }
+
     pub(crate) fn provider_endpoint(&self, key: &str) -> Option<Handle> {
         self.instances.iter().find_map(|running| {
             running
@@ -349,6 +360,24 @@ impl<'boot> Group<'boot> {
         group.owner = parent_scope;
         for (package, config) in packages {
             let result = (|| {
+                let mut external = BTreeMap::new();
+                if package.manifest.restart != axon_realmd::manager::wire::RestartPolicy::Never {
+                    for dependency in &package.manifest.injects {
+                        let key = &dependency.service.key;
+                        if group.slot(key).is_none()
+                            && let Some(slot) = resolve(key)
+                        {
+                            let rights =
+                                Rights::WRITE | Rights::INSPECT | Rights::TRANSFER | Rights::DUP;
+                            external.insert(key.clone(), slot.restrict(rights)?);
+                        }
+                    }
+                    for key in &package.manifest.resources {
+                        let authority = resolve(key).ok_or(Status::NOT_FOUND)?;
+                        let rights = Rights::MANAGE | Rights::TRANSFER | Rights::DUP;
+                        external.insert(key.clone(), authority.restrict(rights)?);
+                    }
+                }
                 let mut slots = BTreeMap::new();
                 let count = package.manifest.provides.len() as u64;
                 let slot_scope = if count == 0 {
@@ -381,6 +410,7 @@ impl<'boot> Group<'boot> {
                     package,
                     config,
                     slots,
+                    external,
                     slot_scope,
                     active: None,
                     generation: 1,

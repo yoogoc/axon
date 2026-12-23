@@ -104,7 +104,10 @@ fn injection(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
         (slot, endpoint)
     };
     let reactor = runtime.reactor();
+    let calls = alloc::rc::Rc::new(core::cell::Cell::new(0));
+    let observed = calls.clone();
     let _server = runtime.spawn_local(async move {
+        let observed = observed.as_ref();
         Endpoint::new(&reactor, &endpoint, 1)?
             .serve(|request| async move {
                 if request.header.protocol != protocol as u32
@@ -114,6 +117,7 @@ fn injection(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
                     return Err(Status::PROTOCOL_MISMATCH);
                 }
                 let value = u64::decode(&request.payload).map_err(|_| Status::INVALID_ARGS)?;
+                observed.set(observed.get() + 1);
                 (value + 1).encode().map_err(|_| Status::BAD_STATE)
             })
             .await
@@ -127,8 +131,25 @@ fn injection(parent: Handle, fs: &axon_boot::BootFs<'_>) -> Result<(), Status> {
         &mut runtime,
         |key| (key == "telemetry").then_some(&slot),
     )?;
+    let endpoint = group
+        .instance_endpoint("lifecycle-probe")
+        .ok_or(Status::NOT_FOUND)?;
+    fault(endpoint, PROTOCOL_ID as u32)?;
+    let expires = deadline()?;
+    while calls.get() == 1 {
+        if unsafe { axon_sys::clock_get()? } >= expires {
+            return Err(Status::TIMED_OUT);
+        }
+        runtime.block_on(runtime.reactor().sleep(1_000_000))??;
+        group.poll(parent, &mut runtime)?;
+    }
+    if calls.get() != 2 || group.instance_endpoint("lifecycle-probe").is_none() {
+        return Err(Status::BAD_STATE);
+    }
     group.stop(&mut runtime)?;
-    axon_rt::println!("realmd: restricted process import called telemetry, undeclared fs absent");
+    axon_rt::println!(
+        "realmd: restricted process import called telemetry, undeclared fs absent after restart"
+    );
     Ok(())
 }
 
@@ -173,12 +194,29 @@ fn publication(
     Ok(())
 }
 
+fn fault(endpoint: Handle, protocol: u32) -> Result<(), Status> {
+    use axon_abi::{Instant, MsgHeader, ipc::RegisterMessage, syscall::number};
+    let header = MsgHeader {
+        protocol,
+        method: u16::MAX,
+        flags: MsgHeader::ONEWAY,
+        ..Default::default()
+    };
+    axon_sys::ipc_registers(
+        number::IPC_SEND,
+        endpoint,
+        RegisterMessage::new(header, &[])?,
+        Instant(0),
+    )?;
+    Ok(())
+}
+
 fn supervision(
     parent: Handle,
     fs: &axon_boot::BootFs<'_>,
     runtime: &mut Runtime,
 ) -> Result<(), Status> {
-    use axon_abi::{Instant, MsgHeader, Rights, ipc::RegisterMessage, syscall::number};
+    use axon_abi::{Instant, Rights};
     use axon_axi::rpc::Slot as _;
     use axon_realmd::{RestartStatus, manager::wire::Operation};
     let manifest = Package::load(fs, "telemetry-provider")?.manifest;
@@ -206,19 +244,11 @@ fn supervision(
         if call(runtime)? != 42u64.to_le_bytes() {
             return Err(Status::PROTOCOL_MISMATCH);
         }
-        let fault = MsgHeader {
-            protocol,
-            method: u16::MAX,
-            flags: MsgHeader::ONEWAY,
-            ..Default::default()
-        };
-        axon_sys::ipc_registers(
-            number::IPC_SEND,
+        fault(
             group
                 .provider_endpoint("telemetry")
                 .ok_or(Status::NOT_FOUND)?,
-            RegisterMessage::new(fault, &[])?,
-            Instant(0),
+            protocol,
         )?;
         let expires = deadline()?;
         while group.available("telemetry") {
