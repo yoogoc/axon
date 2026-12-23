@@ -1,7 +1,7 @@
 //! Each session exports one fixed mount view and at most one file identity.
 use crate::files::{ROOT_DEVICE, TMP_DEVICE};
 use crate::{
-    file_node::{FileNode, PROTOCOL, ReadStream},
+    file_node::{FileNode, FileStream, PROTOCOL},
     file_pager::MappedFile,
     services::Services,
 };
@@ -73,9 +73,9 @@ enum Open {
 struct DiskFile {
     file: Inode,
     mapped: RefCell<MappedFile>,
-    stream: RefCell<ReadStream>,
 }
 pub struct Session<'a> {
+    stream: RefCell<FileStream>,
     group: Handle,
     host: RefCell<&'a mut Services>,
     pub filesystem: OwnedHandle,
@@ -95,6 +95,7 @@ impl<'a> Session<'a> {
             .try_clone()?;
         Ok(Self {
             group,
+            stream: RefCell::default(),
             host: RefCell::new(host),
             filesystem,
             directory: Publication::new(group, dir::PROTOCOL_ID)?,
@@ -208,6 +209,10 @@ impl<'a> Session<'a> {
         let mut host = self.host.borrow_mut();
         crate::ash::poll_services(&mut host)?;
         let Some(open) = self.disk() else {
+            drop(host);
+            if let Some(&Open::Tmp { id, read_only }) = self.open.get() {
+                self.tmp_node(id, read_only).poll_stream()?;
+            }
             return Ok(None);
         };
         let fault = open
@@ -246,25 +251,23 @@ impl<'a> Session<'a> {
         .map_err(|_| Status::PROTOCOL_MISMATCH)
     }
     pub async fn node_reply(&self, req: Request) -> Result<Owned<Vec<u8>>, Status> {
-        use crate::file_node::{TmpNode, reply};
+        use crate::file_node::reply;
         match self.open.get().ok_or(Status::BAD_STATE)? {
             Open::Disk(open) => reply(&self.file_node(open), req).await,
-            &Open::Tmp { id, read_only } => {
-                reply(
-                    &TmpNode {
-                        host: &self.host,
-                        id,
-                        read_only,
-                    },
-                    req,
-                )
-                .await
-            }
+            &Open::Tmp { id, read_only } => reply(&self.tmp_node(id, read_only), req).await,
+        }
+    }
+    fn tmp_node(&self, id: u64, read_only: bool) -> crate::file_node::TmpNode<'_, 'a> {
+        crate::file_node::TmpNode {
+            group: self.group,
+            stream: &self.stream,
+            host: &self.host,
+            id,
+            read_only,
         }
     }
     pub fn streamed(&self) -> u64 {
-        self.disk()
-            .map_or(0, |open| open.stream.borrow().transferred)
+        self.stream.borrow().transferred
     }
     fn file_node<'b>(
         &'b self,
@@ -274,7 +277,7 @@ impl<'a> Session<'a> {
         FileNode {
             group: self.group,
             region: self.host.borrow().region,
-            stream: &open.stream,
+            stream: &self.stream,
             file: open.file,
             read_at: move |offset, bytes: &mut [u8]| {
                 let mut host = self.host.borrow_mut();
@@ -381,7 +384,6 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
                 Open::Disk(alloc::boxed::Box::new(DiskFile {
                     file,
                     mapped: RefCell::new(mapped),
-                    stream: RefCell::default(),
                 }))
             });
         }

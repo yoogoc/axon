@@ -1,4 +1,4 @@
-//! Command-scoped Node bindings. Only disk files have a pager and read stream.
+//! Command-scoped Node bindings. Only disk files have a pager.
 use crate::file_stream::{self, Entry, HEADER};
 use alloc::{vec, vec::Vec};
 use axon_abi::{Handle, Rights, Status, channel::Side, signals};
@@ -26,18 +26,39 @@ const PAGE: u64 = 4096;
 // then close the sole controller to reclaim the page before the next open.
 struct StreamLease {
     mapping: MappedChannel,
+    mode: StreamMode,
     _scope: OwnedHandle,
 }
 
 #[derive(Default)]
-pub struct ReadStream {
+pub struct FileStream {
     channel: Option<StreamLease>,
     pending: bool,
     pub transferred: u64,
 }
 
-impl ReadStream {
-    fn open(&mut self, group: Handle, region: Handle) -> Result<OwnedHandle, FsError> {
+impl FileStream {
+    fn grant(
+        &mut self,
+        group: Handle,
+        region: Handle,
+        mode: StreamMode,
+    ) -> Owned<OpenStreamResponse> {
+        match self.open(group, region, mode) {
+            Ok(end) => Packet {
+                body: Ok(HandleIndex(0)),
+                handles: vec![end],
+            },
+            Err(error) => plain(Err(error)),
+        }
+    }
+
+    fn open(
+        &mut self,
+        group: Handle,
+        region: Handle,
+        mode: StreamMode,
+    ) -> Result<OwnedHandle, FsError> {
         if self.active().map_err(io)? {
             return Err(FsError::NoSpace);
         }
@@ -62,6 +83,7 @@ impl ReadStream {
         let mapping = unsafe { MappedChannel::map(region, server, layout, Side::A) }.map_err(io)?;
         self.channel = Some(StreamLease {
             mapping,
+            mode,
             _scope: scope,
         });
         Ok(grant)
@@ -92,7 +114,7 @@ impl ReadStream {
 pub struct FileNode<'a, R> {
     pub group: Handle,
     pub region: Handle,
-    pub stream: &'a RefCell<ReadStream>,
+    pub stream: &'a RefCell<FileStream>,
     pub file: Inode,
     pub read_at: R,
     /// The host retains ownership of the file's pager VMO.
@@ -137,11 +159,44 @@ const READ_LIMIT: usize = axon_abi::ipc::IPC_BUFFER_BYTES - ReadResponse::WIDTH.
 
 pub struct TmpNode<'a, 'b> {
     pub host: &'a RefCell<&'b mut crate::services::Services>,
+    pub group: Handle,
+    pub stream: &'a RefCell<FileStream>,
     pub id: u64,
     pub read_only: bool,
 }
 
 impl TmpNode<'_, '_> {
+    fn permitted(&self, file: &axon_vfsd::File, mode: &StreamMode) -> bool {
+        let read = file.mode & 0o400 != 0;
+        let write = !self.read_only && file.mode & 0o200 != 0;
+        match mode {
+            StreamMode::Read => read,
+            StreamMode::Write => write,
+            StreamMode::ReadWrite => read && write,
+        }
+    }
+
+    pub fn poll_stream(&self) -> Result<(), Status> {
+        self.stream.borrow_mut().poll(|op, offset, data| {
+            let mut host = self.host.borrow_mut();
+            let tmp = &mut host.files.tmp;
+            let file = tmp.file(self.id).map_err(|_| FsError::NotFound)?;
+            // A live stream cannot bypass a later mode change.
+            if !self.permitted(file, &op) {
+                return Err(FsError::PermissionDenied);
+            }
+            match op {
+                StreamMode::Read => tmp
+                    .read_at(self.id, offset, data)
+                    .map_err(|_| FsError::NotFound),
+                StreamMode::Write => tmp
+                    .write_at(self.id, offset, data)
+                    .map_err(|_| FsError::NoSpace),
+                StreamMode::ReadWrite => Err(FsError::PermissionDenied),
+            }
+        })
+    }
+
     fn modify<T>(
         &self,
         operation: impl FnOnce(&mut axon_vfsd::Tmpfs) -> Result<T, axon_vfsd::TmpfsError>,
@@ -152,7 +207,7 @@ impl TmpNode<'_, '_> {
             return plain(Err(FsError::NotFound));
         };
         // Check the old mode, not the permissions proposed in an update.
-        if self.read_only || file.mode & 0o200 == 0 {
+        if !self.permitted(file, &StreamMode::Write) {
             return plain(Err(FsError::PermissionDenied));
         }
         plain(operation(tmp).map_err(|_| FsError::NoSpace))
@@ -183,7 +238,7 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
         let Ok(file) = host.files.tmp.file(self.id) else {
             return plain(Err(FsError::NotFound));
         };
-        if file.mode & 0o400 == 0 {
+        if !self.permitted(file, &StreamMode::Read) {
             return plain(Err(FsError::PermissionDenied));
         }
         let mut bytes = vec![0; READ_LIMIT.min(len as usize)];
@@ -207,8 +262,17 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
     async fn mmap(&self, _: Owned<MmapRequest>) -> Owned<MmapResponse> {
         plain(Err(io(Status::NOT_SUPPORTED)))
     }
-    async fn open_stream(&self, _: Owned<OpenStreamRequest>) -> Owned<OpenStreamResponse> {
-        plain(Err(io(Status::NOT_SUPPORTED)))
+    async fn open_stream(&self, request: Owned<OpenStreamRequest>) -> Owned<OpenStreamResponse> {
+        let host = self.host.borrow();
+        let Ok(file) = host.files.tmp.file(self.id) else {
+            return plain(Err(FsError::NotFound));
+        };
+        if !self.permitted(file, &request.body.mode) {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        self.stream
+            .borrow_mut()
+            .grant(self.group, host.region, request.body.mode)
     }
     async fn setattr(&self, request: Owned<SetattrRequest>) -> Owned<SetattrResponse> {
         let update = request.body.update;
@@ -216,39 +280,49 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
     }
 }
 
-impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
-    fn stream_read(&self, entry: &mut Entry) -> Result<u32, FsError> {
-        let request = file_stream::decode::<IoOp>(entry);
-        entry.fill(0);
-        let req = request.map_err(io)?;
-        if req.op != StreamMode::Read {
+impl FileStream {
+    fn transfer(
+        mode: &StreamMode,
+        entry: &mut Entry,
+        perform: &impl Fn(StreamMode, u64, &mut [u8]) -> Result<usize, FsError>,
+    ) -> Result<u32, FsError> {
+        let req = file_stream::decode::<IoOp>(entry).map_err(io)?;
+        // ReadWrite grants two directions; it is never an individual operation.
+        if req.op == StreamMode::ReadWrite || (*mode != StreamMode::ReadWrite && *mode != req.op) {
             return Err(FsError::PermissionDenied);
         }
-        // Check the entire requested buffer before truncating at EOF.
-        let dst = entry[HEADER..]
+        let write = req.op == StreamMode::Write;
+        if !write {
+            entry.fill(0);
+        }
+        // Work on the popped snapshot only, never a live slice of shared memory.
+        let data = entry[HEADER..]
             .get_mut(req.buffer_offset as usize..)
             .and_then(|out| out.get_mut(..req.length as usize))
             .ok_or_else(|| io(Status::INVALID_ARGS))?;
-        let count = self
-            .file
-            .size
-            .saturating_sub(req.offset)
-            .min(dst.len() as u64) as usize;
-        (self.read_at)(req.offset, &mut dst[..count]).map_err(io)?;
+        let count = perform(req.op, req.offset, data)?;
+        if write {
+            entry.fill(0);
+        }
         Ok(count as u32)
     }
 
-    pub fn poll_stream(&self) -> Result<(), Status> {
-        let mut stream = self.stream.borrow_mut();
-        if !stream.active()? || !core::mem::take(&mut stream.pending) {
+    fn poll(
+        &mut self,
+        perform: impl Fn(StreamMode, u64, &mut [u8]) -> Result<usize, FsError>,
+    ) -> Result<(), Status> {
+        if !self.active()? || !core::mem::take(&mut self.pending) {
             return Ok(());
         }
-        let ReadStream {
+        let FileStream {
             channel,
             transferred,
             ..
-        } = &mut *stream;
-        let Some(StreamLease { mapping: end, .. }) = channel else {
+        } = self;
+        let Some(StreamLease {
+            mapping: end, mode, ..
+        }) = channel
+        else {
             return Ok(());
         };
         let mut ring = end.ring_buffer()?;
@@ -261,7 +335,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
                 Err(Status::SHOULD_WAIT) => break,
                 Err(e) => return Err(e),
             }
-            let done = match self.stream_read(&mut entry) {
+            let done = match Self::transfer(mode, &mut entry, &perform) {
                 Ok(n) => IoDone {
                     transferred: n,
                     error: None,
@@ -287,6 +361,19 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
             }
         }
         Ok(())
+    }
+}
+
+impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
+    pub fn poll_stream(&self) -> Result<(), Status> {
+        self.stream.borrow_mut().poll(|op, offset, dst| {
+            if op != StreamMode::Read {
+                return Err(FsError::PermissionDenied);
+            }
+            let count = self.file.size.saturating_sub(offset).min(dst.len() as u64) as usize;
+            (self.read_at)(offset, &mut dst[..count]).map_err(io)?;
+            Ok(count)
+        })
     }
 
     fn view(&self, request: MmapRequest) -> Result<OwnedHandle, FsError> {
@@ -368,12 +455,8 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> NodeResourceServer<OwnedHandle
         if request.body.mode != StreamMode::Read {
             return plain(Err(FsError::PermissionDenied));
         }
-        match self.stream.borrow_mut().open(self.group, self.region) {
-            Ok(end) => Packet {
-                body: Ok(HandleIndex(0)),
-                handles: vec![end],
-            },
-            Err(error) => plain(Err(error)),
-        }
+        self.stream
+            .borrow_mut()
+            .grant(self.group, self.region, request.body.mode)
     }
 }
