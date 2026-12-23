@@ -19,6 +19,7 @@ axon-hal = { path = "hal" }
 axon-object = { path = "object" }
 axon-vm = { path = "vm" }
 axon-process = { path = "process" }
+axon-kmem = { path = "kmem" }
 axon-syscall = { path = "syscall" }
 axon-ktest-macros = { path = "ktest-macros" }
 log = "0.4.28"

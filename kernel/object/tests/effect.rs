@@ -8,6 +8,8 @@ use axon_object::{
     capability::{CapTree, Grant, RevocationTarget},
     effect::{EffectEntry, EffectRegistration, EffectTarget},
     handle_table::HandleTable,
+    irq::Irq,
+    port::Port,
     quota::Quota,
     scope::{Charge, Scope, ScopeState, ScopedArc},
 };
@@ -23,6 +25,35 @@ struct Trace {
     undone: Mutex<Vec<usize>>,
     destroyed: AtomicUsize,
     closed: AtomicUsize,
+}
+
+#[test]
+fn irq_binding_is_revoked_with_scope_and_emits_port_packet() {
+    let owner = Scope::root(
+        Quota {
+            kernel_bytes: 1 << 20,
+            objects: 32,
+            handles: 32,
+            phys_pages: 0,
+        },
+        TestAllocator::new(),
+    )
+    .unwrap();
+    let port = Port::new(&owner, 2).unwrap();
+    let irq = Irq::new(&owner, 44).unwrap();
+    Irq::bind(&irq, &owner, &port, 9).unwrap();
+    irq.trigger().unwrap();
+    let packet = port.try_recv().unwrap();
+    assert_eq!(packet.key, 9);
+    assert_eq!(packet.kind, axon_abi::PacketKind::Irq);
+    assert_eq!(packet.data[0], 44);
+    owner.begin_dispose();
+    assert_eq!(irq.trigger(), Err(Status::NOT_FOUND));
+    drop(irq);
+    drop(port);
+    while owner.try_finish_dispose().is_err() {
+        std::thread::yield_now();
+    }
 }
 impl Trace {
     fn new(scope: &Arc<Owner>) -> Arc<Self> {

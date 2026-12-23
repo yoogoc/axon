@@ -347,6 +347,32 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn slot_rebind(&mut self, slot: Handle, provider: Handle) -> Result<(), Status> {
         self.basic.slot_rebind(slot, provider)
     }
+    fn dma_resource_restrict(&mut self, resource: Handle) -> Result<Handle, Status> {
+        self.basic.dma_resource_restrict(resource)
+    }
+    fn irq_create(&mut self, resource: Handle, number: u64) -> Result<Handle, Status> {
+        let handle = self.basic.irq_create(resource, number)?;
+        let object = self
+            .table
+            .lookup_object::<axon_object::irq::Irq<SlabAllocator>>(
+                handle,
+                crate::time::now(),
+                axon_abi::Rights::MANAGE,
+            )?;
+        if let Err(_) =
+            crate::irq::register_user(axon_hal::interrupt::IrqNum(object.number()), &object)
+        {
+            let _ = self.table.close(handle);
+            return Err(Status::ACCESS_DENIED);
+        }
+        Ok(handle)
+    }
+    fn irq_bind(&mut self, irq: Handle, port: Handle, key: u64) -> Result<(), Status> {
+        self.basic.irq_bind(irq, port, key)
+    }
+    fn irq_ack(&mut self, irq: Handle) -> Result<(), Status> {
+        self.basic.irq_ack(irq)
+    }
     fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
         self.basic.endpoint_create(scope, protocol_id)
     }

@@ -15,6 +15,33 @@ pub struct DmaResource<A: BlockAllocator> {
     budget: ScopeBudget<A>,
     header: ObjectHeader<A>,
 }
+
+pub struct IrqResource<A: BlockAllocator> {
+    budget: ScopeBudget<A>,
+    header: ObjectHeader<A>,
+}
+impl<A: BlockAllocator + Send + Sync + 'static> IrqResource<A> {
+    pub fn bootstrap(owner: &Scope<A>) -> Result<ScopedArc<Self, A>, Status> {
+        owner.create_object(ObjKind::Resource, |header| {
+            Ok(Self {
+                budget: owner.budget(),
+                header,
+            })
+        })
+    }
+    pub fn authorize(&self, authority: &CapRef<A>, now: Instant) -> Result<(), Status> {
+        authority.check(now, Rights::MANAGE)?;
+        if authority.object().koid() != self.koid() {
+            return Err(Status::BAD_HANDLE);
+        }
+        self.budget.check_active()
+    }
+}
+impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for IrqResource<A> {
+    fn base(&self) -> &ObjectBase {
+        self.header.base()
+    }
+}
 impl<A: BlockAllocator + Send + Sync + 'static> DmaResource<A> {
     pub fn bootstrap(owner: &Scope<A>) -> Result<ScopedArc<Self, A>, Status> {
         owner.create_object(ObjKind::Resource, |header| {
@@ -33,6 +60,16 @@ impl<A: BlockAllocator + Send + Sync + 'static> DmaResource<A> {
         let resource = object.downcast_ref::<Self>().ok_or(Status::BAD_HANDLE)?;
         resource.budget.check_active()?;
         Ok(resource.koid())
+    }
+
+    pub fn restrict(
+        &self,
+        owner: &Scope<A>,
+        authority: &CapRef<A>,
+        now: Instant,
+    ) -> Result<ScopedArc<Self, A>, Status> {
+        Self::authorize(authority, now)?;
+        Self::bootstrap(owner)
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for DmaResource<A> {

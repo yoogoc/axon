@@ -112,7 +112,7 @@ fn driver_memory(
     child: &Created,
     root: &Scope<A>,
     window: axon_hal::devices::Region,
-) -> Result<axon_abi::bootstrap::DriverMemory, Status> {
+) -> Result<(axon_abi::bootstrap::DriverMemory, Handle), Status> {
     use axon_abi::bootstrap::DriverMemory;
     use axon_hal::paging::MemoryType;
     use axon_object::resource::MmioResource;
@@ -157,9 +157,10 @@ fn driver_memory(
     )?;
     // Neither the DMA issuer nor a VMO handle leaves the kernel. Init gets
     // only its fixed queue mapping and the corresponding device addresses.
+    let dma_resource = axon_object::resource::DmaResource::bootstrap(root)?;
     let authority = CapTree::new(
         root,
-        axon_object::resource::DmaResource::bootstrap(root)?,
+        dma_resource.clone(),
         Grant {
             rights: Rights::MANAGE,
             badge: 0,
@@ -189,11 +190,15 @@ fn driver_memory(
         axon_vm::vmo::PinnedPages<A, axon_hal::data_frames::RamFrame>,
     > = axon_hal::sync::Once::new();
     QUEUES.set(pin).map_err(|_| Status::BAD_STATE)?;
-    Ok(DriverMemory {
-        mmio: mmio.range.start,
-        dma: dma.range.start,
-        physical,
-    })
+    let dma_handle = export(child, root, dma_resource, Rights::MANAGE)?;
+    Ok((
+        DriverMemory {
+            mmio: mmio.range.start,
+            dma: dma.range.start,
+            physical,
+        },
+        dma_handle,
+    ))
 }
 
 pub fn run(
@@ -316,14 +321,14 @@ pub fn run(
     use axon_abi::bootstrap::Bootstrap;
     let mut payload = [0; 64];
     let drivers = if let Some((window, layout)) = virtio {
-        let memory = driver_memory(&child, &root, window.region())?;
+        let (memory, dma_resource) = driver_memory(&child, &root, window.region())?;
         let drivers = Endpoint::new(&child.scope)?;
         let handle = export(&child, &child.scope, drivers.clone(), Rights::READ)?;
         let reader = export(&child, &root, logger, Rights::READ)?;
         let record = Message::snapshot(
             &child.scope,
             axon_abi::bootstrap::VirtioLayout::HEADER,
-            |body| layout.pack(memory, reader, body),
+            |body| layout.pack(memory, reader, dma_resource, body),
         )?;
         Endpoint::submit(&drivers, 0, record)?;
         handle
