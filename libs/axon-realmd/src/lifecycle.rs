@@ -534,22 +534,79 @@ impl<B: LifecycleBackend> Realm<B> {
         service: &str,
         persist: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let index = self.local(realm, service)?;
-        if self.entries[index].provider.is_none() {
+        self.replace_group_in(realm, &[service], persist)
+    }
+
+    /// Replace several local publications behind one admission gate. The host
+    /// must stop callers for the duration: individual Slot writes are atomic,
+    /// but independent clients could otherwise observe an intermediate route.
+    pub fn replace_group_in(
+        &mut self,
+        realm: RealmId,
+        services: &[&str],
+        persist: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if services.is_empty() {
             return Err(Error::InvalidState);
         }
-        self.publish_with(index, false, |backend, entry, new| {
-            backend
-                .slot_rebind(&entry.slot, new)
-                .map_err(|e| Stage::Rebind.error(e))?;
-            if let Err(error) = persist() {
+        let mut plan = Vec::with_capacity(services.len());
+        for key in services {
+            let index = self.local(realm, key)?;
+            if plan.iter().any(|&(i, _)| i == index) {
+                return Err(Error::Duplicate);
+            }
+            if self.entries[index].provider.is_none() {
+                return Err(Error::InvalidState);
+            }
+            plan.push((index, self.candidate(index, false)?));
+        }
+        let backend = &mut self.nodes.get_mut(&realm).unwrap().backend;
+        let mut staged = Vec::with_capacity(plan.len());
+        let mut bound = 0;
+        let result = (|| {
+            for &(_, candidate) in &plan {
+                staged.push(
+                    backend
+                        .apply(candidate)
+                        .map_err(|e| Stage::Apply.error(e))?,
+                );
+            }
+            for (&(i, _), new) in plan.iter().zip(&staged) {
+                backend
+                    .slot_rebind(&self.entries[i].slot, new)
+                    .map_err(|e| Stage::Rebind.error(e))?;
+                bound += 1;
+            }
+            persist()
+        })();
+        if let Err(error) = result {
+            for &(i, _) in plan[..bound].iter().rev() {
+                let entry = &self.entries[i];
                 backend
                     .slot_rebind(&entry.slot, entry.provider.as_ref().unwrap())
                     .expect("failed to restore provider binding");
-                return Err(error);
             }
-            Ok(())
-        })
+            for new in staged.into_iter().rev() {
+                backend.dispose(new);
+            }
+            return Err(error);
+        }
+        // Install the whole group before retiring the old scopes or notifying
+        // optional consumers. No fallible backend work remains after persist.
+        for (&(i, mut candidate), new) in plan.iter().zip(&mut staged) {
+            let entry = &mut self.entries[i];
+            candidate.lifecycle = Lifecycle::Active;
+            entry.instance = candidate;
+            core::mem::swap(entry.provider.as_mut().unwrap(), new);
+        }
+        for old in staged.into_iter().rev() {
+            backend.dispose(old);
+        }
+        for &(i, _) in &plan {
+            self.notify_change(i, Some(i), Some(i));
+            self.notify_existing(i, &plan);
+        }
+        Ok(())
     }
 
     /// Stateless replacement, without reloading consumers or counting a crash.
@@ -573,23 +630,14 @@ impl<B: LifecycleBackend> Realm<B> {
         })
     }
 
-    fn publish_with(
-        &mut self,
-        index: usize,
-        restart: bool,
-        bind: impl FnOnce(&mut B, &Entry<B>, &mut B::Provider) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    fn candidate(&self, index: usize, restart: bool) -> Result<Instance, Error> {
         if self.entries[index].supervisor.status != RestartStatus::Idle {
             return Err(Error::InvalidState);
         }
         if !self.ready(index) {
             return Err(Error::MissingDependency);
         }
-        let entry = &self.entries[index];
-        let before = self.active(entry.realm, entry.instance.service);
-        let entry = &mut self.entries[index];
-        let backend = &mut self.nodes.get_mut(&entry.realm).unwrap().backend;
-        let mut candidate = entry.instance;
+        let mut candidate = self.entries[index].instance;
         candidate.generation = candidate
             .generation
             .checked_add(1)
@@ -601,6 +649,19 @@ impl<B: LifecycleBackend> Realm<B> {
                 .ok_or(Error::CounterOverflow)?;
         }
         candidate.lifecycle = Lifecycle::Loading;
+        Ok(candidate)
+    }
+
+    fn publish_with(
+        &mut self,
+        index: usize,
+        restart: bool,
+        bind: impl FnOnce(&mut B, &Entry<B>, &mut B::Provider) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut candidate = self.candidate(index, restart)?;
+        let before = self.active(self.entries[index].realm, candidate.service);
+        let entry = &mut self.entries[index];
+        let backend = &mut self.nodes.get_mut(&entry.realm).unwrap().backend;
         let result = backend
             .apply(candidate)
             .map_err(|e| Stage::Apply.error(e))
@@ -621,16 +682,7 @@ impl<B: LifecycleBackend> Realm<B> {
                     backend.dispose(old);
                 }
                 self.notify_change(index, before, Some(index));
-                // A newly applied consumer may have missed earlier publications.
-                let realm = self.entries[index].realm;
-                for dependency in self.entries[index].dependencies {
-                    if let Some(key) = dependency.strip_prefix('?')
-                        && let Some(provider) = self.active(realm, key)
-                        && provider != index
-                    {
-                        self.notify(index, provider, ServiceChange::Added);
-                    }
-                }
+                self.notify_existing(index, &[]);
                 Ok(())
             }
             Err(error) => {
@@ -638,6 +690,20 @@ impl<B: LifecycleBackend> Realm<B> {
                     entry.instance.lifecycle = Lifecycle::Failed;
                 }
                 Err(error)
+            }
+        }
+    }
+
+    // Replay earlier publications, but not providers already sending Rebound.
+    fn notify_existing(&mut self, index: usize, group: &[(usize, Instance)]) {
+        let realm = self.entries[index].realm;
+        for dependency in self.entries[index].dependencies {
+            if let Some(key) = dependency.strip_prefix('?')
+                && let Some(provider) = self.active(realm, key)
+                && provider != index
+                && !group.iter().any(|&(i, _)| i == provider)
+            {
+                self.notify(index, provider, ServiceChange::Added);
             }
         }
     }
