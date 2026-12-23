@@ -51,6 +51,19 @@ impl Console {
         Ok(n)
     }
 
+    pub fn wait_input(&mut self, timeout: Instant) -> Result<(), Status> {
+        if unsafe { axon_sys::port_wait(self.irq_port.as_handle(), timeout) }
+            == Err(Status::TIMED_OUT)
+        {
+            return Ok(());
+        }
+        let status = self.device.0.interrupt_status();
+        if status != 0 {
+            self.device.0.acknowledge_interrupt(status);
+        }
+        unsafe { axon_sys::irq_ack(self.device.1.as_handle()) }
+    }
+
     pub fn send(&mut self, data: &[u8]) -> Result<(), Status> {
         for part in data.chunks(CAPACITY) {
             let buf = Buffer {
