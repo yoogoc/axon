@@ -1,6 +1,6 @@
 //! The console and network queues share one cooperative service loop.
 use crate::{console::INPUT, devices::now_ms, editor::Editor, services::Services};
-use axon_abi::Status;
+use axon_abi::{Instant, Status};
 
 pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
     let mut editor = Editor::new();
@@ -10,9 +10,10 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
         poll_services(&mut host)?;
         let count = host.console.read(&mut input)?;
         if count == 0 {
-            // Poll device queues at most one timer tick apart until IRQ binding.
-            host.runtime
-                .block_on(host.runtime.reactor().sleep(1_000_000))??;
+            let deadline = unsafe { axon_sys::clock_get()? }
+                .0
+                .saturating_add(10_000_000);
+            host.console.wait_input(Instant(deadline))?;
             continue;
         }
         for &byte in &input[..count] {
