@@ -371,8 +371,27 @@ pub(super) fn reject_full_patch(term: &mut Terminal, capacity: u64) -> Result<()
     if !term.command("events patch/applied")?.is_empty() {
         return Err("failed patch notified a subscriber".into());
     }
+    // A rolled-back process must not advance the first visible generation.
+    let before = term.command("realm scope")?;
+    term.check(
+        "realm counter on",
+        "fs counter on calls=0 generation=1 restarts=0",
+    )?;
+    term.check("call fs sync {}", r#"{"Ok":null}"#)?;
+    term.check("realm counter status", "on calls=1 generation=1 restarts=0")?;
+    term.check("realm counter off", "fs counter off")?;
+    super::check_counter_events(
+        term,
+        &[
+            super::counter_event(1, "Active"),
+            super::counter_event(1, "Disposed"),
+        ],
+    )?;
+    if term.command("realm scope")? != before {
+        return Err("post-abort counter Scope drift".into());
+    }
     println!(
-        "PATCH ABORT PASS: full journal rolled back staged interceptor, no follow entry or Scope drift"
+        "PATCH ABORT PASS: full journal preserved generation 1, no spurious callbacks, follow entry or Scope drift"
     );
     Ok(())
 }
