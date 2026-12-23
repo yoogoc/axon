@@ -1509,7 +1509,10 @@
 - **T2.6 / T2.1 / T2.2 Channel**：`9249b61` 限制共享映射不可执行。QEMU release KTEST 75/75，关闭两端后 RO → RX 仍被拒绝，恢复 RW、取消映射后 VMAR 统计复原。`eee1d25` 让 MappedChannel 持有映射并提供有界原子环，消费请求前可检查完成队列容量。`bee77ff` 为 Channel 资源生成两个方向的 AXI 消息类型，资源本身仍为附件索引。
 - **T2.9 只读 Stream**：`b69b80c`、`ef4c592`、`b45085a` 在临时单文件会话中开放一个 `Node.open_stream(Read)`，与 mmap 和 Node.read 共用 pager。每向 4 项，每项 32 字节消息区和 448 字节数据区，偏移限于本项数据区。每代独立子 Scope 持有一页；命令共 256 页，客户端委派 255 页。minimal 和 server 实测受限 Channel、双向满队列、FIFO、越界、EOF、关闭重开，累计字节和映射校验值一致，无额外供页。
 - **T2.3 双向附件**：`9b7c205`、`5bae658` 让独立计数器按原顺序将请求附件转交 NEXT。单核、四核 boot 均核对 43 次 Instance 调用，含 16 轮双 VMO 导入导出；三个 EL0 进程间验证乱序索引、旧句柄失效、原对象别名和受限 Slot 不可复制或改绑。CI 要求两个串口标记。这是生命周期协议测试，不代表任意插件热升级已完成。
-- **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、资源型动态调用、独立驱动 DMA 授权与停机回收、长期多文件服务与可写 Stream、共享写映射和脏页写回、其余文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
+- **T2.2 动态附件**：`33c368b`、`f814b46` 实现动态编解码的附件一一核对和 `MethodCodec::invoke`。`6556918` 保留 16 轮类型化 handoff，再增加 1 轮 JSON 双 VMO 往返，因此 boot 计数改为 45；重复索引在 IPC 前被拒绝，两项均关闭。
+- **T2.12 ash 文件调用**：`df6964d`、`ee96de9`、`81c586e`、`408c6fb`。无附件路径拒绝 JSON 伪造索引；`call fs mount {"device":null,"read_only":true} | lookup {"name":"pages.txt"} | read {"offset":4094,"len":4}` 经独立 EL0 客户端返回 `{"Ok":[65,65,66,66]}`。每步检查实际 Slot 的完整协议号，只将上一步唯一的 Slot 用作下一步目标；末步若返回附件，输出 `result` 和 `closed`，不保留跨命令句柄。仅限 fs 文件会话，不能给任意服务传附件。管理审批不变。
+- **回归 `408c6fb`**：工作区 883 项、格式、工作区及 AArch64 两端严格 Clippy、架构 67 文件、AXI 对 main 检查通过。QEMU 内核 debug、release、SMP4 各 75/75；注入仅预期 1 项失败，76 通过，退出码 1，后继用例通过。单核与四核 boot 均 45 次拦截、UTEST PASS。minimal 和七次 server 均正常退出，两个服务 profile 均 FILE CALL PASS；跨页、EOF、写拒绝、JSON 大小上限、命令前后 Scope 一致。经截获的 mount → lookup → read 仅增加一次根 fs 调用。
+- **仍待交付**：驱动与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、通用资源型动态调用、独立驱动 DMA 授权与停机回收、长期多文件服务与可写 Stream、共享写映射和脏页写回、其余文件系统和网络数据面、分段日志及 profile 组合等尚不完整。
 
 ## 后续阶段
 
