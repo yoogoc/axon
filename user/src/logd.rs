@@ -128,35 +128,21 @@ impl Plugin for Logd {
     type Config = ();
 
     async fn apply(ctx: &Ctx, _: ()) -> Result<(), PluginError> {
-        axon_rt::println!("logd: apply begin");
         let journal = match ctx.remote_slot_clone("journal") {
             Ok(slot) => journal::JournalClient { slot },
-            Err(error) => {
-                axon_rt::println!("logd: journal import failed: {:?}", error);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
         let console = match ctx.remote_slot_clone("dev.console.0") {
             Ok(slot) => console::ConsoleClient { slot },
-            Err(error) => {
-                axon_rt::println!("logd: console import failed: {:?}", error);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
-        axon_rt::println!("logd: imports ready");
         let state = Rc::new(RefCell::new(State {
             logger: Logger::new(64),
             output: Output,
             journal,
             console,
         }));
-        match ctx.provide_remote("log", move |request| write(state.clone(), request)) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                axon_rt::println!("logd: provide failed: {:?}", error);
-                Err(error)
-            }
-        }
+        ctx.provide_remote("log", move |request| write(state.clone(), request))
     }
 }
 
