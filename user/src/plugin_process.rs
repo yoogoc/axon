@@ -292,7 +292,7 @@ impl PluginProcess {
         // once; closing the controller on early return disposes partial loads.
         unsafe {
             let pages = match startup {
-                Startup::Driver { .. } => 20,
+                Startup::Driver { .. } => 18,
                 Startup::Provider | Startup::Interceptor => 128,
                 Startup::Instance(..) => 256,
                 // Keep one page of the command's 256 in the Channel owner's
