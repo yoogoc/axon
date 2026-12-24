@@ -35,6 +35,9 @@ impl Files {
         if let Some(path) = args.strip_prefix("open /") {
             return self.open(host, &format!("/{path}"));
         }
+        if let Some(batch) = args.strip_prefix("batch ") {
+            return self.batch(batch);
+        }
         let mut words = args.split_ascii_whitespace();
         let method = words.next().ok_or(Status::INVALID_ARGS)?;
         let id: u64 = words
@@ -59,13 +62,7 @@ impl Files {
                 file.next(host)
             }
             ("read" | "submit", Some(offset), Some(len), None) => {
-                let range = root::Range {
-                    offset: offset.parse().map_err(|_| Status::INVALID_ARGS)?,
-                    len: len.parse().map_err(|_| Status::INVALID_ARGS)?,
-                };
-                if range.len > MAX_READ || range.offset.checked_add(range.len.into()).is_none() {
-                    return Err(Status::INVALID_ARGS);
-                }
+                let range = parse_range(offset, len)?;
                 if (method == "read" && !file.pending.is_empty())
                     || file.pending.len() >= layout()?.entries() as usize
                 {
@@ -85,6 +82,41 @@ impl Files {
             self.active.swap_remove(index);
         }
         result
+    }
+
+    fn batch(&mut self, batch: &str) -> Result<String, Status> {
+        let mut plan = Vec::new();
+        let mut counts = [0; LIMIT];
+        for item in batch.split(',') {
+            let mut words = item.split_ascii_whitespace();
+            let (Some(id), Some(offset), Some(len), None) =
+                (words.next(), words.next(), words.next(), words.next())
+            else {
+                return Err(Status::INVALID_ARGS);
+            };
+            let id: u64 = id.parse().map_err(|_| Status::INVALID_ARGS)?;
+            let index = self
+                .active
+                .iter()
+                .position(|file| file.id == id)
+                .ok_or(Status::NOT_FOUND)?;
+            counts[index] += 1;
+            if self.active[index].pending.len() + counts[index] > layout()?.entries() as usize {
+                return Err(Status::SHOULD_WAIT);
+            }
+            plan.push((index, parse_range(offset, len)?));
+        }
+        let total = plan.len();
+        for (submitted, (index, range)) in plan.into_iter().enumerate() {
+            if let Err(error) = self.active[index].submit(range) {
+                let failed = self.active.swap_remove(index);
+                return Ok(format!(
+                    "queued {submitted}; file {} closed: {error:?}",
+                    failed.id
+                ));
+            }
+        }
+        Ok(format!("queued {total}"))
     }
 
     fn open(&mut self, host: &mut Services, path: &str) -> Result<String, Status> {
@@ -129,6 +161,17 @@ impl Files {
         self.next = id;
         Ok(format!("opened {id}"))
     }
+}
+
+fn parse_range(offset: &str, len: &str) -> Result<root::Range, Status> {
+    let range = root::Range {
+        offset: offset.parse().map_err(|_| Status::INVALID_ARGS)?,
+        len: len.parse().map_err(|_| Status::INVALID_ARGS)?,
+    };
+    if range.len > MAX_READ || range.offset.checked_add(range.len.into()).is_none() {
+        return Err(Status::INVALID_ARGS);
+    }
+    Ok(range)
 }
 
 impl File {
