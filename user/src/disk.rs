@@ -80,11 +80,17 @@ impl volume::Device for JournalDisk {
             .map_err(|_| Error::Io)
     }
     fn read_many(&mut self, sector: u64, out: &mut [Sector]) -> Result<(), Error> {
-        self.0
-            .0
-            .borrow_mut()
-            .read_sectors(sector, out.as_flattened_mut())
-            .map_err(|_| Error::Io)
+        let bytes = out.as_flattened_mut();
+        let mut current = sector;
+        for chunk in bytes.chunks_mut(crate::block_wire::MAX_READ) {
+            self.0
+                .0
+                .borrow_mut()
+                .read_sectors(current, chunk)
+                .map_err(|_| Error::Io)?;
+            current += (chunk.len() / SECTOR_SIZE) as u64;
+        }
+        Ok(())
     }
     fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error> {
         if sector >= self.sectors() {
