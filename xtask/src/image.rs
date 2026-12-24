@@ -76,12 +76,14 @@ pub fn prepare_composition(
     let mmap_client = fs::read(bin.join("mmap-client"))?;
     let packages = composition.package_files(&bin)?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
+    let rng = fs::read(bin.join("virtio-rng"))?;
     for (name, bytes) in [
         ("init", &init),
         ("utest-runner", &runner),
         ("mmap-client", &mmap_client),
         ("fuzz", &fuzz),
         ("demo-kvd", &kvd),
+        ("virtio-rng", &rng),
     ] {
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
@@ -96,6 +98,7 @@ pub fn prepare_composition(
         ("mmap-client", &mmap_client),
         ("fuzz", &fuzz),
         ("demo-kvd", &kvd),
+        ("virtio-rng", &rng),
         ("profile", &profile_manifest),
         ("realm.patch", realm_patch),
     ];

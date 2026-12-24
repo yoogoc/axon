@@ -15,6 +15,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "virtio-rng"
+path = "src/virtio_rng.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "demo-kvd"
 path = "src/demo_kvd.rs"
 test = false
