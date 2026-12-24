@@ -24,7 +24,9 @@ cargo +nightly-2026-10-01 xtask check-arch
 `realm driver scope dev.rng.0` 查看驱动域的实际用量（`used`）与委派给进程的配额（`delegated`）。
 在测试机执行 `realm driver crash dev.rng.0` 后再次查询：前三次重启后记账应与最初一致，
 第四次会触发熔断，RNG 在本次启动中不再可用，域内已用和委派配额均应归零。
-`realm scope` 显示根域记账；当前 DMA 队列仍从宿主申请，不能仅凭驱动域的物理页数判断队列是否释放。
+`realm scope` 显示根域记账。正常运行时驱动域的 `used.objects` 为 4（IRQ、队列 VMO、pin、进程控制器），
+`used.phys_pages` 是 DMA 队列页数：根盘、日志盘、RNG 各一页，控制台和网卡各两页。
+`delegated.phys_pages` 是驱动进程的页数上限（分别为 20 和 24），不是队列占用。
 
 Apple Silicon 的普通启动默认 HVF，其他宿主默认 TCG；测试默认 TCG。
 TCG 测试使用固定指令时钟 `-icount shift=3,align=off,sleep=off`，验证虚拟计时与
