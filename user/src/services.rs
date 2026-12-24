@@ -227,7 +227,7 @@ impl Services {
                         mounts.ok_or(Status::BAD_STATE)?,
                     )?)
                 }
-                "dev.console.0" => console = Some(Console::open(devices)?),
+                "dev.console.0" => console = Some(Console::open(devices, bootfs)?),
                 "journal" => {
                     // The boot disk must have claimed the first block device.
                     let (volume, layers) = crate::disk::JournalDisk::open(devices)?;

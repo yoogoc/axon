@@ -1,102 +1,117 @@
-//! Single-port virtio console. Keep one receive buffer posted while ash is idle.
-use crate::devices::{Device, Devices};
-use axon_abi::{Instant, Status};
-use axon_virtio::{
-    dma::{Buffer, CAPACITY, Queue},
-    drivers::CONSOLE_DEVICE_ID,
+pub use crate::console_wire::INPUT;
+use crate::{
+    console_wire::*,
+    devices::{Device, Devices},
+    plugin_process::PluginProcess,
 };
+use axon_abi::{Instant, Status, ipc::MAX_FRAME};
+use axon_virtio::dma::CAPACITY;
 use core::fmt;
-
-pub const INPUT: usize = 256;
-const RX: Buffer = Buffer {
-    offset: 0,
-    len: INPUT,
-    writable: true,
-};
 
 pub struct Console {
     device: Device,
-    rx: Queue,
-    tx: Queue,
-    irq_port: axon_sys::OwnedHandle,
+    process: Option<PluginProcess>,
+    frame: alloc::vec::Vec<u8>,
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        if let Some(process) = self.process.take() {
+            let _ = process.dispose_unbound();
+        }
+    }
 }
 
 impl Console {
-    pub fn open(devices: &mut Devices) -> Result<Self, Status> {
-        let mut device = devices.take(CONSOLE_DEVICE_ID, 0, 0)?;
-        let irq_port = devices.irq_port(&device, 1)?;
-        let mut rx = devices.queue(&mut device, 0)?;
-        let tx = devices.queue(&mut device, 1)?;
-        device.0.driver_ready().map_err(|_| Status::BAD_STATE)?;
-        rx.submit(&mut device.0, &[RX])
-            .map_err(|_| Status::BAD_STATE)?;
+    pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
+        let (device, process) = devices.console_worker(fs)?;
         Ok(Self {
             device,
-            rx,
-            tx,
-            irq_port,
+            process: Some(process),
+            frame: alloc::vec![0; MAX_FRAME],
         })
     }
 
+    fn deadline() -> Result<Instant, Status> {
+        Ok(Instant(
+            unsafe { axon_sys::clock_get()? }
+                .0
+                .saturating_add(2_000_000_000),
+        ))
+    }
+
+    fn call(&mut self, method: u16, data: &[u8], deadline: Instant) -> Result<&[u8], Status> {
+        let endpoint = self
+            .process
+            .as_ref()
+            .ok_or(Status::BAD_STATE)?
+            .endpoint
+            .as_handle();
+        let reply = axon_sys::ipc::call(
+            endpoint,
+            header(method, data.len()),
+            data,
+            &mut self.frame,
+            Instant(deadline.0.saturating_add(500_000_000)),
+        )?;
+        if reply.header != header(method, reply.payload.len()) {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        Ok(reply.payload)
+    }
+
     pub fn read(&mut self, data: &mut [u8; INPUT]) -> Result<usize, Status> {
-        let Some(n) = self.rx.poll().map_err(|_| Status::BAD_STATE)? else {
+        let reply = self.call(READ, &[], Self::deadline()?)?;
+        if reply.is_empty() {
             return Ok(0);
-        };
-        self.ack_irq()?;
-        self.rx
-            .read(0, &mut data[..n])
-            .map_err(|_| Status::BAD_STATE)?;
-        self.rx
-            .submit(&mut self.device.0, &[RX])
-            .map_err(|_| Status::BAD_STATE)?;
-        Ok(n)
+        }
+        let len = reply.len() - 1;
+        if reply[0] != COMPLETE || len > INPUT {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        data[..len].copy_from_slice(&reply[1..]);
+        self.device.0.notify_queue(0);
+        Ok(len)
     }
 
     pub fn wait_input(&mut self, timeout: Instant) -> Result<(), Status> {
-        if unsafe { axon_sys::port_wait(self.irq_port.as_handle(), timeout) }
-            == Err(Status::TIMED_OUT)
-        {
-            return Ok(());
-        }
-        self.ack_irq()
+        self.wait(WAIT, timeout)
     }
 
-    fn ack_irq(&mut self) -> Result<(), Status> {
-        let status = self.device.0.interrupt_status();
-        if status != 0 {
-            self.device.0.acknowledge_interrupt(status);
+    fn wait(&mut self, method: u16, deadline: Instant) -> Result<(), Status> {
+        loop {
+            let &[flags] = self.call(method, &deadline.0.to_le_bytes(), deadline)? else {
+                return Err(Status::PROTOCOL_MISMATCH);
+            };
+            if flags & !(INTERRUPT | COMPLETE) != 0 || (method == WAIT && flags & COMPLETE != 0) {
+                return Err(Status::PROTOCOL_MISMATCH);
+            }
+            if flags & INTERRUPT != 0 {
+                let status = self.device.0.interrupt_status();
+                if status != 0 {
+                    self.device.0.acknowledge_interrupt(status);
+                }
+                unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
+            }
+            if method == WAIT || flags & COMPLETE != 0 {
+                return Ok(());
+            }
+            if flags == 0 || unsafe { axon_sys::clock_get()? }.0 >= deadline.0 {
+                return Err(Status::TIMED_OUT);
+            }
         }
-        unsafe { axon_sys::irq_ack(self.device.1.as_handle()) }
     }
 
     pub fn send(&mut self, data: &[u8]) -> Result<(), Status> {
         for part in data.chunks(CAPACITY) {
-            let buf = Buffer {
-                offset: 0,
-                len: part.len(),
-                writable: false,
-            };
-            self.tx.write(0, part).map_err(|_| Status::BAD_STATE)?;
-            self.tx
-                .submit(&mut self.device.0, &[buf])
-                .map_err(|_| Status::BAD_STATE)?;
-            self.wait_tx()?;
+            let deadline = Self::deadline()?;
+            if !self.call(WRITE, part, deadline)?.is_empty() {
+                return Err(Status::PROTOCOL_MISMATCH);
+            }
+            self.device.0.notify_queue(1);
+            self.wait(COLLECT, deadline)?;
         }
         Ok(())
-    }
-
-    fn wait_tx(&mut self) -> Result<(), Status> {
-        let deadline = unsafe { axon_sys::clock_get()? }
-            .0
-            .saturating_add(2_000_000_000);
-        loop {
-            if self.tx.poll().map_err(|_| Status::BAD_STATE)?.is_some() {
-                return Ok(());
-            }
-            let (_, _, _, _, _, _, _) =
-                unsafe { axon_sys::port_wait(self.irq_port.as_handle(), Instant(deadline)) }?;
-            self.ack_irq()?;
-        }
     }
 }
 
