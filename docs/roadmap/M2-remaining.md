@@ -70,7 +70,7 @@
 
 1. **独立 vfsd 边界**：Server 的受监督 vfsd 进程通过 `dev.blk.0` Slot 和只读队列长期挂载 ext4，提供 `vfs.root` 文件读取、目录分页和文件流；`supervisor.status` 只报告启动时的设备信息。通用 `fs` 服务和 pager 仍在 init 内，尚需验证驱动重启和进程异常退出后的资源回收。
 2. **长生命周期文件 owner**：Server 的 ash 可用 `file open /etc/motd`、`file read 1 0 16`、`file close 1` 跨命令使用只读根卷。每个打开的文件独占一个 Channel 和子 Scope，最多同时打开两个，每次读取最多 448 字节。编号仅在本地会话中有效。尚需扩展到可写文件、通用 Node 和多客户端。
-3. **多文件/多 stream 并发**：当前已覆盖有界单文件 stream、mmap 和若干双向操作，但尚未提供完整的长驻多文件、多 stream 并发 owner 模型及其回收证明。
+3. **多文件/多 stream 并发**：只读根卷可用 `file submit <id> <offset> <len>` 或 `file batch 1 0 3,2 4094 4` 提交读取，再用 `file next <id>` 按流领取 FIFO 结果。每个流最多两个未领取请求，满队列返回 `SHOULD_WAIT`，关闭只取消本流。尚需在可写文件和多个独立客户端间验证并发与异常回收；块设备读取仍同步执行。
 4. **独立 writeback thread**：当前写回由协作循环、sync 或命令结束驱动，不是独立后台写回线程；需要补齐线程生命周期、失败重试和 shutdown drain。
 5. **FAT 文件系统**：当前已验收的主要是 tmpfs 和只读 ext4；`fs-fat` 的通用挂载、读写、目录和 ESP 使用路径尚未完成 M2 级验收。
 6. **更完整的文件协议面**：`unlink`、`rename`、`link`、`symlink` 及其跨挂载点、权限、循环和并发语义尚未形成完整通用验收；现有实现集中在已覆盖的 mount、lookup、read/write、stream、mmap、目录枚举和 tmpfs 操作。

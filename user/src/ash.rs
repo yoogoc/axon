@@ -29,8 +29,10 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
+                    host.console
+                        .send(b"file batch <id> <offset> <len>, <id> <offset> <len> ...\r\n")?;
                     host.console.send(
-                        b"file open /path | file read <id> <offset> <len> | file close <id>\r\n",
+                        b"file open /path | file read <id> <offset> <len> | file close <id>\r\nfile submit <id> <offset> <len> | file next <id> (2 pending per file, max 448 bytes)\r\n",
                     )?;
                     host.console.send(
                         b"realm driver replace --approve <key> <generation> original|next\r\n",
