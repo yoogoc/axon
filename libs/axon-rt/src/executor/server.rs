@@ -8,7 +8,7 @@ use axon_abi::{
     ipc::{MAX_DEFERRED_REPLIES, MAX_FRAME},
     signals::{PEER_CLOSED, READABLE},
 };
-use axon_axi::rpc::Packet;
+use axon_axi::{dynamic::Error, message::WireResult, rpc::Packet};
 use axon_sys::OwnedHandle;
 use core::{
     future::{Future, poll_fn},
@@ -155,6 +155,31 @@ impl<'a> Endpoint<'a> {
     where
         F: Future<Output = Result<Packet<Vec<u8>, OwnedHandle>, Status>>,
     {
+        self.serve_inner(|request| {
+            let work = handler(request);
+            async move { work.await.map(Some) }
+        })
+        .await
+    }
+
+    pub async fn serve_axi_resources<F>(
+        &self,
+        mut handler: impl FnMut(Request) -> F,
+    ) -> Result<(), Status>
+    where
+        F: Future<Output = WireResult<Packet<Vec<u8>, OwnedHandle>>>,
+    {
+        self.serve_inner(|request| {
+            let work = handler(request);
+            async move { isolate_wire_error(work.await) }
+        })
+        .await
+    }
+
+    async fn serve_inner<F>(&self, mut handler: impl FnMut(Request) -> F) -> Result<(), Status>
+    where
+        F: Future<Output = Result<Option<Packet<Vec<u8>, OwnedHandle>>, Status>>,
+    {
         let mut buffer = vec![0; MAX_FRAME];
         let mut tasks = Vec::with_capacity(self.limit);
         loop {
@@ -184,7 +209,7 @@ impl<'a> Endpoint<'a> {
                     let work = handler(request);
                     tasks.push(Box::pin(async move {
                         let response = work.await?;
-                        if let Some(reply) = reply {
+                        if let (Some(reply), Some(response)) = (reply, response) {
                             reply.send(header, response)?;
                         }
                         Ok::<(), Status>(())
@@ -204,5 +229,37 @@ impl<'a> Endpoint<'a> {
             })
             .await;
         }
+    }
+}
+
+fn isolate_wire_error<T>(result: WireResult<T>) -> Result<Option<T>, Status> {
+    match result {
+        Ok(response) => Ok(Some(response)),
+        Err(
+            Error::UnknownProtocol
+            | Error::UnknownMethod
+            | Error::InvalidWire
+            | Error::LimitExceeded,
+        ) => Ok(None),
+        Err(_) => Err(Status::PROTOCOL_MISMATCH),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_frames_do_not_abort_following_calls() {
+        let requests = [Err(Error::UnknownMethod), Err(Error::InvalidWire), Ok(42)];
+        let replies = requests
+            .into_iter()
+            .map(isolate_wire_error)
+            .collect::<Result<Vec<_>, _>>();
+        assert_eq!(replies, Ok(vec![None, None, Some(42)]));
+        assert_eq!(
+            isolate_wire_error::<()>(Err(Error::InvalidSchema)),
+            Err(Status::PROTOCOL_MISMATCH)
+        );
     }
 }
