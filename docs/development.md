@@ -64,6 +64,11 @@ cargo xtask run --profile minimal --composition examples/process-profile.yml --r
 ```
 
 `--profile` 选择虚拟设备，`--composition` 指定完整 YAML，基础 `bundles` 顺序必须与设备配置一致。
+`drivers` 按服务键声明 `plugin`、`slot`、`irq` 和 `dma_pages`。自定义组合省略该字段时继承所选 profile；
+显式列表必须完整匹配当前 QEMU 设备布局，不能交换两块盘、重复服务或扩大授权。Boot 只有 RNG，
+Minimal 有 RNG、根盘、控制台和日志盘，Server 再加网卡。打包器按固定顺序编码 `drivers.bin`，
+内核与 init 用同一校验器复核，内核还比对设备 ID 和 DTB IRQ。普通进程包不能请求平台 IRQ 或 DMA 签发句柄。
+每个驱动域只能认领一个槽，申请对应中断和一组指定页数的 DMA 队列。旧队列物理页未释放时不能再次申请。
 自定义组合按配置文件内容摘要使用独立日志盘，不会重放默认 `minimal` 的补丁。
 `examples/process-profile.yml` 通过 `process_bundles: [probe]` 引入
 `bundles/probe/processes.yml`。其中 `packages` 选择要打包的 `user/<名称>/plugin.toml`，
