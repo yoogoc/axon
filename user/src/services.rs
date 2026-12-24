@@ -250,7 +250,7 @@ impl Services {
                     bus = Some((broker, session));
                 }
                 "realm" | "sysgraph" | "devmgr" | "log" => {}
-                "dev.net.0" => nic = Some(Nic::open(devices)?),
+                "dev.net.0" => nic = Some(Nic::open(devices, bootfs)?),
                 "net.resolver" if network.is_some() && rng.is_some() => {}
                 "net.socket" if network.is_some() && bus.is_some() && rng.is_some() => {}
                 "net" => {

@@ -3,7 +3,8 @@
 extern crate alloc;
 mod ash;
 mod block_wire;
-mod console_wire;
+mod duplex_wire;
+mod duplex;
 mod call;
 mod console;
 mod counter;
@@ -34,7 +35,7 @@ mod runtime_test;
 mod services;
 mod tmp_pager;
 #[global_allocator]
-static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
+static HEAP: axon_rt::heap::Heap<96> = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, Status, ipc::RegisterMessage, syscall::number};
 use axon_boot::{BootFs, elf::Elf};
 
@@ -247,7 +248,10 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
 }
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    axon_rt::println!("init panic: {info}");
+    axon_rt::println!("init failure: {}", info.message());
+    if let Some(location) = info.location() {
+        axon_rt::println!("init panic: {location}");
+    }
     fail()
 }
 fn fail() -> ! {

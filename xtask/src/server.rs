@@ -1561,6 +1561,9 @@ fn check_entropy(term: &mut Terminal) -> Result<()> {
 }
 
 fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
+    if boot.contains("devmgr: dev.net.0 worker=virtio-net queues=0,1 irq=bound") != network {
+        return Err("network driver process does not match profile".into());
+    }
     for disk in ["dev.blk.0", "journal"] {
         if !boot.contains(&format!(
             "devmgr: {disk} worker=virtio-blk queue=0 irq=bound"

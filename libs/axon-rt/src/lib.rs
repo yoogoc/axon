@@ -20,10 +20,10 @@ use axon_abi::{
 /// Call once from the initial process with the kernel-supplied entry handles.
 /// Keep the log handle and the heap mapping in the supplied root VMAR alive
 /// for the remainder of the process. No other thread may initialize the heap.
-pub unsafe fn start_init(
+pub unsafe fn start_init<const WORDS: usize>(
     boot: Handle,
     completion: Handle,
-    heap: &'static heap::Heap,
+    heap: &'static heap::Heap<WORDS>,
 ) -> Result<Bootstrap, Status> {
     let empty = RegisterMessage::new(Default::default(), &[])?;
     let msg = axon_sys::ipc_registers(number::IPC_REPLY_RECV, boot, empty, Instant(u64::MAX))?;

@@ -1,44 +1,30 @@
 mod interface;
-use crate::devices::{Device, Devices, now_ms, wait};
+use crate::{
+    devices::{Devices, now_ms},
+    duplex::Duplex,
+    duplex_wire::NET,
+};
 use axon_abi::Status;
 use axon_netd::stack::{Ethernet, Stack};
 use axon_virtio::{
-    dma::{Buffer, Queue},
     drivers::NET_DEVICE_ID,
     net::{self, VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS},
 };
 
-// VIRTIO_F_VERSION_1 includes num_buffers even without mergeable RX.
-const HEADER: usize = 12;
-const RECEIVE: Buffer = Buffer {
-    offset: 0,
-    len: HEADER + 1514,
-    writable: true,
-};
-
 pub struct Nic {
-    device: Device,
-    rx: Queue,
-    tx: Queue,
+    worker: Duplex,
     mac: [u8; 6],
 }
 
 impl Nic {
-    pub fn open(devices: &mut Devices) -> Result<Self, Status> {
-        let mut device = devices.take(NET_DEVICE_ID, VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS)?;
+    pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
+        let device = devices.take(NET_DEVICE_ID, VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS)?;
         let mac = net::mac(&device.0).ok_or(Status::BAD_STATE)?;
         if mac[0] & 1 != 0 || mac == [0; 6] {
             return Err(Status::INVALID_ARGS);
         }
-        let mut rx = devices.queue(&mut device, 0)?;
-        let tx = devices.queue(&mut device, 1)?;
-        device.0.driver_ready().map_err(|_| Status::BAD_STATE)?;
-        rx.submit(&mut device.0, &[RECEIVE])
-            .map_err(|_| Status::BAD_STATE)?;
         Ok(Self {
-            device,
-            rx,
-            tx,
+            worker: devices.duplex_worker(fs, device, NET)?,
             mac,
         })
     }
@@ -70,32 +56,15 @@ impl Ethernet for Nic {
         self.mac
     }
     fn link_up(&self) -> Option<bool> {
-        net::link_up(&self.device.0)
+        net::link_up(&self.worker.device.0)
     }
     fn receive(&mut self, frame: &mut [u8]) -> Option<usize> {
-        let size = self.rx.poll().expect("invalid virtio-net completion")?;
-        let len = size
-            .checked_sub(HEADER)
-            .filter(|&n| n >= 14 && n <= frame.len());
-        if let Some(len) = len {
-            self.rx.read(HEADER, &mut frame[..len]).expect("bounded RX");
-        }
-        self.rx
-            .submit(&mut self.device.0, &[RECEIVE])
-            .expect("rearm RX");
-        len
+        let len = self.worker.read(frame).ok()?;
+        (len >= 14).then_some(len)
     }
     fn send(&mut self, frame: &[u8]) {
-        let buf = Buffer {
-            offset: 0,
-            len: HEADER + frame.len(),
-            writable: false,
-        };
-        self.tx.write(0, &[0; HEADER]).expect("TX header");
-        self.tx.write(HEADER, frame).expect("TX frame");
-        self.tx
-            .submit(&mut self.device.0, &[buf])
-            .expect("submit TX");
-        wait(&mut self.tx).expect("complete TX");
+        if let Err(error) = self.worker.send(frame) {
+            axon_rt::println!("netd: virtio-net TX failed: {error:?}");
+        }
     }
 }

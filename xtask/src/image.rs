@@ -79,6 +79,7 @@ pub fn prepare_composition(
     let rng = fs::read(bin.join("virtio-rng"))?;
     let blk = fs::read(bin.join("virtio-blk"))?;
     let console = fs::read(bin.join("virtio-console"))?;
+    let net = fs::read(bin.join("virtio-net"))?;
     for (name, bytes) in [
         ("init", &init),
         ("utest-runner", &runner),
@@ -88,6 +89,7 @@ pub fn prepare_composition(
         ("virtio-rng", &rng),
         ("virtio-blk", &blk),
         ("virtio-console", &console),
+        ("virtio-net", &net),
     ] {
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
@@ -105,6 +107,7 @@ pub fn prepare_composition(
         ("virtio-rng", &rng),
         ("virtio-blk", &blk),
         ("virtio-console", &console),
+        ("virtio-net", &net),
         ("profile", &profile_manifest),
         ("realm.patch", realm_patch),
     ];

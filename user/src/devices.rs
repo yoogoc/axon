@@ -14,19 +14,16 @@ use axon_virtio::{
 
 pub struct Devices {
     scope: Handle,
-    memory: DriverMemory,
     dma_resource: axon_sys::OwnedHandle,
     irq_resource: axon_sys::OwnedHandle,
     layout: VirtioLayout,
     available: [Option<MatchedTransport<Mmio>>; 32],
     inventory: axon_devmgr::DeviceTree,
     pending: Option<alloc::string::String>,
-    pages: u8,
 }
 pub struct Device(
     pub Transport<Mmio>,
     pub axon_sys::OwnedHandle,
-    pub usize,
     Option<DmaWindow>,
 );
 
@@ -70,17 +67,11 @@ impl DmaWindow {
     }
 }
 
-pub struct DeviceCaps {
-    pub mmio: u64,
-    pub irq: u16,
-    pub dma: axon_sys::OwnedHandle,
-    pub irq_handle: axon_sys::OwnedHandle,
-}
 impl Drop for Device {
     fn drop(&mut self) {
         // Do not reclaim the driver's DMA pages while its queues are live.
         if let Err(error) = self.0.reset() {
-            if let Some(page) = self.3.take() {
+            if let Some(page) = self.2.take() {
                 core::mem::forget(page);
             }
             axon_rt::println!("virtio: reset during device cleanup failed: {error:?}");
@@ -93,39 +84,42 @@ fn driver_error(error: Error) -> Status {
     Status::BAD_STATE
 }
 impl Devices {
-    pub fn console_worker(
+    pub fn duplex_worker(
         &mut self,
         fs: &axon_boot::BootFs<'static>,
-    ) -> Result<(Device, PluginProcess), Status> {
-        let image = axon_boot::elf::Elf::parse(
-            fs.get("virtio-console").ok_or(Status::NOT_FOUND)?,
-            183,
-            0x6000_0000,
-        )
-        .map_err(|_| Status::INVALID_ARGS)?;
-        let mut device = self.take(axon_virtio::drivers::CONSOLE_DEVICE_ID, 0, 0)?;
+        mut device: Device,
+        protocol: u32,
+    ) -> Result<crate::duplex::Duplex, Status> {
+        let (key, name) = match protocol {
+            crate::duplex_wire::PROTOCOL => ("dev.console.0", "virtio-console"),
+            crate::duplex_wire::NET => ("dev.net.0", "virtio-net"),
+            _ => return Err(Status::INVALID_ARGS),
+        };
+        let image =
+            axon_boot::elf::Elf::parse(fs.get(name).ok_or(Status::NOT_FOUND)?, 183, 0x6000_0000)
+                .map_err(|_| Status::INVALID_ARGS)?;
         let issuer = unsafe {
             axon_sys::OwnedHandle::from_raw(axon_sys::dma_resource_restrict(
                 self.dma_resource.as_handle(),
             )?)
         };
-        let window = device.3.insert(DmaWindow::allocate(issuer.as_handle(), 2)?);
+        let window = device.2.insert(DmaWindow::allocate(issuer.as_handle(), 2)?);
         Queue::configure(&mut device.0, 0, window.physical).map_err(driver_error)?;
         Queue::configure(&mut device.0, 1, window.physical + DriverMemory::PAGE)
             .map_err(driver_error)?;
         let process = PluginProcess::driver(
             self.scope,
             &image,
-            "virtio-console",
-            crate::console_wire::PROTOCOL,
+            name,
+            protocol,
             window.vmo.as_handle(),
             window.physical,
             &device.1,
         )?;
         device.0.driver_ready().map_err(driver_error)?;
         device.0.notify_queue(0);
-        axon_rt::println!("devmgr: dev.console.0 worker=virtio-console queues=0,1 irq=bound");
-        Ok((device, process))
+        axon_rt::println!("devmgr: {key} worker={name} queues=0,1 irq=bound");
+        Ok(crate::duplex::Duplex::new(device, process, protocol))
     }
 
     pub fn resource_authority(&self, key: &str) -> Option<&axon_sys::OwnedHandle> {
@@ -189,14 +183,12 @@ impl Devices {
         Ok((
             Self {
                 scope,
-                memory,
                 dma_resource: _dma_resource,
                 irq_resource,
                 layout,
                 available,
                 inventory,
                 pending: None,
-                pages: 0,
             },
             reader,
         ))
@@ -237,66 +229,7 @@ impl Devices {
             "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
             self.layout.irqs[i]
         );
-        Ok(Device(transport, irq, i, None))
-    }
-
-    pub fn bind_irq(
-        &self,
-        device: &Device,
-        port: &axon_sys::OwnedHandle,
-        key: u64,
-    ) -> Result<(), Status> {
-        unsafe { axon_sys::irq_bind(device.1.as_handle(), port.as_handle(), key) }
-    }
-    pub fn capabilities(&self, device: &Device) -> Result<DeviceCaps, Status> {
-        let mmio = self
-            .layout
-            .base
-            .checked_add(device.2 as u64 * VirtioLayout::STRIDE)
-            .ok_or(Status::INVALID_ADDRESS)?;
-        let irq = *self.layout.irqs.get(device.2).ok_or(Status::NOT_FOUND)?;
-        Ok(DeviceCaps {
-            mmio,
-            irq,
-            dma: self.dma_resource.restrict(axon_abi::Rights::MANAGE)?,
-            irq_handle: device.1.try_clone()?,
-        })
-    }
-    pub fn irq_port(&self, device: &Device, key: u64) -> Result<axon_sys::OwnedHandle, Status> {
-        let port =
-            unsafe { axon_sys::OwnedHandle::from_raw(axon_sys::port_create(self.scope, 4)?) };
-        self.bind_irq(device, &port, key)?;
-        Ok(port)
-    }
-    pub fn queue(&mut self, device: &mut Device, index: u32) -> Result<Queue, Status> {
-        self.queue_window(device, index, 1)
-    }
-    pub fn queue_window(
-        &mut self,
-        device: &mut Device,
-        index: u32,
-        pages: usize,
-    ) -> Result<Queue, Status> {
-        let i = self.pages as usize;
-        let end = i.checked_add(pages).ok_or(Status::NO_RESOURCES)?;
-        if end > u8::MAX as usize {
-            return Err(Status::NO_RESOURCES);
-        }
-        let physical = *self
-            .memory
-            .physical
-            .get(i..end)
-            .and_then(|p| p.first())
-            .ok_or(Status::NO_RESOURCES)?;
-        let page = self.memory.dma + i as u64 * DriverMemory::PAGE;
-        // SAFETY: each zeroed root-owned frame is granted once and remains
-        // pinned across all calls until the boot driver host terminates.
-        // The receive path checked physical adjacency for the entire window.
-        let queue =
-            unsafe { Queue::attach_window(&mut device.0, index, page as usize, physical, pages) }
-                .map_err(driver_error)?;
-        self.pages = end as u8;
-        Ok(queue)
+        Ok(Device(transport, irq, None))
     }
 }
 
@@ -355,7 +288,7 @@ impl BlockWorker {
                 devices.dma_resource.as_handle(),
             )?)
         };
-        let page = device.3.insert(DmaWindow::allocate(issuer.as_handle(), 1)?);
+        let page = device.2.insert(DmaWindow::allocate(issuer.as_handle(), 1)?);
         Queue::configure(&mut device.0, 0, page.physical).map_err(driver_error)?;
         let sectors = u64::from(device.0.config32(0)) | (u64::from(device.0.config32(4)) << 32);
         let process = PluginProcess::driver(
@@ -489,7 +422,7 @@ impl Rng {
                 devices.dma_resource.as_handle(),
             )?)
         };
-        let page = device.3.insert(DmaWindow::allocate(issuer.as_handle(), 1)?);
+        let page = device.2.insert(DmaWindow::allocate(issuer.as_handle(), 1)?);
         Queue::configure(&mut device.0, 0, page.physical).map_err(driver_error)?;
         let process = PluginProcess::rng(
             devices.scope,
@@ -582,18 +515,4 @@ impl Drop for Rng {
 pub fn now_ms() -> Result<i64, Status> {
     // SAFETY: clock_get has no pointer or handle arguments.
     Ok((unsafe { axon_sys::clock_get()? }.0 / 1_000_000) as i64)
-}
-pub fn wait(queue: &mut Queue) -> Result<usize, Status> {
-    let deadline = now_ms()? + 2000;
-    loop {
-        for _ in 0..128 {
-            if let Some(n) = queue.poll().map_err(driver_error)? {
-                return Ok(n);
-            }
-            core::hint::spin_loop();
-        }
-        if now_ms()? >= deadline {
-            return Err(Status::TIMED_OUT);
-        }
-    }
 }

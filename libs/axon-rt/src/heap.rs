@@ -11,26 +11,26 @@ use core::{
     },
 };
 const UNIT: usize = 64;
-const UNITS: usize = 4096;
-const BYTES: usize = UNITS * UNIT;
-pub struct Heap {
+pub struct Heap<const WORDS: usize = 64> {
     base: AtomicUsize,
     busy: AtomicBool,
-    bits: UnsafeCell<[u64; UNITS / 64]>,
+    bits: UnsafeCell<[u64; WORDS]>,
 }
 // SAFETY: the spinlock serializes every bitmap access; base is published once.
-unsafe impl Sync for Heap {}
-impl Default for Heap {
+unsafe impl<const WORDS: usize> Sync for Heap<WORDS> {}
+impl<const WORDS: usize> Default for Heap<WORDS> {
     fn default() -> Self {
         Self::new()
     }
 }
-impl Heap {
+impl<const WORDS: usize> Heap<WORDS> {
+    const UNITS: usize = WORDS * 64;
+    const BYTES: usize = Self::UNITS * UNIT;
     pub const fn new() -> Self {
         Self {
             base: AtomicUsize::new(0),
             busy: AtomicBool::new(false),
-            bits: UnsafeCell::new([0; UNITS / 64]),
+            bits: UnsafeCell::new([0; WORDS]),
         }
     }
     /// # Safety
@@ -51,15 +51,15 @@ impl Heap {
         }
         // SAFETY: caller guarantees mapping lifetime; only the temporary handle is closed.
         let address = unsafe {
-            let vmo = OwnedHandle::from_raw(axon_sys::vmo_create(scope, BYTES as u64)?);
-            axon_sys::vmar_map(region, vmo.as_handle(), 0, 0, BYTES as u64, 1)?
+            let vmo = OwnedHandle::from_raw(axon_sys::vmo_create(scope, Self::BYTES as u64)?);
+            axon_sys::vmar_map(region, vmo.as_handle(), 0, 0, Self::BYTES as u64, 1)?
         };
         let base = usize::try_from(address).map_err(|_| Status::INVALID_ADDRESS)?;
-        if base == 0 || base % UNIT != 0 || base.checked_add(BYTES).is_none() {
+        if base == 0 || base % UNIT != 0 || base.checked_add(Self::BYTES).is_none() {
             return Err(Status::INVALID_ADDRESS);
         }
         if prefault {
-            for offset in (0..BYTES).step_by(4096) {
+            for offset in (0..Self::BYTES).step_by(4096) {
                 unsafe { core::ptr::write_volatile((base + offset) as *mut u8, 0) };
             }
         }
@@ -68,7 +68,7 @@ impl Heap {
             .map_err(|_| Status::BAD_STATE)?;
         Ok(())
     }
-    fn locked<R>(&self, f: impl FnOnce(&mut [u64; UNITS / 64]) -> R) -> R {
+    fn locked<R>(&self, f: impl FnOnce(&mut [u64; WORDS]) -> R) -> R {
         while self
             .busy
             .compare_exchange_weak(false, true, Acquire, Relaxed)
@@ -84,16 +84,16 @@ impl Heap {
 }
 // SAFETY: a successful reservation claims disjoint aligned units in the one
 // retained mapping. GlobalAlloc callers return exactly their original layout.
-unsafe impl GlobalAlloc for Heap {
+unsafe impl<const WORDS: usize> GlobalAlloc for Heap<WORDS> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let base = self.base.load(Acquire);
         let n = layout.size().div_ceil(UNIT);
-        if base == 0 || n == 0 || n > UNITS {
+        if base == 0 || n == 0 || n > Self::UNITS {
             return null_mut();
         }
         self.locked(|bits| {
             let mut start = 0;
-            while start <= UNITS - n {
+            while start <= Self::UNITS - n {
                 let addr = base + start * UNIT;
                 if addr & (layout.align() - 1) != 0 {
                     start += 1;
@@ -122,7 +122,7 @@ unsafe impl GlobalAlloc for Heap {
 }
 #[test]
 fn aligned_reuse_and_exhaustion() {
-    let heap = Heap::new();
+    let heap: Heap = Heap::new();
     let layout = Layout::from_size_align(128, 4096).unwrap();
     // An aligned simulated address range, never dereferenced.
     heap.base.store(4096, Release);
@@ -134,7 +134,25 @@ fn aligned_reuse_and_exhaustion() {
         heap.dealloc(a, layout);
         assert_eq!(heap.alloc(layout), a);
         assert!(
-            heap.alloc(Layout::from_size_align(BYTES, 1).unwrap())
+            heap.alloc(Layout::from_size_align(Heap::<64>::BYTES, 1).unwrap())
+                .is_null()
+        );
+    }
+}
+
+#[test]
+fn init_heap_has_room_for_network_dispatch_beside_persistent_services() {
+    let heap = Heap::<96>::new();
+    heap.base.store(4096, Release);
+    unsafe {
+        assert!(
+            !heap
+                .alloc(Layout::from_size_align(256 * 1024, 64).unwrap())
+                .is_null()
+        );
+        assert!(
+            !heap
+                .alloc(Layout::from_size_align(67912, 8).unwrap())
                 .is_null()
         );
     }
