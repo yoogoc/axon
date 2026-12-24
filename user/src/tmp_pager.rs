@@ -1,6 +1,6 @@
 //! One bounded, shared file source per open. During the lease the VMO is
 //! authoritative. Only a PageDirty claim can copy resident data back to tmpfs.
-use crate::writeback::{DirtyPages, LifecycleController, drain};
+use crate::writeback::{DirtyPages, WritebackWorker, drain};
 use alloc::{vec, vec::Vec};
 use axon_abi::{Handle, Instant, PacketKind, Status};
 use axon_sys::OwnedHandle;
@@ -19,7 +19,7 @@ pub struct TmpPager {
     scratch: Vec<u8>,
     dirty: DirtyPages<PAGES>,
     resident: [bool; PAGES],
-    lifecycle: LifecycleController,
+    worker: WritebackWorker,
 }
 
 impl TmpPager {
@@ -46,7 +46,7 @@ impl TmpPager {
                 scratch: vec![0; PAGE as usize],
                 dirty: DirtyPages::new(),
                 resident: [false; PAGES],
-                lifecycle: LifecycleController::new(),
+                worker: WritebackWorker::new(),
             })
         }
     }
@@ -100,7 +100,10 @@ impl TmpPager {
                     }
                     self.resident[i] = true;
                 }
-                Some(PacketKind::PageDirty) if self.resident[i] => self.dirty.mark(i, token),
+                Some(PacketKind::PageDirty) if self.resident[i] => {
+                    self.dirty.mark(i, token);
+                    self.worker.wake()?;
+                }
                 _ => return Err(Status::PROTOCOL_MISMATCH),
             }
         }
@@ -137,37 +140,46 @@ impl TmpPager {
         })
     }
     pub fn tick(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
-        self.lifecycle.ensure_running()?;
-        // Batch stores for one service interval before revoking write access.
-        self.flush(tmp)
-            .map_err(|error| self.lifecycle.fail(error))?;
-        self.collect(tmp)
-            .map_err(|error| self.lifecycle.fail(error))
+        self.collect(tmp)?;
+        if !self.worker.begin()? {
+            return Ok(());
+        }
+        let result = self.flush(tmp).and_then(|_| self.collect(tmp));
+        let dirty = self.dirty.pending();
+        self.worker.finish(result.map(|_| dirty))
     }
     pub fn sync(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
-        self.lifecycle.ensure_running()?;
         self.collect(tmp)?;
+        self.worker.wake()?;
         let result = drain(|| {
-            self.flush(tmp)?;
             self.collect(tmp)?;
+            if !self.worker.begin()? {
+                self.worker.wake()?;
+                return Ok(true);
+            }
+            let result = self.flush(tmp).and_then(|_| self.collect(tmp));
+            let dirty = self.dirty.pending();
+            self.worker.finish(result.map(|_| dirty))?;
             Ok(self.dirty.pending())
         });
-        if let Err(error) = result {
-            return Err(self.lifecycle.fail(error));
-        }
-        Ok(())
+        result
     }
     pub fn shutdown(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
-        self.lifecycle.begin_shutdown()?;
+        self.collect(tmp)?;
+        self.worker.wake()?;
         let result = drain(|| {
-            self.flush(tmp)?;
             self.collect(tmp)?;
+            if !self.worker.begin()? {
+                self.worker.wake()?;
+                return Ok(true);
+            }
+            let result = self.flush(tmp).and_then(|_| self.collect(tmp));
+            let dirty = self.dirty.pending();
+            self.worker.finish(result.map(|_| dirty))?;
             Ok(self.dirty.pending())
         });
-        if let Err(error) = result {
-            return Err(self.lifecycle.fail(error));
-        }
-        self.lifecycle.complete()
+        result?;
+        self.worker.shutdown()
     }
     pub fn read(&mut self, tmp: &Tmpfs, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
         self.collect(tmp)?;

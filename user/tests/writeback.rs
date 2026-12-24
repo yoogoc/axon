@@ -2,7 +2,28 @@
 mod writeback;
 
 use axon_abi::Status;
-use writeback::{DirtyPages, Lifecycle, LifecycleController, drain};
+use writeback::{DirtyPages, Lifecycle, LifecycleController, WritebackWorker, drain};
+
+#[test]
+fn worker_coalesces_wakes_and_requeues_dirty_pages() {
+    let mut worker = WritebackWorker::new();
+    worker.wake().unwrap();
+    worker.wake().unwrap();
+    assert!(worker.begin().unwrap());
+    assert!(!worker.begin().unwrap());
+    worker.finish(Ok(true)).unwrap();
+    assert!(worker.begin().unwrap());
+    worker.finish(Ok(false)).unwrap();
+    assert!(!worker.begin().unwrap());
+}
+
+#[test]
+fn worker_shutdown_rejects_new_wakes() {
+    let mut worker = WritebackWorker::new();
+    worker.shutdown().unwrap();
+    assert_eq!(worker.state(), Lifecycle::Stopped);
+    assert_eq!(worker.wake(), Err(Status::BAD_STATE));
+}
 
 #[test]
 fn lifecycle_requires_explicit_drain_before_stop() {

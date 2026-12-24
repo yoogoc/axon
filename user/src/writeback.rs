@@ -15,6 +15,67 @@ pub struct LifecycleController {
     state: Lifecycle,
 }
 
+pub struct WritebackWorker {
+    lifecycle: LifecycleController,
+    pending: bool,
+    running: bool,
+}
+
+impl WritebackWorker {
+    pub const fn new() -> Self {
+        Self {
+            lifecycle: LifecycleController::new(),
+            pending: false,
+            running: false,
+        }
+    }
+
+    pub fn state(&self) -> Lifecycle {
+        self.lifecycle.state()
+    }
+
+    pub fn wake(&mut self) -> Result<(), Status> {
+        self.lifecycle.ensure_running()?;
+        self.pending = true;
+        Ok(())
+    }
+
+    pub fn begin(&mut self) -> Result<bool, Status> {
+        self.lifecycle.ensure_running()?;
+        if self.running || !self.pending {
+            return Ok(false);
+        }
+        self.pending = false;
+        self.running = true;
+        Ok(true)
+    }
+
+    pub fn finish(&mut self, result: Result<bool, Status>) -> Result<(), Status> {
+        if !self.running {
+            return Err(Status::BAD_STATE);
+        }
+        self.running = false;
+        match result {
+            Ok(dirty) => {
+                if dirty {
+                    self.pending = true;
+                }
+                Ok(())
+            }
+            Err(error) => Err(self.lifecycle.fail(error)),
+        }
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), Status> {
+        self.lifecycle.begin_shutdown()?;
+        if self.running {
+            return Err(Status::SHOULD_WAIT);
+        }
+        self.pending = false;
+        self.lifecycle.complete()
+    }
+}
+
 impl LifecycleController {
     pub const fn new() -> Self {
         Self {
