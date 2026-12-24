@@ -34,15 +34,6 @@ impl<T, A: AllocatorClone> Registry<T, A> {
             len: 0,
         }
     }
-
-    pub fn with_capacity_in(capacity: usize, allocator: A) -> Self {
-        Self {
-            slots: Vec::with_capacity_in(capacity, allocator),
-            head: None,
-            free: None,
-            len: 0,
-        }
-    }
     pub fn insert(&mut self, id: Koid, value: T) -> Result<Key, Status> {
         let index = if let Some(index) = self.free {
             let Slot::Free(next) = self.slots[index] else {
@@ -142,7 +133,6 @@ mod tests {
         assert_eq!(entries.pop(), None);
         assert_eq!(entries.len(), 0);
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(96))]
         #[test]

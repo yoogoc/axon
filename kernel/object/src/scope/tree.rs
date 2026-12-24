@@ -2,7 +2,7 @@
 //! neither cleanup callbacks nor final parent-link drops grow with tree depth.
 use super::{
     Account, AccountRef, Journal, ScopeAllocator, ScopeState, ScopedArc, ScopedWeak,
-    account_allocator, bootstrap_allocator,
+    account_allocator,
     disposal::{DisposalInfo, Grace, Request},
     driver::Job,
 };
@@ -48,13 +48,8 @@ impl<A: BlockAllocator> Node<A> {
         parent: Option<NodeRef<A>>,
         job: ScopedArc<Job<A>, A>,
     ) -> Self {
-        let allocator = account_allocator(&account);
         Self {
-            children: SpinLock::new(if parent.is_none() {
-                Registry::with_capacity_in(32, bootstrap_allocator(&account))
-            } else {
-                Registry::new_in(allocator)
-            }),
+            children: SpinLock::new(Registry::new_in(account_allocator(&account))),
             account,
             effects,
             parent: parent.map(|node| Parent {
