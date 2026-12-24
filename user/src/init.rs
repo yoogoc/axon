@@ -32,6 +32,7 @@ mod plugin_process;
 mod process_group;
 mod resolver;
 mod rng_wire;
+mod root_stream;
 mod runtime_test;
 mod services;
 mod tmp_pager;
