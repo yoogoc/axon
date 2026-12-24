@@ -1,5 +1,6 @@
 //! One bounded, shared file source per open. During the lease the VMO is
 //! authoritative. Only a PageDirty claim can copy resident data back to tmpfs.
+use crate::writeback::{DirtyPages, drain};
 use alloc::{vec, vec::Vec};
 use axon_abi::{Handle, Instant, PacketKind, Status};
 use axon_sys::OwnedHandle;
@@ -16,7 +17,7 @@ pub struct TmpPager {
     id: u64,
     len: u64,
     scratch: Vec<u8>,
-    dirty: [u64; PAGES],
+    dirty: DirtyPages<PAGES>,
     resident: [bool; PAGES],
 }
 
@@ -42,7 +43,7 @@ impl TmpPager {
                 id,
                 len,
                 scratch: vec![0; PAGE as usize],
-                dirty: [0; PAGES],
+                dirty: DirtyPages::new(),
                 resident: [false; PAGES],
             })
         }
@@ -97,7 +98,7 @@ impl TmpPager {
                     }
                     self.resident[i] = true;
                 }
-                Some(PacketKind::PageDirty) if self.resident[i] => self.dirty[i] = token,
+                Some(PacketKind::PageDirty) if self.resident[i] => self.dirty.mark(i, token),
                 _ => return Err(Status::PROTOCOL_MISMATCH),
             }
         }
@@ -105,29 +106,33 @@ impl TmpPager {
     }
     fn flush(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
         let source = self.source.as_handle();
-        for (i, generation) in self.dirty.iter_mut().enumerate() {
-            if *generation == 0 {
-                continue;
-            }
-            let offset = i as u64 * PAGE;
+        self.dirty.flush(|index, generation| {
+            let offset = index as u64 * PAGE;
             let len = PAGE.min(self.len - offset);
             // SAFETY: begin revokes writable translations. A later write has
             // its own packet. Read only file bytes, never persist EOF padding.
-            let attempt = unsafe { axon_sys::vmo_writeback_begin(source, offset, *generation)? };
+            let attempt = unsafe { axon_sys::vmo_writeback_begin(source, offset, generation)? };
             let result = unsafe {
                 axon_sys::vmo_read(source, offset, self.scratch.as_mut_ptr() as u64, len)
             }
             .and_then(|()| {
-                tmp.write_at(self.id, offset, &self.scratch[..len as usize])
-                    .map_err(|_| Status::BAD_STATE)
+                match tmp.write_at(self.id, offset, &self.scratch[..len as usize]) {
+                    Ok(written) if written == len as usize => Ok(()),
+                    _ => Err(Status::BAD_STATE),
+                }
             });
             unsafe {
-                axon_sys::vmo_writeback_end(source, offset, attempt, u64::from(result.is_ok()))?
+                axon_sys::vmo_writeback_end(source, offset, attempt, u64::from(result.is_ok()))
+                    .map_err(|error| {
+                        if error == Status::SHOULD_WAIT {
+                            Status::BAD_STATE
+                        } else {
+                            error
+                        }
+                    })?
             };
-            result?;
-            *generation = 0;
-        }
-        Ok(())
+            result
+        })
     }
     pub fn tick(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
         // Batch stores for one service interval before revoking write access.
@@ -136,7 +141,11 @@ impl TmpPager {
     }
     pub fn sync(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
         self.collect(tmp)?;
-        self.flush(tmp)
+        drain(|| {
+            self.flush(tmp)?;
+            self.collect(tmp)?;
+            Ok(self.dirty.pending())
+        })
     }
     pub fn read(&mut self, tmp: &Tmpfs, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
         self.collect(tmp)?;
