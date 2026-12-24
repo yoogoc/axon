@@ -337,19 +337,6 @@ impl Devices {
             VirtioLayout::unpack(record.header, record.payload)?;
         // SAFETY: a distinct entry installed by the kernel for this one-shot receiver.
         let reader = unsafe { axon_sys::OwnedHandle::from_raw(reader) };
-        let align = DriverMemory::DMA_SIZE.next_power_of_two();
-        if !memory.physical[0].is_multiple_of(align)
-            || memory
-                .physical
-                .windows(2)
-                .any(|pair| pair[0] + DriverMemory::PAGE != pair[1])
-        {
-            return Err(Status::INVALID_ADDRESS);
-        }
-        axon_rt::println!(
-            "devmgr: {} contiguous DMA pages, alignment {align}",
-            DriverMemory::PAGES
-        );
         let mut inventory = axon_devmgr::DeviceTree::new(layout.irqs.len());
         let mut available = core::array::from_fn(|_| None);
         for (i, slot) in available.iter_mut().enumerate() {
@@ -373,13 +360,13 @@ impl Devices {
                 Err(error) => return Err(driver_error(error)),
             }
         }
-        let _dma_resource = unsafe { axon_sys::OwnedHandle::from_raw(dma_resource) };
+        let dma_resource = unsafe { axon_sys::OwnedHandle::from_raw(dma_resource) };
         let irq_resource = unsafe { axon_sys::OwnedHandle::from_raw(irq_resource) };
         Ok((
             Self {
                 scope,
                 drivers: Drivers::new(),
-                dma_resource: alloc::rc::Rc::new(_dma_resource),
+                dma_resource: alloc::rc::Rc::new(dma_resource),
                 irq_resource,
                 layout,
                 available,
