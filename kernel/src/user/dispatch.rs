@@ -463,8 +463,17 @@ impl<H: Handler> Handler for Running<'_, H> {
                 return Err(Status::ACCESS_DENIED);
             }
             let mut claim = device.gate.lock();
-            if claim.is_some() {
-                return Err(Status::BAD_STATE);
+            if let Some(existing) = claim.as_ref() {
+                match existing.info() {
+                    Ok(info) if info.state == axon_object::scope::ScopeState::Disposed => {
+                        claim.take();
+                    }
+                    Ok(_) => return Err(Status::BAD_STATE),
+                    Err(Status::BAD_STATE) => {
+                        claim.take();
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             device
                 .claims
