@@ -1529,6 +1529,11 @@ fn graph_snapshot(term: &mut Terminal) -> Result<axon_realmd::sysgraph::wire::Sn
 
 fn check_driver_recovery(term: &mut Terminal) -> Result<()> {
     let before = term.command("realm scope")?;
+    term.check(
+        "realm driver crash dev.console.0",
+        "dev.console.0 generation=2 healthy",
+    )?;
+    term.exact("realm scope", &before)?;
     for generation in 2..=4 {
         term.check(
             "realm driver crash dev.rng.0",

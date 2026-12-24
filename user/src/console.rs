@@ -6,6 +6,10 @@ use core::fmt;
 pub struct Console(Duplex);
 
 impl Console {
+    pub fn crash(&mut self) -> Result<u32, Status> {
+        self.0.driver.crash()
+    }
+
     pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
         let device = devices.take(axon_virtio::drivers::CONSOLE_DEVICE_ID, 0, 0)?;
         devices.duplex_worker(fs, device, PROTOCOL).map(Self)

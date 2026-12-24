@@ -562,28 +562,35 @@ impl BlockWorker {
     }
 }
 
-impl Rng {
+impl Driver {
     pub fn crash(&mut self) -> Result<u32, Status> {
-        let endpoint = self.driver.endpoint()?;
+        if self.protocol == crate::duplex_wire::PROTOCOL && self.supervisor.attempts() >= 3 {
+            return Err(Status::NO_RESOURCES);
+        }
+        let endpoint = self.endpoint()?;
         let [lo, hi] = axon_abi::MsgHeader {
+            protocol: self.protocol,
             flags: axon_abi::MsgHeader::ONEWAY,
-            ..header(START, 0)
+            ..Default::default()
         }
         .words()?;
         unsafe { axon_sys::ipc_send(endpoint, lo, hi, 0)? };
-        match self
-            .driver
-            .check_exception(crate::plugin_process::deadline()?)
-        {
-            Ok(true) => Ok(self.driver.supervisor.attempts() + 1),
+        match self.check_exception(crate::plugin_process::deadline()?) {
+            Ok(true) => Ok(self.supervisor.attempts() + 1),
             Ok(false) => Err(Status::TIMED_OUT),
             Err(Status::NO_RESOURCES)
-                if self.driver.supervisor.status() == axon_realmd::RestartStatus::CircuitOpen =>
+                if self.supervisor.status() == axon_realmd::RestartStatus::CircuitOpen =>
             {
                 Ok(0)
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+impl Rng {
+    pub fn crash(&mut self) -> Result<u32, Status> {
+        self.driver.crash()
     }
 
     pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
