@@ -1619,12 +1619,20 @@ fn driver_scope(term: &mut Terminal, key: &str) -> Result<(u64, u64, u64)> {
 
 fn check_rebound(term: &mut Terminal, key: &str, generation: u64) -> Result<()> {
     let (instance, old, parent) = driver_scope(term, key)?;
+    let inspect = format!("realm driver scope {key}");
+    let local = term.command(&inspect)?;
+    if !local.starts_with("children=1 accounts=1 ")
+        || !local.contains("objects: 2, handles: 0, phys_pages: 0")
+    {
+        return Err(format!("missing IRQ or worker controller in {key}: {local}").into());
+    }
     let budget = term.command("realm scope")?;
     term.check(
         &format!("realm driver crash {key}"),
         &format!("{key} generation={generation} healthy"),
     )?;
     let (current, fresh, retained) = driver_scope(term, key)?;
+    term.exact(&inspect, &local)?;
     term.exact("realm scope", &budget)?;
     if current != instance || old == fresh || parent != retained {
         return Err(
@@ -1659,6 +1667,11 @@ fn check_driver_recovery(term: &mut Terminal) -> Result<()> {
         term.exact("realm scope", &before)?;
     }
     term.check("realm driver crash dev.rng.0", "dev.rng.0 circuit=open")?;
+    let empty = "Quota { kernel_bytes: 0, objects: 0, handles: 0, phys_pages: 0 }";
+    term.exact(
+        "realm driver scope dev.rng.0",
+        &format!("children=0 accounts=0 effects=0 pending=0 used={empty} delegated={empty}"),
+    )?;
     term.exact(r#"call dev.rng.0 read {"len":16}"#, r#"{"Err":"NotReady"}"#)?;
     term.check("realm ls", "Failed generation=4 restarts=3")?;
     term.check("events service/removed", "service/removed dev.rng.0 id=")?;
