@@ -27,6 +27,24 @@ impl<'a, A: BlockAllocator, C: FnMut() -> Instant> Basic<'a, A, C> {
     }
 }
 impl<A: BlockAllocator + Send + Sync + 'static, C> Basic<'_, A, C> {
+    fn create_irq(
+        &self,
+        owner: &Scope<A>,
+        resource: Handle,
+        number: u64,
+        now: Instant,
+        rights: axon_abi::Rights,
+    ) -> Result<Handle, Status> {
+        let number = u32::try_from(number).map_err(|_| Status::INVALID_ARGS)?;
+        let authority = self.table.lookup(resource, now, axon_abi::Rights::MANAGE)?;
+        let object = (authority.object().as_ref() as &dyn core::any::Any)
+            .downcast_ref::<axon_object::resource::IrqResource<A>>()
+            .ok_or(Status::BAD_HANDLE)?;
+        object.authorize(&authority, now, number)?;
+        axon_object::irq::Irq::new_with(owner, number, |irq| {
+            self.publish_with_rights(owner, irq.clone(), now, rights)
+        })
+    }
     fn publish(
         &self,
         owner: &Scope<A>,
@@ -575,15 +593,33 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         self.publish_with_rights(self.owner, grant, now, Rights::MANAGE)
     }
     fn irq_create(&mut self, resource: Handle, number: u64) -> Result<Handle, Status> {
-        let number = u32::try_from(number).map_err(|_| Status::INVALID_ARGS)?;
         let now = (self.clock)();
-        let authority = self.table.lookup(resource, now, axon_abi::Rights::MANAGE)?;
-        let object = (authority.object().as_ref() as &dyn core::any::Any)
-            .downcast_ref::<axon_object::resource::IrqResource<A>>()
-            .ok_or(Status::BAD_HANDLE)?;
-        object.authorize(&authority, now, number)?;
-        let irq = axon_object::irq::Irq::new(self.owner, number)?;
-        self.publish(self.owner, irq, now)
+        self.create_irq(self.owner, resource, number, now, axon_abi::Rights::ALL)
+    }
+    fn irq_create_in(
+        &mut self,
+        scope: Handle,
+        resource: Handle,
+        number: u64,
+    ) -> Result<Handle, Status> {
+        use axon_abi::Rights;
+        let now = (self.clock)();
+        let controller = self
+            .table
+            .lookup_object::<axon_object::scope_object::ScopeObject<A>>(
+                scope,
+                now,
+                Rights::MANAGE,
+            )?;
+        controller.with_scope(|owner| {
+            self.create_irq(
+                owner,
+                resource,
+                number,
+                now,
+                Rights::MANAGE | Rights::SIGNAL | Rights::DUP | Rights::TRANSFER,
+            )
+        })
     }
     fn irq_bind(&mut self, irq: Handle, port: Handle, key: u64) -> Result<(), Status> {
         let now = (self.clock)();

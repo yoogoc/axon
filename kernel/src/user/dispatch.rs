@@ -58,6 +58,25 @@ struct Running<'a, H> {
     deferred: &'a mut axon_object::endpoint::DeferredReplies<SlabAllocator>,
     disposal: Option<DisposalWait<SlabAllocator>>,
 }
+impl<H> Running<'_, H> {
+    fn register_irq(&self, handle: Handle) -> Result<Handle, Status> {
+        let result = self
+            .table
+            .lookup_object::<axon_object::irq::Irq<SlabAllocator>>(
+                handle,
+                crate::time::now(),
+                axon_abi::Rights::MANAGE,
+            )
+            .and_then(|object| {
+                crate::irq::register_user(&object).map_err(|_| Status::ACCESS_DENIED)
+            });
+        if let Err(error) = result {
+            let _ = self.table.close(handle);
+            return Err(error);
+        }
+        Ok(handle)
+    }
+}
 impl<H: Handler> Handler for Running<'_, H> {
     fn notify_create(&mut self, scope: Handle) -> Result<Handle, Status> {
         self.basic.notify_create(scope)
@@ -382,18 +401,16 @@ impl<H: Handler> Handler for Running<'_, H> {
     }
     fn irq_create(&mut self, resource: Handle, number: u64) -> Result<Handle, Status> {
         let handle = self.basic.irq_create(resource, number)?;
-        let object = self
-            .table
-            .lookup_object::<axon_object::irq::Irq<SlabAllocator>>(
-                handle,
-                crate::time::now(),
-                axon_abi::Rights::MANAGE,
-            )?;
-        if crate::irq::register_user(&object).is_err() {
-            let _ = self.table.close(handle);
-            return Err(Status::ACCESS_DENIED);
-        }
-        Ok(handle)
+        self.register_irq(handle)
+    }
+    fn irq_create_in(
+        &mut self,
+        scope: Handle,
+        resource: Handle,
+        number: u64,
+    ) -> Result<Handle, Status> {
+        let handle = self.basic.irq_create_in(scope, resource, number)?;
+        self.register_irq(handle)
     }
     fn irq_bind(&mut self, irq: Handle, port: Handle, key: u64) -> Result<(), Status> {
         self.basic.irq_bind(irq, port, key)?;

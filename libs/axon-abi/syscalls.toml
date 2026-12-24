@@ -716,3 +716,11 @@ args = [{ name = "resource", type = "handle" }, { name = "pages", type = "u64" }
 returns = [{ name = "grant", type = "handle" }]
 rights = [{ arg = "resource", flags = ["MANAGE"] }]
 errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]
+
+[[syscall]]
+number = 80
+name = "irq_create_in"
+args = [{ name = "scope", type = "handle" }, { name = "resource", type = "handle" }, { name = "number", type = "u64" }]
+returns = [{ name = "irq", type = "handle" }]
+rights = [{ arg = "scope", flags = ["MANAGE"] }, { arg = "resource", flags = ["MANAGE"] }]
+errors = ["BAD_HANDLE", "ACCESS_DENIED", "NO_MEMORY", "NO_RESOURCES"]

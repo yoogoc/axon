@@ -80,6 +80,69 @@ fn reclaimed(backend: &TestAllocator, owner: Owner) {
 }
 
 #[test]
+fn scoped_irq_requires_both_authorities_and_is_revoked_by_its_realm() {
+    use axon_object::{irq::Irq, resource::IrqResource};
+    use axon_syscall::Handler;
+    let backend = TestAllocator::new();
+    let owner = root(&backend);
+    let table = Table::new(&owner, 5).unwrap();
+    let parent = parent(&owner, &owner, &table);
+    let now = Instant(0);
+    let child = ScopeCalls::new(&table, now)
+        .create(&owner, parent, quota())
+        .unwrap();
+    let controller = table
+        .lookup_object::<Controller>(child, now, Rights::MANAGE)
+        .unwrap();
+    let resource =
+        IrqResource::bootstrap(&owner, core::array::from_fn(|index| 48 + index as u16)).unwrap();
+    let cap = CapTree::new(&owner, resource, grant(Rights::ALL), now).unwrap();
+    let issuer = table.insert_cap(&owner, cap.root(), now).unwrap();
+    let mut calls = Basic::new(&owner, &table, || now).unwrap();
+    let view = calls
+        .handle_restrict(child, Rights::INSPECT.bits())
+        .unwrap();
+    let read = calls.handle_restrict(issuer, Rights::READ.bits()).unwrap();
+    let before = controller.scope_info().unwrap();
+    assert_eq!(
+        calls.irq_create_in(view, issuer, 48),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        calls.irq_create_in(child, read, 48),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        calls.irq_create_in(child, issuer, 47),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        calls.irq_create_in(child, issuer, u64::MAX),
+        Err(Status::INVALID_ARGS)
+    );
+    assert_eq!(controller.scope_info().unwrap(), before);
+    let handle = calls.irq_create_in(child, issuer, 48).unwrap();
+    let irq = table
+        .lookup_object::<Irq<TestAllocator>>(handle, now, Rights::MANAGE)
+        .unwrap();
+    assert_eq!(irq.info().scope, controller.scope_id());
+    assert_eq!(controller.scope_info().unwrap().quota.used.objects, 1);
+    assert_eq!(
+        table.lookup(handle, now, Rights::REVOKE).err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    let port = calls.port_create(parent, 2).unwrap();
+    calls.irq_bind(handle, port, 17).unwrap();
+    calls.irq_ack(handle).unwrap();
+    table.close(child).unwrap();
+    table.close(view).unwrap();
+    assert_eq!(irq.trigger(), Err(Status::NOT_FOUND));
+    assert_eq!(calls.irq_ack(handle), Err(Status::BAD_HANDLE));
+    drop((irq, controller, cap, table));
+    reclaimed(&backend, owner);
+}
+
+#[test]
 fn scope_create_rolls_back_every_allocation_and_closes_the_returned_owner() {
     let mut success = false;
     for failure in 0..40 {

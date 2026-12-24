@@ -5,6 +5,26 @@ use axon_abi::{
 use axon_syscall::{Handler, dispatch};
 
 #[test]
+fn scoped_irq_preserves_number_and_checks_both_handles() {
+    let mut backend = Backend::default();
+    let resource = Handle::from_raw(0x8000_0042);
+    let call = request::irq_create_in(Handle::from_raw(47), resource, u64::MAX);
+    assert_eq!(
+        response::irq_create_in(dispatch(&mut backend, call)),
+        Ok(Handle::from_raw(42))
+    );
+    for index in [0, 1] {
+        let mut bad = call;
+        bad.args[index] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, bad),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.calls, [("irq_create_in", resource)]);
+}
+
+#[test]
 fn dma_queue_grant_preserves_page_limit_and_rejects_wide_handles() {
     let mut backend = Backend::default();
     let resource = Handle::from_raw(0x8000_0001);
@@ -236,6 +256,17 @@ impl Handler for Backend {
     fn dma_queue_grant(&mut self, resource: Handle, pages: u64) -> Result<Handle, Status> {
         assert_eq!(pages, u64::MAX);
         self.operation("dma_queue_grant", resource)?;
+        Ok(Handle::from_raw(42))
+    }
+    fn irq_create_in(
+        &mut self,
+        scope: Handle,
+        resource: Handle,
+        number: u64,
+    ) -> Result<Handle, Status> {
+        assert_eq!(scope, Handle::from_raw(47));
+        assert_eq!(number, u64::MAX);
+        self.operation("irq_create_in", resource)?;
         Ok(Handle::from_raw(42))
     }
     fn irq_create(&mut self, resource: Handle, _: u64) -> Result<Handle, Status> {
@@ -862,15 +893,16 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::SLOT_QUIESCE,
             number::SLOT_REBIND_BATCH,
             number::DMA_QUEUE_GRANT,
+            number::IRQ_CREATE_IN,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
             46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
-            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
+            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 80);
+    assert_eq!(syscall::CALLS.len(), 81);
     assert_eq!(syscall::CALLS[77].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[73].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[74].rights[0].rights, Rights::MANAGE);
