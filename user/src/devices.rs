@@ -518,6 +518,17 @@ impl Devices {
                 pages,
             )?);
             let handle = transport.registers().0.as_handle();
+            let owner = scope.as_handle();
+            let dma = self.dma_resource.as_handle();
+            let irq = self.irq_resource.as_handle();
+            let pages = u64::from(grant.dma_pages);
+            if axon_sys::irq_create_in(owner, irq, grant.irq.into()) != Err(Status::ACCESS_DENIED)
+                || axon_sys::dma_queue_create_in(owner, dma, pages) != Err(Status::ACCESS_DENIED)
+                || axon_sys::dma_queue_grant(dma, pages) != Err(Status::ACCESS_DENIED)
+                || axon_sys::dma_resource_restrict(dma) != Err(Status::ACCESS_DENIED)
+            {
+                return Err(Status::BAD_STATE);
+            }
             if axon_sys::virtio_read(handle, 0x70) != Err(Status::ACCESS_DENIED)
                 || axon_sys::virtio_write(handle, 0x70, 0) != Err(Status::ACCESS_DENIED)
                 || axon_sys::virtio_claim(handle, self.scope) != Err(Status::ACCESS_DENIED)
@@ -525,6 +536,13 @@ impl Devices {
                 return Err(Status::BAD_STATE);
             }
             axon_sys::virtio_claim(handle, scope.as_handle())?;
+            let other_line = self.layout.irqs[i ^ 1];
+            if axon_sys::irq_create_in(owner, irq, other_line.into()) != Err(Status::ACCESS_DENIED)
+                || axon_sys::dma_queue_create_in(owner, dma, 3 - pages)
+                    != Err(Status::ACCESS_DENIED)
+            {
+                return Err(Status::BAD_STATE);
+            }
             if axon_sys::virtio_claim(handle, scope.as_handle()) != Err(Status::BAD_STATE)
                 || axon_sys::virtio_read(handle, VirtioLayout::STRIDE) != Err(Status::ACCESS_DENIED)
                 || axon_sys::virtio_write(handle, 0x80, 0) != Err(Status::ACCESS_DENIED)
@@ -539,8 +557,9 @@ impl Devices {
         let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
         self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
         axon_rt::println!(
-            "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
-            self.layout.irqs[i]
+            "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={} service={key} dma_pages={}",
+            self.layout.irqs[i],
+            grant.dma_pages
         );
         Ok(Device(transport, grant, None, Some(realm_scope)))
     }
