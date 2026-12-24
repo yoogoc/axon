@@ -28,6 +28,42 @@ struct Trace {
 }
 
 #[test]
+fn irq_registration_retires_once_and_failed_publication_refunds_the_owner() {
+    static RETIRED: AtomicUsize = AtomicUsize::new(0);
+    let backend = TestAllocator::new();
+    let owner = owner(&backend);
+    let before = owner.info();
+    let failed = Irq::new_with(&owner, 44, |_| Err::<(), _>(Status::NO_RESOURCES));
+    assert_eq!(failed, Err(Status::NO_RESOURCES));
+    assert_eq!(owner.info(), before);
+    let irq = Irq::new(&owner, 44).unwrap();
+    let first = ObjectHandle::new(irq.clone(), &owner).unwrap();
+    let last = ObjectHandle::new(irq.clone(), &owner).unwrap();
+    irq.set_unregister(|irq| {
+        assert_eq!(irq.number(), 44);
+        assert_eq!(irq.ack(), Err(Status::NOT_FOUND));
+        RETIRED.fetch_add(1, Ordering::Relaxed);
+    })
+    .unwrap();
+    assert_eq!(
+        irq.set_unregister(|_| unreachable!()),
+        Err(Status::ALREADY_EXISTS)
+    );
+    drop(first);
+    assert_eq!(RETIRED.load(Ordering::Relaxed), 0);
+    drop(last);
+    assert_eq!(RETIRED.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        irq.set_unregister(|_| unreachable!()),
+        Err(Status::BAD_STATE)
+    );
+    owner.begin_dispose();
+    drop(irq);
+    assert_eq!(RETIRED.load(Ordering::Relaxed), 1);
+    finish(owner, &backend);
+}
+
+#[test]
 fn irq_binding_is_revoked_with_scope_and_emits_port_packet() {
     let owner = Scope::root(
         Quota {
@@ -71,7 +107,10 @@ fn irq_binding_rejects_duplicates_and_ack_fails_after_scope_disposal() {
     let port = Port::new(&owner, 2).unwrap();
     let irq = Irq::new(&owner, 7).unwrap();
     Irq::bind(&irq, &owner, &port, 1).unwrap();
-    assert_eq!(Irq::bind(&irq, &owner, &port, 2), Err(Status::ALREADY_EXISTS));
+    assert_eq!(
+        Irq::bind(&irq, &owner, &port, 2),
+        Err(Status::ALREADY_EXISTS)
+    );
     assert_eq!(irq.ack(), Ok(()));
     owner.begin_dispose();
     assert_eq!(irq.ack(), Err(Status::NOT_FOUND));

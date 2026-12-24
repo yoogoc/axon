@@ -15,9 +15,16 @@ cargo +nightly-2026-10-01 xtask run
 cargo +nightly-2026-10-01 xtask run --accel tcg
 cargo +nightly-2026-10-01 xtask test
 cargo +nightly-2026-10-01 xtask test --release
+cargo +nightly-2026-10-01 xtask test-devices --release
 cargo +nightly-2026-10-01 xtask test --accel hvf
 cargo +nightly-2026-10-01 xtask check-arch
 ```
+
+`test-devices` 在独立测试卷上运行 Minimal 和 Server，包含驱动故障注入。进入 ash 后可用
+`realm driver scope dev.rng.0` 查看驱动域的实际用量（`used`）与委派给进程的配额（`delegated`）。
+在测试机执行 `realm driver crash dev.rng.0` 后再次查询：前三次重启后记账应与最初一致，
+第四次会触发熔断，RNG 在本次启动中不再可用，域内已用和委派配额均应归零。
+`realm scope` 显示根域记账；当前 DMA 队列仍从宿主申请，不能仅凭驱动域的物理页数判断队列是否释放。
 
 Apple Silicon 的普通启动默认 HVF，其他宿主默认 TCG；测试默认 TCG。
 TCG 测试使用固定指令时钟 `-icount shift=3,align=off,sleep=off`，验证虚拟计时与

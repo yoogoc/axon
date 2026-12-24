@@ -33,18 +33,49 @@ impl<A: BlockAllocator + Send + Sync + 'static> EffectTarget for Binding<A> {
 pub struct Irq<A: BlockAllocator> {
     header: ObjectHeader<A>,
     number: u32,
+    registration: SpinLock<Option<EffectRegistration<A>>>,
+    unregister: SpinLock<Option<fn(&Self)>>,
     binding: SpinLock<Option<(ScopedArc<Binding<A>, A>, EffectRegistration<A>)>>,
 }
 
 impl<A: BlockAllocator + Send + Sync + 'static> Irq<A> {
     pub fn new(owner: &Scope<A>, number: u32) -> Result<ScopedArc<Self, A>, Status> {
-        owner.create_object(ObjKind::Irq, |header| {
-            Ok(Self {
-                header,
-                number,
-                binding: SpinLock::new(None),
-            })
-        })
+        Self::new_with(owner, number, |irq| Ok(irq.clone()))
+    }
+
+    pub fn new_with<U>(
+        owner: &Scope<A>,
+        number: u32,
+        publish: impl FnOnce(&ScopedArc<Self, A>) -> Result<U, Status>,
+    ) -> Result<U, Status> {
+        owner.track_object_with(
+            ObjKind::Irq,
+            |header| {
+                Ok(Self {
+                    header,
+                    number,
+                    registration: SpinLock::new(None),
+                    unregister: SpinLock::new(None),
+                    binding: SpinLock::new(None),
+                })
+            },
+            |irq, registration| {
+                *irq.registration.lock() = Some(registration);
+                publish(irq)
+            },
+        )
+    }
+
+    pub fn set_unregister(&self, callback: fn(&Self)) -> Result<(), Status> {
+        let mut unregister = self.unregister.lock();
+        if self.base().scope_closed() {
+            return Err(Status::BAD_STATE);
+        }
+        if unregister.is_some() {
+            return Err(Status::ALREADY_EXISTS);
+        }
+        *unregister = Some(callback);
+        Ok(())
     }
 
     pub fn bind(
@@ -110,8 +141,15 @@ impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for Irq<A> {
     fn base(&self) -> &ObjectBase {
         self.header.base()
     }
+    fn on_last_handle_closed(&self) {
+        crate::object::dispose_in_scope(self);
+    }
     fn on_scope_dispose(&self) {
         let retired = self.binding.lock().take();
         drop(retired);
+        let unregister = self.unregister.lock().take();
+        if let Some(callback) = unregister {
+            callback(self);
+        }
     }
 }
