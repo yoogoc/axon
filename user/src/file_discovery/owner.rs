@@ -66,13 +66,12 @@ impl TmpOwner {
         }
         let scope = unsafe {
             OwnedHandle::from_raw(
-                axon_sys::scope_create(host.scope, 1 << 20, 24, 16, 0)
+                axon_sys::scope_create(host.scope, 512 << 10, 8, 0, 0)
                     .inspect_err(|error| axon_rt::println!("tmpfs: owner scope: {error:?}"))?,
             )
         };
-        let mut runtime = Runtime::new(scope.as_handle())
-            .inspect_err(|error| axon_rt::println!("tmpfs: owner runtime: {error:?}"))?;
-        let reactor = runtime.reactor();
+        let reactor = host.runtime.reactor();
+        let mut runtime = Runtime::with_reactor(reactor.clone());
         let session = Session::new(host, scope.as_handle(), axon_realmd::RealmId::ROOT)
             .inspect_err(|error| {
                 axon_rt::println!("tmpfs: publish directory and node: {error:?}")
