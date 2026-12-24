@@ -27,6 +27,16 @@ fn notifications_match_standalone_axi_bodies_including_imported_enums() {
         ),
         ("net/link-up", "LinkUp", r#"{"iface":"eth0"}"#),
         ("net/link-down", "LinkDown", r#"{"iface":"eth0"}"#),
+        (
+            "device/added",
+            "DeviceAdded",
+            r#"{"path":"/virtio_mmio@a003c00","compatible":"virtio,mmio","irq":78}"#,
+        ),
+        (
+            "device/removed",
+            "DeviceRemoved",
+            r#"{"path":"/platform/test","compatible":"test,device","irq":null}"#,
+        ),
     ];
     assert_eq!(NAMES.len(), cases.len());
     for (name, ty, json) in cases {
