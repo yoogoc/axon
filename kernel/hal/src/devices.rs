@@ -79,7 +79,54 @@ fn region(node: FdtNode<'_, '_>, index: usize) -> Result<Region, &'static str> {
 /// Validated QEMU virt aperture. No arbitrary physical range can be substituted.
 #[derive(Clone, Copy, Debug)]
 pub struct VirtioWindow(Region);
+
+#[derive(Clone, Copy, Debug)]
+pub struct VirtioSlot(usize);
+
+impl VirtioSlot {
+    pub fn read_address(self, offset: u64) -> Option<usize> {
+        match offset {
+            0 | 4 | 8 | 12 | 0x10 | 0x60 | 0x70 | 0xfc | 0x100 | 0x104 => {
+                Some(self.0 + offset as usize)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn write_address(self, offset: u64, value: u32, queues: u32) -> Option<usize> {
+        let allowed = match offset {
+            0x14 | 0x24 => value <= 1,
+            0x20 => true,
+            0x50 => matches!(queues, 1 | 2) && value < queues,
+            0x64 => value & !3 == 0,
+            0x70 => value & !0x8f == 0,
+            _ => false,
+        };
+        allowed.then(|| self.0 + offset as usize)
+    }
+
+    pub fn queue_addresses(index: u32, pages: &[u64]) -> Option<[u64; 3]> {
+        if !(1..=2).contains(&pages.len()) {
+            return None;
+        }
+        let base = *pages.get(index as usize)?;
+        if base == 0 || !base.is_multiple_of(4096) || base.checked_add(4096).is_none() {
+            return None;
+        }
+        Some([base, base + 128, base + 160])
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    pub(crate) fn base(self) -> usize {
+        self.0
+    }
+}
+
 impl VirtioWindow {
+    pub fn slot(self, index: usize) -> Option<VirtioSlot> {
+        let offset = index.checked_mul(axon_abi::bootstrap::VirtioLayout::STRIDE as usize)?;
+        (offset < self.0.size).then(|| VirtioSlot(self.0.base + offset))
+    }
     pub const USER_BASE: u64 = 0x9000_0000;
     pub fn region(self) -> Region {
         self.0

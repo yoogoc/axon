@@ -33,4 +33,5 @@ mod user_context_test;
 pub mod user_copy;
 mod user_copy_test;
 pub mod user_tables;
+mod virtio;
 mod user_tlb_test;
