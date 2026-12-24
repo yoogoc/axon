@@ -322,7 +322,11 @@ impl BlockWorker {
             crate::block_wire::header(method, payload.len()),
             payload,
             &mut frame,
-            deadline()?,
+            Instant(
+                unsafe { axon_sys::clock_get()? }
+                    .0
+                    .saturating_add(10_000_000_000),
+            ),
         );
         let reply = reply?;
         if reply.payload.len() > output.len() {
