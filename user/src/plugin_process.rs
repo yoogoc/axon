@@ -292,6 +292,9 @@ impl PluginProcess {
         // once; closing the controller on early return disposes partial loads.
         unsafe {
             let pages = match startup {
+                Startup::Driver { .. } if protocol == u64::from(crate::console_wire::PROTOCOL) => {
+                    24
+                }
                 Startup::Driver { .. } => 20,
                 Startup::Provider | Startup::Interceptor => 128,
                 Startup::Instance(..) => 256,
@@ -313,12 +316,17 @@ impl PluginProcess {
             let region = OwnedHandle::from_raw(region);
             let (entry, sp) = axon_rt::loader::load(scope.as_handle(), region.as_handle(), image)?;
             let driver = if let Startup::Driver { vmo, physical, irq } = startup {
+                let queues = match protocol as u32 {
+                    crate::console_wire::PROTOCOL => 2,
+                    crate::block_wire::PROTOCOL | crate::rng_wire::PROTOCOL => 1,
+                    _ => return Err(Status::PROTOCOL_MISMATCH),
+                };
                 let address = axon_sys::vmar_map(
                     region.as_handle(),
                     vmo,
                     0,
                     0,
-                    axon_abi::bootstrap::DriverMemory::PAGE,
+                    axon_abi::bootstrap::DriverMemory::PAGE * queues,
                     1,
                 )?;
                 let port = OwnedHandle::from_raw(axon_sys::port_create(scope.as_handle(), 4)?);
@@ -365,10 +373,17 @@ impl PluginProcess {
                 payload[..8].copy_from_slice(&address.to_le_bytes());
                 payload[8..].copy_from_slice(&physical.to_le_bytes());
                 let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];
-                let header = if protocol as u32 == crate::block_wire::PROTOCOL {
-                    crate::block_wire::header(crate::block_wire::START, 16)
-                } else {
-                    crate::rng_wire::header(crate::rng_wire::START, 16)
+                let header = match protocol as u32 {
+                    crate::block_wire::PROTOCOL => {
+                        crate::block_wire::header(crate::block_wire::START, 16)
+                    }
+                    crate::rng_wire::PROTOCOL => {
+                        crate::rng_wire::header(crate::rng_wire::START, 16)
+                    }
+                    crate::console_wire::PROTOCOL => {
+                        crate::console_wire::header(crate::console_wire::START, 16)
+                    }
+                    _ => return Err(Status::PROTOCOL_MISMATCH),
                 };
                 let ack = axon_sys::ipc::call_with_handles(
                     endpoint.as_handle(),
@@ -378,11 +393,7 @@ impl PluginProcess {
                     &mut frame,
                     deadline()?,
                 )?;
-                let expected = if protocol as u32 == crate::block_wire::PROTOCOL {
-                    crate::block_wire::header(crate::block_wire::START, 0)
-                } else {
-                    crate::rng_wire::header(crate::rng_wire::START, 0)
-                };
+                let expected = axon_abi::MsgHeader { len: 0, ..header };
                 if ack.header != expected {
                     return Err(Status::PROTOCOL_MISMATCH);
                 }
@@ -390,11 +401,7 @@ impl PluginProcess {
             let mut exports = alloc::collections::BTreeMap::new();
             if let Some(bootstrap) = bootstrap {
                 let (budget_bytes, budget_objects, budget_handles, budget_pages) =
-                    if matches!(startup, Startup::Driver { .. }) {
-                        (64 << 10, 6, 4, 0)
-                    } else {
-                        (1 << 20, 16, 12, 80)
-                    };
+                    (1 << 20, 16, 12, 80);
                 let budget = OwnedHandle::from_raw(axon_sys::scope_create(
                     scope.as_handle(),
                     budget_bytes,

@@ -27,20 +27,23 @@ pub struct Device(
     pub Transport<Mmio>,
     pub axon_sys::OwnedHandle,
     pub usize,
-    Option<DmaPage>,
+    Option<DmaWindow>,
 );
 
-struct DmaPage {
+struct DmaWindow {
     vmo: axon_sys::OwnedHandle,
     physical: u64,
     _pin: axon_sys::OwnedHandle,
 }
 
-impl DmaPage {
-    fn allocate(issuer: Handle) -> Result<Self, Status> {
+impl DmaWindow {
+    fn allocate(issuer: Handle, pages: u64) -> Result<Self, Status> {
         use axon_sys::OwnedHandle;
-        let size = DriverMemory::PAGE;
-        let mut physical = 0u64;
+        if !(1..=2).contains(&pages) {
+            return Err(Status::INVALID_ARGS);
+        }
+        let size = DriverMemory::PAGE * pages;
+        let mut addresses = [0u64; 2];
         unsafe {
             let vmo = OwnedHandle::from_raw(axon_sys::vmo_create_contiguous(issuer, size, size)?);
             let (pin, count) = axon_sys::vmo_pin(
@@ -48,11 +51,14 @@ impl DmaPage {
                 vmo.as_handle(),
                 0,
                 size,
-                core::ptr::addr_of_mut!(physical) as u64,
-                1,
+                addresses.as_mut_ptr() as u64,
+                pages,
             )?;
             let pin = OwnedHandle::from_raw(pin);
-            if count != 1 {
+            let physical = addresses[0];
+            if count != pages
+                || (pages == 2 && physical.checked_add(DriverMemory::PAGE) != Some(addresses[1]))
+            {
                 return Err(Status::BAD_STATE);
             }
             Ok(Self {
@@ -290,7 +296,7 @@ impl BlockWorker {
                 devices.dma_resource.as_handle(),
             )?)
         };
-        let page = device.3.insert(DmaPage::allocate(issuer.as_handle())?);
+        let page = device.3.insert(DmaWindow::allocate(issuer.as_handle(), 1)?);
         Queue::configure(&mut device.0, 0, page.physical).map_err(driver_error)?;
         let sectors = u64::from(device.0.config32(0)) | (u64::from(device.0.config32(4)) << 32);
         let process = PluginProcess::driver(
@@ -402,7 +408,7 @@ impl Rng {
                 devices.dma_resource.as_handle(),
             )?)
         };
-        let page = device.3.insert(DmaPage::allocate(issuer.as_handle())?);
+        let page = device.3.insert(DmaWindow::allocate(issuer.as_handle(), 1)?);
         Queue::configure(&mut device.0, 0, page.physical).map_err(driver_error)?;
         let process = PluginProcess::rng(
             devices.scope,
