@@ -93,6 +93,41 @@ fn driver_error(error: Error) -> Status {
     Status::BAD_STATE
 }
 impl Devices {
+    pub fn console_worker(
+        &mut self,
+        fs: &axon_boot::BootFs<'static>,
+    ) -> Result<(Device, PluginProcess), Status> {
+        let image = axon_boot::elf::Elf::parse(
+            fs.get("virtio-console").ok_or(Status::NOT_FOUND)?,
+            183,
+            0x6000_0000,
+        )
+        .map_err(|_| Status::INVALID_ARGS)?;
+        let mut device = self.take(axon_virtio::drivers::CONSOLE_DEVICE_ID, 0, 0)?;
+        let issuer = unsafe {
+            axon_sys::OwnedHandle::from_raw(axon_sys::dma_resource_restrict(
+                self.dma_resource.as_handle(),
+            )?)
+        };
+        let window = device.3.insert(DmaWindow::allocate(issuer.as_handle(), 2)?);
+        Queue::configure(&mut device.0, 0, window.physical).map_err(driver_error)?;
+        Queue::configure(&mut device.0, 1, window.physical + DriverMemory::PAGE)
+            .map_err(driver_error)?;
+        let process = PluginProcess::driver(
+            self.scope,
+            &image,
+            "virtio-console",
+            crate::console_wire::PROTOCOL,
+            window.vmo.as_handle(),
+            window.physical,
+            &device.1,
+        )?;
+        device.0.driver_ready().map_err(driver_error)?;
+        device.0.notify_queue(0);
+        axon_rt::println!("devmgr: dev.console.0 worker=virtio-console queues=0,1 irq=bound");
+        Ok((device, process))
+    }
+
     pub fn resource_authority(&self, key: &str) -> Option<&axon_sys::OwnedHandle> {
         match key {
             "resource.dma" => Some(&self.dma_resource),
