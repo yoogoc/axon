@@ -9,7 +9,7 @@ use axon_axi::{
     rpc::Packet,
 };
 use axon_plugin::{Ctx, Error, Plugin};
-use axon_rt::{channel::MappedChannel, executor::Runtime};
+use axon_rt::channel::MappedChannel;
 use axon_sys::OwnedHandle;
 use axon_vfsd::{BlockDevice, BlockError, Ext4Error, Ext4Fs, ROOT_INODE, SECTOR_SIZE};
 use core::{cell::RefCell, ops::ControlFlow};
@@ -46,7 +46,7 @@ const BUFFER: u64 = 4096;
 struct RootDisk {
     channel: MappedChannel,
     buffer: OwnedHandle,
-    runtime: Runtime,
+    port: OwnedHandle,
     sectors: u64,
     failed: bool,
 }
@@ -63,16 +63,17 @@ impl RootDisk {
         self.channel
             .ring_buffer()?
             .push_message(&request, &mut scratch)?;
+        let end = self.channel.end().as_handle();
+        let port = self.port.as_handle();
+        unsafe { axon_sys::port_bind(port, end, signals::READABLE | signals::PEER_CLOSED, 1, 0)? };
         self.channel.notify()?;
-        let reactor = self.runtime.reactor();
         let deadline = Instant(
             unsafe { axon_sys::clock_get()? }
                 .0
                 .saturating_add(2_000_000_000),
         );
-        let bits = self
-            .runtime
-            .block_on(reactor.timeout(reactor.channel(self.channel.end()), deadline))???;
+        unsafe { axon_sys::port_wait(port, deadline)? };
+        let bits = unsafe { axon_sys::chan_take(end)? };
         if bits & signals::READABLE == 0 {
             return Err(Status::PEER_CLOSED);
         }
@@ -111,7 +112,8 @@ impl BlockDevice for RootDisk {
         if self.failed {
             return Err(BlockError::Io);
         }
-        self.read(sector, out).map_err(|_| {
+        self.read(sector, out).map_err(|error| {
+            axon_rt::println!("vfsd: root sector {sector} failed: {error:?}");
             self.failed = true;
             BlockError::Io
         })
@@ -153,7 +155,9 @@ async fn mount_root(
     let disk = RootDisk {
         channel,
         buffer: vmo_read,
-        runtime: Runtime::new(scope).map_err(|_| Error::Busy)?,
+        port: unsafe {
+            OwnedHandle::from_raw(axon_sys::port_create(scope, 1).map_err(|_| Error::Busy)?)
+        },
         sectors,
         failed: false,
     };
@@ -242,7 +246,9 @@ impl Plugin for Vfsd {
         if geometry.block_size != SECTOR_SIZE as u32 || !geometry.read_only {
             return Err(Error::InvalidConfig);
         }
-        let fs = mount_root(ctx, &client, geometry.block_count).await?;
+        let fs = mount_root(ctx, &client, geometry.block_count)
+            .await
+            .inspect_err(|error| axon_rt::println!("vfsd: root mount failed: {error:?}"))?;
         let server = Rc::new(RootServer(RefCell::new(fs)));
         ctx.provide_remote("vfs.root", move |request| {
             let server = server.clone();
