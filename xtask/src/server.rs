@@ -814,7 +814,16 @@ fn check_writeback(term: &mut Terminal) -> Result<()> {
         &format!(r#"{file} | read {{"offset":8192,"len":4}}"#),
         r#"{"Ok":[69]}"#,
     )?;
-    println!("WRITEBACK PASS: cross-page stores, repeated writes and partial EOF drain");
+    term.exact(
+        &format!(r#"{file} | write {{"offset":4096,"data":[70,71]}}"#),
+        r#"{"Ok":"wrote 2"}"#,
+    )?;
+    term.exact("call fs sync {}", r#"{"Ok":null}"#)?;
+    term.exact(
+        &format!(r#"{file} | read {{"offset":4096,"len":3}}"#),
+        r#"{"Ok":[70,71,0]}"#,
+    )?;
+    println!("WRITEBACK PASS: worker drain, requeue and partial EOF persistence");
     Ok(())
 }
 
