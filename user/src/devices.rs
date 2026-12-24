@@ -1,8 +1,5 @@
 //! Trusted boot driver supervisor. Only this process gets the driver record.
-use crate::{
-    plugin_process::{PluginProcess, deadline},
-    rng_wire::*,
-};
+use crate::{plugin_process::PluginProcess, rng_wire::*};
 use axon_abi::{
     Handle, Instant, Status,
     bootstrap::{DriverMemory, VirtioLayout},
