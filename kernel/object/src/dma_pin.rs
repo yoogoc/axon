@@ -21,6 +21,14 @@ pub struct DmaPin<A: BlockAllocator, T> {
 }
 
 impl<A: BlockAllocator + Send + Sync + 'static, T: Send + Sync + 'static> DmaPin<A, T> {
+    pub fn with_backing<U>(
+        &self,
+        inspect: impl FnOnce(&T) -> Result<U, Status>,
+    ) -> Result<U, Status> {
+        let state = self.ownership.lock();
+        inspect(state.backing.as_ref().ok_or(Status::BAD_STATE)?)
+    }
+
     /// Install the first handle as the publisher's last fallible operation.
     /// Failure or unwind invalidates even a retained internal object reference.
     pub fn create_with<U>(

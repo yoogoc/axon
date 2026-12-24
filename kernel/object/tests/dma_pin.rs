@@ -72,6 +72,7 @@ fn last_close_or_revocation_unpins_despite_retained_lookups() {
             .lookup_object::<Pin>(handle, NOW, Rights::INSPECT)
             .unwrap();
         assert_eq!(object.kind(), ObjKind::DmaPin);
+        assert_eq!(object.with_backing(|_| Ok(())), Ok(()));
         assert_eq!(object.info().scope, owner.id());
         let duplicate = table.duplicate(&owner, handle, NOW).unwrap();
         backend.fail(true);
@@ -84,6 +85,7 @@ fn last_close_or_revocation_unpins_despite_retained_lookups() {
             table.close(duplicate).unwrap();
         }
         assert_eq!(table.close(duplicate), Err(Status::BAD_HANDLE));
+        assert_eq!(object.with_backing(|_| Ok(())), Err(Status::BAD_STATE));
         assert_eq!(table.info().live, 0);
         assert_eq!(owner.info().quota.used.phys_pages, 0);
         assert_eq!(owner.info().effects, 0);
