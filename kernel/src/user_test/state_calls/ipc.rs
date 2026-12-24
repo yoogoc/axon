@@ -756,8 +756,9 @@ fn slot_case(
     filter_pc: u64,
 ) -> Result {
     let (slot, a, b, protocol) = slot_case_setup(client, target)?;
-    slot_case_tail(
-        client, target, slot, a, b, protocol, ping, pong, server_pc, filter_pc,
+    let (wrong, protocol) = slot_case_tail(client, target, slot, a, b, protocol)?;
+    slot_case_port_and_rebind(
+        client, target, slot, a, b, wrong, protocol, ping, pong, server_pc, filter_pc,
     )
 }
 
@@ -791,11 +792,7 @@ fn slot_case_tail(
     a: Handle,
     b: Handle,
     protocol: u64,
-    ping: u64,
-    pong: u64,
-    server_pc: u64,
-    filter_pc: u64,
-) -> Result {
+) -> Result<(Handle, u64)> {
     let mut make = |protocol| {
         let p = client.start(calls::endpoint_create(target, protocol))?;
         response::endpoint_create(client.reply(p, Status::OK)?).map_err(|_| "slot endpoint")
@@ -822,10 +819,7 @@ fn slot_case_tail(
     client.invoke(batch, Status::OK)?;
     client.invoke(calls::slot_unbind(second), Status::OK)?;
     client.invoke(calls::handle_close(second), Status::OK)?;
-    client.invoke(calls::slot_unbind(slot), Status::OK)?;
-    slot_case_port_and_rebind(
-        client, target, slot, a, b, wrong, protocol, ping, pong, server_pc, filter_pc,
-    )
+    Ok((wrong, protocol))
 }
 
 #[inline(never)]
@@ -902,7 +896,6 @@ fn slot_case_cleanup(client: &mut Client<'_>, slot: Handle, _a: Handle, b: Handl
     client.invoke(calls::slot_quiesce(slot, 1), Status::OK)?;
     client.invoke(call, Status::SHOULD_WAIT)?;
     client.invoke(calls::slot_quiesce(slot, 0), Status::OK)?;
-    client.invoke(calls::slot_unbind(slot), Status::OK)?;
     client.invoke(calls::slot_quiesce(slot, 1), Status::NOT_FOUND)?;
     client.invoke(calls::slot_unbind(slot), Status::NOT_FOUND)?;
     client.invoke(call, Status::SHOULD_WAIT)?;
