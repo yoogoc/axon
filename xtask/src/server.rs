@@ -303,6 +303,32 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
         return Err(format!("file owner scope drift: {baseline} -> {after}").into());
     }
     term.exact("file open /pages.txt", "opened 7")?;
+    term.exact("file write 7 0 41", "file: Status(-3)")?;
+    term.exact("file create /tmp/shared", "opened 8")?;
+    term.exact("file write 8 2 4142", "wrote 2")?;
+    term.exact("file read 7 0 2", "[65, 65]")?;
+    term.exact("file close 7", "closed 7")?;
+    term.exact("file open /tmp/shared", "opened 9")?;
+    term.exact("file read 9 0 8", "[0, 0, 65, 66]")?;
+    term.exact("file write 9 0 7879", "wrote 2")?;
+    term.exact("file write 8 16384 41", "file: NoSpace")?;
+    term.exact("file read 8 0 8", "[120, 121, 65, 66]")?;
+    term.exact("file close 8", "closed 8")?;
+    term.exact("file close 9", "closed 9")?;
+    term.exact("cat /tmp/shared", "xyAB")?;
+    let baseline = settled_scope(term)?;
+    for id in 10..=12 {
+        term.exact("file open /tmp/shared", &format!("opened {id}"))?;
+        term.exact(&format!("file read {id} 0 4"), "[120, 121, 65, 66]")?;
+        term.exact(&format!("file close {id}"), &format!("closed {id}"))?;
+    }
+    let after = settled_scope(term)?;
+    if after != baseline {
+        return Err(format!("tmpfs owner scope drift: {baseline} -> {after}").into());
+    }
+    term.exact("file open /tmp/shared", "opened 13")?;
+    term.exact("file open /pages.txt", "opened 14")?;
+    println!("TMP OWNER PASS: shared writes, sparse reads, quota and Scope recovery");
     println!("FILE OWNER PASS: interleaved reads, peer close, reuse and stable Scope");
     Ok(())
 }
@@ -721,6 +747,14 @@ fn mount_profiles(release: bool) -> Result<()> {
         let denied = r#"{"Err":"PermissionDenied"}"#;
         let missing = r#"{"Err":"NotFound"}"#;
         let access = if tmp.is_some() { denied } else { missing };
+        term.exact(
+            "file create /tmp/denied",
+            if tmp.is_some() {
+                "file: PermissionDenied"
+            } else {
+                "file: NotFound"
+            },
+        )?;
         let listing = if tmp.is_some() {
             r#"{"Ok":[]}"#
         } else {
