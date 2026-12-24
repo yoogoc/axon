@@ -241,18 +241,28 @@ impl Driver {
     }
 
     fn retire(&mut self) -> Result<(), Status> {
+        let mut failure = None;
         if let Some(process) = self.process.take() {
-            process.dispose_unbound()?;
+            if let Err(error) = process.dispose_unbound() {
+                failure = Some(error);
+            }
         }
-        if let Some(irq) = &self.irq
-            && unsafe { axon_sys::irq_ack(irq.as_handle()) } != Err(Status::NOT_FOUND)
-        {
-            return Err(Status::BAD_STATE);
+        if let Some(irq) = &self.irq {
+            match unsafe { axon_sys::irq_ack(irq.as_handle()) } {
+                Ok(()) | Err(Status::NOT_FOUND) => {}
+                Err(error) => failure.get_or_insert(error),
+            };
         }
         drop(self.irq.take());
-        self.device.0.reset().map_err(driver_error)?;
+        if let Err(error) = self.device.0.reset().map_err(driver_error) {
+            axon_rt::println!(
+                "devmgr: {} reset failed; retaining DMA pin for retry",
+                self.key
+            );
+            return Err(failure.unwrap_or(error));
+        }
         drop(self.device.2.take());
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     pub fn shutdown(&mut self) -> Result<(), Status> {
