@@ -1725,11 +1725,13 @@ fn check_driver_replacement(term: &mut Terminal) -> Result<()> {
     {
         return Err("restored journal driver failed to append".into());
     }
+    let after_append = term.command("realm scope")?;
     term.exact(
         "realm driver replace --approve journal 1 original",
         "driver replaced generation=2",
     )?;
-    term.exact("realm scope", &budget)?;
+    term.exact("realm driver scope journal", &local)?;
+    term.exact("realm scope", &after_append)?;
     println!("REPLACEMENT PASS: approved upgrade, independent retries and bad-ack rollback");
     Ok(())
 }
