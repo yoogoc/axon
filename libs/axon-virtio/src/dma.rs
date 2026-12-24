@@ -48,7 +48,7 @@ pub struct Queue {
     page: usize,
     physical: u64,
     capacity: usize,
-    index: u32,
+    pub(crate) index: u32,
     sequence: u16,
     pending: Option<u32>,
 }
