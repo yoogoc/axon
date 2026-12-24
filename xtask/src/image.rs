@@ -77,6 +77,7 @@ pub fn prepare_composition(
     let packages = composition.package_files(&bin)?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
     let rng = fs::read(bin.join("virtio-rng"))?;
+    let rng_next = fs::read(bin.join("virtio-rng-next"))?;
     let blk = fs::read(bin.join("virtio-blk"))?;
     let console = fs::read(bin.join("virtio-console"))?;
     let net = fs::read(bin.join("virtio-net"))?;
@@ -87,6 +88,7 @@ pub fn prepare_composition(
         ("fuzz", &fuzz),
         ("demo-kvd", &kvd),
         ("virtio-rng", &rng),
+        ("virtio-rng.next", &rng_next),
         ("virtio-blk", &blk),
         ("virtio-console", &console),
         ("virtio-net", &net),
@@ -105,6 +107,7 @@ pub fn prepare_composition(
         ("fuzz", &fuzz),
         ("demo-kvd", &kvd),
         ("virtio-rng", &rng),
+        ("virtio-rng.next", &rng_next),
         ("virtio-blk", &blk),
         ("virtio-console", &console),
         ("virtio-net", &net),
