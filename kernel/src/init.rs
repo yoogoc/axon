@@ -362,10 +362,7 @@ pub fn run(
                 Err(Status::BAD_STATE)
             };
         }
-        if !serving
-            && crate::time::now().0 - start
-                > 20_000_000_000 + u64::from(fuzz_seconds) * 1_000_000_000
-        {
+        if !serving && crate::time::now().0 - start > Bootstrap::watchdog_ns(fuzz_seconds) {
             return Err(Status::TIMED_OUT);
         }
         // This only observes init exit; checkpoint IPC never needs the boot

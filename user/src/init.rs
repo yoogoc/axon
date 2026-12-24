@@ -282,7 +282,8 @@ fn fuzz(fs: &BootFs<'_>, scope: Handle, seconds: u64) -> Result<(), Status> {
         axon_rt::println!("fuzz: start {seconds}s seed=4d595df4d0f33173");
         loop {
             let started = axon_sys::clock_get()?.0;
-            let deadline = Instant(started.saturating_add(30_000_000_000));
+            let deadline =
+                Instant(started.saturating_add(axon_abi::bootstrap::Bootstrap::CHECKPOINT_NS));
             let received = axon_sys::ipc_registers(number::IPC_REPLY_RECV, result, empty, deadline);
             let elapsed_ms = axon_sys::clock_get()?.0.saturating_sub(started) / 1_000_000;
             if let Err(error) = received {

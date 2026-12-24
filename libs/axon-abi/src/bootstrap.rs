@@ -21,6 +21,15 @@ pub struct Bootstrap {
 impl Bootstrap {
     /// A successful startup report at this stage requests supervision until exit.
     pub const SERVICE_READY: u64 = 11;
+    pub const CHECKPOINT_NS: u64 = 30_000_000_000;
+
+    pub const fn watchdog_ns(fuzz_seconds: u32) -> u64 {
+        if fuzz_seconds == 0 {
+            return 20_000_000_000;
+        }
+        let self_tests_ns = 90_000_000_000;
+        self_tests_ns + fuzz_seconds as u64 * 1_000_000_000 + Self::CHECKPOINT_NS
+    }
 
     pub const HEADER: MsgHeader = MsgHeader {
         protocol: 0,
@@ -286,6 +295,18 @@ fn layout_requires_one_distinct_spi_per_transport() {
         let mut bad = layout;
         bad.irqs[0] = irq;
         assert!(VirtioLayout::decode(&bad.encode()).is_err());
+    }
+}
+
+#[test]
+fn watchdog_includes_self_tests_and_the_last_complete_checkpoint() {
+    assert_eq!(Bootstrap::watchdog_ns(0), 20_000_000_000);
+    for seconds in [1, 600, 3600] {
+        let duration = u64::from(seconds) * 1_000_000_000;
+        assert_eq!(Bootstrap::watchdog_ns(seconds) - duration, 120_000_000_000);
+        assert!(
+            Bootstrap::watchdog_ns(seconds) > 40_000_000_000 + duration + Bootstrap::CHECKPOINT_NS
+        );
     }
 }
 
