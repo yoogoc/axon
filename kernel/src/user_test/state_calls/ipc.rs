@@ -755,7 +755,6 @@ fn slot_case(
     server_pc: u64,
     filter_pc: u64,
 ) -> Result {
-    use axon_object::endpoint::Endpoint;
     // The wire protocol stays zero, but reflection must retain the upper bits.
     let protocol = 0xfedc_ba98_0000_0000;
     let p = client.start(calls::slot_create(target, 42, protocol))?;
@@ -770,6 +769,29 @@ fn slot_case(
     };
     let a = make(0)?;
     let b = make(0)?;
+    slot_case_tail(
+        client, target, slot, a, b, protocol, ping, pong, server_pc, filter_pc,
+    )
+}
+
+#[inline(never)]
+fn slot_case_tail(
+    client: &mut Client<'_>,
+    target: Handle,
+    slot: Handle,
+    a: Handle,
+    b: Handle,
+    protocol: u64,
+    ping: u64,
+    pong: u64,
+    server_pc: u64,
+    filter_pc: u64,
+) -> Result {
+    use axon_object::endpoint::Endpoint;
+    let mut make = |protocol| {
+        let p = client.start(calls::endpoint_create(target, protocol))?;
+        response::endpoint_create(client.reply(p, Status::OK)?).map_err(|_| "slot endpoint")
+    };
     let wrong = make(1)?;
     let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     client.invoke(call, Status::SHOULD_WAIT)?;
