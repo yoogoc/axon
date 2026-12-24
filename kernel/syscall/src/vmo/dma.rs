@@ -31,7 +31,7 @@ where
             .downcast_ref::<DmaResource<A>>()
             .ok_or(Status::BAD_HANDLE)?;
         controller.with_scope(|owner| {
-            let window = issuer.queue_grant(owner, &authority, self.now, pages)?;
+            let (window, _permit) = issuer.reserve_queue(owner, &authority, self.now, pages)?;
             let grant = |rights| Grant {
                 rights,
                 badge: 0,

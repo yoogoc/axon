@@ -6,10 +6,7 @@ use crate::{
 };
 use axon_abi::Status;
 use axon_netd::stack::{Ethernet, Stack};
-use axon_virtio::{
-    drivers::NET_DEVICE_ID,
-    net::{self, VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS},
-};
+use axon_virtio::net::{self, VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS};
 
 pub struct Nic {
     worker: Duplex,
@@ -18,7 +15,7 @@ pub struct Nic {
 
 impl Nic {
     pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
-        let device = devices.take(NET_DEVICE_ID, VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS)?;
+        let device = devices.take("dev.net.0", VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS)?;
         let mac = net::mac(&device.0).ok_or(Status::BAD_STATE)?;
         if mac[0] & 1 != 0 || mac == [0; 6] {
             return Err(Status::INVALID_ARGS);

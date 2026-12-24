@@ -7,10 +7,7 @@ use axon_abi::{
     ipc::MAX_FRAME,
 };
 use axon_devmgr::MatchedTransport;
-use axon_virtio::{
-    Error, RegisterIo, Transport,
-    drivers::{BLOCK_DEVICE_ID, RNG_DEVICE_ID},
-};
+use axon_virtio::{Error, RegisterIo, Transport};
 use core::cell::RefCell;
 
 pub struct Registers(axon_sys::OwnedHandle);
@@ -27,6 +24,7 @@ impl RegisterIo for Registers {
 }
 
 pub struct Devices {
+    grants: &'static [axon_boot::drivers::Grant],
     drivers: Drivers,
     scope: Handle,
     dma_resource: alloc::rc::Rc<axon_sys::OwnedHandle>,
@@ -38,7 +36,7 @@ pub struct Devices {
 }
 pub struct Device(
     pub Transport<Registers>,
-    u16,
+    axon_boot::drivers::Grant,
     Option<DmaWindow>,
     Option<Rc<axon_sys::OwnedHandle>>,
 );
@@ -163,6 +161,10 @@ impl Driver {
             crate::duplex_wire::NET => ("dev.net.0", "virtio-net", 2),
             _ => return Err(Status::INVALID_ARGS),
         };
+        if device.1.key != key || device.1.plugin != name || u64::from(device.1.dma_pages) != queues
+        {
+            return Err(Status::ACCESS_DENIED);
+        }
         let realm_scope = device.3.clone().ok_or(Status::BAD_STATE)?;
         let original = fs.get(name).ok_or(Status::NOT_FOUND)?;
         let mut driver = Self {
@@ -204,7 +206,7 @@ impl Driver {
             axon_sys::OwnedHandle::from_raw(axon_sys::irq_create_in(
                 self.realm_scope.as_handle(),
                 self.irq_resource.as_handle(),
-                u64::from(self.device.1),
+                u64::from(self.device.1.irq),
             )?)
         });
         let window = self.device.2.insert(DmaWindow::allocate(
@@ -397,18 +399,12 @@ impl Devices {
         ))
     }
 
-    pub fn resource_authority(&self, key: &str) -> Option<&axon_sys::OwnedHandle> {
-        match key {
-            "resource.dma" => Some(&self.dma_resource),
-            "resource.irq" => Some(&self.irq_resource),
-            _ => None,
-        }
-    }
     /// # Safety
     /// Called once with the initial process's kernel-only bootstrap endpoint.
     pub unsafe fn receive(
         endpoint: Handle,
         scope: Handle,
+        grants: &'static [axon_boot::drivers::Grant],
     ) -> Result<(Self, axon_sys::OwnedHandle), Status> {
         let mut buf = alloc::vec![0; MAX_FRAME];
         let record = axon_sys::ipc::reply_recv(endpoint, None, &mut buf, Instant(0))?;
@@ -421,8 +417,14 @@ impl Devices {
         for (i, slot) in available.iter_mut().enumerate() {
             let offset = i as u64 * VirtioLayout::STRIDE;
             let handle = memory.devices[i];
-            if handle == Handle::INVALID {
+            let Some(grant) = grants.iter().find(|grant| usize::from(grant.slot) == i) else {
+                if handle != Handle::INVALID {
+                    return Err(Status::ACCESS_DENIED);
+                }
                 continue;
+            };
+            if handle == Handle::INVALID || layout.irqs[i] != u16::from(grant.irq) {
+                return Err(Status::ACCESS_DENIED);
             }
             let regs = Registers(unsafe { axon_sys::OwnedHandle::from_raw(handle) });
             if unsafe { axon_sys::virtio_read(handle, VirtioLayout::STRIDE) }
@@ -433,6 +435,9 @@ impl Devices {
             }
             match Transport::new(regs) {
                 Ok(transport) => {
+                    if transport.info().device_id != u32::from(grant.device) {
+                        return Err(Status::ACCESS_DENIED);
+                    }
                     let path = alloc::format!("/virtio_mmio@{:x}", layout.base + offset);
                     let device = axon_devmgr::Device {
                         name: &path,
@@ -443,7 +448,6 @@ impl Devices {
                         .preprobe(device, transport)
                         .map_err(|_| Status::BAD_STATE)?;
                 }
-                Err(Error::NoDevice) => (),
                 Err(error) => return Err(driver_error(error)),
             }
         }
@@ -451,6 +455,7 @@ impl Devices {
         let irq_resource = unsafe { axon_sys::OwnedHandle::from_raw(irq_resource) };
         Ok((
             Self {
+                grants,
                 scope,
                 drivers: Drivers::new(),
                 dma_resource: alloc::rc::Rc::new(dma_resource),
@@ -479,20 +484,31 @@ impl Devices {
     pub fn finish_inventory(&mut self) -> axon_devmgr::DeviceTree {
         core::mem::replace(&mut self.inventory, axon_devmgr::DeviceTree::new(0))
     }
-    pub fn take(&mut self, id: u32, required: u64, optional: u64) -> Result<Device, Status> {
+    pub fn take(&mut self, key: &str, required: u64, optional: u64) -> Result<Device, Status> {
         if self.pending.is_some() {
             return Err(Status::BAD_STATE);
         }
-        let (i, mut transport) =
-            MatchedTransport::take(&mut self.available, id).map_err(|e| match e {
+        let grant = *self
+            .grants
+            .iter()
+            .find(|grant| grant.key == key)
+            .ok_or(Status::ACCESS_DENIED)?;
+        let i = usize::from(grant.slot);
+        let id = u32::from(grant.device);
+        let slot = &mut self.available[i];
+        if slot
+            .as_ref()
+            .and_then(|probe| probe.plugin().strip_prefix("@axon/"))
+            != Some(grant.plugin)
+        {
+            return Err(Status::ACCESS_DENIED);
+        }
+        let (_, mut transport) =
+            MatchedTransport::take(core::slice::from_mut(slot), id).map_err(|e| match e {
                 axon_devmgr::Error::NotFound => Status::NOT_FOUND,
                 _ => Status::BAD_STATE,
             })?;
-        let pages = match id {
-            BLOCK_DEVICE_ID | RNG_DEVICE_ID => 21,
-            axon_virtio::drivers::NET_DEVICE_ID | axon_virtio::drivers::CONSOLE_DEVICE_ID => 26,
-            _ => return Err(Status::NOT_FOUND),
-        };
+        let pages = if grant.dma_pages == 1 { 21 } else { 26 };
         let realm_scope = unsafe {
             let scope = axon_sys::OwnedHandle::from_raw(axon_sys::scope_create(
                 self.scope,
@@ -502,6 +518,17 @@ impl Devices {
                 pages,
             )?);
             let handle = transport.registers().0.as_handle();
+            let owner = scope.as_handle();
+            let dma = self.dma_resource.as_handle();
+            let irq = self.irq_resource.as_handle();
+            let pages = u64::from(grant.dma_pages);
+            if axon_sys::irq_create_in(owner, irq, grant.irq.into()) != Err(Status::ACCESS_DENIED)
+                || axon_sys::dma_queue_create_in(owner, dma, pages) != Err(Status::ACCESS_DENIED)
+                || axon_sys::dma_queue_grant(dma, pages) != Err(Status::ACCESS_DENIED)
+                || axon_sys::dma_resource_restrict(dma) != Err(Status::ACCESS_DENIED)
+            {
+                return Err(Status::BAD_STATE);
+            }
             if axon_sys::virtio_read(handle, 0x70) != Err(Status::ACCESS_DENIED)
                 || axon_sys::virtio_write(handle, 0x70, 0) != Err(Status::ACCESS_DENIED)
                 || axon_sys::virtio_claim(handle, self.scope) != Err(Status::ACCESS_DENIED)
@@ -509,6 +536,13 @@ impl Devices {
                 return Err(Status::BAD_STATE);
             }
             axon_sys::virtio_claim(handle, scope.as_handle())?;
+            let other_line = self.layout.irqs[i ^ 1];
+            if axon_sys::irq_create_in(owner, irq, other_line.into()) != Err(Status::ACCESS_DENIED)
+                || axon_sys::dma_queue_create_in(owner, dma, 3 - pages)
+                    != Err(Status::ACCESS_DENIED)
+            {
+                return Err(Status::BAD_STATE);
+            }
             if axon_sys::virtio_claim(handle, scope.as_handle()) != Err(Status::BAD_STATE)
                 || axon_sys::virtio_read(handle, VirtioLayout::STRIDE) != Err(Status::ACCESS_DENIED)
                 || axon_sys::virtio_write(handle, 0x80, 0) != Err(Status::ACCESS_DENIED)
@@ -523,15 +557,11 @@ impl Devices {
         let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
         self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
         axon_rt::println!(
-            "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
-            self.layout.irqs[i]
-        );
-        Ok(Device(
-            transport,
+            "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={} service={key} dma_pages={}",
             self.layout.irqs[i],
-            None,
-            Some(realm_scope),
-        ))
+            grant.dma_pages
+        );
+        Ok(Device(transport, grant, None, Some(realm_scope)))
     }
 }
 
@@ -573,7 +603,12 @@ impl BlockWorker {
             crate::block_wire::JOURNAL => (FLUSH, READ_ONLY),
             _ => return Err(Status::INVALID_ARGS),
         };
-        let device = devices.take(BLOCK_DEVICE_ID, required, optional)?;
+        let key = if protocol == crate::block_wire::JOURNAL {
+            "journal"
+        } else {
+            "dev.blk.0"
+        };
+        let device = devices.take(key, required, optional)?;
         if device.0.negotiated_features() & optional != 0 {
             return Err(Status::NOT_SUPPORTED);
         }
@@ -718,7 +753,7 @@ impl Driver {
 
 impl Rng {
     pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
-        let device = devices.take(RNG_DEVICE_ID, 0, 0)?;
+        let device = devices.take("dev.rng.0", 0, 0)?;
         Ok(Self {
             driver: Driver::open(devices, fs, device, PROTOCOL)?,
         })

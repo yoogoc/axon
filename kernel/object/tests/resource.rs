@@ -46,6 +46,94 @@ fn recovered(owner: Scope<TestAllocator>, backend: TestAllocator) {
     assert_eq!(backend.stats().0.free_pages, backend.stats().0.total_pages);
 }
 #[test]
+fn driver_issuers_require_one_matching_claim_and_no_outstanding_queue() {
+    use axon_object::resource::{DmaResource, DriverClaims, IrqResource};
+    let backend = TestAllocator::new();
+    let root = Scope::root(
+        Quota {
+            objects: 64,
+            phys_pages: 4,
+            ..Quota::kernel_bytes(1024 * 1024)
+        },
+        backend.clone(),
+    )
+    .unwrap();
+    let child = root
+        .child(Quota {
+            objects: 8,
+            phys_pages: 2,
+            ..Quota::kernel_bytes(128 << 10)
+        })
+        .unwrap();
+    let claims = root.allocate_arc(DriverClaims::default()).unwrap();
+    let irq = IrqResource::for_drivers(
+        &root,
+        core::array::from_fn(|index| 48 + index as u16),
+        claims.clone(),
+    )
+    .unwrap();
+    let dma = DmaResource::for_drivers(&root, claims.clone()).unwrap();
+    let now = Instant(0);
+    let rights = Grant {
+        badge: 0,
+        rights: Rights::MANAGE,
+        expiry: None,
+    };
+    let lines = CapTree::new(&root, irq.clone(), rights, now).unwrap();
+    let issuer = CapTree::new(&root, dma.clone(), rights, now).unwrap();
+    let request = |pages| dma.reserve_queue(&child, issuer.root(), now, pages);
+    assert_eq!(request(1).err(), Some(Status::ACCESS_DENIED));
+    assert_eq!(
+        irq.authorize_in(lines.root(), now, 78, child.id()),
+        Err(Status::ACCESS_DENIED)
+    );
+    claims.claim(child.id(), 78, 1).unwrap();
+    assert_eq!(claims.claim(child.id(), 79, 1), Err(Status::BAD_STATE));
+    assert_eq!(claims.claim(root.id(), 78, 1), Err(Status::BAD_STATE));
+    irq.authorize_in(lines.root(), now, 78, child.id()).unwrap();
+    assert_eq!(
+        irq.authorize_in(lines.root(), now, 78, root.id()),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        irq.authorize_in(lines.root(), now, 79, child.id()),
+        Err(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        dma.reserve_queue(&root, issuer.root(), now, 1).err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    assert_eq!(request(2).err(), Some(Status::ACCESS_DENIED));
+    assert_eq!(
+        dma.restrict(&child, issuer.root(), now).err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        dma.queue_grant(&child, issuer.root(), now, 1).err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        DmaResource::reserve_window(issuer.root(), now, 4096, 4096).err(),
+        Some(Status::ACCESS_DENIED)
+    );
+    let grant = request(1).unwrap();
+    assert_eq!(request(1).err(), Some(Status::NO_RESOURCES));
+    drop(grant);
+    let page = child
+        .budget()
+        .reserve_quota(Quota {
+            phys_pages: 1,
+            ..Quota::ZERO
+        })
+        .unwrap();
+    assert_eq!(request(1).err(), Some(Status::NO_RESOURCES));
+    drop(page);
+    drop(request(1).unwrap());
+    drop((child, issuer, lines, dma, irq, claims));
+    recovered(root, backend);
+}
+
+#[test]
 fn irq_authority_only_accepts_exact_platform_lines() {
     use axon_object::resource::IrqResource;
     let backend = TestAllocator::new();

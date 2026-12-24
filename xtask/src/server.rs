@@ -1819,6 +1819,17 @@ fn check_entropy(term: &mut Terminal) -> Result<()> {
 }
 
 fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
+    let profile = if network { "server" } else { "minimal" };
+    for grant in axon_boot::drivers::ceiling(profile).ok_or("missing driver profile")? {
+        let address = 0xa000000 + u32::from(grant.slot) * 512;
+        let probe = format!(
+            "virtio-mmio[{}] device={} path=/virtio_mmio@{address:x} irq={} service={} dma_pages={}",
+            grant.slot, grant.device, grant.irq, grant.key, grant.dma_pages
+        );
+        if boot.matches(&probe).count() != 1 {
+            return Err(format!("missing or repeated profile grant: {probe}").into());
+        }
+    }
     if boot.contains("devmgr: dev.net.0 worker=") != network
         || (network
             && !boot

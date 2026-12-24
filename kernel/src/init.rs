@@ -36,6 +36,7 @@ pub(crate) struct VirtioDevice {
     header: axon_object::ObjectHeader<A>,
     pub slot: axon_hal::devices::VirtioSlot,
     pub issuer: axon_abi::Koid,
+    pub claims: ScopedArc<axon_object::resource::DriverClaims, A>,
     pub irq: u32,
     pub queues: u32,
     pub gate: axon_hal::sync::SpinLock<Option<axon_object::scope::ScopeControl<A>>>,
@@ -127,17 +128,17 @@ fn driver_memory(
     root: &Scope<A>,
     window: axon_hal::devices::VirtioWindow,
     irqs: [u16; 32],
+    grants: &[axon_boot::drivers::Grant],
 ) -> Result<(axon_abi::bootstrap::DriverMemory, Handle, Handle), Status> {
     use axon_abi::bootstrap::DriverMemory;
     let mut devices = [Handle::INVALID; 32];
-    for (index, handle) in devices.iter_mut().enumerate() {
+    let claims = root.allocate_arc(axon_object::resource::DriverClaims::default())?;
+    for grant in grants {
+        let index = usize::from(grant.slot);
         let slot = window.slot(index).ok_or(Status::INVALID_ARGS)?;
-        let queues = match slot.read(8)? {
-            0 => continue,
-            1 | 3 => 2,
-            2 | 4 => 1,
-            _ => continue,
-        };
+        if slot.read(8)? != u32::from(grant.device) || irqs[index] != u16::from(grant.irq) {
+            return Err(Status::ACCESS_DENIED);
+        }
         let device = child
             .scope
             .create_object(axon_abi::ObjKind::Resource, |header| {
@@ -145,21 +146,22 @@ fn driver_memory(
                     header,
                     slot,
                     issuer: root.id(),
+                    claims: claims.clone(),
                     irq: irqs[index].into(),
-                    queues,
+                    queues: grant.dma_pages.into(),
                     gate: axon_hal::sync::SpinLock::new(None),
                 })
             })?;
-        *handle = export(
+        devices[index] = export(
             child,
             &child.scope,
             device,
             Rights::READ | Rights::WRITE | Rights::MANAGE,
         )?;
     }
-    let dma_resource = axon_object::resource::DmaResource::bootstrap(root)?;
+    let dma_resource = axon_object::resource::DmaResource::for_drivers(root, claims.clone())?;
     let dma_handle = export(child, root, dma_resource, Rights::MANAGE)?;
-    let irq_resource = axon_object::resource::IrqResource::bootstrap(root, irqs)?;
+    let irq_resource = axon_object::resource::IrqResource::for_drivers(root, irqs, claims)?;
     let irq_handle = export(child, root, irq_resource, Rights::MANAGE)?;
     Ok((DriverMemory { devices }, dma_handle, irq_handle))
 }
@@ -168,6 +170,7 @@ pub fn run(
     image: &Elf<'_>,
     fuzz_seconds: u32,
     archive: &[u8],
+    grants: &[axon_boot::drivers::Grant],
     virtio: Option<(
         axon_hal::devices::VirtioWindow,
         axon_abi::bootstrap::VirtioLayout,
@@ -284,7 +287,7 @@ pub fn run(
     let mut payload = [0; 64];
     let drivers = if let Some((window, layout)) = virtio {
         let (memory, dma_resource, irq_resource) =
-            driver_memory(&child, &root, window, layout.irqs)?;
+            driver_memory(&child, &root, window, layout.irqs, grants)?;
         let drivers = Endpoint::new(&child.scope)?;
         let handle = export(&child, &child.scope, drivers.clone(), Rights::READ)?;
         let reader = export(&child, &root, logger, Rights::READ)?;

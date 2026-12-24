@@ -236,6 +236,7 @@ fn kernel_main() -> ! {
         &image,
         fuzz_seconds,
         archive,
+        fs.driver_grants().expect("driver profile validation"),
         axon_hal::devices::virtio_layout(&boot.device_tree()).ok(),
         (ap_count + 1) as u32,
         devices

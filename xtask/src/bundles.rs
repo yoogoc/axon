@@ -12,6 +12,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[serde(deny_unknown_fields)]
 struct Selection {
     bundles: Vec<String>,
+    drivers: Option<Vec<Driver>>,
     #[serde(default)]
     process_bundles: Vec<String>,
     #[serde(default)]
@@ -20,6 +21,43 @@ struct Selection {
     launch: Vec<Launch>,
     #[serde(default)]
     mount: serde_yaml_ng::Mapping,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Driver {
+    key: String,
+    plugin: String,
+    slot: u8,
+    irq: u8,
+    dma_pages: u8,
+}
+
+fn driver_policy(profile: Profile, drivers: Option<Vec<Driver>>) -> Result<Vec<u8>> {
+    let drivers = match drivers {
+        Some(entries) => entries,
+        None => serde_yaml_ng::from_str::<Selection>(profile_source(profile))?
+            .drivers
+            .ok_or("missing profile drivers")?,
+    };
+    let ceiling = axon_boot::drivers::ceiling(profile.name()).ok_or("unknown profile")?;
+    if drivers.len() != ceiling.len() {
+        return Err("driver count does not match device profile".into());
+    }
+    let mut bytes = b"DRV1".to_vec();
+    for grant in ceiling {
+        let driver = drivers
+            .iter()
+            .find(|item| item.key == grant.key)
+            .ok_or_else(|| format!("missing driver {}", grant.key))?;
+        if driver.plugin != grant.plugin {
+            return Err(format!("wrong driver plugin for {}", grant.key).into());
+        }
+        bytes.extend([grant.device, driver.slot, driver.irq, driver.dma_pages]);
+    }
+    axon_boot::drivers::validate(profile.name(), &bytes)
+        .ok_or("driver slot, IRQ or DMA allocation outside profile")?;
+    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -208,6 +246,7 @@ pub fn profile_source(profile: Profile) -> &'static str {
 
 pub struct Composition {
     pub realm: Vec<u8>,
+    pub drivers: Vec<u8>,
     profile: Profile,
     packages: Vec<String>,
     launch: Vec<Launch>,
@@ -381,6 +420,7 @@ pub fn compose(profile: Profile, source: &str) -> Result<Composition> {
     builtin::load(profile, &bytes).map_err(|e| format!("invalid composition: {e:?}"))?;
     Ok(Composition {
         realm: bytes,
+        drivers: driver_policy(profile, selection.drivers)?,
         profile,
         packages: selection.packages,
         launch: selection.launch,
@@ -390,6 +430,30 @@ pub fn compose(profile: Profile, source: &str) -> Result<Composition> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_grants_reject_wrong_roles_and_resource_overrides() {
+        let profile = Profile::Minimal;
+        let source = profile_source(profile);
+        let policy = compose(profile, source).unwrap().drivers;
+        assert!(axon_boot::drivers::validate("minimal", &policy).is_some());
+        assert!(axon_boot::drivers::validate("server", &policy).is_none());
+        for (from, to) in [
+            ("slot: 29", "slot: 31"),
+            ("irq: 77", "irq: 79"),
+            ("dma_pages: 1", "dma_pages: 2"),
+            ("virtio-rng", "virtio-net"),
+            ("key: journal", "key: dev.blk.0"),
+            ("slot: 30", "mmio: 30"),
+        ] {
+            assert!(
+                compose(profile, &source.replacen(from, to, 1)).is_err(),
+                "{to}"
+            );
+        }
+        assert!(driver_policy(profile, Some(vec![])).is_err());
+        assert_eq!(driver_policy(profile, None).unwrap(), policy);
+    }
 
     #[test]
     fn explicit_interceptor_positions_keep_other_launches_and_fill_gaps_in_order() {

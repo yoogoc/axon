@@ -110,8 +110,9 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         .map_err(|_| Status::NO_RESOURCES)?;
     let manifest = early.read("/profile").map_err(|_| Status::BAD_STATE)?;
     let profile = axon_realmd::Profile::from_manifest(manifest).ok_or(Status::INVALID_ARGS)?;
-    // SAFETY: the kernel grants this endpoint and its mappings only to init.
-    let (mut devices, reader) = unsafe { devices::Devices::receive(record.drivers, scope)? };
+    let grants = fs.driver_grants().ok_or(Status::ACCESS_DENIED)?;
+    let (mut devices, reader) =
+        unsafe { devices::Devices::receive(record.drivers, scope, grants)? };
     let mut logs = logging::EarlyLog::new();
     if profile == axon_realmd::Profile::Boot || seconds != 0 {
         runtime_test::debuglog(&reader, record.log, record.bootfs)?;
@@ -153,11 +154,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             profile,
             &host.patches,
             &mut host.runtime,
-            |key| {
-                host.realm
-                    .slot(key)
-                    .or_else(|| devices.resource_authority(key))
-            },
+            |key| host.realm.slot(key),
         )?;
         host.announce();
         axon_rt::println!(

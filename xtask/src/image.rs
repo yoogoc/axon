@@ -138,6 +138,7 @@ fn build_image(
         ("virtio-console", &console),
         ("virtio-net", &net),
         ("profile", &profile_manifest),
+        ("drivers.bin", &composition.drivers),
         ("realm.patch", realm_patch),
     ];
     let bad_ack;
