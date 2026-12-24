@@ -48,6 +48,17 @@ impl Duplex {
 
     pub fn read(&mut self, data: &mut [u8]) -> Result<usize, Status> {
         self.probe_rx |= self.driver.supervise()?;
+        match self.read_once(data) {
+            Ok(len) => Ok(len),
+            Err(_) => {
+                self.driver.recover()?;
+                self.probe_rx = true;
+                Ok(0)
+            }
+        }
+    }
+
+    fn read_once(&mut self, data: &mut [u8]) -> Result<usize, Status> {
         if self.protocol == NET && !self.probe_rx && self.driver.device.0.interrupt_status() == 0 {
             return Ok(0);
         }
@@ -81,7 +92,11 @@ impl Duplex {
     }
 
     pub fn wait_input(&mut self, timeout: Instant) -> Result<(), Status> {
-        self.wait(WAIT, timeout)
+        if self.wait(WAIT, timeout).is_err() {
+            self.driver.recover()?;
+            self.probe_rx = true;
+        }
+        Ok(())
     }
 
     fn wait(&mut self, method: u16, deadline: Instant) -> Result<(), Status> {
@@ -110,13 +125,24 @@ impl Duplex {
         }
         for part in data.chunks(CAPACITY) {
             self.probe_rx |= self.driver.supervise()?;
-            let deadline = Self::deadline()?;
-            if !self.call(WRITE, part, deadline)?.is_empty() {
-                return Err(Status::PROTOCOL_MISMATCH);
+            if let Err(error) = self.send_once(part) {
+                self.driver.recover()?;
+                self.probe_rx = true;
+                if self.protocol == NET {
+                    return Err(error);
+                }
+                axon_rt::println!("devmgr: console write completion unknown: {error:?}");
             }
-            self.driver.device.0.notify_queue(1);
-            self.wait(COLLECT, deadline)?;
         }
         Ok(())
+    }
+
+    fn send_once(&mut self, part: &[u8]) -> Result<(), Status> {
+        let deadline = Self::deadline()?;
+        if !self.call(WRITE, part, deadline)?.is_empty() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        self.driver.device.0.notify_queue(1);
+        self.wait(COLLECT, deadline)
     }
 }
