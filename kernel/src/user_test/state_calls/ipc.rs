@@ -862,14 +862,13 @@ fn slot_case_tail(
             .map_err(|_| "old reply")?;
         client.finish(pending, Status::OK)?;
     }
-    slot_case_intercept(client, target, slot, a, b, ping, pong, server_pc, filter_pc)
+    slot_case_intercept(client, slot, a, b, ping, pong, server_pc, filter_pc)
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn slot_case_intercept(
     client: &mut Client<'_>,
-    target: Handle,
     slot: Handle,
     a: Handle,
     b: Handle,
