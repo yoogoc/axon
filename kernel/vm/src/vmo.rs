@@ -127,6 +127,7 @@ pub struct VmoInfo {
     pub closed: bool,
 }
 struct State<A: BlockAllocator, F: Frame> {
+    queue_registration: Option<axon_object::effect::EffectRegistration<A>>,
     // Never shared outside this lock. Only retired heads become parent layers.
     head: Option<LayerRef<A, F>>,
     pager: Option<pager::View<A, F>>,
@@ -206,21 +207,25 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             .checked_add(PAGE_SIZE as u64 - 1)
             .ok_or(Status::INVALID_ARGS)?
             & !(PAGE_SIZE as u64 - 1);
-        Self::ram_lease(owner, size, source, VmoKind::Anonymous, |_, _| Ok(()))
+        owner.lease_object(
+            ObjKind::Vmo,
+            Self::ram_builder(owner, size, source, VmoKind::Anonymous, |_, _| Ok(())),
+        )
     }
-    fn ram_lease(
+    fn ram_builder(
         owner: &Scope<A>,
         size: u64,
         source: S,
         kind: VmoKind,
         populate: impl FnOnce(&S, &mut Layer<A, S::Frame>) -> Result<(), Status>,
-    ) -> Result<axon_object::ObjectLease<Self, A>, Status> {
-        owner.lease_object(ObjKind::Vmo, |header| {
+    ) -> impl FnOnce(ObjectHeader<A>) -> Result<Self, Status> {
+        move |header| {
             let mut head = Layer::new(size / PAGE_SIZE as u64, None, &owner.allocator())
                 .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
             populate(&source, Arc::get_mut(&mut head).expect("private RAM layer"))?;
             Ok(Self {
                 state: SpinLock::new(State {
+                    queue_registration: None,
                     head: Some(head),
                     pager: None,
                     cow_copies: 0,
@@ -239,7 +244,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 kind,
                 header,
             })
-        })
+        }
     }
     /// Bind a new pager source. Missing pages publish PageRequest packets with
     /// data [original VMO koid, byte offset, PAGE_SIZE, request id]. The supplied
@@ -396,6 +401,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             .map_err(|error| owner.budget().check_active().err().unwrap_or(error))?;
         Ok(Self {
             state: SpinLock::new(State {
+                queue_registration: None,
                 head: Some(head),
                 pager: Some(view),
                 cow_copies: 0,
@@ -431,6 +437,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         owner.create_object(ObjKind::Vmo, |header| {
             Ok(Self {
                 state: SpinLock::new(State {
+                    queue_registration: None,
                     head: None,
                     pager: None,
                     cow_copies: 0,
@@ -1008,6 +1015,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
             });
             Ok(Self {
                 state: SpinLock::new(State {
+                    queue_registration: None,
                     head: Some(head),
                     pager,
                     cow_copies: 0,

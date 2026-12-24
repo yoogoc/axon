@@ -34,6 +34,95 @@ fn grant(owner: &Scope<TestAllocator>) -> CapTree<TestAllocator> {
 }
 
 #[test]
+fn queue_grant_limits_one_publication_even_across_aliases() {
+    let (backend, owner, source) = fixture();
+    let now = Instant(0);
+    let issuer = DmaResource::bootstrap(&owner).unwrap();
+    let rights = Grant {
+        rights: Rights::ALL,
+        badge: 0,
+        expiry: None,
+    };
+    let root = CapTree::new(&owner, issuer.clone(), rights, now).unwrap();
+    for pages in [0, 3, u64::MAX] {
+        assert_eq!(
+            issuer.queue_grant(&owner, root.root(), now, pages).err(),
+            Some(Status::INVALID_ARGS)
+        );
+    }
+    for pages in [1, 2] {
+        let window = issuer.queue_grant(&owner, root.root(), now, pages).unwrap();
+        let grant = CapTree::new(&owner, window.clone(), rights, now).unwrap();
+        let alias = CapTree::new(&owner, window.clone(), rights, now).unwrap();
+        assert_eq!(
+            window.restrict(&owner, grant.root(), now).err(),
+            Some(Status::ACCESS_DENIED)
+        );
+        assert_eq!(
+            window.queue_grant(&owner, grant.root(), now, 1).err(),
+            Some(Status::ACCESS_DENIED)
+        );
+        assert_eq!(
+            issuer.restrict(&owner, grant.root(), now).err(),
+            Some(Status::BAD_HANDLE)
+        );
+        let bytes = pages * 4096;
+        let allocate = |size, align| {
+            Vmo::contiguous_with(
+                &owner,
+                alias.root(),
+                now,
+                size,
+                align,
+                source.clone(),
+                |vmo| Ok(vmo.clone()),
+            )
+        };
+        let before = owner.info();
+        assert_eq!(
+            allocate(bytes + 1, bytes).err(),
+            Some(Status::ACCESS_DENIED)
+        );
+        assert_eq!(
+            allocate(bytes, bytes * 2).err(),
+            Some(Status::ACCESS_DENIED)
+        );
+        let failed = Vmo::contiguous_with(
+            &owner,
+            grant.root(),
+            now,
+            bytes,
+            bytes,
+            source.clone(),
+            |_| {
+                assert_eq!(allocate(bytes, bytes).err(), Some(Status::NO_RESOURCES));
+                Err::<(), _>(Status::NO_MEMORY)
+            },
+        );
+        assert_eq!(failed, Err(Status::NO_MEMORY));
+        assert_eq!(owner.info(), before);
+        let vmo = allocate(bytes, bytes).unwrap();
+        let pin = vmo.pin_dma(&owner, grant.root(), now, 0, bytes).unwrap();
+        assert_eq!(pin.addresses().len() as u64, pages);
+        assert_eq!(
+            vmo.pin_dma(&owner, root.root(), now, 0, bytes).err(),
+            Some(Status::ACCESS_DENIED)
+        );
+        drop(vmo);
+        assert_eq!(
+            owner.info().quota.used.phys_pages,
+            before.quota.used.phys_pages + pages
+        );
+        drop(pin);
+        assert_eq!(allocate(4096, 4096).err(), Some(Status::NO_RESOURCES));
+        assert_eq!(owner.info(), before);
+    }
+    drop(root);
+    drop(issuer);
+    recovered(backend, owner, source);
+}
+
+#[test]
 fn contiguous_ram_is_eager_stable_and_never_executable() {
     let (backend, owner, source) = fixture();
     let auth = grant(&owner);

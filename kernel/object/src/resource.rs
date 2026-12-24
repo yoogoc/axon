@@ -8,12 +8,42 @@ use axon_abi::{Instant, ObjKind, Rights, Status};
 use axon_hal::frame::PAGE_SIZE;
 use axon_kmem::accounted::BlockAllocator;
 use core::ops::Range;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Privileged bootstrap authority for allocating and pinning DMA RAM. Unlike
 /// MMIO, grants no caller-selected address range. Never mint from a user call.
 pub struct DmaResource<A: BlockAllocator> {
+    registration: axon_hal::sync::SpinLock<Option<crate::effect::EffectRegistration<A>>>,
+    window: Option<QueueWindow>,
     budget: ScopeBudget<A>,
     header: ObjectHeader<A>,
+}
+
+struct QueueWindow {
+    bytes: u64,
+    claimed: AtomicBool,
+}
+
+pub struct DmaReservation<'a> {
+    window: Option<&'a QueueWindow>,
+}
+
+impl DmaReservation<'_> {
+    pub fn is_bounded(&self) -> bool {
+        self.window.is_some()
+    }
+
+    pub fn commit(mut self) {
+        self.window = None;
+    }
+}
+
+impl Drop for DmaReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(window) = self.window {
+            window.claimed.store(false, Ordering::Release);
+        }
+    }
 }
 
 pub struct IrqResource<A: BlockAllocator> {
@@ -34,7 +64,12 @@ impl<A: BlockAllocator + Send + Sync + 'static> IrqResource<A> {
             })
         })
     }
-    pub fn authorize(&self, authority: &CapRef<A>, now: Instant, number: u32) -> Result<(), Status> {
+    pub fn authorize(
+        &self,
+        authority: &CapRef<A>,
+        now: Instant,
+        number: u32,
+    ) -> Result<(), Status> {
         authority.check(now, Rights::MANAGE)?;
         if authority.object().koid() != self.koid() {
             return Err(Status::BAD_HANDLE);
@@ -52,22 +87,90 @@ impl<A: BlockAllocator + Send + Sync + 'static> KernelObject for IrqResource<A> 
 }
 impl<A: BlockAllocator + Send + Sync + 'static> DmaResource<A> {
     pub fn bootstrap(owner: &Scope<A>) -> Result<ScopedArc<Self, A>, Status> {
-        owner.create_object(ObjKind::Resource, |header| {
+        Self::create(owner, None)
+    }
+
+    fn create(owner: &Scope<A>, window: Option<QueueWindow>) -> Result<ScopedArc<Self, A>, Status> {
+        let bounded = window.is_some();
+        let build = |header| {
             Ok(Self {
+                registration: axon_hal::sync::SpinLock::new(None),
+                window,
                 budget: owner.budget(),
                 header,
             })
+        };
+        if !bounded {
+            return owner.create_object(ObjKind::Resource, build);
+        }
+        owner.track_object_with(ObjKind::Resource, build, |resource, registration| {
+            *resource.registration.lock() = Some(registration);
+            Ok(resource.clone())
         })
     }
 
     /// Use one capability snapshot for both the concrete type and identity.
     /// A different DMA issuer cannot pin RAM allocated with this authority.
     pub fn authorize(authority: &CapRef<A>, now: Instant) -> Result<axon_abi::Koid, Status> {
+        Ok(Self::checked(authority, now)?.koid())
+    }
+
+    fn checked(authority: &CapRef<A>, now: Instant) -> Result<&Self, Status> {
         authority.check(now, Rights::MANAGE)?;
         let object: &dyn core::any::Any = authority.object().as_ref();
         let resource = object.downcast_ref::<Self>().ok_or(Status::BAD_HANDLE)?;
         resource.budget.check_active()?;
-        Ok(resource.koid())
+        Ok(resource)
+    }
+
+    pub fn reserve_window(
+        authority: &CapRef<A>,
+        now: Instant,
+        size: u64,
+        align: u64,
+    ) -> Result<(axon_abi::Koid, DmaReservation<'_>), Status> {
+        let resource = Self::checked(authority, now)?;
+        let window = resource.window.as_ref();
+        if let Some(limit) = window {
+            if size > limit.bytes || align > limit.bytes {
+                return Err(Status::ACCESS_DENIED);
+            }
+            limit
+                .claimed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| Status::NO_RESOURCES)?;
+        }
+        Ok((resource.koid(), DmaReservation { window }))
+    }
+
+    fn check_issuer(&self, authority: &CapRef<A>, now: Instant) -> Result<(), Status> {
+        if Self::authorize(authority, now)? != self.koid() {
+            return Err(Status::BAD_HANDLE);
+        }
+        if self.window.is_some() {
+            return Err(Status::ACCESS_DENIED);
+        }
+        Ok(())
+    }
+
+    pub fn queue_grant(
+        &self,
+        owner: &Scope<A>,
+        authority: &CapRef<A>,
+        now: Instant,
+        pages: u64,
+    ) -> Result<ScopedArc<Self, A>, Status> {
+        self.check_issuer(authority, now)?;
+        if !(1..=2).contains(&pages) {
+            return Err(Status::INVALID_ARGS);
+        }
+        Self::create(
+            owner,
+            Some(QueueWindow {
+                bytes: pages * PAGE_SIZE as u64,
+                claimed: AtomicBool::new(false),
+            }),
+        )
     }
 
     pub fn restrict(
@@ -76,7 +179,7 @@ impl<A: BlockAllocator + Send + Sync + 'static> DmaResource<A> {
         authority: &CapRef<A>,
         now: Instant,
     ) -> Result<ScopedArc<Self, A>, Status> {
-        Self::authorize(authority, now)?;
+        self.check_issuer(authority, now)?;
         Self::bootstrap(owner)
     }
 }

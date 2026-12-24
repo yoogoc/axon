@@ -69,7 +69,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
     where
         S: ContiguousFrameSource,
     {
-        let issuer = DmaResource::authorize(authority, now)?;
+        let (issuer, reservation) = DmaResource::reserve_window(authority, now, size, align)?;
         if !(1..=MAX_SIZE).contains(&size)
             || !(PAGE..=MAX_SIZE).contains(&align)
             || !align.is_power_of_two()
@@ -78,7 +78,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
         }
         let size = size.next_multiple_of(PAGE);
         let count = (size / PAGE) as usize;
-        Self::ram_lease(
+        let build = Self::ram_builder(
             owner,
             size,
             source,
@@ -123,7 +123,16 @@ impl<A: BlockAllocator + Send + Sync + 'static, S: FrameSource> Vmo<A, S> {
                 }
                 budget.check_active()
             },
-        )?
-        .publish(publish)
+        );
+        let published = if reservation.is_bounded() {
+            owner.track_object_with(ObjKind::Vmo, build, |vmo, registration| {
+                vmo.state.lock().queue_registration = Some(registration);
+                publish(vmo)
+            })?
+        } else {
+            owner.create_object_with(ObjKind::Vmo, build, publish)?
+        };
+        reservation.commit();
+        Ok(published)
     }
 }
