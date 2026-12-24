@@ -36,7 +36,12 @@ pub struct Devices {
     inventory: axon_devmgr::DeviceTree,
     pending: Option<alloc::string::String>,
 }
-pub struct Device(pub Transport<Registers>, u16, Option<DmaWindow>);
+pub struct Device(
+    pub Transport<Registers>,
+    u16,
+    Option<DmaWindow>,
+    Rc<axon_sys::OwnedHandle>,
+);
 
 struct DmaWindow {
     vmo: axon_sys::OwnedHandle,
@@ -154,16 +159,7 @@ impl Driver {
             crate::duplex_wire::NET => ("dev.net.0", "virtio-net", 2),
             _ => return Err(Status::INVALID_ARGS),
         };
-        let pages = if queues == 2 { 24 } else { 20 };
-        let realm_scope = unsafe {
-            axon_sys::OwnedHandle::from_raw(axon_sys::scope_create(
-                devices.scope,
-                320 << 10,
-                16,
-                8,
-                pages + queues,
-            )?)
-        };
+        let realm_scope = device.3.clone();
         let mut driver = Self {
             supervisor: axon_realmd::Supervisor::default(),
             features: device.0.negotiated_features(),
@@ -172,7 +168,7 @@ impl Driver {
             process: None,
             irq: None,
             irq_resource: devices.irq_resource.clone(),
-            realm_scope: Rc::new(realm_scope),
+            realm_scope,
             authority: devices.dma_resource.clone(),
             image: fs.get(name).ok_or(Status::NOT_FOUND)?,
             protocol,
@@ -437,6 +433,22 @@ impl Devices {
                 axon_devmgr::Error::NotFound => Status::NOT_FOUND,
                 _ => Status::BAD_STATE,
             })?;
+        let pages = match id {
+            BLOCK_DEVICE_ID | RNG_DEVICE_ID => 21,
+            axon_virtio::drivers::NET_DEVICE_ID | axon_virtio::drivers::CONSOLE_DEVICE_ID => 26,
+            _ => return Err(Status::NOT_FOUND),
+        };
+        let realm_scope = unsafe {
+            let scope = axon_sys::OwnedHandle::from_raw(axon_sys::scope_create(
+                self.scope,
+                320 << 10,
+                16,
+                8,
+                pages,
+            )?);
+            axon_sys::virtio_claim(transport.registers().0.as_handle(), scope.as_handle())?;
+            Rc::new(scope)
+        };
         transport
             .initialize(required, optional)
             .map_err(driver_error)?;
@@ -446,7 +458,7 @@ impl Devices {
             "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
             self.layout.irqs[i]
         );
-        Ok(Device(transport, self.layout.irqs[i], None))
+        Ok(Device(transport, self.layout.irqs[i], None, realm_scope))
     }
 }
 
