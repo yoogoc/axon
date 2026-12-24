@@ -391,7 +391,7 @@ impl PluginProcess {
             if let Some(bootstrap) = bootstrap {
                 let (budget_bytes, budget_objects, budget_handles, budget_pages) =
                     if matches!(startup, Startup::Driver { .. }) {
-                        (192 << 10, 8, 5, 12)
+                        (192 << 10, 8, 5, 4)
                     } else {
                         (1 << 20, 16, 12, 80)
                     };
