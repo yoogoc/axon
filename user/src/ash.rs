@@ -26,6 +26,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
+                    host.console.send(b"realm driver replace --approve <key> <generation> original|next\r\n")?;
                     host.console.send(b"help  ls [path]  cat [-o offset] path  mmap [-o offset] path  cd [path]  pwd  mount  pager  dentries  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\nrealm mounts <path>  realm remount-ro <child> <mount>  call --realm <path> fs mount <json>\r\ncall <key> <method> <json>\r\nafter net.socket connect or accept: stream {\"Send\":{\"data\":[65]}}  stream {\"Receive\":{\"limit\":448}}  stream close\r\ncall fs mount <json> [| lookup <json> | read <json>]  (attachments close at end)\r\ncall fs mount {\"device\":\"tmpfs\",\"read_only\":false} | create {\"name\":\"note\",\"kind\":\"File\",\"mode\":384} | write {\"offset\":0,\"data\":[65]}\r\nafter lookup: | open_stream {\"mode\":\"ReadWrite\"} | write <json> | read <json>  (FIFO, max 4 ops, 448 bytes each)\r\nafter lookup: | mmap {\"offset\":0,\"length\":4096,\"writable\":true} | write <json> | read <json>  (view-relative, same limits)\r\ncall --approve realm apply_patch|revert_patch|dispose_realm <json>\r\nrealm egress deny <port>|redirect <port> <new-port>|off  (temporary TCP rule)\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\ncall journal tail {\"follow\":true}  journal range {\"first_seq\":0,\"limit\":16}  journal next  journal close\r\n")?
                 }
                 "mmap" => crate::mmap::command(&mut host, mmap, arg.trim()).map_err(|_| Status::BAD_STATE)?,
@@ -38,6 +39,13 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                     use core::fmt::Write;
                     let pager = &host.files.reader;
                     write!(host.console, "ext4 supplied={} prefetched={} hits={}\r\n", pager.supplied, pager.prefetched, pager.hits).map_err(|_| Status::BAD_STATE)?;
+                }
+                "realm" if arg.starts_with("driver replace ") => {
+                    use core::fmt::Write;
+                    match host.replace_driver(&arg[15..]) {
+                        Ok(generation) => write!(host.console, "driver replaced generation={generation}\r\n"),
+                        Err(error) => write!(host.console, "driver replace: status={}\r\n", error.as_raw()),
+                    }.map_err(|_| Status::BAD_STATE)?;
                 }
                 "realm" if arg.starts_with("driver crash ") => {
                     use core::fmt::Write;

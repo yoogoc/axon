@@ -28,6 +28,16 @@ cargo +nightly-2026-10-01 xtask check-arch
 `used.phys_pages` 是 DMA 队列页数：根盘、日志盘、RNG 各一页，控制台和网卡各两页。
 `delegated.phys_pages` 是驱动进程的页数上限（分别为 20 和 24），不是队列占用。
 
+在可信 ash 控制台用 `realm ls` 查询当前代号，再执行 `realm driver replace --approve dev.rng.0 1 next`。
+命令只接受引导包内与该设备对应的 `original` 或 `next`，不接受路径。普通镜像提供 `virtio-rng.next`，
+每次最多向设备请求 128 字节；用 `call dev.rng.0 read {"len":510}` 可验证分批读取。
+成功后代号加一，`restarts` 不变。若没有其他重启，可用 `realm driver replace --approve dev.rng.0 2 original` 切回。
+`--approve` 仅表示本次本地操作的明确确认，不提供远程身份认证。
+
+切换期间服务循环暂停接收新命令。新旧进程不能同时拥有同一硬件队列；旧进程退出并重置设备后才启动候选。
+候选启动失败时，监督进程重新加载上次成功的镜像，保留原 Slot、代号和驱动域，不保留旧进程内存或在途 I/O。
+仅 `test-devices` 的测试镜像包含故意返回错误启动应答的 `virtio-blk.next`，用于验证日志盘回滚后可继续写入。
+
 Apple Silicon 的普通启动默认 HVF，其他宿主默认 TCG；测试默认 TCG。
 TCG 测试使用固定指令时钟 `-icount shift=3,align=off,sleep=off`，验证虚拟计时与
 唤醒逻辑，避免宿主暂停 vCPU 导致偶发超过一个 tick。该模式不能用于硬件性能结论；

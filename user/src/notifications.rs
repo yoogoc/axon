@@ -253,6 +253,54 @@ impl Services {
         }
     }
 
+    pub fn replace_driver(&mut self, args: &str) -> Result<u64, Status> {
+        let mut words = args.split_whitespace();
+        if words.next() != Some("--approve") {
+            return Err(Status::ACCESS_DENIED);
+        }
+        let key = words.next().ok_or(Status::INVALID_ARGS)?;
+        let expected = words
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or(Status::INVALID_ARGS)?;
+        let target = words.next().ok_or(Status::INVALID_ARGS)?;
+        if words.next().is_some() {
+            return Err(Status::INVALID_ARGS);
+        }
+        let weak = self.drivers.get(key).ok_or(Status::NOT_FOUND)?.clone();
+        let driver = weak.upgrade().ok_or(Status::BAD_STATE)?;
+        let instance = self
+            .realm
+            .declaration_id(RealmId::ROOT, key)
+            .ok_or(Status::NOT_FOUND)?;
+        if self.inventory.driver_generation(instance) != Some(expected)
+            || self.realm.get(key).map(|item| item.generation) != Some(expected)
+            || driver.borrow().generation() != Some(expected)
+        {
+            return Err(Status::BAD_STATE);
+        }
+        let mut outcome = Err(Status::BAD_STATE);
+        let result = self.realm.replace_transactional(key, || {
+            outcome = driver.borrow_mut().replace(expected, target);
+            outcome
+                .map(|_| ())
+                .map_err(|_| axon_realmd::Error::InvalidState)
+        });
+        if result.is_err() {
+            self.poll_drivers()?;
+            return Err(outcome.err().unwrap_or(Status::BAD_STATE));
+        }
+        self.realm
+            .provider_mut(key)
+            .ok_or(Status::BAD_STATE)?
+            .driver = Some(weak);
+        self.inventory
+            .advance_driver(instance, expected)
+            .map_err(|_| Status::BAD_STATE)?;
+        self.binding_event(key, ServiceChange::Rebound);
+        outcome
+    }
+
     pub fn poll_drivers(&mut self) -> Result<(), Status> {
         let mut changes = alloc::vec::Vec::new();
         for (&key, weak) in &self.drivers {

@@ -845,7 +845,7 @@ pub fn test_devices(release: bool) -> Result<()> {
         } else {
             None
         };
-        crate::image::prepare(release, &options.cmdline, profile)?;
+        crate::image::prepare_devices(release, &options.cmdline, profile)?;
         let path = format!(
             "target/test-devices-{}-{}-{}.journal",
             profile.name(),
@@ -900,6 +900,7 @@ pub fn test_devices(release: bool) -> Result<()> {
             if journal::range(&mut term, 0, history.len())? != history {
                 return Err("journal changed after worker replacement and reboot".into());
             }
+            check_driver_replacement(&mut term)?;
             shutdown(term, child)?;
         }
         std::fs::remove_file(path)?;
@@ -1665,6 +1666,73 @@ fn check_rebound(term: &mut Terminal, key: &str, generation: u64) -> Result<()> 
     {
         return Err(format!("missing or duplicate driver transition: {events}").into());
     }
+    Ok(())
+}
+
+fn check_driver_replacement(term: &mut Terminal) -> Result<()> {
+    let budget = term.command("realm scope")?;
+    let rng = driver_scope(term, "dev.rng.0")?;
+    let local = term.command("realm driver scope dev.rng.0")?;
+    term.exact(
+        "realm driver replace dev.rng.0 1 next",
+        "driver replace: status=-3",
+    )?;
+    term.exact(
+        "realm driver replace --approve dev.rng.0 2 next",
+        "driver replace: status=-6",
+    )?;
+    if driver_scope(term, "dev.rng.0")? != rng {
+        return Err("rejected replacement changed worker".into());
+    }
+    term.exact(
+        "realm driver replace --approve dev.rng.0 1 next",
+        "driver replaced generation=2",
+    )?;
+    let after = driver_scope(term, "dev.rng.0")?;
+    if rng.0 != after.0 || rng.1 == after.1 || rng.2 != after.2 {
+        return Err("replacement did not preserve the driver Realm and declaration".into());
+    }
+    term.exact("realm driver scope dev.rng.0", &local)?;
+    term.check("realm ls", "Active generation=2 restarts=0")?;
+    term.check(
+        "events service/rebound",
+        &format!("service/rebound dev.rng.0 id={} generation=2", rng.0),
+    )?;
+    check_entropy(term)?;
+    check_rebound(term, "dev.rng.0", 3)?;
+    term.exact(
+        "realm driver replace --approve dev.rng.0 3 original",
+        "driver replaced generation=4",
+    )?;
+    term.check("realm ls", "Active generation=4 restarts=1")?;
+    let disk = driver_scope(term, "journal")?;
+    let local = term.command("realm driver scope journal")?;
+    term.check(
+        "realm driver replace --approve journal 1 next",
+        "driver replace: status=-15",
+    )?;
+    let restored = driver_scope(term, "journal")?;
+    if disk.0 != restored.0 || disk.1 == restored.1 || disk.2 != restored.2 {
+        return Err("failed candidate did not restore a fresh original worker".into());
+    }
+    term.exact("realm driver scope journal", &local)?;
+    term.exact("realm scope", &budget)?;
+    let first = journal::range(term, 0, 32)?.len() as u64;
+    term.check(r#"call events publish {"event":{"name":"ash/rollback","realm":0,"payload":[42],"durable":true},"mode":"Emit"}"#, r#"{"Ok":[]}"#)?;
+    if !journal::range(term, first, 8)?
+        .iter()
+        .any(|entry| entry.kind == axon_realmd::journal::wire::EventKind::DurableEvent)
+    {
+        return Err("restored journal driver failed to append".into());
+    }
+    let after_append = term.command("realm scope")?;
+    term.exact(
+        "realm driver replace --approve journal 1 original",
+        "driver replaced generation=2",
+    )?;
+    term.exact("realm driver scope journal", &local)?;
+    term.exact("realm scope", &after_append)?;
+    println!("REPLACEMENT PASS: approved upgrade, independent retries and bad-ack rollback");
     Ok(())
 }
 

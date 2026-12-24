@@ -34,6 +34,32 @@ pub fn prepare_composition(
     source: &str,
     patch: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    build_image(release, cmdline, profile, source, patch, false)
+}
+
+pub fn prepare_devices(
+    release: bool,
+    cmdline: &str,
+    profile: super::qemu::Profile,
+) -> Result<(), Box<dyn std::error::Error>> {
+    build_image(
+        release,
+        cmdline,
+        profile,
+        crate::bundles::profile_source(profile),
+        None,
+        true,
+    )
+}
+
+fn build_image(
+    release: bool,
+    cmdline: &str,
+    profile: super::qemu::Profile,
+    source: &str,
+    patch: Option<&Path>,
+    test_driver: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let composition = crate::bundles::compose(profile, source)?;
     let realm_patch = &composition.realm;
     let startup = patch
@@ -77,6 +103,7 @@ pub fn prepare_composition(
     let packages = composition.package_files(&bin)?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
     let rng = fs::read(bin.join("virtio-rng"))?;
+    let rng_next = fs::read(bin.join("virtio-rng-next"))?;
     let blk = fs::read(bin.join("virtio-blk"))?;
     let console = fs::read(bin.join("virtio-console"))?;
     let net = fs::read(bin.join("virtio-net"))?;
@@ -87,6 +114,7 @@ pub fn prepare_composition(
         ("fuzz", &fuzz),
         ("demo-kvd", &kvd),
         ("virtio-rng", &rng),
+        ("virtio-rng.next", &rng_next),
         ("virtio-blk", &blk),
         ("virtio-console", &console),
         ("virtio-net", &net),
@@ -105,12 +133,18 @@ pub fn prepare_composition(
         ("fuzz", &fuzz),
         ("demo-kvd", &kvd),
         ("virtio-rng", &rng),
+        ("virtio-rng.next", &rng_next),
         ("virtio-blk", &blk),
         ("virtio-console", &console),
         ("virtio-net", &net),
         ("profile", &profile_manifest),
         ("realm.patch", realm_patch),
     ];
+    let bad_ack;
+    if test_driver {
+        bad_ack = fs::read(bin.join("driver-bad-ack"))?;
+        entries.push(("virtio-blk.next", &bad_ack));
+    }
     entries.extend(
         packages
             .iter()
