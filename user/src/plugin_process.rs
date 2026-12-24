@@ -272,7 +272,7 @@ impl PluginProcess {
         // once; closing the controller on early return disposes partial loads.
         unsafe {
             let pages = match startup {
-                Startup::Driver { .. } => 48,
+                Startup::Driver { .. } => 24,
                 Startup::Provider | Startup::Interceptor => 128,
                 Startup::Instance(..) => 256,
                 // Keep one page of the command's 256 in the Channel owner's
@@ -280,7 +280,7 @@ impl PluginProcess {
                 Startup::Client { .. } => 255,
             };
             let (bytes, objects, handles) = if matches!(startup, Startup::Driver { .. }) {
-                (1 << 20, 24, 12)
+                (512 << 10, 12, 8)
             } else if matches!(startup, Startup::Interceptor) {
                 (2 << 20, 32, 16)
             } else {
@@ -360,12 +360,18 @@ impl PluginProcess {
             }
             let mut exports = alloc::collections::BTreeMap::new();
             if let Some(bootstrap) = bootstrap {
+                let (budget_bytes, budget_objects, budget_handles, budget_pages) =
+                    if matches!(startup, Startup::Driver { .. }) {
+                        (256 << 10, 8, 6, 24)
+                    } else {
+                        (1 << 20, 16, 12, 80)
+                    };
                 let budget = OwnedHandle::from_raw(axon_sys::scope_create(
                     scope.as_handle(),
-                    1 << 20,
-                    16,
-                    12,
-                    80,
+                    budget_bytes,
+                    budget_objects,
+                    budget_handles,
+                    budget_pages,
                 )?);
                 if let Startup::Client { slot, payload } = startup {
                     let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];
