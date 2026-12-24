@@ -40,7 +40,7 @@ impl<A: BlockAllocator + Send + Sync + 'static, C> Basic<'_, A, C> {
         let object = (authority.object().as_ref() as &dyn core::any::Any)
             .downcast_ref::<axon_object::resource::IrqResource<A>>()
             .ok_or(Status::BAD_HANDLE)?;
-        object.authorize(&authority, now, number)?;
+        object.authorize_in(&authority, now, number, owner.id())?;
         axon_object::irq::Irq::new_with(owner, number, |irq| {
             self.publish_with_rights(owner, irq.clone(), now, rights)
         })
