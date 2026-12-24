@@ -95,22 +95,28 @@ impl Bootstrap {
 /// Second, one-way bootstrap record for the trusted QEMU virtio driver host.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct DriverMemory {
-    pub mmio: u64,
+    pub devices: [Handle; 32],
 }
 
 impl DriverMemory {
     pub const MMIO_SIZE: u64 = 0x4000;
     pub const PAGE: u64 = 4096;
-    const LEN: usize = 8;
+    const LEN: usize = 32 * 4;
 
-    fn decode(mmio: u64) -> Result<Self, Status> {
-        if mmio == 0
-            || !mmio.is_multiple_of(Self::PAGE)
-            || mmio.checked_add(Self::MMIO_SIZE).is_none()
-        {
-            return Err(Status::INVALID_ARGS);
+    fn validate(&self, grants: [Handle; 3]) -> Result<(), Status> {
+        for (index, grant) in grants.iter().enumerate() {
+            if *grant == Handle::INVALID || grants[..index].contains(grant) {
+                return Err(Status::INVALID_ARGS);
+            }
         }
-        Ok(Self { mmio })
+        for (index, device) in self.devices.iter().enumerate() {
+            if *device != Handle::INVALID
+                && (grants.contains(device) || self.devices[..index].contains(device))
+            {
+                return Err(Status::INVALID_ARGS);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -126,7 +132,7 @@ impl VirtioLayout {
     pub const STRIDE: u64 = 512;
     pub const LEN: usize = 72;
     pub const HEADER: MsgHeader = MsgHeader {
-        method: 8,
+        method: 9,
         len: (DriverMemory::LEN + Self::LEN + 12) as u32,
         ..Bootstrap::HEADER
     };
@@ -138,15 +144,19 @@ impl VirtioLayout {
         irq_resource: Handle,
         body: &mut [u8],
     ) -> Result<(), Status> {
-        if reader == Handle::INVALID
-            || dma_resource == Handle::INVALID
-            || irq_resource == Handle::INVALID
-            || body.len() != Self::HEADER.len as usize
-        {
+        memory.validate([reader, dma_resource, irq_resource])?;
+        if body.len() != Self::HEADER.len as usize {
             return Err(Status::INVALID_ARGS);
         }
-        let (address, layout) = body.split_at_mut(DriverMemory::LEN);
-        address.copy_from_slice(&memory.mmio.to_le_bytes());
+        let (devices, layout) = body.split_at_mut(DriverMemory::LEN);
+        for (bytes, handle) in devices
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(memory.devices)
+        {
+            *bytes = handle.as_raw().to_le_bytes();
+        }
         layout[..Self::LEN].copy_from_slice(&self.encode());
         layout[Self::LEN..Self::LEN + 4].copy_from_slice(&reader.as_raw().to_le_bytes());
         layout[Self::LEN + 4..Self::LEN + 8].copy_from_slice(&dma_resource.as_raw().to_le_bytes());
@@ -161,19 +171,19 @@ impl VirtioLayout {
             return Err(Status::INVALID_ARGS);
         }
         let (memory, layout) = body.split_at(DriverMemory::LEN);
-        let mmio = u64::from_le_bytes(memory.try_into().unwrap());
+        let handles = memory.as_chunks::<4>().0;
+        let memory = DriverMemory {
+            devices: core::array::from_fn(|index| {
+                Handle::from_raw(u32::from_le_bytes(handles[index]))
+            }),
+        };
         let (layout, raw) = layout.split_at(Self::LEN);
         let reader = Handle::from_raw(u32::from_le_bytes(raw[..4].try_into().unwrap()));
         let dma_resource = Handle::from_raw(u32::from_le_bytes(raw[4..8].try_into().unwrap()));
         let irq_resource = Handle::from_raw(u32::from_le_bytes(raw[8..12].try_into().unwrap()));
-        if reader == Handle::INVALID
-            || dma_resource == Handle::INVALID
-            || irq_resource == Handle::INVALID
-        {
-            return Err(Status::INVALID_ARGS);
-        }
+        memory.validate([reader, dma_resource, irq_resource])?;
         Ok((
-            DriverMemory::decode(mmio)?,
+            memory,
             Self::decode(layout)?,
             reader,
             dma_resource,
@@ -219,7 +229,10 @@ fn layout_requires_one_distinct_spi_per_transport() {
     };
     let bytes = layout.encode();
     assert_eq!(VirtioLayout::decode(&bytes), Ok(layout));
-    let mem = DriverMemory { mmio: 0x10000 };
+    let mut mem = DriverMemory {
+        devices: [Handle::INVALID; 32],
+    };
+    mem.devices[31] = Handle::from_raw(0x8000_0055);
     let mut frame = [0; VirtioLayout::HEADER.len as usize];
     let reader = Handle::from_raw(0x8000_0042);
     let dma = Handle::from_raw(0x8000_0043);
@@ -234,14 +247,14 @@ fn layout_requires_one_distinct_spi_per_transport() {
         VirtioLayout::unpack(VirtioLayout::HEADER, &frame),
         Ok((mem, layout, reader, dma, irq))
     );
-    assert_eq!(frame.len(), 92);
-    assert_eq!(&frame[8..80], &bytes);
-    for start in [80, 84, 88] {
+    assert_eq!(frame.len(), 212);
+    assert_eq!(&frame[128..200], &bytes);
+    for start in [200, 204, 208] {
         let mut invalid = frame;
         invalid[start..start + 4].fill(0);
         assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &invalid).is_err());
     }
-    for (method, len) in [(2, 136), (3, 144), (4, 168), (7, 180)] {
+    for (method, len) in [(2, 136), (3, 144), (4, 168), (7, 180), (8, 92)] {
         let old = MsgHeader {
             method,
             len,
@@ -259,10 +272,12 @@ fn layout_requires_one_distinct_spi_per_transport() {
         )
         .is_err()
     );
-    assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &frame[..91]).is_err());
+    assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &frame[..211]).is_err());
     assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &frame[..64]).is_err());
-    frame[0] = 1;
-    assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &frame).is_err());
+    for duplicate in [reader, dma, irq, mem.devices[31]] {
+        frame[..4].copy_from_slice(&duplicate.as_raw().to_le_bytes());
+        assert!(VirtioLayout::unpack(VirtioLayout::HEADER, &frame).is_err());
+    }
     assert!(VirtioLayout::decode(&bytes[..71]).is_err());
     for base in [0, 1, u64::MAX - 4095] {
         assert!(VirtioLayout::decode(&VirtioLayout { base, ..layout }.encode()).is_err());
@@ -271,13 +286,6 @@ fn layout_requires_one_distinct_spi_per_transport() {
         let mut bad = layout;
         bad.irqs[0] = irq;
         assert!(VirtioLayout::decode(&bad.encode()).is_err());
-    }
-}
-
-#[test]
-fn driver_mmio_requires_an_aligned_nonwrapping_window() {
-    for bad in [0, 1, 0x10001, u64::MAX - 4095, u64::MAX - 16383] {
-        assert_eq!(DriverMemory::decode(bad), Err(Status::INVALID_ARGS));
     }
 }
 
