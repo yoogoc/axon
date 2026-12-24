@@ -3,6 +3,66 @@ use axon_abi::Status;
 const RETRIES: u8 = 3;
 const DRAIN_ROUNDS: usize = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifecycle {
+    Running,
+    Draining,
+    Stopped,
+    Failed(Status),
+}
+
+pub struct LifecycleController {
+    state: Lifecycle,
+}
+
+impl LifecycleController {
+    pub const fn new() -> Self {
+        Self {
+            state: Lifecycle::Running,
+        }
+    }
+
+    pub fn state(&self) -> Lifecycle {
+        self.state
+    }
+
+    pub fn begin_shutdown(&mut self) -> Result<(), Status> {
+        match self.state {
+            Lifecycle::Running => {
+                self.state = Lifecycle::Draining;
+                Ok(())
+            }
+            Lifecycle::Draining | Lifecycle::Stopped => Ok(()),
+            Lifecycle::Failed(error) => Err(error),
+        }
+    }
+
+    pub fn complete(&mut self) -> Result<(), Status> {
+        match self.state {
+            Lifecycle::Draining => {
+                self.state = Lifecycle::Stopped;
+                Ok(())
+            }
+            Lifecycle::Stopped => Ok(()),
+            Lifecycle::Running => Err(Status::BAD_STATE),
+            Lifecycle::Failed(error) => Err(error),
+        }
+    }
+
+    pub fn fail(&mut self, error: Status) -> Status {
+        self.state = Lifecycle::Failed(error);
+        error
+    }
+
+    pub fn ensure_running(&self) -> Result<(), Status> {
+        match self.state {
+            Lifecycle::Running => Ok(()),
+            Lifecycle::Draining | Lifecycle::Stopped => Err(Status::BAD_STATE),
+            Lifecycle::Failed(error) => Err(error),
+        }
+    }
+}
+
 pub struct DirtyPages<const COUNT: usize> {
     generations: [u64; COUNT],
     failures: [u8; COUNT],

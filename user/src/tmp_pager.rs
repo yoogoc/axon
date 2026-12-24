@@ -1,6 +1,6 @@
 //! One bounded, shared file source per open. During the lease the VMO is
 //! authoritative. Only a PageDirty claim can copy resident data back to tmpfs.
-use crate::writeback::{DirtyPages, drain};
+use crate::writeback::{DirtyPages, LifecycleController, drain};
 use alloc::{vec, vec::Vec};
 use axon_abi::{Handle, Instant, PacketKind, Status};
 use axon_sys::OwnedHandle;
@@ -19,6 +19,7 @@ pub struct TmpPager {
     scratch: Vec<u8>,
     dirty: DirtyPages<PAGES>,
     resident: [bool; PAGES],
+    lifecycle: LifecycleController,
 }
 
 impl TmpPager {
@@ -45,6 +46,7 @@ impl TmpPager {
                 scratch: vec![0; PAGE as usize],
                 dirty: DirtyPages::new(),
                 resident: [false; PAGES],
+                lifecycle: LifecycleController::new(),
             })
         }
     }
@@ -135,17 +137,35 @@ impl TmpPager {
         })
     }
     pub fn tick(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
+        self.lifecycle.ensure_running()?;
         // Batch stores for one service interval before revoking write access.
-        self.flush(tmp)?;
-        self.collect(tmp)
+        self.flush(tmp).map_err(|error| self.lifecycle.fail(error))?;
+        self.collect(tmp).map_err(|error| self.lifecycle.fail(error))
     }
     pub fn sync(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
+        self.lifecycle.ensure_running()?;
         self.collect(tmp)?;
-        drain(|| {
+        let result = drain(|| {
             self.flush(tmp)?;
             self.collect(tmp)?;
             Ok(self.dirty.pending())
-        })
+        });
+        if let Err(error) = result {
+            return Err(self.lifecycle.fail(error));
+        }
+        Ok(())
+    }
+    pub fn shutdown(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
+        self.lifecycle.begin_shutdown()?;
+        let result = drain(|| {
+            self.flush(tmp)?;
+            self.collect(tmp)?;
+            Ok(self.dirty.pending())
+        });
+        if let Err(error) = result {
+            return Err(self.lifecycle.fail(error));
+        }
+        self.lifecycle.complete()
     }
     pub fn read(&mut self, tmp: &Tmpfs, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
         self.collect(tmp)?;

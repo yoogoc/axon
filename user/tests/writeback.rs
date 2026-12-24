@@ -2,7 +2,27 @@
 mod writeback;
 
 use axon_abi::Status;
-use writeback::{DirtyPages, drain};
+use writeback::{DirtyPages, Lifecycle, LifecycleController, drain};
+
+#[test]
+fn lifecycle_requires_explicit_drain_before_stop() {
+    let mut lifecycle = LifecycleController::new();
+    assert_eq!(lifecycle.state(), Lifecycle::Running);
+    assert_eq!(lifecycle.complete(), Err(Status::BAD_STATE));
+    lifecycle.begin_shutdown().unwrap();
+    assert_eq!(lifecycle.state(), Lifecycle::Draining);
+    lifecycle.complete().unwrap();
+    assert_eq!(lifecycle.state(), Lifecycle::Stopped);
+    assert_eq!(lifecycle.ensure_running(), Err(Status::BAD_STATE));
+}
+
+#[test]
+fn lifecycle_latches_writeback_failure() {
+    let mut lifecycle = LifecycleController::new();
+    assert_eq!(lifecycle.fail(Status::TIMED_OUT), Status::TIMED_OUT);
+    assert_eq!(lifecycle.state(), Lifecycle::Failed(Status::TIMED_OUT));
+    assert_eq!(lifecycle.begin_shutdown(), Err(Status::TIMED_OUT));
+}
 
 #[test]
 fn retry_does_not_replay_completed_pages_or_lose_new_writes() {
