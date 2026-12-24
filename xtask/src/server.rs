@@ -20,6 +20,7 @@ const MINIMAL_BUILTINS: usize = 9;
 const SERVER_BUILTINS: usize = 13;
 
 struct Terminal {
+    expected_claims: usize,
     input: ChildStdin,
     output: Receiver<Vec<u8>>,
     pending: Vec<u8>,
@@ -1077,6 +1078,11 @@ fn open_terminal(
         }
     });
     let mut term = Terminal {
+        expected_claims: if options.profile == qemu::Profile::Server {
+            5
+        } else {
+            4
+        },
         input: child.0.stdin.take().unwrap(),
         output,
         pending: Vec::new(),
@@ -2762,6 +2768,10 @@ fn shutdown(mut term: Terminal, mut child: ChildGuard) -> Result<()> {
     term.input.write_all(b"exit\r")?;
     let stopped = term.expect("Service host stopped", TIMEOUT)?;
     if !stopped.contains(&format!("events: observed {count} service removals"))
+        || !stopped.contains(&format!(
+            "devmgr: revoked {} slot claims",
+            term.expected_claims
+        ))
         || !stopped.contains("init stage=11 status=0 exit=0")
     {
         return Err("unclean guest shutdown".into());

@@ -440,14 +440,40 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.create(self.owner, scope, size, RamFrames)
     }
+    fn virtio_claim(&mut self, device: Handle, scope: Handle) -> Result<(), Status> {
+        use axon_abi::Rights;
+        use axon_object::scope_object::ScopeObject;
+        let now = crate::time::now();
+        let device =
+            self.table
+                .lookup_object::<crate::init::VirtioDevice>(device, now, Rights::MANAGE)?;
+        let controller =
+            self.table
+                .lookup_object::<ScopeObject<SlabAllocator>>(scope, now, Rights::MANAGE)?;
+        controller.with_scope(|owner| {
+            if owner.info().parent != device.issuer || owner.id() == self.owner.id() {
+                return Err(Status::ACCESS_DENIED);
+            }
+            let mut claim = device.gate.lock();
+            if claim.is_some() {
+                return Err(Status::BAD_STATE);
+            }
+            *claim = Some(owner.control());
+            Ok(())
+        })
+    }
     fn virtio_read(&mut self, device: Handle, offset: u64) -> Result<u32, Status> {
         let device = self.table.lookup_object::<crate::init::VirtioDevice>(
             device,
             crate::time::now(),
             axon_abi::Rights::READ,
         )?;
-        let _guard = device.gate.lock();
-        device.slot.read(offset)
+        let claim = device.gate.lock();
+        match claim.as_ref() {
+            Some(owner) => owner.with_scope(|_| device.slot.read(offset)),
+            None if matches!(offset, 0 | 4 | 8 | 12) => device.slot.read(offset),
+            None => Err(Status::ACCESS_DENIED),
+        }
     }
     fn virtio_write(&mut self, device: Handle, offset: u64, value: u32) -> Result<(), Status> {
         let device = self.table.lookup_object::<crate::init::VirtioDevice>(
@@ -455,8 +481,11 @@ impl<H: Handler> Handler for Running<'_, H> {
             crate::time::now(),
             axon_abi::Rights::WRITE,
         )?;
-        let _guard = device.gate.lock();
-        device.slot.write(offset, value, device.queues)
+        let claim = device.gate.lock();
+        claim
+            .as_ref()
+            .ok_or(Status::ACCESS_DENIED)?
+            .with_scope(|_| device.slot.write(offset, value, device.queues))
     }
     fn virtio_queue_bind(
         &mut self,
@@ -485,18 +514,26 @@ impl<H: Handler> Handler for Running<'_, H> {
         {
             return Err(Status::ACCESS_DENIED);
         }
-        let _guard = device.gate.lock();
-        pin.with_backing(|backing| {
-            let count = device.queues as usize;
-            if backing.addresses().len() != count || irq.base().scope_closed() {
-                return Err(Status::ACCESS_DENIED);
-            }
-            let mut pages = [0; 2];
-            for (dest, address) in pages.iter_mut().zip(backing.addresses()) {
-                *dest = address;
-            }
-            device.slot.configure(index, &pages[..count])
-        })
+        let claim = device.gate.lock();
+        claim
+            .as_ref()
+            .ok_or(Status::ACCESS_DENIED)?
+            .with_scope(|owner| {
+                if owner.id() != irq.info().scope {
+                    return Err(Status::ACCESS_DENIED);
+                }
+                pin.with_backing(|backing| {
+                    let count = device.queues as usize;
+                    if backing.addresses().len() != count || irq.base().scope_closed() {
+                        return Err(Status::ACCESS_DENIED);
+                    }
+                    let mut pages = [0; 2];
+                    for (dest, address) in pages.iter_mut().zip(backing.addresses()) {
+                        *dest = address;
+                    }
+                    device.slot.configure(index, &pages[..count])
+                })
+            })
     }
     fn dma_queue_create_in(
         &mut self,
