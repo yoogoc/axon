@@ -37,7 +37,7 @@ pub(crate) struct VirtioDevice {
     pub slot: axon_hal::devices::VirtioSlot,
     pub irq: u32,
     pub queues: u32,
-    pub gate: axon_hal::sync::SpinLock<()>,
+    pub gate: axon_hal::sync::SpinLock<Option<axon_object::scope::ScopeControl<A>>>,
 }
 
 impl axon_object::KernelObject for VirtioDevice {
@@ -145,7 +145,7 @@ fn driver_memory(
                     slot,
                     irq: irqs[index].into(),
                     queues,
-                    gate: axon_hal::sync::SpinLock::new(()),
+                    gate: axon_hal::sync::SpinLock::new(None),
                 })
             })?;
         *handle = export(
