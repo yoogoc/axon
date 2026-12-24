@@ -867,7 +867,7 @@ fn slot_case_tail(
 }
 
 #[inline(never)]
-fn slot_case_cleanup(client: &mut Client<'_>, slot: Handle, a: Handle, b: Handle) -> Result {
+fn slot_case_cleanup(client: &mut Client<'_>, slot: Handle, _a: Handle, b: Handle) -> Result {
     let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     client.invoke(calls::slot_quiesce(slot, 2), Status::INVALID_ARGS)?;
     client.invoke(calls::slot_quiesce(slot, 1), Status::OK)?;
