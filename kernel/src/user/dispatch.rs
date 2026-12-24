@@ -389,9 +389,7 @@ impl<H: Handler> Handler for Running<'_, H> {
                 crate::time::now(),
                 axon_abi::Rights::MANAGE,
             )?;
-        if let Err(_) =
-            crate::irq::register_user(axon_hal::interrupt::IrqNum(object.number()), &object)
-        {
+        if crate::irq::register_user(&object).is_err() {
             let _ = self.table.close(handle);
             return Err(Status::ACCESS_DENIED);
         }
@@ -406,8 +404,7 @@ impl<H: Handler> Handler for Running<'_, H> {
                 crate::time::now(),
                 axon_abi::Rights::MANAGE,
             )?;
-        crate::irq::enable_user(axon_hal::interrupt::IrqNum(object.number()))
-            .map_err(|_| Status::BAD_STATE)
+        crate::irq::enable_user(&object).map_err(|_| Status::BAD_STATE)
     }
     fn irq_ack(&mut self, irq: Handle) -> Result<(), Status> {
         let object = self
@@ -418,8 +415,7 @@ impl<H: Handler> Handler for Running<'_, H> {
                 axon_abi::Rights::SIGNAL,
             )?;
         object.ack()?;
-        crate::irq::enable_user(axon_hal::interrupt::IrqNum(object.number()))
-            .map_err(|_| Status::BAD_STATE)
+        crate::irq::enable_user(&object).map_err(|_| Status::BAD_STATE)
     }
     fn endpoint_create(&mut self, scope: Handle, protocol_id: u64) -> Result<Handle, Status> {
         self.basic.endpoint_create(scope, protocol_id)

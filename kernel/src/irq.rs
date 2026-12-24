@@ -5,7 +5,10 @@ use axon_hal::{
     interrupt::{IpiKind, IpiTarget, IrqController, IrqNum},
     sync::{Once, SpinLock},
 };
-use axon_object::scope::{ScopedArc, ScopedWeak};
+use axon_object::{
+    KernelObject,
+    scope::{ScopedArc, ScopedWeak},
+};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 type IrqChip = <Cpu as Arch>::IrqChip;
@@ -58,15 +61,17 @@ pub fn dispatch() {
         if let Some(handler) = handler {
             handler();
         } else {
-            let user = USER_IRQS
-                .lock()
-                .get(irq.0 as usize)
-                .and_then(|entry| entry.as_ref().and_then(ScopedWeak::upgrade));
+            let user = {
+                let table = USER_IRQS.lock();
+                chip.disable(irq)
+                    .expect("mask user IRQ until acknowledgement");
+                table
+                    .get(irq.0 as usize)
+                    .and_then(|entry| entry.as_ref().and_then(ScopedWeak::upgrade))
+            };
             if let Some(user) = user {
-                chip.disable(irq).expect("mask user IRQ until acknowledgement");
                 let _ = user.trigger();
             } else {
-                chip.disable(irq).expect("unsupported interrupt");
                 log::warn!(target: "kernel.logd", "masked unhandled IRQ {}", irq.0);
             }
         }
@@ -76,20 +81,50 @@ pub fn dispatch() {
 }
 
 pub fn register_user(
-    irq: IrqNum,
     object: &ScopedArc<axon_object::irq::Irq<SlabAllocator>, SlabAllocator>,
 ) -> Result<(), &'static str> {
     let mut table = USER_IRQS.lock();
-    let slot = table.get_mut(irq.0 as usize).ok_or("IRQ out of range")?;
-    if slot.as_ref().is_some_and(|entry| entry.strong_count() != 0) {
+    let slot = table
+        .get_mut(object.number() as usize)
+        .ok_or("IRQ out of range")?;
+    if slot.is_some() {
         return Err("IRQ already registered");
     }
+    object
+        .set_unregister(unregister_user)
+        .map_err(|_| "IRQ retired")?;
     *slot = Some(alloc::sync::Arc::downgrade(object));
     Ok(())
 }
 
-pub fn enable_user(irq: IrqNum) -> Result<(), &'static str> {
-    chip().enable(irq).map_err(|_| "IRQ enable failed")
+fn unregister_user(object: &axon_object::irq::Irq<SlabAllocator>) {
+    let mut table = USER_IRQS.lock();
+    let slot = &mut table[object.number() as usize];
+    if slot
+        .as_ref()
+        .is_some_and(|entry| core::ptr::eq(entry.as_ptr(), object))
+    {
+        chip()
+            .disable(IrqNum(object.number()))
+            .expect("mask retired IRQ");
+        let retired = slot.take();
+        drop(table);
+        drop(retired);
+    }
+}
+
+pub fn enable_user(object: &axon_object::irq::Irq<SlabAllocator>) -> Result<(), &'static str> {
+    let table = USER_IRQS.lock();
+    let entry = table
+        .get(object.number() as usize)
+        .and_then(Option::as_ref)
+        .ok_or("IRQ not registered")?;
+    if !core::ptr::eq(entry.as_ptr(), object) || object.base().scope_closed() {
+        return Err("IRQ retired");
+    }
+    chip()
+        .enable(IrqNum(object.number()))
+        .map_err(|_| "IRQ enable failed")
 }
 fn sgi_probe() {
     SGI_COUNT.fetch_add(1, Ordering::Relaxed);
