@@ -430,8 +430,17 @@ impl Services {
                 Err(error) => write!(self.console, "replace: {error:?}\r\n"),
             };
         }
-        if (cmd, args) == ("realm", "scope") {
-            return match self.scope_info() {
+        if cmd == "realm" && (args == "scope" || args.starts_with("driver scope ")) {
+            let info = if let Some(key) = args.strip_prefix("driver scope ") {
+                self.drivers
+                    .get(key.trim())
+                    .and_then(alloc::rc::Weak::upgrade)
+                    .ok_or(Status::NOT_FOUND)
+                    .and_then(|driver| scope_info(driver.borrow().realm_scope.as_handle()))
+            } else {
+                self.scope_info()
+            };
+            return match info {
                 Ok(s) => write!(
                     self.console,
                     "children={} accounts={} effects={} pending={} used={:?} delegated={:?}\r\n",
