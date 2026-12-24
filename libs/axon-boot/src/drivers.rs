@@ -73,12 +73,12 @@ pub fn ceiling(profile: &str) -> Option<&'static [Grant]> {
 
 pub fn validate(profile: &str, bytes: &[u8]) -> Option<&'static [Grant]> {
     let grants = ceiling(profile)?;
-    let records = bytes.strip_prefix(b"DRV1")?;
-    (records.len() == grants.len() * 4
+    let (records, tail) = bytes.strip_prefix(b"DRV1")?.as_chunks::<4>();
+    (tail.is_empty()
         && records
-            .chunks_exact(4)
-            .zip(grants)
-            .all(|(record, grant)| record == grant.record()))
+            .iter()
+            .copied()
+            .eq(grants.iter().copied().map(Grant::record)))
     .then_some(grants)
 }
 
@@ -88,6 +88,18 @@ impl crate::BootFs<'_> {
         let profile = manifest.split_once('\n')?.0.strip_prefix("profile=")?;
         validate(profile, self.get("drivers.bin")?)
     }
+}
+
+#[test]
+fn block_roles_cannot_exchange_slots_even_with_matching_device_ids() {
+    let mut policy = [0; 20];
+    policy[..4].copy_from_slice(b"DRV1");
+    for (record, grant) in policy[4..].as_chunks_mut::<4>().0.iter_mut().zip(SERVICE) {
+        *record = grant.record();
+    }
+    assert!(validate("minimal", &policy).is_some());
+    policy[4..].as_chunks_mut::<4>().0.swap(1, 3);
+    assert!(validate("minimal", &policy).is_none());
 }
 
 #[test]
