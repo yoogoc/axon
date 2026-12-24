@@ -126,10 +126,16 @@ impl<D: BlockDevice> Fat16<D> {
         let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
         let mut cluster = entry.cluster;
         let chunk_count = out.len().div_ceil(cluster_bytes);
+        let mut visited = vec![false; self.cluster_count as usize];
         for (index, chunk) in out.chunks_mut(cluster_bytes).enumerate() {
             if cluster < 2 || u32::from(cluster) >= self.cluster_count + 2 {
                 return Err(Error::Invalid);
             }
+            let visited_index = usize::from(cluster - 2);
+            if visited[visited_index] {
+                return Err(Error::Invalid);
+            }
+            visited[visited_index] = true;
             let sector =
                 self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
             let mut cluster_data = vec![0; cluster_bytes];
@@ -253,6 +259,12 @@ mod tests {
         bad_chain.0[512 + 4] = 0;
         bad_chain.0[512 + 5] = 0;
         let mut fs = Fat16::mount(bad_chain).unwrap();
+        assert!(matches!(fs.read_file("README.TXT"), Err(Error::Invalid)));
+
+        let mut cycle = image();
+        cycle.0[512 + 6..512 + 8].copy_from_slice(&2u16.to_le_bytes());
+        cycle.0[33 * 512 + 28..33 * 512 + 32].copy_from_slice(&1024u32.to_le_bytes());
+        let mut fs = Fat16::mount(cycle).unwrap();
         assert!(matches!(fs.read_file("README.TXT"), Err(Error::Invalid)));
     }
 }
