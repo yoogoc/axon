@@ -708,8 +708,7 @@ fn check_mount_realms(term: &mut Terminal) -> Result<()> {
     let narrowed = mount.replace("(rw)", "(ro)");
     term.exact("realm remount-ro / /tmp", "realm: child required")?;
     term.exact(ROOT_CALL, r#"{"result":{"Ok":0},"closed":1}"#)?;
-    let empty = r#"call realm list {"parent":0}"#;
-    term.exact(empty, r#"{"Ok":[]}"#)?;
+    let drivers = driver_list(term, false)?;
     term.exact(
         &format!(
             r#"call {rw} | create {{"name":"note","kind":"File","mode":384}} | write {{"offset":0,"data":[64]}}"#
@@ -806,7 +805,7 @@ fn check_mount_realms(term: &mut Terminal) -> Result<()> {
         }
         term.exact("realm mounts /other", &mount)?;
         dispose(term, team + 2)?;
-        term.exact(empty, r#"{"Ok":[]}"#)?;
+        term.exact(ROOT_LIST, &drivers)?;
         let settled = settled_scope(term)?;
         if let Some(previous) = &stable_after_dispose {
             if previous != &settled {
@@ -866,6 +865,7 @@ pub fn test_devices(release: bool) -> Result<()> {
             check_kvd(&mut term, || Ok(()))?;
             check_rebound(&mut term, "dev.net.0", 2)?;
             echo(echo_addr.ok_or("missing forwarded port")?)?;
+            check_realms(&mut term)?;
             shutdown(term, child)?;
         } else {
             term.check(r#"call events publish {"event":{"name":"ash/disk","realm":0,"payload":[0,255,7],"durable":true},"mode":"Emit"}"#, r#"{"Ok":[]}"#)?;
@@ -929,7 +929,7 @@ fn minimal(release: bool) -> Result<()> {
     term.check("slot describe net.socket", "slot: not found")?;
     term.check("slot describe dev.net.0", "slot: not found")?;
     term.check("call net addresses {}", "call: Status(-10)")?;
-    term.check(r#"call realm list {"parent":0}"#, r#"{"Ok":[]}"#)?;
+    driver_list(&mut term, false)?;
     journal::backfill(&mut term, &boot, 0, MINIMAL_BUILTINS)?;
     journal::fill(&mut term)?;
     shutdown(term, child)?;
@@ -1556,7 +1556,48 @@ fn graph_snapshot(term: &mut Terminal) -> Result<axon_realmd::sysgraph::wire::Sn
         .map_err(|_| "invalid graph response".into())
 }
 
-fn driver_scope(term: &mut Terminal, key: &str) -> Result<(u64, u64)> {
+const ROOT_LIST: &str = r#"call realm list {"parent":0}"#;
+
+fn driver_list(term: &mut Terminal, network: bool) -> Result<String> {
+    let rows = graph_snapshot(term)?;
+    let host = rows.first().ok_or("missing root")?;
+    let mut drivers = Vec::new();
+    let mut scopes = std::collections::BTreeSet::new();
+    for row in &rows[1..] {
+        let key = row
+            .realm
+            .name
+            .strip_prefix("driver-")
+            .ok_or("unexpected child")?;
+        let binding = host
+            .bindings
+            .iter()
+            .find(|binding| binding.key == key)
+            .ok_or("missing driver binding")?;
+        if row.realm.parent != Some(0)
+            || row.realm.id != (1 << 62 | binding.provider)
+            || !row.bindings.is_empty()
+            || !row.realm.instances.is_empty()
+            || !matches!(row.scopes.as_slice(), [scope] if scope.dma && scope.memory_limit == 320 << 10 && scope.handle_limit == 8 && scope.id != 0 && scopes.insert(scope.id))
+        {
+            return Err(format!("invalid driver realm: {row:?}").into());
+        }
+        drivers.push(format!(
+            r#"{{"id":{},"parent":0,"name":"{}","instances":[]}}"#,
+            row.realm.id, row.realm.name
+        ));
+    }
+    if drivers.len() != 4 + usize::from(network)
+        || host.scopes.iter().any(|scope| scopes.contains(&scope.id))
+    {
+        return Err("missing or aliased driver realms".into());
+    }
+    let list = format!(r#"{{"Ok":[{}]}}"#, drivers.join(","));
+    term.exact(ROOT_LIST, &list)?;
+    Ok(list)
+}
+
+fn driver_scope(term: &mut Terminal, key: &str) -> Result<(u64, u64, u64)> {
     let rows = graph_snapshot(term)?;
     let host = rows.first().ok_or("missing root realm")?;
     let index = host
@@ -1568,19 +1609,24 @@ fn driver_scope(term: &mut Terminal, key: &str) -> Result<(u64, u64)> {
     if !scope.dma || scope.id == 0 || scope.memory_limit != 256 << 10 || scope.handle_limit != 8 {
         return Err(format!("wrong worker scope for {key}: {scope:?}").into());
     }
-    Ok((host.bindings[index].provider, scope.id))
+    let parent = rows
+        .iter()
+        .find(|row| row.realm.name == format!("driver-{key}"))
+        .and_then(|row| row.scopes.first())
+        .ok_or("missing driver parent")?;
+    Ok((host.bindings[index].provider, scope.id, parent.id))
 }
 
 fn check_rebound(term: &mut Terminal, key: &str, generation: u64) -> Result<()> {
-    let (instance, old) = driver_scope(term, key)?;
+    let (instance, old, parent) = driver_scope(term, key)?;
     let budget = term.command("realm scope")?;
     term.check(
         &format!("realm driver crash {key}"),
         &format!("{key} generation={generation} healthy"),
     )?;
-    let (current, fresh) = driver_scope(term, key)?;
+    let (current, fresh, retained) = driver_scope(term, key)?;
     term.exact("realm scope", &budget)?;
-    if current != instance || old == fresh {
+    if current != instance || old == fresh || parent != retained {
         return Err(
             format!("{key} must retain its declaration and replace its process scope").into(),
         );
@@ -1698,9 +1744,25 @@ fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
         .map_err(|_| format!("bad inventory: {list}"))?;
     let devices = wire::ListResponse::decode(&bytes).map_err(|_| "bad device list")?;
     let rows = graph_snapshot(term)?;
-    let [host] = rows.as_slice() else {
-        return Err("expected one Realm".into());
-    };
+    let host = rows.first().ok_or("missing root realm")?;
+    driver_list(term, network)?;
+    let driver = rows[1].realm.id;
+    term.exact(
+        &format!(r#"call --approve realm dispose_realm {{"realm":{driver}}}"#),
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
+    term.exact(
+        &format!(r#"call realm create_child_realm {{"parent":{driver},"name":"nested"}}"#),
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
+    term.exact(
+        &format!(r#"call sysgraph describe_slot {{"realm":{driver},"key":"fs"}}"#),
+        "null",
+    )?;
+    term.exact(
+        &format!("realm mounts /{}", rows[1].realm.name),
+        "realm: not found",
+    )?;
     let mut expected = vec![
         (4, "dev.rng.0"),
         (2, "dev.blk.0"),
@@ -1754,6 +1816,7 @@ fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
 }
 
 fn check_realms(term: &mut Terminal) -> Result<()> {
+    let drivers = driver_list(term, true)?;
     term.check("slot describe sysgraph", "axon.sysgraph.Graph@1")?;
     term.check("slot describe realm", "axon.realm.Manager@1")?;
     let describe = r#"call realm describe {"realm":0}"#;
@@ -1794,9 +1857,13 @@ fn check_realms(term: &mut Terminal) -> Result<()> {
         r#"call realm create_child_realm {"parent":1,"name":"job"}"#,
         r#"{"Ok":2}"#,
     )?;
-    term.check(
-        r#"call realm list {"parent":0}"#,
-        r#"{"Ok":[{"id":1,"parent":0,"name":"team","instances":[]}]}"#,
+    term.exact(
+        ROOT_LIST,
+        &drivers.replacen(
+            '[',
+            r#"[{"id":1,"parent":0,"name":"team","instances":[]},"#,
+            1,
+        ),
     )?;
     term.check(
         r#"call realm describe {"realm":2}"#,
@@ -1831,7 +1898,7 @@ fn check_realms(term: &mut Terminal) -> Result<()> {
         r#"call realm describe {"realm":2}"#,
         r#"{"Err":"NotFound"}"#,
     )?;
-    term.check(r#"call realm list {"parent":0}"#, r#"{"Ok":[]}"#)?;
+    term.exact(ROOT_LIST, &drivers)?;
     let after = term.command("realm scope")?;
     if after != baseline || term.command(describe)? != root {
         return Err(format!("Realm tree or Scope drift: {baseline} -> {after}").into());
@@ -1861,7 +1928,7 @@ fn check_graph(term: &mut Terminal, parent: u64) -> Result<()> {
         &format!(r#"{{"Ok":{child}}}"#),
     )?;
     let rows = graph_snapshot(term)?;
-    let [host, team, job] = rows.as_slice() else {
+    let [host, team, job, drivers @ ..] = rows.as_slice() else {
         return Err("incomplete Realm snapshot".into());
     };
     let scopes: std::collections::BTreeSet<_> = rows
@@ -1887,7 +1954,8 @@ fn check_graph(term: &mut Terminal, parent: u64) -> Result<()> {
                     )
             })
         || scopes.contains(&0)
-        || scopes.len() != host.scopes.len() + 2
+        || drivers.len() != 5
+        || scopes.len() != host.scopes.len() + 2 + drivers.len()
         || !matches!(team.scopes.as_slice(), [s] if !s.dma && s.memory_limit == 512 << 10 && s.handle_limit == 16)
         || !matches!(job.scopes.as_slice(), [s] if !s.dma && s.memory_limit == 256 << 10 && s.handle_limit == 8)
         || host.bindings.iter().any(|b| {
@@ -1910,7 +1978,11 @@ fn check_graph(term: &mut Terminal, parent: u64) -> Result<()> {
         &format!(r#"call --approve realm dispose_realm {{"realm":{parent}}}"#),
         r#"{"Ok":null}"#,
     )?;
-    if term.command(inherited)? != "null" || graph_snapshot(term)? != rows[..1] {
+    let remaining = graph_snapshot(term)?;
+    if term.command(inherited)? != "null"
+        || remaining.first() != Some(host)
+        || remaining[1..] != *drivers
+    {
         return Err("stale Realm in graph after recursive disposal".into());
     }
     Ok(())
