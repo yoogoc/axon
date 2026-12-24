@@ -1,0 +1,61 @@
+#[path = "../src/writeback.rs"]
+mod writeback;
+
+use axon_abi::Status;
+use writeback::{DirtyPages, drain};
+
+#[test]
+fn retry_does_not_replay_completed_pages_or_lose_new_writes() {
+    let mut pages = DirtyPages::<2>::new();
+    pages.mark(0, 11);
+    pages.mark(1, 12);
+    let mut calls = Vec::new();
+    drain(|| {
+        pages.flush(|index, generation| {
+            calls.push((index, generation));
+            if calls.len() == 1 {
+                Err(Status::NO_MEMORY)
+            } else {
+                Ok(())
+            }
+        })?;
+        if calls.len() == 2 {
+            pages.mark(0, 13);
+        }
+        Ok(pages.pending())
+    })
+    .unwrap();
+    assert_eq!(calls, [(0, 11), (1, 12), (0, 13)]);
+}
+
+#[test]
+fn exhausted_retries_report_the_error_and_retain_the_generation() {
+    let mut pages = DirtyPages::<1>::new();
+    pages.mark(0, 7);
+    let mut attempts = 0;
+    let result = drain(|| {
+        pages.flush(|_, generation| {
+            assert_eq!(generation, 7);
+            attempts += 1;
+            Err(Status::TIMED_OUT)
+        })?;
+        Ok(pages.pending())
+    });
+    assert_eq!(result, Err(Status::TIMED_OUT));
+    assert_eq!(attempts, 4);
+    assert!(pages.pending());
+    pages.flush(|_, _| Ok(())).unwrap();
+    assert!(!pages.pending());
+}
+
+#[test]
+fn permanent_failure_and_continuous_redirty_never_report_clean() {
+    let mut pages = DirtyPages::<1>::new();
+    pages.mark(0, 9);
+    assert_eq!(
+        pages.flush(|_, _| Err(Status::PEER_CLOSED)),
+        Err(Status::PEER_CLOSED)
+    );
+    assert!(pages.pending());
+    assert_eq!(drain(|| Ok(true)), Err(Status::SHOULD_WAIT));
+}

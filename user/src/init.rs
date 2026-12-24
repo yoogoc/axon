@@ -36,6 +36,7 @@ mod root_stream;
 mod runtime_test;
 mod services;
 mod tmp_pager;
+mod writeback;
 #[global_allocator]
 static HEAP: axon_rt::heap::Heap<96> = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, Status, ipc::RegisterMessage, syscall::number};
