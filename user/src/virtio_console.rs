@@ -4,10 +4,14 @@ mod console_wire;
 
 use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME};
 use axon_sys::ipc;
-use axon_virtio::dma::{Buffer, CAPACITY, Queue};
+use axon_virtio::dma::{Buffer, Queue};
 use console_wire::*;
 
-const INPUT: usize = 256;
+const RX: Buffer = Buffer {
+    offset: 0,
+    len: INPUT,
+    writable: true,
+};
 
 fn serve(endpoint: Handle) -> Result<(), Status> {
     let forever = Instant(u64::MAX);
@@ -32,15 +36,13 @@ fn serve(endpoint: Handle) -> Result<(), Status> {
         Queue::adopt(0, address as usize, physical, 1).map_err(|_| Status::INVALID_ADDRESS)?
     };
     let mut tx = unsafe {
-        Queue::adopt(1, address as usize, physical, 1).map_err(|_| Status::INVALID_ADDRESS)?
+        let page = axon_abi::bootstrap::DriverMemory::PAGE;
+        Queue::adopt(1, (address + page) as usize, physical + page, 1)
+            .map_err(|_| Status::INVALID_ADDRESS)?
     };
-    rx.publish(&[Buffer {
-        offset: 0,
-        len: INPUT,
-        writable: true,
-    }])
-    .map_err(|_| Status::BAD_STATE)?;
-    let mut output = [0; CAPACITY];
+    rx.publish(&[RX]).map_err(|_| Status::BAD_STATE)?;
+    let mut output = [0; INPUT + 1];
+    let mut pending = false;
     let mut reply = header(START, 0);
     loop {
         let request = ipc::reply_recv(
@@ -49,23 +51,22 @@ fn serve(endpoint: Handle) -> Result<(), Status> {
             &mut frame,
             forever,
         )?;
-        match request.header.method {
-            READ if request.header.len == 0 => {
-                unsafe { axon_sys::port_wait(port.as_handle(), forever)? };
-                let len = rx.poll().map_err(|_| Status::BAD_STATE)?.unwrap_or(0);
-                if len != 0 {
-                    rx.read(0, &mut output[..len])
+        if !valid_request(request.header, request.payload.len()) {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let method = request.header.method;
+        match method {
+            READ => {
+                reply = header(READ, 0);
+                if let Some(len) = rx.poll().map_err(|_| Status::BAD_STATE)? {
+                    output[0] = COMPLETE;
+                    rx.read(0, &mut output[1..][..len])
                         .map_err(|_| Status::BAD_STATE)?;
-                    rx.publish(&[Buffer {
-                        offset: 0,
-                        len: INPUT,
-                        writable: true,
-                    }])
-                    .map_err(|_| Status::BAD_STATE)?;
+                    rx.publish(&[RX]).map_err(|_| Status::BAD_STATE)?;
+                    reply = header(READ, 1 + len);
                 }
-                reply = header(READ, len);
             }
-            WRITE if request.payload.len() <= CAPACITY => {
+            WRITE if !pending => {
                 tx.write(0, request.payload)
                     .map_err(|_| Status::BAD_STATE)?;
                 tx.publish(&[Buffer {
@@ -74,16 +75,26 @@ fn serve(endpoint: Handle) -> Result<(), Status> {
                     writable: false,
                 }])
                 .map_err(|_| Status::BAD_STATE)?;
-                unsafe { axon_sys::port_wait(port.as_handle(), forever)? };
-                let _ = tx.poll().map_err(|_| Status::BAD_STATE)?;
+                pending = true;
                 reply = header(WRITE, 0);
             }
-            WAIT if request.payload.len() == 8 => {
+            WAIT | COLLECT if (method == COLLECT) == pending => {
                 let deadline = Instant(u64::from_le_bytes(request.payload.try_into().unwrap()));
-                unsafe {
-                    axon_sys::port_wait(port.as_handle(), deadline)?;
+                output[0] = 0;
+                if !pending || tx.poll().map_err(|_| Status::BAD_STATE)?.is_none() {
+                    match unsafe { axon_sys::port_wait(port.as_handle(), deadline) } {
+                        Ok(_) => output[0] = INTERRUPT,
+                        Err(Status::TIMED_OUT) => (),
+                        Err(error) => return Err(error),
+                    }
+                    if !pending || tx.poll().map_err(|_| Status::BAD_STATE)?.is_none() {
+                        reply = header(method, 1);
+                        continue;
+                    }
                 }
-                reply = header(WAIT, 0);
+                pending = false;
+                output[0] |= COMPLETE;
+                reply = header(method, 1);
             }
             _ => return Err(Status::PROTOCOL_MISMATCH),
         }
