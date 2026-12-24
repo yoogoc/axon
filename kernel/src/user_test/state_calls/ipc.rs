@@ -796,7 +796,6 @@ fn slot_case_tail(
     server_pc: u64,
     filter_pc: u64,
 ) -> Result {
-    use axon_object::endpoint::Endpoint;
     let mut make = |protocol| {
         let p = client.start(calls::endpoint_create(target, protocol))?;
         response::endpoint_create(client.reply(p, Status::OK)?).map_err(|_| "slot endpoint")
