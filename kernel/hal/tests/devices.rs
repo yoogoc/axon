@@ -5,6 +5,39 @@ use axon_hal::devices::{self, PsciMethod};
 const DTB: &[u8] = include_bytes!("fixtures/qemu-virt.dtb");
 
 #[test]
+fn virtio_slots_never_authorize_neighbor_or_raw_queue_writes() {
+    let window = devices::virtio_window(&fdt::Fdt::new(DTB).unwrap()).unwrap();
+    assert!(window.slot(32).is_none());
+    assert!(window.slot(usize::MAX).is_none());
+    for index in 0..32 {
+        let slot = window.slot(index).unwrap();
+        let base = 0xa000000 + index * 512;
+        assert_eq!(slot.read_address(8), Some(base + 8));
+        assert_eq!(slot.write_address(0x50, 1, 2), Some(base + 0x50));
+        assert_eq!(slot.write_address(0x50, 1, 1), None);
+        assert_eq!(slot.write_address(0x64, 4, 2), None);
+        for offset in [1, 0x1ff, 0x200, 0x208, 0x250, u64::MAX] {
+            assert_eq!(slot.read_address(offset), None);
+            assert_eq!(slot.write_address(offset, 0, 2), None);
+        }
+        for offset in [
+            0, 8, 0x30, 0x38, 0x44, 0x80, 0x84, 0x90, 0x94, 0xa0, 0xa4, 0x100,
+        ] {
+            assert_eq!(slot.write_address(offset, 0, 2), None);
+        }
+    }
+    use devices::VirtioSlot;
+    assert_eq!(
+        VirtioSlot::queue_addresses(1, &[4096, 8192]),
+        Some([8192, 8320, 8352])
+    );
+    assert_eq!(VirtioSlot::queue_addresses(1, &[4096]), None);
+    for base in [0, 4097, u64::MAX - 4095] {
+        assert_eq!(VirtioSlot::queue_addresses(0, &[base]), None);
+    }
+}
+
+#[test]
 fn accepts_uefi_tree_without_memory_nodes() {
     // Captured after edk2 ExitBootServices and Limine handoff. UEFI removes
     // /memory nodes because its memory map is authoritative.
