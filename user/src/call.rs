@@ -228,6 +228,18 @@ impl Services {
         let payload = args
             .encode_with_handles(json, 0)
             .map_err(|_| Status::INVALID_ARGS)?;
+        if key == "dev.rng.0"
+            && self.realm.restart_status(key) == Ok(axon_realmd::RestartStatus::CircuitOpen)
+        {
+            use axon_axi::Message;
+            use axon_devmgr::entropy::wire::{DeviceError, ReadResponse};
+            let error = ReadResponse::Err(DeviceError::NotReady)
+                .encode()
+                .map_err(|_| Status::BAD_STATE)?;
+            return result
+                .decode_with_handles(&error, 0)
+                .map_err(|_| Status::PROTOCOL_MISMATCH);
+        }
         // Bind the grant to the console's typed request, not the received IPC frame.
         let approval = if matches!(approval, Approval::Runtime) && method == "dispose_realm" {
             use axon_axi::Message;

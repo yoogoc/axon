@@ -302,10 +302,24 @@ impl Services {
                     self.binding_event(key, ServiceChange::Rebound);
                 }
             } else {
+                self.realm
+                    .report_exit(
+                        key,
+                        previous,
+                        true,
+                        unsafe { axon_sys::clock_get()? }.0,
+                        axon_realmd::RestartLimits {
+                            policy: axon_realmd::RestartPolicy::OnFailure,
+                            max_retries: 0,
+                            initial_delay: 0,
+                            max_delay: 0,
+                        },
+                    )
+                    .map_err(|_| Status::BAD_STATE)?;
                 self.inventory
                     .unbind_instance(instance)
                     .map_err(|_| Status::BAD_STATE)?;
-                self.instance_state(instance, old);
+                self.binding_event(key, ServiceChange::Removed);
             }
         }
         Ok(())
