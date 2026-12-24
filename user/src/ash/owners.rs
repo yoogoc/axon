@@ -2,7 +2,7 @@ use crate::{
     root_stream::{ENTRY, LIMIT, MAX_READ, layout, root},
     services::Services,
 };
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use axon_abi::{Rights, Status, channel::Side, signals};
 use axon_axi::{
     message::HandleIndex,
@@ -13,7 +13,13 @@ use axon_rt::{axi::Slot, channel::MappedChannel};
 #[derive(Default)]
 pub(super) struct Files {
     next: u64,
-    active: Vec<(u64, MappedChannel)>,
+    active: Vec<File>,
+}
+
+struct File {
+    id: u64,
+    channel: MappedChannel,
+    pending: VecDeque<u32>,
 }
 
 impl Files {
@@ -38,14 +44,21 @@ impl Files {
         let index = self
             .active
             .iter()
-            .position(|(key, _)| *key == id)
+            .position(|file| file.id == id)
             .ok_or(Status::NOT_FOUND)?;
-        match (method, words.next(), words.next(), words.next()) {
+        let file = &mut self.active[index];
+        let result = match (method, words.next(), words.next(), words.next()) {
             ("close", None, None, None) => {
                 self.active.swap_remove(index);
-                Ok(format!("closed {id}"))
+                return Ok(format!("closed {id}"));
             }
-            ("read", Some(offset), Some(len), None) => {
+            ("next", None, None, None) => {
+                if file.pending.is_empty() {
+                    return Err(Status::BAD_STATE);
+                }
+                file.next(host)
+            }
+            ("read" | "submit", Some(offset), Some(len), None) => {
                 let range = root::Range {
                     offset: offset.parse().map_err(|_| Status::INVALID_ARGS)?,
                     len: len.parse().map_err(|_| Status::INVALID_ARGS)?,
@@ -53,14 +66,25 @@ impl Files {
                 if range.len > MAX_READ || range.offset.checked_add(range.len.into()).is_none() {
                     return Err(Status::INVALID_ARGS);
                 }
-                let result = read(host, &mut self.active[index].1, range);
-                if result.is_err() {
-                    self.active.swap_remove(index);
+                if (method == "read" && !file.pending.is_empty())
+                    || file.pending.len() >= layout()?.entries() as usize
+                {
+                    return Err(Status::SHOULD_WAIT);
                 }
-                result
+                file.submit(range).and_then(|()| {
+                    if method == "read" {
+                        file.next(host)
+                    } else {
+                        Ok(format!("queued {id} pending={}", file.pending.len()))
+                    }
+                })
             }
-            _ => Err(Status::INVALID_ARGS),
+            _ => return Err(Status::INVALID_ARGS),
+        };
+        if result.is_err() {
+            self.active.swap_remove(index);
         }
+        result
     }
 
     fn open(&mut self, host: &mut Services, path: &str) -> Result<String, Status> {
@@ -97,34 +121,51 @@ impl Files {
             .try_into()
             .map_err(|_| Status::PROTOCOL_MISMATCH)?;
         let channel = unsafe { MappedChannel::map(host.region, end, layout()?, Side::B)? };
-        self.active.push((id, channel));
+        self.active.push(File {
+            id,
+            channel,
+            pending: VecDeque::new(),
+        });
         self.next = id;
         Ok(format!("opened {id}"))
     }
 }
 
-fn read(
-    host: &mut Services,
-    channel: &mut MappedChannel,
-    range: root::Range,
-) -> Result<String, Status> {
-    let mut scratch = [0; ENTRY];
-    channel.ring_buffer()?.push_message(&range, &mut scratch)?;
-    channel.notify()?;
-    let reactor = host.runtime.reactor();
-    let wait = reactor.channel(channel.end());
-    let bits = host
-        .runtime
-        .block_on(reactor.timeout(wait, crate::plugin_process::deadline()?))???;
-    if bits & signals::READABLE == 0 {
-        return Err(Status::PEER_CLOSED);
+impl File {
+    fn submit(&mut self, range: root::Range) -> Result<(), Status> {
+        self.channel
+            .ring_buffer()?
+            .push_message(&range, &mut [0; ENTRY])?;
+        self.channel.notify()?;
+        self.pending.push_back(range.len);
+        Ok(())
     }
-    let chunk = channel
-        .ring_buffer()?
-        .pop_message::<root::Chunk>(&mut scratch)?;
-    match chunk.data {
-        Ok(bytes) if bytes.0.len() <= range.len as usize => Ok(format!("{:?}", bytes.0)),
-        Ok(_) => Err(Status::PROTOCOL_MISMATCH),
-        Err(error) => Ok(format!("file: {error:?}")),
+
+    fn next(&mut self, host: &mut Services) -> Result<String, Status> {
+        let len = self.pending.pop_front().ok_or(Status::BAD_STATE)?;
+        let reactor = host.runtime.reactor();
+        let deadline = crate::plugin_process::deadline()?;
+        let mut closed = false;
+        let chunk = loop {
+            match self
+                .channel
+                .ring_buffer()?
+                .pop_message::<root::Chunk>(&mut [0; ENTRY])
+            {
+                Ok(chunk) => break chunk,
+                Err(Status::SHOULD_WAIT) if closed => return Err(Status::PEER_CLOSED),
+                Err(Status::SHOULD_WAIT) => {
+                    let wait = reactor.channel(self.channel.end());
+                    let bits = host.runtime.block_on(reactor.timeout(wait, deadline))???;
+                    closed = bits & signals::PEER_CLOSED != 0;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        match chunk.data {
+            Ok(bytes) if bytes.0.len() <= len as usize => Ok(format!("{:?}", bytes.0)),
+            Ok(_) => Err(Status::PROTOCOL_MISMATCH),
+            Err(error) => Ok(format!("file: {error:?}")),
+        }
     }
 }
