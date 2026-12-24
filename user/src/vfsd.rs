@@ -69,7 +69,7 @@ async fn probe_read(
         .map_err(|_| Error::InvalidConfig)?;
     let request = block::IoOp {
         operation: block::Operation::Read,
-        lba: 0,
+        lba: 2,
         len: 512,
         buf_off: 0,
     };
@@ -102,7 +102,7 @@ async fn probe_read(
         )
     }
     .map_err(|_| Error::InvalidConfig)?;
-    if bytes.iter().all(|byte| *byte == 0) {
+    if u16::from_le_bytes([bytes[0x38], bytes[0x39]]) != 0xef53 {
         return Err(Error::InvalidConfig);
     }
     Ok(())

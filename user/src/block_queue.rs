@@ -9,17 +9,6 @@ pub const ENTRIES: usize = 8;
 pub const ENTRY: usize = 64;
 pub const BUFFER: u64 = 4096;
 
-fn valid_read(lba: u64, len: u32, buf_off: u32, sectors: u64) -> bool {
-    let len = u64::from(len);
-    len != 0
-        && len.is_multiple_of(axon_vfsd::SECTOR_SIZE as u64)
-        && u64::from(buf_off)
-            .checked_add(len)
-            .is_some_and(|end| end <= BUFFER)
-        && lba < sectors
-        && len / axon_vfsd::SECTOR_SIZE as u64 <= sectors - lba
-}
-
 pub fn layout() -> Result<axon_abi::channel::Layout, Status> {
     axon_abi::channel::Layout::new(ENTRIES as u64, ENTRY as u64)
 }
@@ -36,10 +25,11 @@ impl Queue {
         let done = match request.operation {
             block_axi::Operation::Read => {
                 let len = request.len as usize;
-                if !valid_read(
+                if !axon_vfsd::valid_read(
                     request.lba,
                     request.len,
                     request.buf_off,
+                    BUFFER,
                     self.worker.borrow().sector_count(),
                 ) {
                     block_axi::IoDone {
@@ -48,10 +38,15 @@ impl Queue {
                     }
                 } else {
                     let mut bytes = alloc::vec![0; len];
-                    let result = self
-                        .worker
-                        .borrow_mut()
-                        .read_sectors(request.lba, &mut bytes);
+                    let mut result = Ok(());
+                    let mut sector = request.lba;
+                    for chunk in bytes.chunks_mut(crate::block_wire::MAX_READ) {
+                        if let Err(error) = self.worker.borrow_mut().read_sectors(sector, chunk) {
+                            result = Err(error);
+                            break;
+                        }
+                        sector += (chunk.len() / axon_vfsd::SECTOR_SIZE) as u64;
+                    }
                     match result {
                         Ok(()) => {
                             let status = unsafe {
@@ -90,17 +85,11 @@ impl Queue {
                     code: Status::ACCESS_DENIED.as_raw().unsigned_abs() as u32,
                 }),
             },
-            block_axi::Operation::Flush => match self.worker.borrow_mut().flush() {
-                Ok(()) => block_axi::IoDone {
-                    transferred: 0,
-                    error: None,
-                },
-                Err(error) => block_axi::IoDone {
-                    transferred: 0,
-                    error: Some(block_axi::DeviceError::Io {
-                        code: error.as_raw().unsigned_abs() as u32,
-                    }),
-                },
+            block_axi::Operation::Flush => block_axi::IoDone {
+                transferred: 0,
+                error: Some(block_axi::DeviceError::Io {
+                    code: Status::NOT_SUPPORTED.as_raw().unsigned_abs() as u32,
+                }),
             },
         };
         let mut entry = [0; ENTRY];
@@ -123,6 +112,9 @@ impl Queue {
         loop {
             let request = {
                 let mut ring = self.channel.ring_buffer()?;
+                if ring.writable()? == 0 {
+                    return Ok(!closed);
+                }
                 match ring.pop_message::<block_axi::IoOp>(&mut scratch) {
                     Ok(request) => request,
                     Err(Status::SHOULD_WAIT) => return Ok(!closed),
@@ -131,27 +123,6 @@ impl Queue {
             };
             self.complete(request)?;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::valid_read;
-
-    #[test]
-    fn read_bounds_require_aligned_nonempty_in_range_buffer() {
-        assert!(valid_read(0, 512, 0, 8));
-        assert!(valid_read(7, 512, 3584, 8));
-        assert!(!valid_read(0, 0, 0, 8));
-        assert!(!valid_read(0, 511, 0, 8));
-        assert!(!valid_read(8, 512, 0, 8));
-        assert!(!valid_read(7, 1024, 0, 8));
-        assert!(!valid_read(0, 512, 3585, 8));
-    }
-
-    #[test]
-    fn read_bounds_reject_overflowing_offsets() {
-        assert!(!valid_read(0, 512, u32::MAX, u64::MAX));
     }
 }
 

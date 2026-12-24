@@ -261,7 +261,7 @@ fn scope_info(scope: Handle) -> Result<axon_abi::scope_info::ScopeInfo, Status> 
 
 impl Services {
     pub fn serve_block_control(&mut self) -> Result<(), Status> {
-        let id = self.block_id.clone()?;
+        let id = self.block_id.clone().unwrap_or_else(|_| "unknown".into());
         let geometry = block_axi::Geometry {
             block_size: axon_vfsd::SECTOR_SIZE as u32,
             block_count: self.sectors,
