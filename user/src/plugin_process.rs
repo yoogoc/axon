@@ -406,7 +406,7 @@ impl PluginProcess {
                             .iter()
                             .any(|service| service.protocol == "axon.vfs.Root@1") =>
                     {
-                        3 * crate::root_stream::LIMIT as u64
+                        (crate::root_stream::OBJECTS + 1) * crate::root_stream::LIMIT as u64
                     }
                     _ => 0,
                 };

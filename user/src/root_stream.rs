@@ -6,6 +6,7 @@ pub mod root {
 }
 
 pub const LIMIT: usize = 2;
+pub const OBJECTS: u64 = 3;
 pub const ENTRY: usize = 512;
 pub const MAX_READ: u32 = 448;
 

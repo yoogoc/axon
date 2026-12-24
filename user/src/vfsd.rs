@@ -60,6 +60,7 @@ async fn serve_file(
     inode: u32,
     mut channel: MappedChannel,
     reactor: Reactor,
+    _owner: OwnedHandle,
 ) -> Result<(), Status> {
     let mut scratch = [0; ENTRY];
     loop {
@@ -115,9 +116,18 @@ impl RootServer {
             return Err(Status::NO_RESOURCES);
         }
         let layout = layout()?;
+        let owner = unsafe {
+            OwnedHandle::from_raw(axon_sys::scope_create(
+                self.scope,
+                128 << 10,
+                root_stream::OBJECTS,
+                0,
+                1,
+            )?)
+        };
         let (channel, client) = unsafe {
             let (left, right) =
-                axon_sys::chan_create(self.scope, layout.entries().into(), ENTRY as u64)
+                axon_sys::chan_create(owner.as_handle(), layout.entries().into(), ENTRY as u64)
                     .inspect_err(|error| {
                         axon_rt::println!("vfsd: channel allocation: {error:?}")
                     })?;
@@ -137,6 +147,7 @@ impl RootServer {
             inode,
             channel,
             self.reactor.clone(),
+            owner,
         )));
         if let Some(driver) = self.driver.take() {
             driver.wake();
