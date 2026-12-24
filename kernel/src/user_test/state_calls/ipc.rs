@@ -823,6 +823,12 @@ fn slot_case_tail(
     client.invoke(calls::slot_unbind(second), Status::OK)?;
     client.invoke(calls::handle_close(second), Status::OK)?;
     client.invoke(calls::slot_unbind(slot), Status::OK)?;
+    let changed = client.start(calls::notify_take(slot, axon_abi::signals::PEER_CHANGED))?;
+    if response::notify_take(client.reply(changed, Status::OK)?)
+        != Ok(axon_abi::signals::PEER_CHANGED)
+    {
+        return Err("batch slot peer change");
+    }
     Ok((wrong, protocol))
 }
 
