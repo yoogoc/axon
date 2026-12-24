@@ -133,8 +133,9 @@ fn driver_memory(
         let slot = window.slot(index).ok_or(Status::INVALID_ARGS)?;
         let queues = match slot.read(8)? {
             0 => continue,
-            1 => 2,
-            _ => 1,
+            1 | 3 => 2,
+            2 | 4 => 1,
+            _ => continue,
         };
         let device = child
             .scope
