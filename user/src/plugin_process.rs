@@ -47,6 +47,9 @@ impl<'boot> Package<'boot> {
             .get(&alloc::format!("{name}.manifest"))
             .ok_or(Status::NOT_FOUND)?;
         let manifest = Manifest::decode_with_handles(body, 0).map_err(|_| Status::INVALID_ARGS)?;
+        if !manifest.resources.is_empty() {
+            return Err(Status::ACCESS_DENIED);
+        }
         if manifest.name != name
             || !valid_package_name(&manifest.name)
             || !valid_package_name(&manifest.plugin)

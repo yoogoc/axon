@@ -154,11 +154,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             profile,
             &host.patches,
             &mut host.runtime,
-            |key| {
-                host.realm
-                    .slot(key)
-                    .or_else(|| devices.resource_authority(key))
-            },
+            |key| host.realm.slot(key),
         )?;
         host.announce();
         axon_rt::println!(

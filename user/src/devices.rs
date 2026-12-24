@@ -399,13 +399,6 @@ impl Devices {
         ))
     }
 
-    pub fn resource_authority(&self, key: &str) -> Option<&axon_sys::OwnedHandle> {
-        match key {
-            "resource.dma" => Some(&self.dma_resource),
-            "resource.irq" => Some(&self.irq_resource),
-            _ => None,
-        }
-    }
     /// # Safety
     /// Called once with the initial process's kernel-only bootstrap endpoint.
     pub unsafe fn receive(

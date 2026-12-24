@@ -213,12 +213,15 @@ pub fn check_packages(names: &[String]) -> Result<(), Error> {
 
 fn package_manifest(name: &str, source: &str) -> Result<(String, Vec<u8>, bool, bool), Error> {
     let data: Manifest = toml::from_str(source)?;
+    if !data.resources.is_empty() {
+        return Err(format!("{name}: platform resources are reserved for profile drivers").into());
+    }
     let handoff = data.lifecycle.as_ref().is_some_and(|policy| policy.handoff);
     let hot_config = data
         .lifecycle
         .as_ref()
         .is_some_and(|policy| policy.hot_config);
-    if (handoff || hot_config) && (!data.resources.is_empty() || !data.intercept.is_empty()) {
+    if (handoff || hot_config) && !data.intercept.is_empty() {
         return Err(format!("{name}: handoff and hot_config require a replaceable process").into());
     }
     let body = encode(data)?;
@@ -272,6 +275,11 @@ mod tests {
 
     #[test]
     fn package_identity_and_bootfs_paths_are_checked() {
+        for resource in ["resource.dma", "resource.irq"] {
+            let source = format!("resources=['{resource}']\n{DEMO}");
+            assert!(compile(&source).is_ok());
+            assert!(package_manifest("demo-instance", &source).is_err());
+        }
         assert!(check_packages(&["../bad".into()]).is_err());
         assert!(check_packages(&["same".into(), "same".into()]).is_err());
         assert!(package_manifest("other", DEMO).is_err());
