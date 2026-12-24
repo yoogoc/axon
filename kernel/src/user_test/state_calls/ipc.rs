@@ -775,6 +775,7 @@ fn slot_case(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn slot_case_tail(
     client: &mut Client<'_>,
     target: Handle,
