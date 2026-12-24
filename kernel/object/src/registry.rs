@@ -88,6 +88,11 @@ impl<T, A: AllocatorClone> Registry<T, A> {
         }
         self.free = Some(key.index);
         self.len -= 1;
+        if self.len == 0 {
+            self.slots.clear();
+            self.free = None;
+            self.slots.shrink_to_fit();
+        }
         Some(value)
     }
     pub fn pop(&mut self) -> Option<T> {
@@ -132,6 +137,16 @@ mod tests {
         assert_eq!(entries.remove(last), None);
         assert_eq!(entries.pop(), None);
         assert_eq!(entries.len(), 0);
+    }
+
+    #[test]
+    fn empty_registry_releases_capacity() {
+        let mut entries = Registry::new_in(Global);
+        let id = |n| Koid::from_raw(n).unwrap();
+        let key = entries.insert(id(1), 10).unwrap();
+        assert!(entries.slots.capacity() > 0);
+        assert_eq!(entries.remove(key), Some(10));
+        assert_eq!(entries.slots.capacity(), 0);
     }
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(96))]
