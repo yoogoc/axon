@@ -13,6 +13,7 @@ mod ext4_path;
 #[cfg(test)]
 mod ext4_tests;
 pub mod fat;
+pub mod fat16;
 pub mod fixed_fat;
 pub mod mounts;
 pub mod node;
@@ -27,6 +28,7 @@ pub use ext4_dir::{DentryStats, DirEntry};
 pub use ext4_extent::Extent;
 pub use ext4_inode::Inode;
 pub use fat::{FatEntry, FatFs};
+pub use fat16::{Entry as Fat16Entry, Error as Fat16Error, Fat16};
 pub use node::{Error as NodeError, Node, NodeKind, Tree};
 pub use path::{PathSource, ResolveError, ResolvedPath};
 pub use tmpfs::{Error as TmpfsError, File, Tmpfs};
