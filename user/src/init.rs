@@ -248,7 +248,10 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
 }
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    axon_rt::println!("init panic: {info}");
+    axon_rt::println!("init failure: {}", info.message());
+    if let Some(location) = info.location() {
+        axon_rt::println!("init panic: {location}");
+    }
     fail()
 }
 fn fail() -> ! {
