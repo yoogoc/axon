@@ -1621,10 +1621,15 @@ fn check_rebound(term: &mut Terminal, key: &str, generation: u64) -> Result<()> 
     let (instance, old, parent) = driver_scope(term, key)?;
     let inspect = format!("realm driver scope {key}");
     let local = term.command(&inspect)?;
+    let (queues, worker_pages) = match key {
+        "dev.console.0" | "dev.net.0" => (2, 24),
+        "dev.rng.0" | "dev.blk.0" | "journal" => (1, 20),
+        _ => return Err("unknown driver budget".into()),
+    };
     if !local.starts_with("children=1 accounts=1 ")
-        || !local.contains("objects: 2, handles: 0, phys_pages: 0")
+        || !local.ends_with(&format!("objects: 4, handles: 0, phys_pages: {queues} }} delegated=Quota {{ kernel_bytes: 262144, objects: 12, handles: 8, phys_pages: {worker_pages} }}"))
     {
-        return Err(format!("missing IRQ or worker controller in {key}: {local}").into());
+        return Err(format!("wrong IRQ, queue or worker budget in {key}: {local}").into());
     }
     let budget = term.command("realm scope")?;
     term.check(

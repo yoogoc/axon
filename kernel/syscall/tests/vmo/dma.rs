@@ -23,6 +23,116 @@ fn issuer(f: &RwFixture, rights: Rights) -> Handle {
 }
 
 #[test]
+fn realm_queue_charges_the_target_and_publishes_both_handles_or_neither() {
+    let fixture = RwFixture::new();
+    let now = Instant(1);
+    let resource = issuer(&fixture, Rights::MANAGE);
+    let read = issuer(&fixture, Rights::READ);
+    let target = fixture
+        .caller
+        .child(Quota {
+            kernel_bytes: 128 << 10,
+            objects: 5,
+            handles: 0,
+            phys_pages: 2,
+        })
+        .unwrap();
+    let (controller, scope) = Controller::adopt_with(&fixture.caller, target, |controller| {
+        let cap = CapTree::new(&fixture.caller, controller.clone(), grant(Rights::ALL), now)?;
+        Ok((
+            controller.clone(),
+            fixture.table.insert_cap(&fixture.caller, cap.root(), now)?,
+        ))
+    })
+    .unwrap();
+    let view = fixture
+        .table
+        .attenuate(&fixture.caller, scope, grant(Rights::INSPECT), now)
+        .unwrap();
+    let calls = fixture.calls();
+    let create = |owner, issuer, pages| {
+        calls.create_queue_in(
+            &fixture.caller,
+            owner,
+            issuer,
+            pages,
+            fixture.source.clone(),
+        )
+    };
+    let before = fixture.caller.info().quota.used;
+    assert_eq!(create(view, resource, 1), Err(Status::ACCESS_DENIED));
+    assert_eq!(create(scope, read, 1), Err(Status::ACCESS_DENIED));
+    for pages in [0, 3, u64::MAX] {
+        assert_eq!(create(scope, resource, pages), Err(Status::INVALID_ARGS));
+    }
+    let held = fixture
+        .caller
+        .reserve(Quota {
+            handles: fixture.caller.info().quota.available.handles - 1,
+            ..Quota::ZERO
+        })
+        .unwrap();
+    assert_eq!(create(scope, resource, 2), Err(Status::NO_MEMORY));
+    drop(held);
+    assert_eq!(fixture.caller.info().quota.used.handles, before.handles);
+    assert_eq!(controller.scope_info().unwrap().quota.used, Quota::ZERO);
+    for pages in [2, 1, 2] {
+        let (vmo, pin, physical) = create(scope, resource, pages).unwrap();
+        assert_eq!(physical % (pages * 4096), 0);
+        let used = controller.scope_info().unwrap().quota.used;
+        assert_eq!((used.objects, used.phys_pages, used.handles), (2, pages, 0));
+        assert_eq!(
+            fixture.caller.info().quota.used.phys_pages,
+            before.phys_pages
+        );
+        assert_eq!(fixture.caller.info().quota.used.handles, before.handles + 2);
+        for (handle, rights) in [
+            (vmo, Rights::MAP | Rights::READ | Rights::WRITE),
+            (pin, Rights::MANAGE),
+        ] {
+            let cap = fixture.table.lookup(handle, now, rights).unwrap();
+            assert_eq!(cap.grant(), grant(rights));
+            assert_eq!(cap.object().info().scope, controller.scope_id());
+        }
+        assert_eq!(create(scope, resource, 2), Err(Status::NO_MEMORY));
+        fixture.table.close(vmo).unwrap();
+        assert_eq!(
+            controller.scope_info().unwrap().quota.used.phys_pages,
+            pages
+        );
+        calls.unpin(pin).unwrap();
+        let info = controller.scope_info().unwrap();
+        assert_eq!(info.quota.used, Quota::ZERO);
+        assert_eq!((info.effects, info.pending_charges), (0, 0));
+    }
+    let baseline = fixture.caller.info();
+    let empty = controller.scope_info().unwrap();
+    let mut published = None;
+    for step in 0..128 {
+        fixture.backend.fail_after(step);
+        let result = create(scope, resource, 2);
+        fixture.backend.fail_after(usize::MAX);
+        if let Ok(handles) = result {
+            published = Some(handles);
+            break;
+        }
+        assert_eq!(result, Err(Status::NO_MEMORY), "allocation {step}");
+        assert_eq!(controller.scope_info().unwrap(), empty, "allocation {step}");
+        assert_eq!(fixture.caller.info(), baseline, "allocation {step}");
+    }
+    let (vmo, pin, _) = published.expect("queue must publish after all allocation sites");
+    fixture.table.close(view).unwrap();
+    fixture.table.close(scope).unwrap();
+    assert_eq!(
+        fixture.table.lookup(vmo, now, Rights::MAP).err(),
+        Some(Status::BAD_HANDLE)
+    );
+    assert_eq!(calls.unpin(pin), Err(Status::BAD_HANDLE));
+    drop(controller);
+    fixture.recovered();
+}
+
+#[test]
 fn queue_grant_is_local_and_releases_pages_after_unpin() {
     use axon_syscall::{Basic, Handler};
     let fixture = RwFixture::new();

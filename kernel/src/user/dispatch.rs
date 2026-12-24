@@ -440,6 +440,15 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.create(self.owner, scope, size, RamFrames)
     }
+    fn dma_queue_create_in(
+        &mut self,
+        scope: Handle,
+        resource: Handle,
+        pages: u64,
+    ) -> Result<(Handle, Handle, u64), Status> {
+        self.vmos
+            .create_queue_in(self.owner, scope, resource, pages, RamFrames)
+    }
     fn vmo_create_contiguous(
         &mut self,
         resource: Handle,

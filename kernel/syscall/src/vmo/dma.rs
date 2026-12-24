@@ -9,6 +9,62 @@ where
     A: BlockAllocator + Send + Sync + 'static,
     S: FrameSource,
 {
+    pub fn create_queue_in(
+        &self,
+        caller: &Scope<A>,
+        scope: Handle,
+        resource: Handle,
+        pages: u64,
+        source: S,
+    ) -> Result<(Handle, Handle, u64), Status>
+    where
+        S: ContiguousFrameSource,
+    {
+        if caller.id() != self.table.info().scope {
+            return Err(Status::INVALID_ARGS);
+        }
+        let controller =
+            self.table
+                .lookup_object::<ScopeObject<A>>(scope, self.now, Rights::MANAGE)?;
+        let authority = self.table.lookup(resource, self.now, Rights::MANAGE)?;
+        let issuer = (authority.object().as_ref() as &dyn core::any::Any)
+            .downcast_ref::<DmaResource<A>>()
+            .ok_or(Status::BAD_HANDLE)?;
+        controller.with_scope(|owner| {
+            let window = issuer.queue_grant(owner, &authority, self.now, pages)?;
+            let grant = |rights| Grant {
+                rights,
+                badge: 0,
+                expiry: None,
+            };
+            let queue = CapTree::new(owner, window, grant(Rights::MANAGE), self.now)?;
+            let size = pages * PAGE_SIZE as u64;
+            Vmo::contiguous_with(owner, queue.root(), self.now, size, size, source, |vmo| {
+                let backing = vmo.pin_dma(owner, queue.root(), self.now, 0, size)?;
+                let physical = backing.addresses().next().ok_or(Status::BAD_STATE)?;
+                if physical == 0 || physical.checked_add(size).is_none() {
+                    return Err(Status::INVALID_ADDRESS);
+                }
+                DmaPin::create_with(owner, backing, |pin| {
+                    let mapping = CapTree::new(
+                        owner,
+                        vmo.clone(),
+                        grant(Rights::READ | Rights::WRITE | Rights::MAP),
+                        self.now,
+                    )?;
+                    let lease = CapTree::new(owner, pin.clone(), grant(Rights::MANAGE), self.now)?;
+                    DmaResource::authorize(&authority, self.now)?;
+                    let [mapping, lease] = self.table.insert_new_caps(
+                        caller,
+                        [mapping.root(), lease.root()],
+                        self.now,
+                    )?;
+                    Ok((mapping, lease, physical))
+                })
+            })
+        })
+    }
+
     pub fn create_contiguous(
         &self,
         caller: &Scope<A>,
