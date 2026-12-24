@@ -1,7 +1,7 @@
 //! Exercise generated client and server code on the real async IPC path.
 use alloc::vec;
 use axon_abi::{Handle, Instant, Status};
-use axon_axi::rpc::CallError;
+use axon_axi::rpc::{CallError, Packet, Slot as _};
 use axon_rt::{
     axi::Slot,
     executor::{Endpoint, Reactor},
@@ -153,6 +153,33 @@ pub(super) async fn run(parent: Handle, reactor: &Reactor) -> Result<(), Status>
         axon_rt::select! {
             result = verify => result?,
             result = server => return result.and(Err(Status::BAD_STATE)),
+        }
+        let resources = endpoint.serve_axi_resources(|request| async move {
+            let body = dispatch(
+                provider,
+                request.header.protocol,
+                request.header.method,
+                &request.payload,
+            )
+            .await?;
+            Ok(Packet {
+                body,
+                handles: vec![],
+            })
+        });
+        let recover = async {
+            for method in [0, u16::MAX] {
+                if client.slot.call(PROTOCOL_ID as u32, method, &[]).await != Err(Status::CANCELED)
+                    || client.lookup(request("reuse")).await != Ok(Err(NetError::NotFound))
+                {
+                    return Err(Status::BAD_STATE);
+                }
+            }
+            Ok(())
+        };
+        axon_rt::select! {
+            result = recover => result?,
+            result = resources => return result.and(Err(Status::BAD_STATE)),
         }
     }
     axon_rt::println!("axon-axi: busy Slot timeout, 128 cancellations and single delivery passed");
