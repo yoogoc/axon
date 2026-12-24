@@ -2,7 +2,7 @@
 
 > 本文只盘点，不实现功能。
 >
-> 初始盘点基线：`50df3d9`。T2.6–T2.8 的驱动进展更新至 `b3b5a19`。进程插件的复现命令见[开发说明](../development.md#进程插件组合)。
+> 初始盘点基线：`50df3d9`。T2.6–T2.8 的驱动进展更新至 `9729f01`。进程插件的复现命令见[开发说明](../development.md#进程插件组合)。
 > M2 阶段整体仍未完成，M3 尚未开始。
 
 ## 判定口径
@@ -48,7 +48,7 @@
 
 ### T2.6 新增内核接口
 
-1. **独立 driver DMA Resource**：驱动进程已绑定 IRQ；监督者销毁旧 Scope、检查 IRQ 撤销并在设备 reset 后释放 DMA pin。仍需按驱动 Realm 限制 DMA 授权，并清理引导期固定映射。当前 pin 和部分 MMIO 操作仍由 init 管理。
+1. **独立 driver DMA Resource**：驱动进程已绑定 IRQ；监督者销毁旧 Scope、检查 IRQ 撤销并在设备 reset 后释放 DMA pin。引导期十页固定映射及永久 pin 已移除，启动协议 method 8 不再传递队列物理地址。`test-devices --release` 已验证每个驱动按队列数使用一或两页。仍需按驱动 Realm 限制 DMA 授权；当前 pin 和部分 MMIO 操作仍由 init 管理。
 2. **异常回收**：补充设备 reset 失败、重新授权失败和正常替换时的逐设备页与 pin 记账验证。进程异常恢复后的 Scope 总量检查不能替代这些测试。
 
 ### T2.7 devmgr

@@ -135,70 +135,30 @@ fn driver_memory(
         now,
     )?;
     let registers = Vmo::physical(root, &resource, cap.root(), now, range)?;
-    let attach = |vmo: &ScopedArc<Vmo<A, RamFrames>, A>, address, flags| {
-        child.root_vmar.map(
-            &child.scope,
-            vmo,
-            MapRequest {
-                placement: Placement::At(address - child.root_vmar.vmar_info().range.start),
-                vmo_offset: 0,
-                len: vmo.size(),
-                flags,
-            },
-            || Err(Status::BAD_STATE),
-        )
-    };
-    let mmio = attach(
+    let mmio = child.root_vmar.map(
+        &child.scope,
         &registers,
-        axon_hal::devices::VirtioWindow::USER_BASE,
-        MapFlags {
-            memory: MemoryType::Device,
-            ..MapFlags::USER_RW
+        MapRequest {
+            placement: Placement::At(
+                axon_hal::devices::VirtioWindow::USER_BASE
+                    - child.root_vmar.vmar_info().range.start,
+            ),
+            vmo_offset: 0,
+            len: registers.size(),
+            flags: MapFlags {
+                memory: MemoryType::Device,
+                ..MapFlags::USER_RW
+            },
         },
+        || Err(Status::BAD_STATE),
     )?;
-    // Neither the DMA issuer nor a VMO handle leaves the kernel. Init gets
-    // only its fixed queue mapping and the corresponding device addresses.
     let dma_resource = axon_object::resource::DmaResource::bootstrap(root)?;
-    let authority = CapTree::new(
-        root,
-        dma_resource.clone(),
-        Grant {
-            rights: Rights::MANAGE,
-            badge: 0,
-            expiry: None,
-        },
-        now,
-    )?;
-    let pages = Vmo::contiguous_with(
-        root,
-        authority.root(),
-        now,
-        DriverMemory::DMA_SIZE,
-        DriverMemory::DMA_SIZE.next_power_of_two(),
-        RamFrames,
-        |vmo| Ok(vmo.clone()),
-    )?;
-    let pin = pages.pin_dma(root, authority.root(), now, 0, DriverMemory::DMA_SIZE)?;
-    let mut physical = [0; DriverMemory::PAGES];
-    for (addr, page) in physical.iter_mut().zip(pin.addresses()) {
-        *addr = page;
-    }
-    let dma = attach(&pages, 0x9001_0000u64, MapFlags::USER_RW)?;
-    // Init is launched once, then the machine powers off. A fault or watchdog
-    // exit need not reset the hardware, so even root teardown must not recycle
-    // these frames. Only verified device reset could allow earlier reuse.
-    static QUEUES: axon_hal::sync::Once<
-        axon_vm::vmo::PinnedPages<A, axon_hal::data_frames::RamFrame>,
-    > = axon_hal::sync::Once::new();
-    QUEUES.set(pin).map_err(|_| Status::BAD_STATE)?;
     let dma_handle = export(child, root, dma_resource, Rights::MANAGE)?;
     let irq_resource = axon_object::resource::IrqResource::bootstrap(root, irqs)?;
     let irq_handle = export(child, root, irq_resource, Rights::MANAGE)?;
     Ok((
         DriverMemory {
             mmio: mmio.range.start,
-            dma: dma.range.start,
-            physical,
         },
         dma_handle,
         irq_handle,
