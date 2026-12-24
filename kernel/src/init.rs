@@ -124,58 +124,41 @@ fn export(
 fn driver_memory(
     child: &Created,
     root: &Scope<A>,
-    window: axon_hal::devices::Region,
+    window: axon_hal::devices::VirtioWindow,
     irqs: [u16; 32],
 ) -> Result<(axon_abi::bootstrap::DriverMemory, Handle, Handle), Status> {
     use axon_abi::bootstrap::DriverMemory;
-    use axon_hal::paging::MemoryType;
-    use axon_object::resource::MmioResource;
-
-    if window.size as u64 != DriverMemory::MMIO_SIZE {
-        return Err(Status::INVALID_ARGS);
+    let mut devices = [Handle::INVALID; 32];
+    for (index, handle) in devices.iter_mut().enumerate() {
+        let slot = window.slot(index).ok_or(Status::INVALID_ARGS)?;
+        let queues = match slot.read(8)? {
+            0 => continue,
+            1 => 2,
+            _ => 1,
+        };
+        let device = child
+            .scope
+            .create_object(axon_abi::ObjKind::Resource, |header| {
+                Ok(VirtioDevice {
+                    header,
+                    slot,
+                    irq: irqs[index].into(),
+                    queues,
+                    gate: axon_hal::sync::SpinLock::new(()),
+                })
+            })?;
+        *handle = export(
+            child,
+            &child.scope,
+            device,
+            Rights::READ | Rights::WRITE | Rights::MANAGE,
+        )?;
     }
-    let range = window.base as u64..(window.base + window.size) as u64;
-    let resource = MmioResource::bootstrap(root, range.clone())?;
-    let now = crate::time::now();
-    let cap = CapTree::new(
-        root,
-        resource.clone(),
-        Grant {
-            rights: Rights::MANAGE,
-            badge: 0,
-            expiry: None,
-        },
-        now,
-    )?;
-    let registers = Vmo::physical(root, &resource, cap.root(), now, range)?;
-    let mmio = child.root_vmar.map(
-        &child.scope,
-        &registers,
-        MapRequest {
-            placement: Placement::At(
-                axon_hal::devices::VirtioWindow::USER_BASE
-                    - child.root_vmar.vmar_info().range.start,
-            ),
-            vmo_offset: 0,
-            len: registers.size(),
-            flags: MapFlags {
-                memory: MemoryType::Device,
-                ..MapFlags::USER_RW
-            },
-        },
-        || Err(Status::BAD_STATE),
-    )?;
     let dma_resource = axon_object::resource::DmaResource::bootstrap(root)?;
     let dma_handle = export(child, root, dma_resource, Rights::MANAGE)?;
     let irq_resource = axon_object::resource::IrqResource::bootstrap(root, irqs)?;
     let irq_handle = export(child, root, irq_resource, Rights::MANAGE)?;
-    Ok((
-        DriverMemory {
-            mmio: mmio.range.start,
-        },
-        dma_handle,
-        irq_handle,
-    ))
+    Ok((DriverMemory { devices }, dma_handle, irq_handle))
 }
 
 pub fn run(
@@ -211,9 +194,7 @@ pub fn run(
         |owner| {
             Ok(TablePages::new(
                 ScopedTablePages::new(owner, RamTablePages),
-                virtio.map_or_else(UserContext::default, |(window, _)| {
-                    UserContext::driver(window)
-                }),
+                UserContext::default(),
                 owner.allocator(),
             ))
         },
@@ -300,7 +281,7 @@ pub fn run(
     let mut payload = [0; 64];
     let drivers = if let Some((window, layout)) = virtio {
         let (memory, dma_resource, irq_resource) =
-            driver_memory(&child, &root, window.region(), layout.irqs)?;
+            driver_memory(&child, &root, window, layout.irqs)?;
         let drivers = Endpoint::new(&child.scope)?;
         let handle = export(&child, &child.scope, drivers.clone(), Rights::READ)?;
         let reader = export(&child, &root, logger, Rights::READ)?;

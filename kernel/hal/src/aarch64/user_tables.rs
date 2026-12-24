@@ -55,15 +55,6 @@ pub struct UserContext {
     history: UserHistory,
     binding: crate::asid::Context,
     managed_root: Option<PAddr>,
-    virtio: Option<crate::devices::VirtioWindow>,
-}
-impl UserContext {
-    pub fn driver(window: crate::devices::VirtioWindow) -> Self {
-        Self {
-            virtio: Some(window),
-            ..Self::default()
-        }
-    }
 }
 impl TableContext for UserContext {
     fn invalidate(&self, range: VRange, _: CpuSet) {
@@ -221,18 +212,10 @@ where
     where
         F: 'a,
     {
-        let span = source
+        source
             .slice(destination.len())
             .byte_range(Self::user_range())
             .map_err(|_| UserCopyError::InvalidAddress)?;
-        if self
-            .memory()
-            .context()
-            .virtio
-            .is_some_and(|w| w.overlaps(&span))
-        {
-            return Err(UserCopyError::InvalidAddress);
-        }
         self.copy_owned(resolve, || {
             // SAFETY: copy_owned retains a validated owned root, pins the CPU,
             // and excludes kernel aliases for the entire synchronous transfer.
@@ -248,18 +231,10 @@ where
     where
         F: 'a,
     {
-        let span = destination
+        destination
             .slice(source.len())
             .byte_range(Self::user_range())
             .map_err(|_| UserCopyError::InvalidAddress)?;
-        if self
-            .memory()
-            .context()
-            .virtio
-            .is_some_and(|w| w.overlaps(&span))
-        {
-            return Err(UserCopyError::InvalidAddress);
-        }
         self.copy_owned(resolve, || {
             // SAFETY: same ownership/CPU pin as copy_from_owned. User RAM cannot
             // alias the kernel source; STTR applies the leaf's user permissions.
@@ -277,11 +252,7 @@ where
         &self,
         resolve: &mut impl FnMut(VAddr) -> Option<&'a F>,
     ) -> Result<(), UserRunError> {
-        let window = self.memory().context().virtio;
-        self.validate_driver_pages(
-            |va, pa| resolve(va).is_some_and(|frame| frame.address() == pa),
-            |va, pa| window.is_some_and(|w| w.allows(va, pa)),
-        )
+        self.validate_user_pages(|va, pa| resolve(va).is_some_and(|frame| frame.address() == pa))
     }
     fn copy_owned<'a, F: crate::frame::UserFrame + 'a>(
         &mut self,
@@ -300,8 +271,6 @@ where
             return Err(context(UserRunError::Busy));
         }
         self.validate_backing(&mut resolve).map_err(context)?;
-        // SAFETY: all RAM leaves are retained; transfers exclude the entire
-        // driver window. IRQs remain masked across validation and transfer.
         unsafe { self.activate_managed() }.map_err(|_| context(UserRunError::Unavailable))?;
         struct Stop;
         impl Drop for Stop {
