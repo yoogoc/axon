@@ -18,17 +18,13 @@ pub struct Devices {
     drivers: Drivers,
     scope: Handle,
     dma_resource: alloc::rc::Rc<axon_sys::OwnedHandle>,
-    irq_resource: axon_sys::OwnedHandle,
+    irq_resource: Rc<axon_sys::OwnedHandle>,
     layout: VirtioLayout,
     available: [Option<MatchedTransport<Mmio>>; 32],
     inventory: axon_devmgr::DeviceTree,
     pending: Option<alloc::string::String>,
 }
-pub struct Device(
-    pub Transport<Mmio>,
-    pub axon_sys::OwnedHandle,
-    Option<DmaWindow>,
-);
+pub struct Device(pub Transport<Mmio>, u16, Option<DmaWindow>);
 
 struct DmaWindow {
     vmo: axon_sys::OwnedHandle,
@@ -99,6 +95,8 @@ pub struct Driver {
     identity: u64,
     pub device: Device,
     process: Option<PluginProcess>,
+    irq: Option<axon_sys::OwnedHandle>,
+    irq_resource: Rc<axon_sys::OwnedHandle>,
     pub realm_scope: Rc<axon_sys::OwnedHandle>,
     authority: alloc::rc::Rc<axon_sys::OwnedHandle>,
     image: &'static [u8],
@@ -164,6 +162,8 @@ impl Driver {
             identity: Self::identity(&device, protocol)?,
             device,
             process: None,
+            irq: None,
+            irq_resource: devices.irq_resource.clone(),
             realm_scope: Rc::new(realm_scope),
             authority: devices.dma_resource.clone(),
             image: fs.get(name).ok_or(Status::NOT_FOUND)?,
@@ -183,11 +183,18 @@ impl Driver {
     }
 
     fn launch(&mut self) -> Result<(), Status> {
-        if self.process.is_some() || self.device.2.is_some() {
+        if self.process.is_some() || self.device.2.is_some() || self.irq.is_some() {
             return Err(Status::BAD_STATE);
         }
         let image = axon_boot::elf::Elf::parse(self.image, 183, 0x6000_0000)
             .map_err(|_| Status::INVALID_ARGS)?;
+        let irq = self.irq.insert(unsafe {
+            axon_sys::OwnedHandle::from_raw(axon_sys::irq_create_in(
+                self.realm_scope.as_handle(),
+                self.irq_resource.as_handle(),
+                u64::from(self.device.1),
+            )?)
+        });
         let issuer = unsafe {
             axon_sys::OwnedHandle::from_raw(axon_sys::dma_queue_grant(
                 self.authority.as_handle(),
@@ -213,7 +220,7 @@ impl Driver {
             self.protocol,
             window.vmo.as_handle(),
             window.physical,
-            &self.device.1,
+            irq,
         )?);
         self.device.0.driver_ready().map_err(driver_error)?;
         if self.queues == 2 {
@@ -226,9 +233,12 @@ impl Driver {
         if let Some(process) = self.process.take() {
             process.dispose_unbound()?;
         }
-        if unsafe { axon_sys::irq_ack(self.device.1.as_handle()) } != Err(Status::NOT_FOUND) {
+        if let Some(irq) = &self.irq
+            && unsafe { axon_sys::irq_ack(irq.as_handle()) } != Err(Status::NOT_FOUND)
+        {
             return Err(Status::BAD_STATE);
         }
+        drop(self.irq.take());
         self.device.0.reset().map_err(driver_error)?;
         drop(self.device.2.take());
         Ok(())
@@ -305,7 +315,8 @@ impl Driver {
         if status != 0 {
             self.device.0.acknowledge_interrupt(status);
         }
-        unsafe { axon_sys::irq_ack(self.device.1.as_handle()) }
+        let irq = self.irq.as_ref().ok_or(Status::BAD_STATE)?;
+        unsafe { axon_sys::irq_ack(irq.as_handle()) }
     }
 }
 
@@ -380,7 +391,7 @@ impl Devices {
                 scope,
                 drivers: Drivers::new(),
                 dma_resource: alloc::rc::Rc::new(dma_resource),
-                irq_resource,
+                irq_resource: Rc::new(irq_resource),
                 layout,
                 available,
                 inventory,
@@ -418,18 +429,12 @@ impl Devices {
             .initialize(required, optional)
             .map_err(driver_error)?;
         let address = self.layout.base + i as u64 * VirtioLayout::STRIDE;
-        let irq = unsafe {
-            axon_sys::OwnedHandle::from_raw(axon_sys::irq_create(
-                self.irq_resource.as_handle(),
-                u64::from(self.layout.irqs[i]),
-            )?)
-        };
         self.pending = Some(alloc::format!("/virtio_mmio@{address:x}"));
         axon_rt::println!(
             "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
             self.layout.irqs[i]
         );
-        Ok(Device(transport, irq, None))
+        Ok(Device(transport, self.layout.irqs[i], None))
     }
 }
 
