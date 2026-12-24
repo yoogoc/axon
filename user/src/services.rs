@@ -289,9 +289,15 @@ impl Services {
         let poll_queues = block_queues.clone();
         self.runtime.spawn_local(async move {
             loop {
-                for queue in poll_queues.borrow_mut().iter_mut() {
-                    queue.poll()?;
-                }
+                poll_queues
+                    .borrow_mut()
+                    .retain_mut(|queue| match queue.poll() {
+                        Ok(alive) => alive,
+                        Err(error) => {
+                            axon_rt::println!("vfsd: block queue retired: {error:?}");
+                            false
+                        }
+                    });
                 poll_reactor.sleep(100_000).await?;
             }
             #[allow(unreachable_code)]

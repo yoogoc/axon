@@ -1,6 +1,6 @@
 use crate::services::block_axi;
 use alloc::rc::Rc;
-use axon_abi::{Handle, Rights, Status, channel::Side};
+use axon_abi::{Handle, Rights, Status, channel::Side, signals};
 use axon_rt::channel::MappedChannel;
 use axon_sys::OwnedHandle;
 use core::cell::RefCell;
@@ -109,14 +109,23 @@ impl Queue {
         self.channel.notify()
     }
 
-    pub(crate) fn poll(&mut self) -> Result<(), Status> {
+    pub(crate) fn poll(&mut self) -> Result<bool, Status> {
         let mut scratch = [0; ENTRY];
+        let closed = unsafe { axon_sys::chan_take(self.channel.end().as_handle()) }
+            .map(|bits| bits & signals::PEER_CLOSED != 0)
+            .or_else(|error| {
+                if error == Status::SHOULD_WAIT {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            })?;
         loop {
             let request = {
                 let mut ring = self.channel.ring_buffer()?;
                 match ring.pop_message::<block_axi::IoOp>(&mut scratch) {
                     Ok(request) => request,
-                    Err(Status::SHOULD_WAIT) => return Ok(()),
+                    Err(Status::SHOULD_WAIT) => return Ok(!closed),
                     Err(error) => return Err(error),
                 }
             };
