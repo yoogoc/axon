@@ -47,6 +47,7 @@ impl Duplex {
     }
 
     pub fn read(&mut self, data: &mut [u8]) -> Result<usize, Status> {
+        self.probe_rx |= self.driver.supervise()?;
         if self.protocol == NET && !self.probe_rx && self.driver.device.0.interrupt_status() == 0 {
             return Ok(0);
         }
@@ -108,6 +109,7 @@ impl Duplex {
             return Err(Status::INVALID_ARGS);
         }
         for part in data.chunks(CAPACITY) {
+            self.probe_rx |= self.driver.supervise()?;
             let deadline = Self::deadline()?;
             if !self.call(WRITE, part, deadline)?.is_empty() {
                 return Err(Status::PROTOCOL_MISMATCH);

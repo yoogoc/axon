@@ -85,6 +85,9 @@ fn driver_error(error: Error) -> Status {
 }
 
 pub struct Driver {
+    supervisor: axon_realmd::Supervisor,
+    features: u64,
+    identity: u64,
     pub device: Device,
     process: Option<PluginProcess>,
     scope: Handle,
@@ -97,6 +100,21 @@ pub struct Driver {
 }
 
 impl Driver {
+    fn identity(device: &Device, protocol: u32) -> Result<u64, Status> {
+        match protocol {
+            crate::block_wire::PROTOCOL | crate::block_wire::JOURNAL => {
+                Ok(u64::from(device.0.config32(0)) | (u64::from(device.0.config32(4)) << 32))
+            }
+            crate::duplex_wire::NET => {
+                let mut bytes = [0; 8];
+                bytes[..6]
+                    .copy_from_slice(&axon_virtio::net::mac(&device.0).ok_or(Status::BAD_STATE)?);
+                Ok(u64::from_le_bytes(bytes))
+            }
+            _ => Ok(0),
+        }
+    }
+
     fn open(
         devices: &Devices,
         fs: &axon_boot::BootFs<'static>,
@@ -112,6 +130,9 @@ impl Driver {
             _ => return Err(Status::INVALID_ARGS),
         };
         let mut driver = Self {
+            supervisor: axon_realmd::Supervisor::default(),
+            features: device.0.negotiated_features(),
+            identity: Self::identity(&device, protocol)?,
             device,
             process: None,
             scope: devices.scope,
@@ -165,6 +186,71 @@ impl Driver {
             self.device.0.notify_queue(0);
         }
         Ok(())
+    }
+
+    fn retire(&mut self) -> Result<(), Status> {
+        if let Some(process) = self.process.take() {
+            process.dispose_unbound()?;
+        }
+        if unsafe { axon_sys::irq_ack(self.device.1.as_handle()) } != Err(Status::NOT_FOUND) {
+            return Err(Status::BAD_STATE);
+        }
+        self.device.0.reset().map_err(driver_error)?;
+        drop(self.device.2.take());
+        Ok(())
+    }
+
+    pub fn recover(&mut self) -> Result<(), Status> {
+        use axon_realmd::{RestartLimits, RestartPolicy};
+        self.retire()?;
+        let now = unsafe { axon_sys::clock_get()? }.0;
+        self.supervisor.report_exit(
+            true,
+            now,
+            RestartLimits {
+                policy: RestartPolicy::OnFailure,
+                max_retries: 3,
+                initial_delay: 0,
+                max_delay: 0,
+            },
+        );
+        if self.supervisor.take_due(now).is_none() {
+            return Err(Status::NO_RESOURCES);
+        }
+        let optional = if self.protocol == crate::block_wire::JOURNAL {
+            1 << 5
+        } else {
+            0
+        };
+        let features = self
+            .device
+            .0
+            .initialize(self.features, optional)
+            .map_err(driver_error)?;
+        if features != self.features
+            || Self::identity(&self.device, self.protocol)? != self.identity
+        {
+            return Err(Status::BAD_STATE);
+        }
+        if let Err(error) = self.launch() {
+            self.retire()?;
+            return Err(error);
+        }
+        axon_rt::println!(
+            "devmgr: {} recovered generation={} irq=bound dma=fresh",
+            self.key,
+            self.supervisor.attempts() + 1
+        );
+        Ok(())
+    }
+
+    pub fn supervise(&mut self) -> Result<bool, Status> {
+        let process = self.process.as_ref().ok_or(Status::BAD_STATE)?;
+        if process.exception(Instant(0))?.is_none() {
+            return Ok(false);
+        }
+        self.recover()?;
+        Ok(true)
     }
 
     pub fn endpoint(&self) -> Result<Handle, Status> {
@@ -369,6 +455,26 @@ impl BlockWorker {
     }
 
     fn transfer(&mut self, method: u16, payload: &[u8], output: &mut [u8]) -> Result<(), Status> {
+        self.driver.supervise()?;
+        let result = self.transfer_once(method, payload, output);
+        if matches!(
+            result,
+            Err(Status::TIMED_OUT
+                | Status::PEER_CLOSED
+                | Status::PROTOCOL_MISMATCH
+                | Status::CANCELED)
+        ) {
+            self.driver.recover()?;
+        }
+        result
+    }
+
+    fn transfer_once(
+        &mut self,
+        method: u16,
+        payload: &[u8],
+        output: &mut [u8],
+    ) -> Result<(), Status> {
         use crate::block_wire::{COLLECT, header};
         if !crate::block_wire::permits(self.protocol, header(method, payload.len())) {
             return Err(Status::NOT_SUPPORTED);
@@ -467,7 +573,27 @@ impl Rng {
         Ok(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
     }
 
-    pub fn fill(&mut self, mut bytes: &mut [u8]) -> Result<(), Status> {
+    pub fn supervise(&mut self) -> Result<(), Status> {
+        self.driver.supervise().map(|_| ())
+    }
+
+    pub fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Status> {
+        self.supervise()?;
+        let result = self.fill_once(bytes);
+        if matches!(
+            result,
+            Err(Status::TIMED_OUT
+                | Status::PEER_CLOSED
+                | Status::PROTOCOL_MISMATCH
+                | Status::CANCELED)
+        ) {
+            bytes.fill(0);
+            self.driver.recover()?;
+        }
+        result
+    }
+
+    fn fill_once(&mut self, mut bytes: &mut [u8]) -> Result<(), Status> {
         if bytes.len() > axon_virtio::dma::CAPACITY {
             return Err(Status::INVALID_ARGS);
         }
