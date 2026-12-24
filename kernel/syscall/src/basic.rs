@@ -467,6 +467,15 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         // The native adapter supplies its owned-RAM frame source.
         Err(Status::BAD_STATE)
     }
+    fn virtio_read(&mut self, _: Handle, _: u64) -> Result<u32, Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn virtio_write(&mut self, _: Handle, _: u64, _: u32) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
+    fn virtio_queue_bind(&mut self, _: Handle, _: Handle, _: Handle, _: u32) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn dma_queue_create_in(
         &mut self,
         _: Handle,

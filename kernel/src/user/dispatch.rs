@@ -440,6 +440,64 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn vmo_create(&mut self, scope: Handle, size: u64) -> Result<Handle, Status> {
         self.vmos.create(self.owner, scope, size, RamFrames)
     }
+    fn virtio_read(&mut self, device: Handle, offset: u64) -> Result<u32, Status> {
+        let device = self.table.lookup_object::<crate::init::VirtioDevice>(
+            device,
+            crate::time::now(),
+            axon_abi::Rights::READ,
+        )?;
+        let _guard = device.gate.lock();
+        device.slot.read(offset)
+    }
+    fn virtio_write(&mut self, device: Handle, offset: u64, value: u32) -> Result<(), Status> {
+        let device = self.table.lookup_object::<crate::init::VirtioDevice>(
+            device,
+            crate::time::now(),
+            axon_abi::Rights::WRITE,
+        )?;
+        let _guard = device.gate.lock();
+        device.slot.write(offset, value, device.queues)
+    }
+    fn virtio_queue_bind(
+        &mut self,
+        device: Handle,
+        irq: Handle,
+        pin: Handle,
+        index: u32,
+    ) -> Result<(), Status> {
+        use axon_abi::Rights;
+        use axon_object::KernelObject;
+        type Pin = axon_object::dma_pin::DmaPin<
+            SlabAllocator,
+            axon_vm::vmo::PinnedPages<SlabAllocator, axon_hal::data_frames::RamFrame>,
+        >;
+        let now = crate::time::now();
+        let device =
+            self.table
+                .lookup_object::<crate::init::VirtioDevice>(device, now, Rights::MANAGE)?;
+        let irq = self
+            .table
+            .lookup_object::<axon_object::irq::Irq<SlabAllocator>>(irq, now, Rights::MANAGE)?;
+        let pin = self.table.lookup_object::<Pin>(pin, now, Rights::MANAGE)?;
+        if device.irq != irq.number()
+            || irq.info().scope != pin.info().scope
+            || index >= device.queues
+        {
+            return Err(Status::ACCESS_DENIED);
+        }
+        let _guard = device.gate.lock();
+        pin.with_backing(|backing| {
+            let count = device.queues as usize;
+            if backing.addresses().len() != count || irq.base().scope_closed() {
+                return Err(Status::ACCESS_DENIED);
+            }
+            let mut pages = [0; 2];
+            for (dest, address) in pages.iter_mut().zip(backing.addresses()) {
+                *dest = address;
+            }
+            device.slot.configure(index, &pages[..count])
+        })
+    }
     fn dma_queue_create_in(
         &mut self,
         scope: Handle,

@@ -5,6 +5,43 @@ use axon_abi::{
 use axon_syscall::{Handler, dispatch};
 
 #[test]
+fn virtio_register_calls_reject_truncated_handles_and_values() {
+    let mut backend = Backend::default();
+    let device = Handle::from_raw(42);
+    let read = request::virtio_read(device, u64::MAX);
+    let write = request::virtio_write(device, u64::MAX, u32::MAX);
+    let bind = request::virtio_queue_bind(device, Handle::from_raw(43), Handle::from_raw(44), 1);
+    assert_eq!(
+        response::virtio_read(dispatch(&mut backend, read)),
+        Ok(u32::MAX)
+    );
+    assert_eq!(
+        response::virtio_write(dispatch(&mut backend, write)),
+        Ok(())
+    );
+    assert_eq!(
+        response::virtio_queue_bind(dispatch(&mut backend, bind)),
+        Ok(())
+    );
+    for (mut call, index) in [
+        (read, 0),
+        (write, 0),
+        (write, 2),
+        (bind, 0),
+        (bind, 1),
+        (bind, 2),
+        (bind, 3),
+    ] {
+        call.args[index] |= 1 << 32;
+        assert_eq!(
+            dispatch(&mut backend, call),
+            Reply::error(Status::INVALID_ARGS)
+        );
+    }
+    assert_eq!(backend.calls.len(), 3);
+}
+
+#[test]
 fn scoped_dma_queue_checks_handles_and_preserves_physical_address() {
     let mut backend = Backend::default();
     let resource = Handle::from_raw(0x8000_0042);
@@ -309,6 +346,25 @@ impl Handler for Backend {
         let _ = u32::try_from(protocol_id).map_err(|_| Status::INVALID_ARGS)?;
         self.operation("endpoint_create", scope)?;
         Ok(Handle::from_raw(42))
+    }
+    fn virtio_read(&mut self, device: Handle, offset: u64) -> Result<u32, Status> {
+        assert_eq!(offset, u64::MAX);
+        self.operation("virtio_read", device)?;
+        Ok(u32::MAX)
+    }
+    fn virtio_write(&mut self, device: Handle, offset: u64, value: u32) -> Result<(), Status> {
+        assert_eq!((offset, value), (u64::MAX, u32::MAX));
+        self.operation("virtio_write", device)
+    }
+    fn virtio_queue_bind(
+        &mut self,
+        device: Handle,
+        irq: Handle,
+        pin: Handle,
+        index: u32,
+    ) -> Result<(), Status> {
+        assert_eq!((irq.as_raw(), pin.as_raw(), index), (43, 44, 1));
+        self.operation("virtio_queue_bind", device)
     }
     fn dma_queue_create_in(
         &mut self,
@@ -926,15 +982,18 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::DMA_QUEUE_GRANT,
             number::IRQ_CREATE_IN,
             number::DMA_QUEUE_CREATE_IN,
+            number::VIRTIO_READ,
+            number::VIRTIO_WRITE,
+            number::VIRTIO_QUEUE_BIND,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
             46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
-            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81
+            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 82);
+    assert_eq!(syscall::CALLS.len(), 85);
     assert_eq!(syscall::CALLS[77].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[73].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[74].rights[0].rights, Rights::MANAGE);

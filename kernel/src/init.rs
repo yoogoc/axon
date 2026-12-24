@@ -32,6 +32,19 @@ impl axon_object::KernelObject for DebugLog {
     }
 }
 type Created = axon_process::CreatedProcess<A, RamFrames, Table>;
+pub(crate) struct VirtioDevice {
+    header: axon_object::ObjectHeader<A>,
+    pub slot: axon_hal::devices::VirtioSlot,
+    pub irq: u32,
+    pub queues: u32,
+    pub gate: axon_hal::sync::SpinLock<()>,
+}
+
+impl axon_object::KernelObject for VirtioDevice {
+    fn base(&self) -> &axon_object::ObjectBase {
+        self.header.base()
+    }
+}
 fn map(
     child: &Created,
     base: u64,

@@ -299,7 +299,11 @@ pub fn initialize(boot: &BootInfo, frames: Buddy) -> usize {
         pt.map(boot.hhdm() + a, a, (b - a) as usize, MapFlags::KERNEL_RW)
             .expect("HHDM mapping");
     }
-    for region in [devices.uart, devices.gicd, devices.gicr] {
+    let virtio = crate::devices::virtio_window(&boot.device_tree()).ok();
+    for region in [devices.uart, devices.gicd, devices.gicr]
+        .into_iter()
+        .chain(virtio.map(|window| window.region()))
+    {
         let start = region.base as u64 & !4095;
         let end = (region.base + region.size + 4095) as u64 & !4095;
         pt.map(
