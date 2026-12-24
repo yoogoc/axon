@@ -14,6 +14,13 @@ pub struct FatEntry {
     pub name: String,
     pub data: Vec<u8>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub id: u64,
+    pub name: String,
+    pub kind: NodeKind,
+    pub size: usize,
+}
 pub struct FatFs {
     entries: Vec<FatEntry>,
 }
@@ -97,6 +104,27 @@ impl FatFs {
     pub fn entries(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|entry| entry.name.as_str())
     }
+
+    pub fn directory_entry(&self, index: usize) -> Option<DirEntry> {
+        self.entries.get(index).map(|entry| DirEntry {
+            id: index as u64 + 1,
+            name: entry.name.clone(),
+            kind: NodeKind::File,
+            size: entry.data.len(),
+        })
+    }
+
+    pub fn read_directory(&self, start: usize, out: &mut [DirEntry]) -> usize {
+        let mut count = 0;
+        for (slot, index) in out.iter_mut().zip(start..) {
+            let Some(entry) = self.directory_entry(index) else {
+                break;
+            };
+            *slot = entry;
+            count += 1;
+        }
+        count
+    }
 }
 
 impl PathSource for FatFs {
@@ -174,5 +202,35 @@ mod tests {
         assert_eq!(fs.read("boot.cfg"), Some(&b"profile=safe"[..]));
         assert_eq!(fs.read_at(id, 99, &mut out), Err(Error::OutOfRange));
         assert_eq!(fs.write_at(99, 0, b"x"), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn directory_api_returns_metadata_and_bounded_pages() {
+        let mut fs = FatFs::new();
+        fs.create("a", b"12");
+        fs.create("b", b"345");
+        assert_eq!(
+            fs.directory_entry(0),
+            Some(DirEntry {
+                id: 1,
+                name: "a".into(),
+                kind: NodeKind::File,
+                size: 2,
+            })
+        );
+        let mut page = vec![
+            DirEntry {
+                id: 0,
+                name: String::new(),
+                kind: NodeKind::File,
+                size: 0,
+            };
+            3
+        ];
+        assert_eq!(fs.read_directory(1, &mut page), 1);
+        assert_eq!(page[0].name, "b");
+        assert_eq!(page[0].id, 2);
+        assert_eq!(fs.directory_entry(2), None);
+        assert_eq!(fs.read_directory(2, &mut page), 0);
     }
 }
