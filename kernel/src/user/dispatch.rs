@@ -469,6 +469,20 @@ impl<H: Handler> Handler for Running<'_, H> {
             device
                 .claims
                 .claim(owner.id(), device.irq, device.queues.into())?;
+            let claim_effect = owner.allocate_arc(axon_object::resource::DriverClaim::new(
+                device.claims.clone(),
+                owner.id(),
+            ))?;
+            let registration = match owner
+                .register_effect(axon_object::effect::EffectEntry::DriverClaim(claim_effect))
+            {
+                Ok(registration) => registration,
+                Err(error) => {
+                    device.claims.release(owner.id());
+                    return Err(error);
+                }
+            };
+            registration.persist();
             *claim = Some(owner.control());
             Ok(())
         })
