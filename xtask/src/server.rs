@@ -1108,6 +1108,22 @@ fn check_startup(
         return Err("invalid root switch or nonempty public tmpfs".into());
     }
     let network = options.profile == qemu::Profile::Server;
+    if network {
+        let supervisor = term.command("call supervisor status {}")?;
+        if !supervisor.contains("\"block_size\":512")
+            || !supervisor.contains("\"read_only\":true")
+            || !supervisor.contains("\"device_id\":\"")
+            || !supervisor.contains("\"block_count\":")
+        {
+            return Err(format!("invalid vfsd supervisor status: {supervisor}").into());
+        }
+        let realms = term.command("realm ls")?;
+        if !realms.lines().any(|line| {
+            line.starts_with("/vfsd") && line.contains("healthy generation=1 restarts=0")
+        }) {
+            return Err(format!("vfsd process is not healthy: {realms}").into());
+        }
+    }
     let expected = if network {
         SERVER_BUILTINS + 1
     } else {
