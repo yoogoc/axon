@@ -10,6 +10,39 @@ const HEADER_LEN: usize = 16;
 pub const ID_LEN: usize = 20;
 const STATUS: usize = HEADER_LEN + ID_LEN;
 
+pub fn publish_write(queue: &mut Queue, sector: u64, data: &[u8; 512]) -> Result<usize, Error> {
+    let mut header = [0; HEADER_LEN];
+    header[..4].copy_from_slice(&1u32.to_le_bytes());
+    header[8..].copy_from_slice(&sector.to_le_bytes());
+    queue.write(0, &header)?;
+    queue.write(HEADER_LEN, data)?;
+    publish_status(queue, HEADER_LEN + data.len())
+}
+
+pub fn publish_flush(queue: &mut Queue) -> Result<usize, Error> {
+    let mut header = [0; HEADER_LEN];
+    header[..4].copy_from_slice(&4u32.to_le_bytes());
+    queue.write(0, &header)?;
+    publish_status(queue, HEADER_LEN)
+}
+
+fn publish_status(queue: &mut Queue, offset: usize) -> Result<usize, Error> {
+    queue.write(offset, &[0xff])?;
+    queue.publish(&[
+        Buffer {
+            offset: 0,
+            len: offset,
+            writable: false,
+        },
+        Buffer {
+            offset,
+            len: 1,
+            writable: true,
+        },
+    ])?;
+    Ok(offset)
+}
+
 pub fn submit_read<R: RegisterIo>(
     device: &mut Transport<R>,
     queue: &mut Queue,
@@ -247,6 +280,37 @@ mod tests {
             response(&mut id, b"\xff", 0, 21),
             Err(IdError::InvalidResponse)
         );
+    }
+
+    #[test]
+    fn writes_and_barriers_expose_only_the_status_byte_for_device_writes() {
+        for (kind, sector, size) in [(1u32, 123u64, 528usize), (4, 0, 16)] {
+            let mut page = Page([0; 4096]);
+            let mut queue =
+                unsafe { Queue::adopt(0, page.0.as_mut_ptr() as usize, PHYSICAL, 1) }.unwrap();
+            let status = if kind == 1 {
+                publish_write(&mut queue, sector, &[0xa5; 512]).unwrap()
+            } else {
+                publish_flush(&mut queue).unwrap()
+            };
+            assert_eq!(status, size);
+            assert_eq!(page.0[DATA..DATA + 4], kind.to_le_bytes());
+            assert_eq!(page.0[DATA + 8..DATA + 16], sector.to_le_bytes());
+            assert!(
+                page.0[DATA + 16..DATA + size]
+                    .iter()
+                    .all(|&byte| byte == 0xa5)
+            );
+            assert_eq!(page.0[DATA + size], 0xff);
+            assert_eq!(page.0[8..12], (size as u32).to_le_bytes());
+            assert_eq!(page.0[12..14], DESC_NEXT.to_le_bytes());
+            assert_eq!(
+                page.0[16..24],
+                (PHYSICAL + (DATA + size) as u64).to_le_bytes()
+            );
+            assert_eq!(page.0[24..28], 1u32.to_le_bytes());
+            assert_eq!(page.0[28..30], DESC_WRITE.to_le_bytes());
+        }
     }
 
     #[test]
