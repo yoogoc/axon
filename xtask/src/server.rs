@@ -221,6 +221,47 @@ fn minimal_options(release: bool) -> Result<qemu::Options> {
 
 pub fn test_mounts(release: bool) -> Result<()> {
     crate::build(release)?;
+    let mut options = minimal_options(release)?;
+    options.profile = qemu::Profile::Server;
+    crate::image::prepare(release, &options.cmdline, options.profile)?;
+    let path = format!("target/test-vfsd-{}.journal", std::process::id());
+    crate::journal::provision(&path, true)?;
+    options.journal = Some(path.clone());
+    let (mut term, child, _) = open_terminal(&options, false, None)?;
+    check_vfsd(&mut term)?;
+    for (command, expected) in [
+        (
+            r#"call vfs.root read {"path":"/etc/motd","offset":0,"len":3}"#,
+            r#"{"Ok":[87,101,108]}"#,
+        ),
+        (
+            r#"call vfs.root readdir {"path":"/","cookie":0,"limit":1}"#,
+            r#"{"Ok":[{"name":".","inode":2,"next_cookie":12}]}"#,
+        ),
+        (
+            r#"call vfs.root readdir {"path":"/","cookie":12,"limit":1}"#,
+            r#"{"Ok":[{"name":"..","inode":2,"next_cookie":24}]}"#,
+        ),
+        (
+            r#"call vfs.root read {"path":"/etc/motd","offset":0,"len":4096}"#,
+            r#"{"Err":"InvalidRange"}"#,
+        ),
+        (
+            r#"call vfs.root read {"path":"/missing","offset":0,"len":1}"#,
+            r#"{"Err":"NotFound"}"#,
+        ),
+        (
+            r#"call vfs.root read {"path":"/etc/motd","offset":14,"len":8}"#,
+            r#"{"Ok":[110,10]}"#,
+        ),
+    ] {
+        term.exact(command, expected)?;
+    }
+    shutdown(term, child)?;
+    std::fs::remove_file(path)?;
+    println!(
+        "VFSD PASS: Server root reads, directory cookies and recovery after rejected requests"
+    );
     mount_profiles(release)
 }
 
@@ -1092,6 +1133,25 @@ fn open_terminal(
     Ok((term, child, boot))
 }
 
+fn check_vfsd(term: &mut Terminal) -> Result<()> {
+    let supervisor = term.command("call supervisor status {}")?;
+    if !supervisor.contains("\"block_size\":512")
+        || !supervisor.contains("\"read_only\":true")
+        || !supervisor.contains("\"device_id\":\"")
+        || !supervisor.contains("\"block_count\":")
+    {
+        return Err(format!("invalid vfsd supervisor status: {supervisor}").into());
+    }
+    let realms = term.command("realm ls")?;
+    if !realms
+        .lines()
+        .any(|line| line.starts_with("/vfsd") && line.contains("healthy generation=1 restarts=0"))
+    {
+        return Err(format!("vfsd process is not healthy: {realms}").into());
+    }
+    Ok(())
+}
+
 fn check_startup(
     term: &mut Terminal,
     boot: &str,
@@ -1109,20 +1169,7 @@ fn check_startup(
     }
     let network = options.profile == qemu::Profile::Server;
     if network {
-        let supervisor = term.command("call supervisor status {}")?;
-        if !supervisor.contains("\"block_size\":512")
-            || !supervisor.contains("\"read_only\":true")
-            || !supervisor.contains("\"device_id\":\"")
-            || !supervisor.contains("\"block_count\":")
-        {
-            return Err(format!("invalid vfsd supervisor status: {supervisor}").into());
-        }
-        let realms = term.command("realm ls")?;
-        if !realms.lines().any(|line| {
-            line.starts_with("/vfsd") && line.contains("healthy generation=1 restarts=0")
-        }) {
-            return Err(format!("vfsd process is not healthy: {realms}").into());
-        }
+        check_vfsd(term)?;
     }
     let expected = if network {
         SERVER_BUILTINS + 1
