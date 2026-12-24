@@ -174,7 +174,7 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
             .map_err(|_| "ipc anchor")?,
     );
     let irq = sync::disable_interrupts();
-    let mut result: Box<dyn FnMut() -> Result> = Box::new(|| {
+    let mut operation: Box<dyn FnMut() -> Result> = Box::new(|| {
         let mut client = Client {
             created: &caller,
             tasks: &mut tasks,
@@ -519,7 +519,8 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
             return Err("endpoint close");
         }
         Ok(())
-    })();
+    });
+    let result = operation();
     // Native ktest does not unwind; reap every published client before errors.
     controller
         .request_dispose(Instant(0), crate::time::now())
