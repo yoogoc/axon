@@ -250,7 +250,11 @@ impl Driver {
         if let Some(irq) = &self.irq {
             match unsafe { axon_sys::irq_ack(irq.as_handle()) } {
                 Ok(()) | Err(Status::NOT_FOUND) => {}
-                Err(error) => failure.get_or_insert(error),
+                Err(error) => {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
             };
         }
         drop(self.irq.take());
