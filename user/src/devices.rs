@@ -30,33 +30,28 @@ struct DmaWindow {
     vmo: axon_sys::OwnedHandle,
     physical: u64,
     _pin: axon_sys::OwnedHandle,
+    _owner: Rc<axon_sys::OwnedHandle>,
 }
 
 impl DmaWindow {
-    fn allocate(issuer: Handle, pages: u64) -> Result<Self, Status> {
+    fn allocate(
+        owner: &Rc<axon_sys::OwnedHandle>,
+        issuer: Handle,
+        pages: u64,
+    ) -> Result<Self, Status> {
         use axon_sys::OwnedHandle;
         if !(1..=2).contains(&pages) {
             return Err(Status::INVALID_ARGS);
         }
         let size = DriverMemory::PAGE * pages;
-        let mut addresses = [0u64; 2];
         unsafe {
-            let vmo = OwnedHandle::from_raw(axon_sys::vmo_create_contiguous(issuer, size, size)?);
-            let (pin, count) = axon_sys::vmo_pin(
-                issuer,
-                vmo.as_handle(),
-                0,
-                size,
-                addresses.as_mut_ptr() as u64,
-                pages,
-            )?;
+            let (vmo, pin, physical) =
+                axon_sys::dma_queue_create_in(owner.as_handle(), issuer, pages)?;
+            let vmo = OwnedHandle::from_raw(vmo);
             let pin = OwnedHandle::from_raw(pin);
-            let physical = addresses[0];
-            if count != pages
-                || physical == 0
+            if physical == 0
                 || !physical.is_multiple_of(size)
                 || physical.checked_add(size).is_none()
-                || (pages == 2 && physical.checked_add(DriverMemory::PAGE) != Some(addresses[1]))
             {
                 return Err(Status::BAD_STATE);
             }
@@ -64,6 +59,7 @@ impl DmaWindow {
                 vmo,
                 physical,
                 _pin: pin,
+                _owner: owner.clone(),
             })
         }
     }
@@ -151,9 +147,9 @@ impl Driver {
             axon_sys::OwnedHandle::from_raw(axon_sys::scope_create(
                 devices.scope,
                 320 << 10,
-                14,
+                16,
                 8,
-                pages,
+                pages + queues,
             )?)
         };
         let mut driver = Self {
@@ -195,16 +191,11 @@ impl Driver {
                 u64::from(self.device.1),
             )?)
         });
-        let issuer = unsafe {
-            axon_sys::OwnedHandle::from_raw(axon_sys::dma_queue_grant(
-                self.authority.as_handle(),
-                self.queues,
-            )?)
-        };
-        let window = self
-            .device
-            .2
-            .insert(DmaWindow::allocate(issuer.as_handle(), self.queues)?);
+        let window = self.device.2.insert(DmaWindow::allocate(
+            &self.realm_scope,
+            self.authority.as_handle(),
+            self.queues,
+        )?);
         for index in 0..self.queues {
             Queue::configure(
                 &mut self.device.0,
