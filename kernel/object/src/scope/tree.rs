@@ -48,8 +48,13 @@ impl<A: BlockAllocator> Node<A> {
         parent: Option<NodeRef<A>>,
         job: ScopedArc<Job<A>, A>,
     ) -> Self {
+        let allocator = account_allocator(&account);
         Self {
-            children: SpinLock::new(Registry::new_in(account_allocator(&account))),
+            children: SpinLock::new(if parent.is_none() {
+                Registry::with_capacity_in(32, allocator.clone())
+            } else {
+                Registry::new_in(allocator)
+            }),
             account,
             effects,
             parent: parent.map(|node| Parent {

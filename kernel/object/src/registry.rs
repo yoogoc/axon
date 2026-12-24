@@ -34,6 +34,15 @@ impl<T, A: AllocatorClone> Registry<T, A> {
             len: 0,
         }
     }
+
+    pub fn with_capacity_in(capacity: usize, allocator: A) -> Self {
+        Self {
+            slots: Vec::with_capacity_in(capacity, allocator),
+            head: None,
+            free: None,
+            len: 0,
+        }
+    }
     pub fn insert(&mut self, id: Koid, value: T) -> Result<Key, Status> {
         let index = if let Some(index) = self.free {
             let Slot::Free(next) = self.slots[index] else {
@@ -88,22 +97,7 @@ impl<T, A: AllocatorClone> Registry<T, A> {
         }
         self.free = Some(key.index);
         self.len -= 1;
-        self.trim_free_tail();
         Some(value)
-    }
-
-    fn trim_free_tail(&mut self) {
-        while matches!(self.slots.last(), Some(Slot::Free(_))) {
-            self.slots.pop();
-        }
-        self.free = None;
-        for index in (0..self.slots.len()).rev() {
-            if let Slot::Free(next) = &mut self.slots[index] {
-                *next = self.free;
-                self.free = Some(index);
-            }
-        }
-        self.slots.shrink_to_fit();
     }
     pub fn pop(&mut self) -> Option<T> {
         let index = self.head?;
@@ -149,15 +143,6 @@ mod tests {
         assert_eq!(entries.len(), 0);
     }
 
-    #[test]
-    fn empty_registry_releases_capacity() {
-        let mut entries = Registry::new_in(Global);
-        let id = |n| Koid::from_raw(n).unwrap();
-        let key = entries.insert(id(1), 10).unwrap();
-        assert!(entries.slots.capacity() > 0);
-        assert_eq!(entries.remove(key), Some(10));
-        assert_eq!(entries.slots.capacity(), 0);
-    }
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(96))]
         #[test]
