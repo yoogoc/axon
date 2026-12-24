@@ -76,6 +76,37 @@ impl Queue {
         physical: u64,
         pages: usize,
     ) -> Result<Self, Error> {
+        let queue = unsafe { Self::adopt(index, page, physical, pages)? };
+        Self::configure(device, index, physical)?;
+        Ok(queue)
+    }
+
+    pub fn configure<R: RegisterIo>(
+        device: &mut Transport<R>,
+        index: u32,
+        physical: u64,
+    ) -> Result<(), Error> {
+        if physical == 0 || !physical.is_multiple_of(4096) || physical.checked_add(4096).is_none() {
+            return Err(Error::InvalidBuffer);
+        }
+        device.program_queue(
+            index,
+            COUNT as u32,
+            physical,
+            physical + AVAIL as u64,
+            physical + USED as u64,
+        )
+    }
+
+    /// # Safety
+    /// Same ownership and pinning requirements as `attach_window`. The supervisor
+    /// must configure this exact fresh ring before any submissions are notified.
+    pub unsafe fn adopt(
+        index: u32,
+        page: usize,
+        physical: u64,
+        pages: usize,
+    ) -> Result<Self, Error> {
         if !(1..=4).contains(&pages) {
             return Err(Error::InvalidBuffer);
         }
@@ -89,13 +120,6 @@ impl Queue {
         {
             return Err(Error::InvalidBuffer);
         }
-        device.program_queue(
-            index,
-            COUNT as u32,
-            physical,
-            physical + AVAIL as u64,
-            physical + USED as u64,
-        )?;
         Ok(Self {
             page,
             physical,
@@ -150,6 +174,12 @@ impl Queue {
         device: &mut Transport<R>,
         chain: &[Buffer],
     ) -> Result<(), Error> {
+        self.publish(chain)?;
+        device.notify_queue(self.index);
+        Ok(())
+    }
+
+    pub fn publish(&mut self, chain: &[Buffer]) -> Result<(), Error> {
         if chain.is_empty() || chain.len() > COUNT {
             return Err(Error::InvalidQueueSize);
         }
@@ -182,7 +212,6 @@ impl Queue {
         fence(Ordering::Release);
         self.store16(AVAIL + 2, self.sequence.wrapping_add(1));
         fence(Ordering::SeqCst);
-        device.notify_queue(self.index);
         Ok(())
     }
     pub fn poll(&mut self) -> Result<Option<usize>, Error> {
@@ -228,6 +257,28 @@ mod tests {
     }
     #[repr(align(4096))]
     struct Page([u8; 4096]);
+    #[test]
+    fn supervisor_notifies_only_after_driver_publishes() {
+        let mut device = Transport::new(Registers(99)).unwrap();
+        let mut page = Page([0; 4096]);
+        assert_eq!(
+            Queue::configure(&mut device, 0, 4097),
+            Err(Error::InvalidBuffer)
+        );
+        Queue::configure(&mut device, 0, 4096).unwrap();
+        let mut queue = unsafe { Queue::adopt(0, page.0.as_mut_ptr() as usize, 4096, 1) }.unwrap();
+        let chain = [Buffer {
+            offset: 0,
+            len: 16,
+            writable: true,
+        }];
+        queue.publish(&chain).unwrap();
+        assert_eq!(device.io.0, 99);
+        assert_eq!(page.0[AVAIL + 2], 1);
+        assert_eq!(queue.publish(&chain), Err(Error::QueueUnavailable));
+        device.notify_queue(0);
+        assert_eq!(device.io.0, 0);
+    }
     #[test]
     fn bounce_window_stops_at_the_last_exclusive_frame() {
         let mut device = Transport::new(Registers(0)).unwrap();
