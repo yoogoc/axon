@@ -789,12 +789,6 @@ fn slot_case_tail(
     filter_pc: u64,
 ) -> Result {
     use axon_object::endpoint::Endpoint;
-    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
-    let resources = client
-        .created
-        .process
-        .resources()
-        .map_err(|_| "slot resources")?;
     let mut make = |protocol| {
         let p = client.start(calls::endpoint_create(target, protocol))?;
         response::endpoint_create(client.reply(p, Status::OK)?).map_err(|_| "slot endpoint")
@@ -886,6 +880,11 @@ fn slot_case_intercept(
 ) -> Result {
     use axon_object::endpoint::Endpoint;
     let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
+    let resources = client
+        .created
+        .process
+        .resources()
+        .map_err(|_| "slot resources")?;
     client.invoke(calls::slot_quiesce(slot, 2), Status::INVALID_ARGS)?;
     client.invoke(calls::slot_quiesce(slot, 1), Status::OK)?;
     client.invoke(call, Status::SHOULD_WAIT)?;
