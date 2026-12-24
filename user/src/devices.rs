@@ -333,10 +333,10 @@ impl BlockWorker {
 
     pub fn get_id(&mut self) -> Result<alloc::string::String, Status> {
         let mut output = [0; axon_virtio::block::ID_LEN + 1];
-        let len = self.call(crate::block_wire::GET_ID, &[], &mut output)?;
+        let mut len = self.call(crate::block_wire::GET_ID, &[], &mut output)?;
         if len == 0 {
             self.device.0.notify_queue(0);
-            let len = self.call(crate::block_wire::COLLECT, &[], &mut output)?;
+            len = self.call(crate::block_wire::COLLECT, &[], &mut output)?;
             unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
             if len != output.len() {
                 return Err(Status::BAD_STATE);
@@ -361,10 +361,10 @@ impl BlockWorker {
         let mut payload = [0; 8];
         payload.copy_from_slice(&sector.to_le_bytes());
         let mut reply = [0; 513];
-        let len = self.call(crate::block_wire::READ, &payload, &mut reply)?;
+        let mut len = self.call(crate::block_wire::READ, &payload, &mut reply)?;
         if len == 0 {
             self.device.0.notify_queue(0);
-            let len = self.call(crate::block_wire::COLLECT, &[], &mut reply)?;
+            len = self.call(crate::block_wire::COLLECT, &[], &mut reply)?;
             unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
             if len != reply.len() {
                 return Err(Status::BAD_STATE);
