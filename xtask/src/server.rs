@@ -869,6 +869,7 @@ pub fn test_devices(release: bool) -> Result<()> {
             if journal::range(&mut term, 0, 5)? != records {
                 return Err("journal worker changed durable records across reboot".into());
             }
+            check_driver_recovery(&mut term)?;
             shutdown(term, child)?;
         }
         std::fs::remove_file(path)?;
@@ -1524,6 +1525,28 @@ fn graph_snapshot(term: &mut Terminal) -> Result<axon_realmd::sysgraph::wire::Sn
         .map_err(|_| format!("invalid graph: {rows}"))?;
     axon_realmd::sysgraph::wire::SnapshotResponse::decode(&body)
         .map_err(|_| "invalid graph response".into())
+}
+
+fn check_driver_recovery(term: &mut Terminal) -> Result<()> {
+    let before = term.command("realm scope")?;
+    term.check(
+        "realm driver crash dev.console.0",
+        "dev.console.0 generation=2 healthy",
+    )?;
+    term.exact("realm scope", &before)?;
+    for generation in 2..=4 {
+        term.check(
+            "realm driver crash dev.rng.0",
+            &format!("dev.rng.0 generation={generation} healthy"),
+        )?;
+        term.check(r#"call dev.rng.0 read {"len":16}"#, r#"{"Ok":["#)?;
+        term.exact("realm scope", &before)?;
+    }
+    term.check("realm driver crash dev.rng.0", "dev.rng.0 circuit=open")?;
+    term.check(r#"call dev.rng.0 read {"len":16}"#, r#"{"Err":"#)?;
+    term.check("mmap /etc/motd", "readonly=ok eof=ok stream=ok")?;
+    println!("DRIVER PASS: three fresh RNG generations, stable Scope and isolated circuit breaker");
+    Ok(())
 }
 
 fn check_entropy(term: &mut Terminal) -> Result<()> {
