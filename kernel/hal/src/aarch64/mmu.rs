@@ -159,7 +159,7 @@ static AP_STACK_SLOT: core::sync::atomic::AtomicUsize = core::sync::atomic::Atom
 pub fn allocate_ap_stack() -> Option<u64> {
     let slot = AP_STACK_SLOT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     assert!(slot < 192, "too many AP stacks");
-    let stack = KernelStack::allocate(slot)?;
+    let stack = KernelStack::allocate(slot, STACK_SIZE)?;
     let top = stack.bounds().end as u64;
     // Leak the stack — it lives for the CPU's entire lifetime. The CPU will
     // never deallocate its own boot stack. A proper shutdown path can be added
@@ -491,15 +491,17 @@ pub fn frame_self_test() {
 const STACK_BASE: u64 = 0xffff_fc00_0000_0000;
 const STACK_STRIDE: u64 = 0x10000;
 pub const STACK_SIZE: usize = 16 * 1024;
+pub const KTEST_STACK_SIZE: usize = 32 * 1024;
 
 /// Owned mappings for a kernel stack. Only the context backend can allocate or
 /// release these; it checks that a stack is no longer active before dropping it.
 pub(super) struct KernelStack {
     bottom: u64,
+    size: usize,
     frames: Option<FrameBlock>,
 }
 impl KernelStack {
-    pub(super) fn allocate(slot: usize) -> Option<Self> {
+    pub(super) fn allocate(slot: usize, size: usize) -> Option<Self> {
         assert!(slot < 192);
         let bottom = STACK_BASE + slot as u64 * STACK_STRIDE + 4096;
         let mut memory = MEMORY.lock();
@@ -508,10 +510,12 @@ impl KernelStack {
         let frames = pt
             .memory_mut()
             .frames
-            .alloc_frames(2)
+            .alloc_frames(
+                size.trailing_zeros() as u8 - crate::frame::PAGE_SIZE.trailing_zeros() as u8,
+            )
             .expect("frame corruption")?;
         let pa = frames.address() as u64;
-        if pt.map(bottom, pa, STACK_SIZE, MapFlags::KERNEL_RW).is_err() {
+        if pt.map(bottom, pa, size, MapFlags::KERNEL_RW).is_err() {
             pt.memory_mut()
                 .frames
                 .free_frames(frames)
@@ -521,22 +525,23 @@ impl KernelStack {
         // SAFETY: the stack's new mappings and physical block are exclusively
         // owned. It has not yet been installed into any runnable context.
         unsafe {
-            core::ptr::write_bytes(bottom as *mut u8, 0, STACK_SIZE);
+            core::ptr::write_bytes(bottom as *mut u8, 0, size);
         }
         Some(Self {
             bottom,
+            size,
             frames: Some(frames),
         })
     }
     pub(super) fn bounds(&self) -> core::ops::Range<usize> {
-        self.bottom as usize..self.bottom as usize + STACK_SIZE
+        self.bottom as usize..self.bottom as usize + self.size
     }
 }
 impl Drop for KernelStack {
     fn drop(&mut self) {
         let mut memory = MEMORY.lock();
         let pt = memory.as_mut().expect("MMU not initialized");
-        pt.unmap(self.bottom, STACK_SIZE)
+        pt.unmap(self.bottom, self.size)
             .expect("unmap kernel stack");
         pt.memory_mut()
             .frames

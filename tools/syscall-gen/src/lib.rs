@@ -324,12 +324,12 @@ fn abi(schema: &Schema, out: &mut String) {
                 )
             })
             .collect::<Vec<_>>();
+        let result = tuple(&values);
         writeln!(
             out,
-            "pub fn {}(reply: Reply) -> {} {{ reply.status()?; Ok({}) }}",
+            "pub fn {}(reply: Reply) -> {} {{ reply.status()?; let value = {result}; Ok(value) }}",
             c.name,
-            returns(c),
-            tuple(&values)
+            returns(c)
         )
         .unwrap();
     }

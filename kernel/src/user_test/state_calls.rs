@@ -100,6 +100,7 @@ struct Client<'a> {
     report: &'a Buffer,
 }
 impl Client<'_> {
+    #[inline(never)]
     fn start(&mut self, call: Call) -> Result<Pending> {
         let offset = self.tasks.len() * 64;
         if offset + 64 > 4096 {
@@ -120,6 +121,7 @@ impl Client<'_> {
         thread.start(state).map_err(|_| "state client start")?;
         Ok(Pending { thread, offset })
     }
+    #[inline(never)]
     fn reply(&self, pending: Pending, expected: Status) -> Result<Reply> {
         for _ in 0..128 {
             crate::sched::yield_now();
@@ -145,6 +147,7 @@ impl Client<'_> {
         }
         Ok(reply)
     }
+    #[inline(never)]
     fn finish(&self, pending: Pending, expected: Status) -> Result {
         let reply = self.reply(pending, expected)?;
         if reply.registers[1..] != [0; 7] {
@@ -152,6 +155,7 @@ impl Client<'_> {
         }
         Ok(())
     }
+    #[inline(never)]
     fn invoke(&mut self, call: Call, expected: Status) -> Result {
         let pending = self.start(call)?;
         self.finish(pending, expected)

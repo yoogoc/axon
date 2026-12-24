@@ -379,7 +379,7 @@ impl<H: Handler> Handler for Running<'_, H> {
         let now = crate::time::now();
         Slot::rebind_batch(
             self.owner,
-            input.chunks_exact(8).map(|pair| {
+            input.as_chunks::<8>().0.iter().map(|pair| {
                 let slot = Handle::from_raw(u32::from_le_bytes(pair[..4].try_into().unwrap()));
                 let provider = Handle::from_raw(u32::from_le_bytes(pair[4..].try_into().unwrap()));
                 Ok((

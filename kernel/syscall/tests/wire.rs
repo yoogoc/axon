@@ -10,7 +10,10 @@ fn virtio_register_calls_reject_truncated_handles_and_values() {
     let device = Handle::from_raw(42);
     let read = request::virtio_read(device, u64::MAX);
     let claim = request::virtio_claim(device, Handle::from_raw(43));
-    assert_eq!(response::virtio_claim(dispatch(&mut backend, claim)), Ok(()));
+    assert_eq!(
+        response::virtio_claim(dispatch(&mut backend, claim)),
+        Ok(())
+    );
     let write = request::virtio_write(device, u64::MAX, u32::MAX);
     let bind = request::virtio_queue_bind(device, Handle::from_raw(43), Handle::from_raw(44), 1);
     assert_eq!(

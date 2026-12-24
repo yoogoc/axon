@@ -1,4 +1,5 @@
 use super::*;
+use alloc::boxed::Box;
 use axon_abi::{Handle, syscall::response};
 use axon_object::scope_object::ScopeObject;
 type Controller = ScopeObject<SlabAllocator>;
@@ -32,8 +33,9 @@ enum Case {
     Port,
     Futex,
 }
+#[inline(never)]
 fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
-    let caller = process(root, "ipc-caller")?;
+    let caller = Box::new(process(root, "ipc-caller")?);
     let resources = caller
         .process
         .resources()
@@ -172,7 +174,7 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
             .map_err(|_| "ipc anchor")?,
     );
     let irq = sync::disable_interrupts();
-    let result = (|| {
+    let mut operation: Box<dyn FnMut() -> Result> = Box::new(|| {
         let mut client = Client {
             created: &caller,
             tasks: &mut tasks,
@@ -517,7 +519,9 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
             return Err("endpoint close");
         }
         Ok(())
-    })();
+    });
+    let result = operation();
+    drop(operation);
     // Native ktest does not unwind; reap every published client before errors.
     controller
         .request_dispose(Instant(0), crate::time::now())
@@ -755,8 +759,17 @@ fn slot_case(
     server_pc: u64,
     filter_pc: u64,
 ) -> Result {
-    use axon_object::endpoint::Endpoint;
-    // The wire protocol stays zero, but reflection must retain the upper bits.
+    let (slot, a, b, protocol) = slot_case_setup(client, target)?;
+    let (wrong, protocol) = slot_case_tail(client, target, slot, a, b, protocol)?;
+    slot_case_port_setup(client, target, slot, a, wrong, protocol)?;
+    slot_case_rebind_loop(client, slot, a, b, ping, pong, server_pc, filter_pc)
+}
+
+#[inline(never)]
+fn slot_case_setup(
+    client: &mut Client<'_>,
+    target: Handle,
+) -> Result<(Handle, Handle, Handle, u64)> {
     let protocol = 0xfedc_ba98_0000_0000;
     let p = client.start(calls::slot_create(target, 42, protocol))?;
     let slot = response::slot_create(client.reply(p, Status::OK)?).map_err(|_| "slot creation")?;
@@ -770,6 +783,23 @@ fn slot_case(
     };
     let a = make(0)?;
     let b = make(0)?;
+    Ok((slot, a, b, protocol))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn slot_case_tail(
+    client: &mut Client<'_>,
+    target: Handle,
+    slot: Handle,
+    a: Handle,
+    b: Handle,
+    protocol: u64,
+) -> Result<(Handle, u64)> {
+    let mut make = |protocol| {
+        let p = client.start(calls::endpoint_create(target, protocol))?;
+        response::endpoint_create(client.reply(p, Status::OK)?).map_err(|_| "slot endpoint")
+    };
     let wrong = make(1)?;
     let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     client.invoke(call, Status::SHOULD_WAIT)?;
@@ -799,6 +829,18 @@ fn slot_case(
     {
         return Err("batch slot peer change");
     }
+    Ok((wrong, protocol))
+}
+
+#[inline(never)]
+fn slot_case_port_setup(
+    client: &mut Client<'_>,
+    target: Handle,
+    slot: Handle,
+    a: Handle,
+    wrong: Handle,
+    protocol: u64,
+) -> Result {
     let p = client.start(calls::port_create(target, 1))?;
     let port = response::port_create(client.reply(p, Status::OK)?).map_err(|_| "slot port")?;
     client.invoke(
@@ -817,6 +859,23 @@ fn slot_case(
     if response::slot_protocol(client.reply(p, Status::OK)?) != Ok(protocol) {
         return Err("bound slot protocol changed");
     }
+    Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn slot_case_rebind_loop(
+    client: &mut Client<'_>,
+    slot: Handle,
+    a: Handle,
+    b: Handle,
+    ping: u64,
+    pong: u64,
+    server_pc: u64,
+    filter_pc: u64,
+) -> Result {
+    use axon_object::endpoint::Endpoint;
+    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     let resources = client
         .created
         .process
@@ -839,6 +898,13 @@ fn slot_case(
             .map_err(|_| "old reply")?;
         client.finish(pending, Status::OK)?;
     }
+    slot_case_cleanup(client, slot, a, b)?;
+    slot_case_intercept(client, slot, a, b, ping, pong, server_pc, filter_pc)
+}
+
+#[inline(never)]
+fn slot_case_cleanup(client: &mut Client<'_>, slot: Handle, _a: Handle, b: Handle) -> Result {
+    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     client.invoke(calls::slot_quiesce(slot, 2), Status::INVALID_ARGS)?;
     client.invoke(calls::slot_quiesce(slot, 1), Status::OK)?;
     client.invoke(call, Status::SHOULD_WAIT)?;
@@ -848,6 +914,28 @@ fn slot_case(
     client.invoke(calls::slot_unbind(slot), Status::NOT_FOUND)?;
     client.invoke(call, Status::SHOULD_WAIT)?;
     client.invoke(calls::slot_rebind(slot, b), Status::OK)?;
+    Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn slot_case_intercept(
+    client: &mut Client<'_>,
+    slot: Handle,
+    a: Handle,
+    b: Handle,
+    ping: u64,
+    pong: u64,
+    server_pc: u64,
+    filter_pc: u64,
+) -> Result {
+    use axon_object::endpoint::Endpoint;
+    let resources = client
+        .created
+        .process
+        .resources()
+        .map_err(|_| "slot resources")?;
+    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     let p = client.start(calls::slot_intercept(slot, a, 0))?;
     let id = response::slot_intercept(client.reply(p, Status::OK)?).map_err(|_| "intercept")?;
     let provider = resources

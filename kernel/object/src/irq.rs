@@ -30,12 +30,14 @@ impl<A: BlockAllocator + Send + Sync + 'static> EffectTarget for Binding<A> {
     }
 }
 
+type RegisteredBinding<A> = (ScopedArc<Binding<A>, A>, EffectRegistration<A>);
+
 pub struct Irq<A: BlockAllocator> {
     header: ObjectHeader<A>,
     number: u32,
     registration: SpinLock<Option<EffectRegistration<A>>>,
     unregister: SpinLock<Option<fn(&Self)>>,
-    binding: SpinLock<Option<(ScopedArc<Binding<A>, A>, EffectRegistration<A>)>>,
+    binding: SpinLock<Option<RegisteredBinding<A>>>,
 }
 
 impl<A: BlockAllocator + Send + Sync + 'static> Irq<A> {
