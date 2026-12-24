@@ -139,8 +139,10 @@ impl TmpPager {
     pub fn tick(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
         self.lifecycle.ensure_running()?;
         // Batch stores for one service interval before revoking write access.
-        self.flush(tmp).map_err(|error| self.lifecycle.fail(error))?;
-        self.collect(tmp).map_err(|error| self.lifecycle.fail(error))
+        self.flush(tmp)
+            .map_err(|error| self.lifecycle.fail(error))?;
+        self.collect(tmp)
+            .map_err(|error| self.lifecycle.fail(error))
     }
     pub fn sync(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
         self.lifecycle.ensure_running()?;
