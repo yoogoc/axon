@@ -68,7 +68,7 @@
 
 ### T2.9 vfsd 与文件系统
 
-1. **独立 vfsd 边界**：当前文件服务和 pager 仍在 init 的服务 host 内；尚未拆为独立 vfsd process/Realm。
+1. **独立 vfsd 边界**：Server 已启动受监督的 vfsd 进程。进程通过 `dev.blk.0` Slot 和只读队列临时挂载 ext4，检查根目录 `.` 和 `..` 后释放挂载与队列，再发布 `supervisor.status`。该状态只报告启动时的设备信息，不代表持续健康检查。下一步需让进程长期持有挂载、提供只读文件操作，并验证驱动重启和进程退出后的资源回收；当前实际 `fs` 服务和 pager 仍在 init 内。
 2. **长生命周期文件 owner**：当前 ash 文件会话以单命令、临时 attachment 为主；尚未完成跨命令的多文件 owner 生命周期。
 3. **多文件/多 stream 并发**：当前已覆盖有界单文件 stream、mmap 和若干双向操作，但尚未提供完整的长驻多文件、多 stream 并发 owner 模型及其回收证明。
 4. **独立 writeback thread**：当前写回由协作循环、sync 或命令结束驱动，不是独立后台写回线程；需要补齐线程生命周期、失败重试和 shutdown drain。
