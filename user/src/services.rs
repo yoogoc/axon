@@ -44,6 +44,7 @@ pub struct Services {
     pub rng: crate::devices::Rng,
     pub sectors: u64,
     pub block_id: Result<alloc::string::String, Status>,
+    block_worker: Option<Rc<RefCell<crate::devices::BlockWorker>>>,
     // Detach before tearing down the providers and their slots.
     pub counter: crate::counter::Counter,
     pub realm: Realm<Host>,
@@ -110,19 +111,58 @@ pub struct Provider {
 struct BlockProvider {
     id: alloc::string::String,
     geometry: block_axi::Geometry,
+    parent: Handle,
+    region: Handle,
+    worker: Rc<RefCell<crate::devices::BlockWorker>>,
+    queues: Rc<RefCell<alloc::vec::Vec<crate::block_queue::Queue>>>,
 }
 
-impl block_axi::BlockServer for BlockProvider {
-    async fn get_id(&self, _: block_axi::GetIdRequest) -> block_axi::GetIdResponse {
-        self.id.clone()
+fn block_plain<T>(body: T) -> axon_axi::rpc::Packet<T, OwnedHandle> {
+    axon_axi::rpc::Packet {
+        body,
+        handles: alloc::vec::Vec::new(),
+    }
+}
+
+impl block_axi::BlockResourceServer<OwnedHandle> for BlockProvider {
+    async fn get_id(
+        &self,
+        _: axon_axi::rpc::Packet<block_axi::GetIdRequest, OwnedHandle>,
+    ) -> axon_axi::rpc::Packet<block_axi::GetIdResponse, OwnedHandle> {
+        block_plain(self.id.clone())
     }
 
-    async fn geometry(&self, _: block_axi::GeometryRequest) -> block_axi::GeometryResponse {
-        self.geometry.clone()
+    async fn geometry(
+        &self,
+        _: axon_axi::rpc::Packet<block_axi::GeometryRequest, OwnedHandle>,
+    ) -> axon_axi::rpc::Packet<block_axi::GeometryResponse, OwnedHandle> {
+        block_plain(self.geometry.clone())
     }
 
-    async fn open_queue(&self, _: block_axi::OpenQueueRequest) -> block_axi::OpenQueueResponse {
-        Err(block_axi::DeviceError::Io { code: 95 })
+    async fn open_queue(
+        &self,
+        request: axon_axi::rpc::Packet<block_axi::OpenQueueRequest, OwnedHandle>,
+    ) -> axon_axi::rpc::Packet<block_axi::OpenQueueResponse, OwnedHandle> {
+        if request.body.buffer.0 != 0 || request.handles.len() != 1 {
+            return block_plain(Err(block_axi::DeviceError::OutOfRange));
+        }
+        match crate::block_queue::open(
+            self.parent,
+            self.region,
+            request.handles.into_iter().next().unwrap(),
+            self.worker.clone(),
+        ) {
+            Ok((channel, queue)) => {
+                self.queues.borrow_mut().push(queue);
+                axon_axi::rpc::Packet {
+                    body: Ok(axon_axi::message::HandleIndex(0)),
+                    handles: alloc::vec![channel],
+                }
+            }
+            Err(error) => block_plain(Err(block_axi::DeviceError::Io {
+                code: error.as_raw().unsigned_abs() as u32,
+            })),
+        }
     }
 }
 
@@ -234,21 +274,43 @@ impl Services {
             .endpoint
             .try_clone()?;
         let reactor = self.runtime.reactor();
+        let block_queues = Rc::new(RefCell::new(
+            alloc::vec::Vec::<crate::block_queue::Queue>::new(),
+        ));
+        let provider = BlockProvider {
+            id,
+            geometry,
+            parent: self.scope,
+            region: self.region,
+            worker: self.block_worker.clone().ok_or(Status::NOT_FOUND)?,
+            queues: block_queues.clone(),
+        };
+        let poll_reactor = reactor.clone();
+        let poll_queues = block_queues.clone();
+        self.runtime.spawn_local(async move {
+            loop {
+                for queue in poll_queues.borrow_mut().iter_mut() {
+                    queue.poll()?;
+                }
+                poll_reactor.sleep(100_000).await?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), Status>(())
+        })?;
         self.runtime.spawn_local(async move {
             let server = axon_rt::executor::Endpoint::new(&reactor, &endpoint, 2)?;
-            let provider = BlockProvider { id, geometry };
             server
-                .serve(move |request| {
+                .serve_resources(move |request| {
                     let provider = provider.clone();
                     async move {
-                        if !request.handles.is_empty() {
-                            return Err(Status::PROTOCOL_MISMATCH);
-                        }
-                        block_axi::dispatch(
+                        block_axi::dispatch_resources(
                             &provider,
                             request.header.protocol,
                             request.header.method,
-                            &request.payload,
+                            axon_axi::rpc::Packet {
+                                body: request.payload,
+                                handles: request.handles,
+                            },
                         )
                         .await
                         .map_err(|_| Status::PROTOCOL_MISMATCH)
@@ -275,6 +337,7 @@ impl Services {
         let mut realm = Realm::with_backend(&plan, Host::Root(scope)).map_err(failure)?;
         let (mut disk, mut nic, mut console, mut files, mut network) =
             (None, None, None, None, None);
+        let mut block_worker = None;
         let mut runtime = axon_rt::executor::Runtime::new(scope)?;
         let mut journal = None;
         let mut bus = None;
@@ -299,6 +362,7 @@ impl Services {
                         Err(Status::NOT_SUPPORTED) => Err(Status::NOT_SUPPORTED),
                         result => Ok(result?),
                     };
+                    block_worker = Some(dev.worker());
                     disk = Some(dev);
                 }
                 "fs" => {
@@ -427,6 +491,7 @@ impl Services {
             socket: Default::default(),
             sectors,
             block_id,
+            block_worker,
             realm,
         })
     }

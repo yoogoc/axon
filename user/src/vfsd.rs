@@ -3,7 +3,11 @@
 extern crate alloc;
 
 use axon_abi::Status;
+use axon_abi::{channel::Side, signals};
+use axon_axi::{message::HandleIndex, rpc::Packet};
 use axon_plugin::{Ctx, Error, Plugin};
+use axon_rt::channel::MappedChannel;
+use axon_sys::OwnedHandle;
 
 #[allow(dead_code)]
 mod block {
@@ -27,6 +31,83 @@ struct State {
     status: vfs::Status,
 }
 
+const QUEUE_ENTRIES: u64 = 8;
+const QUEUE_ENTRY: u64 = 64;
+const BUFFER: u64 = 4096;
+
+async fn probe_read(
+    ctx: &Ctx,
+    client: &block::BlockClient<axon_rt::axi::Slot>,
+) -> Result<(), Error> {
+    let scope = ctx.scope()?;
+    let region = ctx.region()?;
+    let reactor = ctx.reactor().map_err(|_| Error::Busy)?;
+    let vmo = unsafe {
+        OwnedHandle::from_raw(axon_sys::vmo_create(scope, BUFFER).map_err(|_| Error::Busy)?)
+    };
+    let vmo_read = vmo.try_clone().map_err(|_| Error::Busy)?;
+    let packet = client
+        .open_queue_resources(Packet {
+            body: block::OpenQueueRequest {
+                buffer: HandleIndex(0),
+            },
+            handles: alloc::vec![vmo],
+        })
+        .await
+        .map_err(|_| Error::InvalidConfig)?;
+    let packet = Packet {
+        body: packet.body.map_err(|_| Error::InvalidConfig)?,
+        handles: packet.handles,
+    };
+    if packet.body != HandleIndex(0) || packet.handles.len() != 1 {
+        return Err(Error::ProtocolMismatch);
+    }
+    let channel = packet.handles.into_iter().next().unwrap();
+    let layout = axon_abi::channel::Layout::new(QUEUE_ENTRIES, QUEUE_ENTRY)
+        .map_err(|_| Error::InvalidConfig)?;
+    let mut channel = unsafe { MappedChannel::map(region, channel, layout, Side::B) }
+        .map_err(|_| Error::InvalidConfig)?;
+    let request = block::IoOp {
+        operation: block::Operation::Read,
+        lba: 0,
+        len: 512,
+        buf_off: 0,
+    };
+    let mut scratch = [0; QUEUE_ENTRY as usize];
+    channel
+        .ring_buffer()
+        .map_err(|_| Error::InvalidConfig)?
+        .push_message(&request, &mut scratch)
+        .map_err(|_| Error::InvalidConfig)?;
+    channel.notify().map_err(|_| Error::InvalidConfig)?;
+    reactor
+        .wait_signals(channel.end(), signals::READABLE)
+        .await
+        .map_err(|_| Error::InvalidConfig)?;
+    let done = channel
+        .ring_buffer()
+        .map_err(|_| Error::InvalidConfig)?
+        .pop_message::<block::IoDone>(&mut scratch)
+        .map_err(|_| Error::InvalidConfig)?;
+    if done.transferred != 512 || done.error.is_some() {
+        return Err(Error::InvalidConfig);
+    }
+    let mut bytes = [0u8; 512];
+    unsafe {
+        axon_sys::vmo_read(
+            vmo_read.as_handle(),
+            0,
+            bytes.as_mut_ptr() as u64,
+            bytes.len() as u64,
+        )
+    }
+    .map_err(|_| Error::InvalidConfig)?;
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Err(Error::InvalidConfig);
+    }
+    Ok(())
+}
+
 impl Plugin for Vfsd {
     type Config = ();
 
@@ -44,6 +125,7 @@ impl Plugin for Vfsd {
         if geometry.block_size == 0 || geometry.block_count == 0 {
             return Err(Error::InvalidConfig);
         }
+        probe_read(ctx, &client).await?;
         let state = State {
             status: vfs::Status {
                 device_id: id,
