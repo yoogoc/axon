@@ -451,13 +451,24 @@ impl<H: Handler> Handler for Running<'_, H> {
             self.table
                 .lookup_object::<ScopeObject<SlabAllocator>>(scope, now, Rights::MANAGE)?;
         controller.with_scope(|owner| {
-            if owner.info().parent != device.issuer || owner.id() == self.owner.id() {
+            let info = owner.info();
+            let limit = info.quota.limit;
+            if info.parent != device.issuer
+                || owner.id() == self.owner.id()
+                || limit.kernel_bytes > 320 << 10
+                || limit.objects > 16
+                || limit.handles > 8
+                || limit.phys_pages > if device.queues == 1 { 21 } else { 26 }
+            {
                 return Err(Status::ACCESS_DENIED);
             }
             let mut claim = device.gate.lock();
             if claim.is_some() {
                 return Err(Status::BAD_STATE);
             }
+            device
+                .claims
+                .claim(owner.id(), device.irq, device.queues.into())?;
             *claim = Some(owner.control());
             Ok(())
         })
