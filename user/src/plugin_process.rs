@@ -197,24 +197,6 @@ pub struct PluginProcess {
 }
 
 impl PluginProcess {
-    pub fn rng(
-        parent: Handle,
-        image: &Elf<'_>,
-        vmo: Handle,
-        physical: u64,
-        irq: &OwnedHandle,
-    ) -> Result<Self, Status> {
-        Self::driver(
-            parent,
-            image,
-            "virtio-rng",
-            crate::rng_wire::PROTOCOL,
-            vmo,
-            physical,
-            irq,
-        )
-    }
-
     pub fn driver(
         parent: Handle,
         image: &Elf<'_>,
