@@ -99,7 +99,7 @@ pub struct Driver {
     identity: u64,
     pub device: Device,
     process: Option<PluginProcess>,
-    scope: Handle,
+    pub realm_scope: Rc<axon_sys::OwnedHandle>,
     authority: alloc::rc::Rc<axon_sys::OwnedHandle>,
     image: &'static [u8],
     protocol: u32,
@@ -148,13 +148,23 @@ impl Driver {
             crate::duplex_wire::NET => ("dev.net.0", "virtio-net", 2),
             _ => return Err(Status::INVALID_ARGS),
         };
+        let pages = if queues == 2 { 24 } else { 20 };
+        let realm_scope = unsafe {
+            axon_sys::OwnedHandle::from_raw(axon_sys::scope_create(
+                devices.scope,
+                320 << 10,
+                14,
+                8,
+                pages,
+            )?)
+        };
         let mut driver = Self {
             supervisor: axon_realmd::Supervisor::default(),
             features: device.0.negotiated_features(),
             identity: Self::identity(&device, protocol)?,
             device,
             process: None,
-            scope: devices.scope,
+            realm_scope: Rc::new(realm_scope),
             authority: devices.dma_resource.clone(),
             image: fs.get(name).ok_or(Status::NOT_FOUND)?,
             protocol,
@@ -197,7 +207,7 @@ impl Driver {
             .map_err(driver_error)?;
         }
         self.process = Some(PluginProcess::driver(
-            self.scope,
+            self.realm_scope.as_handle(),
             &image,
             self.name,
             self.protocol,

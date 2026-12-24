@@ -56,6 +56,7 @@ pub struct Services {
 pub enum Host {
     Root(Handle),
     Child(OwnedHandle),
+    Driver(Rc<OwnedHandle>),
 }
 
 impl Host {
@@ -63,6 +64,7 @@ impl Host {
         match self {
             Self::Root(scope) => *scope,
             Self::Child(scope) => scope.as_handle(),
+            Self::Driver(scope) => scope.as_handle(),
         }
     }
 }
@@ -70,6 +72,9 @@ impl Host {
 impl axon_realmd::manager::ChildBackend for Host {
     fn child(&self) -> Result<Self, axon_realmd::manager::wire::RealmError> {
         use axon_realmd::manager::wire::RealmError;
+        if matches!(self, Self::Driver(_)) {
+            return Err(RealmError::PermissionDenied);
+        }
         let parent = self.scope();
         let limit = scope_info(parent).map_err(|_| RealmError::Busy)?.limit;
         // Leave at least half the parent's budget for its own controls. An
@@ -163,12 +168,18 @@ fn graph_scope(scope: Handle, dma: bool) -> Option<axon_realmd::sysgraph::wire::
 
 impl axon_realmd::sysgraph::InspectBackend for Host {
     fn realm_scope(&self) -> Option<axon_realmd::sysgraph::wire::Scope> {
-        graph_scope(self.scope(), matches!(self, Self::Root(_)))
+        graph_scope(self.scope(), !matches!(self, Self::Child(_)))
     }
     fn provider_scope(&self, provider: &Provider) -> Option<axon_realmd::sysgraph::wire::Scope> {
-        if let Some(driver) = provider.driver.as_ref().and_then(alloc::rc::Weak::upgrade)
-            && let Some(scope) = driver.borrow().scope_handle()
-        {
+        if let Some(driver) = &provider.driver {
+            let driver = driver.upgrade()?;
+            let driver = driver.borrow();
+            let scope = driver.scope_handle()?;
+            if scope_info(scope).ok()?.parent
+                != scope_info(driver.realm_scope.as_handle()).ok()?.koid
+            {
+                return None;
+            }
             return graph_scope(scope, true);
         }
         graph_scope(provider.scope.as_handle(), false)
@@ -304,13 +315,21 @@ impl Services {
             .map_err(|_| Status::BAD_STATE)?;
         let observer = crate::notifications::Observer::new(scope, &mut runtime, listener)?;
         let files = files.ok_or(Status::BAD_STATE)?;
-        let drivers = devices.take_drivers();
-        for (key, driver) in &drivers {
-            realm.provider_mut(key).ok_or(Status::BAD_STATE)?.driver = Some(driver.clone());
-        }
         realm
             .install_namespace(files.namespace.clone())
             .map_err(failure)?;
+        let drivers = devices.take_drivers();
+        for (key, driver) in &drivers {
+            let live = driver.upgrade().ok_or(Status::BAD_STATE)?;
+            let parent = live.borrow().realm_scope.clone();
+            if scope_info(parent.as_handle())?.parent != scope_info(scope)?.koid {
+                return Err(Status::BAD_STATE);
+            }
+            realm
+                .attach_driver_realm(key, Host::Driver(parent))
+                .map_err(failure)?;
+            realm.provider_mut(key).ok_or(Status::BAD_STATE)?.driver = Some(driver.clone());
+        }
         Ok(Self {
             observer,
             committed: None,

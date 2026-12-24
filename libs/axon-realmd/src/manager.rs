@@ -172,6 +172,9 @@ impl<B: ChildBackend> ManagerServer for Manager<'_, B> {
     ) -> wire::CreateChildRealmResponse {
         let mut tree = self.tree.try_borrow_mut().map_err(|_| RealmError::Busy)?;
         let parent = visible(&tree, self.root, request.parent)?;
+        if parent.is_driver() {
+            return Err(RealmError::PermissionDenied);
+        }
         let name = request.name;
         if name.is_empty()
             || name.len() > 64
@@ -208,7 +211,7 @@ impl<B: ChildBackend> ManagerServer for Manager<'_, B> {
         }
         let mut tree = self.tree.try_borrow_mut().map_err(|_| RealmError::Busy)?;
         let id = visible(&tree, self.root, request.realm)?;
-        if id == self.root {
+        if id == self.root || id.is_driver() {
             return Err(RealmError::PermissionDenied);
         }
         let removed: Vec<_> = tree.realms().filter(|&r| tree.in_subtree(id, r)).collect();

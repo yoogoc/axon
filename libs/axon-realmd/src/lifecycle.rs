@@ -10,6 +10,11 @@ pub struct RealmId(u64);
 
 impl RealmId {
     pub const ROOT: Self = Self(0);
+    const DRIVER_BASE: u64 = 1 << 62;
+
+    pub fn is_driver(self) -> bool {
+        self.0 >= Self::DRIVER_BASE
+    }
 
     /// Wire identifier within this Realm tree. Not proof of membership.
     pub const fn as_u64(self) -> u64 {
@@ -284,7 +289,7 @@ impl<B: LifecycleBackend> Realm<B> {
         backend: B,
         cycle: &mut Vec<&'static str>,
     ) -> Result<RealmId, Error> {
-        if !self.nodes.contains_key(&parent) {
+        if parent.is_driver() || !self.nodes.contains_key(&parent) {
             cycle.clear();
             return Err(Error::MissingDependency);
         }
@@ -299,13 +304,40 @@ impl<B: LifecycleBackend> Realm<B> {
         )
     }
 
+    pub fn attach_driver_realm(&mut self, service: &str, backend: B) -> Result<RealmId, Error> {
+        let index = self.index(service)?;
+        let entry = &self.entries[index];
+        if entry.instance.lifecycle != Lifecycle::Active || entry.id >= RealmId::DRIVER_BASE {
+            return Err(Error::InvalidState);
+        }
+        let id = RealmId(RealmId::DRIVER_BASE | entry.id);
+        let name = alloc::format!("driver-{service}");
+        if self.nodes.contains_key(&id) || self.resolve_path(RealmId::ROOT, &name).is_some() {
+            return Err(Error::Duplicate);
+        }
+        if self.nodes.len() >= 32 || name.len() > 64 {
+            return Err(Error::InvalidState);
+        }
+        self.nodes.insert(
+            id,
+            Node {
+                name,
+                parent: Some(RealmId::ROOT),
+                services: BTreeMap::new(),
+                namespace: None,
+                backend,
+            },
+        );
+        Ok(id)
+    }
+
     pub(crate) fn insert_child(
         &mut self,
         parent: RealmId,
         name: alloc::string::String,
         backend: B,
     ) -> Result<RealmId, Error> {
-        if !self.nodes.contains_key(&parent) {
+        if parent.is_driver() || !self.nodes.contains_key(&parent) {
             return Err(Error::MissingDependency);
         }
         self.insert_node(Some(parent), name, &RealmPlan::build(&[])?, backend)
@@ -319,6 +351,9 @@ impl<B: LifecycleBackend> Realm<B> {
         mut backend: B,
     ) -> Result<RealmId, Error> {
         let realm = RealmId(self.next_id);
+        if realm.is_driver() {
+            return Err(Error::CounterOverflow);
+        }
         let next_id = self.next_id.checked_add(1).ok_or(Error::CounterOverflow)?;
         let mut next_instance = self.next_instance;
         let mut entries = Vec::with_capacity(plan.len());
@@ -457,7 +492,7 @@ impl<B: LifecycleBackend> Realm<B> {
     /// Drop the entire subtree, consumers before providers. Drop the tree
     /// itself to dispose the root. IDs of surviving siblings stay valid.
     pub fn dispose_realm(&mut self, realm: RealmId) -> Result<(), Error> {
-        if realm == RealmId::ROOT {
+        if realm == RealmId::ROOT || realm.is_driver() {
             return Err(Error::InvalidState);
         }
         if !self.nodes.contains_key(&realm) {
@@ -509,6 +544,7 @@ impl<B: LifecycleBackend> Realm<B> {
         service: &'a str,
     ) -> impl Iterator<Item = usize> + 'a {
         self.ancestors(realm)
+            .take_while(move |&id| !realm.is_driver() || id == realm)
             .filter_map(move |id| self.nodes[&id].services.get(service).copied())
     }
 
