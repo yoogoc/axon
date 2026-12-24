@@ -824,6 +824,28 @@ fn slot_case_tail(
     client.invoke(calls::slot_unbind(second), Status::OK)?;
     client.invoke(calls::handle_close(second), Status::OK)?;
     client.invoke(calls::slot_unbind(slot), Status::OK)?;
+    slot_case_port_and_rebind(
+        client, target, slot, a, b, wrong, protocol, ping, pong, server_pc, filter_pc,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn slot_case_port_and_rebind(
+    client: &mut Client<'_>,
+    target: Handle,
+    slot: Handle,
+    a: Handle,
+    b: Handle,
+    wrong: Handle,
+    protocol: u64,
+    ping: u64,
+    pong: u64,
+    server_pc: u64,
+    filter_pc: u64,
+) -> Result {
+    use axon_object::endpoint::Endpoint;
+    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     let changed = client.start(calls::notify_take(slot, axon_abi::signals::PEER_CHANGED))?;
     if response::notify_take(client.reply(changed, Status::OK)?)
         != Ok(axon_abi::signals::PEER_CHANGED)
