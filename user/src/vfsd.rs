@@ -2,12 +2,22 @@
 #![no_main]
 extern crate alloc;
 
+use alloc::{rc::Rc, vec::Vec};
 use axon_abi::{Instant, Status, channel::Side, signals};
-use axon_axi::{message::HandleIndex, rpc::Packet};
+use axon_axi::{
+    message::{Bytes, HandleIndex},
+    rpc::Packet,
+};
 use axon_plugin::{Ctx, Error, Plugin};
 use axon_rt::{channel::MappedChannel, executor::Runtime};
 use axon_sys::OwnedHandle;
-use axon_vfsd::{BlockDevice, BlockError, Ext4Fs, ROOT_INODE, SECTOR_SIZE};
+use axon_vfsd::{BlockDevice, BlockError, Ext4Error, Ext4Fs, ROOT_INODE, SECTOR_SIZE};
+use core::{cell::RefCell, ops::ControlFlow};
+
+#[allow(dead_code)]
+mod root {
+    include!(concat!(env!("OUT_DIR"), "/axon_vfs_root.rs"));
+}
 
 #[allow(dead_code)]
 mod block {
@@ -23,13 +33,11 @@ mod vfs {
     name = "vfsd",
     manifest = "vfsd/plugin.toml",
     inject = ["dev.blk.0"],
-    provide = ["supervisor"]
+    provide = ["supervisor", "vfs.root"]
 )]
 struct Vfsd;
 
-struct State {
-    status: vfs::Status,
-}
+struct RootServer(RefCell<Ext4Fs<RootDisk>>);
 
 const QUEUE_ENTRIES: u64 = 8;
 const QUEUE_ENTRY: u64 = 64;
@@ -40,6 +48,7 @@ struct RootDisk {
     buffer: OwnedHandle,
     runtime: Runtime,
     sectors: u64,
+    failed: bool,
 }
 
 impl RootDisk {
@@ -99,15 +108,21 @@ impl BlockDevice for RootDisk {
         {
             return Err(BlockError::OutOfBounds);
         }
-        self.read(sector, out).map_err(|_| BlockError::Io)
+        if self.failed {
+            return Err(BlockError::Io);
+        }
+        self.read(sector, out).map_err(|_| {
+            self.failed = true;
+            BlockError::Io
+        })
     }
 }
 
-async fn probe_root(
+async fn mount_root(
     ctx: &Ctx,
     client: &block::BlockClient<axon_rt::axi::Slot>,
     sectors: u64,
-) -> Result<(), Error> {
+) -> Result<Ext4Fs<RootDisk>, Error> {
     let scope = ctx.scope()?;
     let region = ctx.region()?;
     let vmo = unsafe {
@@ -140,6 +155,7 @@ async fn probe_root(
         buffer: vmo_read,
         runtime: Runtime::new(scope).map_err(|_| Error::Busy)?,
         sectors,
+        failed: false,
     };
     let mut fs = Ext4Fs::mount_cached(disk, 4).map_err(|_| Error::InvalidConfig)?;
     for name in [".", ".."] {
@@ -150,7 +166,63 @@ async fn probe_root(
             return Err(Error::InvalidConfig);
         }
     }
-    Ok(())
+    Ok(fs)
+}
+
+fn root_error(error: Ext4Error) -> root::RootError {
+    match error {
+        Ext4Error::NotFound => root::RootError::NotFound,
+        Ext4Error::NotDirectory => root::RootError::NotDirectory,
+        Ext4Error::NotFile => root::RootError::NotFile,
+        Ext4Error::InvalidPath | Ext4Error::TooManySymlinks => root::RootError::InvalidPath,
+        _ => root::RootError::Io,
+    }
+}
+
+impl root::RootServer for RootServer {
+    async fn read(&self, request: root::ReadRequest) -> root::ReadResponse {
+        if request.len > 3072 || request.offset.checked_add(request.len.into()).is_none() {
+            return Err(root::RootError::InvalidRange);
+        }
+        let mut bytes = alloc::vec![0; request.len as usize];
+        let count = self
+            .0
+            .borrow_mut()
+            .read_file(request.path, request.offset, &mut bytes)
+            .map_err(root_error)?;
+        bytes.truncate(count);
+        Ok(Bytes(bytes))
+    }
+
+    async fn readdir(&self, request: root::ReaddirRequest) -> root::ReaddirResponse {
+        if !(1..=12).contains(&request.limit) {
+            return Err(root::RootError::InvalidRange);
+        }
+        let mut fs = self.0.borrow_mut();
+        let directory = fs.resolve_path(request.path).map_err(root_error)?;
+        let mut entries = Vec::new();
+        let stop = fs
+            .read_dir_from(directory.number, request.cookie, |entry, next_cookie| {
+                let Ok(name) = core::str::from_utf8(entry.name) else {
+                    return ControlFlow::Break(Err(root::RootError::InvalidPath));
+                };
+                entries.push(root::Entry {
+                    name: name.into(),
+                    inode: entry.inode,
+                    next_cookie,
+                });
+                if entries.len() == request.limit as usize {
+                    ControlFlow::Break(Ok(()))
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .map_err(root_error)?;
+        if let Some(result) = stop {
+            result?;
+        }
+        Ok(entries)
+    }
 }
 
 impl Plugin for Vfsd {
@@ -170,17 +242,32 @@ impl Plugin for Vfsd {
         if geometry.block_size != SECTOR_SIZE as u32 || !geometry.read_only {
             return Err(Error::InvalidConfig);
         }
-        probe_root(ctx, &client, geometry.block_count).await?;
-        let state = State {
-            status: vfs::Status {
-                device_id: id,
-                block_size: geometry.block_size,
-                block_count: geometry.block_count,
-                read_only: geometry.read_only,
-            },
+        let fs = mount_root(ctx, &client, geometry.block_count).await?;
+        let server = Rc::new(RootServer(RefCell::new(fs)));
+        ctx.provide_remote("vfs.root", move |request| {
+            let server = server.clone();
+            async move {
+                if !request.handles.is_empty() {
+                    return Err(Status::PROTOCOL_MISMATCH);
+                }
+                root::dispatch(
+                    server.as_ref(),
+                    request.header.protocol,
+                    request.header.method,
+                    &request.payload,
+                )
+                .await
+                .map_err(|_| Status::PROTOCOL_MISMATCH)
+            }
+        })?;
+        let status = vfs::Status {
+            device_id: id,
+            block_size: geometry.block_size,
+            block_count: geometry.block_count,
+            read_only: geometry.read_only,
         };
         ctx.provide_remote("supervisor", move |request| {
-            let status = state.status.clone();
+            let status = status.clone();
             async move {
                 if !request.handles.is_empty() {
                     return Err(Status::PROTOCOL_MISMATCH);
