@@ -1788,7 +1788,17 @@ fn check_graph(term: &mut Terminal, parent: u64) -> Result<()> {
         || host.bindings.len() != host.realm.instances.len()
         || host.scopes.len() != host.bindings.len() + 1
         || !host.scopes[0].dma
-        || host.scopes[1..].iter().any(|s| s.dma)
+        || host
+            .bindings
+            .iter()
+            .zip(&host.scopes[1..])
+            .any(|(binding, scope)| {
+                scope.dma
+                    != matches!(
+                        binding.key.as_str(),
+                        "dev.rng.0" | "dev.blk.0" | "journal" | "dev.console.0" | "dev.net.0"
+                    )
+            })
         || scopes.contains(&0)
         || scopes.len() != host.scopes.len() + 2
         || !matches!(team.scopes.as_slice(), [s] if !s.dma && s.memory_limit == 512 << 10 && s.handle_limit == 16)

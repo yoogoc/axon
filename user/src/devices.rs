@@ -106,6 +106,16 @@ pub struct Driver {
 }
 
 impl Driver {
+    pub fn generation(&self) -> Option<u64> {
+        self.process
+            .as_ref()
+            .map(|_| u64::from(self.supervisor.attempts()) + 1)
+    }
+
+    pub fn scope_handle(&self) -> Option<Handle> {
+        self.process.as_ref().map(PluginProcess::scope_handle)
+    }
+
     fn identity(device: &Device, protocol: u32) -> Result<u64, Status> {
         match protocol {
             crate::block_wire::PROTOCOL | crate::block_wire::JOURNAL => {

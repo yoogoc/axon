@@ -91,6 +91,7 @@ impl axon_realmd::manager::ChildBackend for Host {
 }
 
 pub struct Provider {
+    pub(super) driver: Option<alloc::rc::Weak<RefCell<crate::devices::Driver>>>,
     pub(super) endpoint: OwnedHandle,
     scope: OwnedHandle,
 }
@@ -121,6 +122,7 @@ impl LifecycleBackend for Host {
             );
             match axon_sys::endpoint_create(scope.as_handle(), u64::from(protocol)) {
                 Ok(ep) => Ok(Provider {
+                    driver: None,
                     scope,
                     endpoint: OwnedHandle::from_raw(ep),
                 }),
@@ -161,11 +163,14 @@ fn graph_scope(scope: Handle, dma: bool) -> Option<axon_realmd::sysgraph::wire::
 
 impl axon_realmd::sysgraph::InspectBackend for Host {
     fn realm_scope(&self) -> Option<axon_realmd::sysgraph::wire::Scope> {
-        // Only the trusted boot host maps the preassigned DMA pages. The
-        // per-generation endpoint Scopes never receive those mappings.
         graph_scope(self.scope(), matches!(self, Self::Root(_)))
     }
     fn provider_scope(&self, provider: &Provider) -> Option<axon_realmd::sysgraph::wire::Scope> {
+        if let Some(driver) = provider.driver.as_ref().and_then(alloc::rc::Weak::upgrade)
+            && let Some(scope) = driver.borrow().scope_handle()
+        {
+            return graph_scope(scope, true);
+        }
         graph_scope(provider.scope.as_handle(), false)
     }
 }
@@ -299,6 +304,10 @@ impl Services {
             .map_err(|_| Status::BAD_STATE)?;
         let observer = crate::notifications::Observer::new(scope, &mut runtime, listener)?;
         let files = files.ok_or(Status::BAD_STATE)?;
+        let drivers = devices.take_drivers();
+        for (key, driver) in &drivers {
+            realm.provider_mut(key).ok_or(Status::BAD_STATE)?.driver = Some(driver.clone());
+        }
         realm
             .install_namespace(files.namespace.clone())
             .map_err(failure)?;
@@ -311,7 +320,7 @@ impl Services {
             kernel_log,
             log_scope: scope_info(scope)?.koid.as_raw(),
             inventory: devices.finish_inventory(),
-            drivers: devices.take_drivers(),
+            drivers,
             rng: rng.ok_or(Status::BAD_STATE)?,
             broker,
             processes: Default::default(),
