@@ -400,8 +400,18 @@ impl PluginProcess {
             }
             let mut exports = alloc::collections::BTreeMap::new();
             if let Some(bootstrap) = bootstrap {
+                let stream_objects = match &startup {
+                    Startup::Instance(_, _, exports)
+                        if exports
+                            .iter()
+                            .any(|service| service.protocol == "axon.vfs.Root@1") =>
+                    {
+                        3 * crate::root_stream::LIMIT as u64
+                    }
+                    _ => 0,
+                };
                 let (budget_bytes, budget_objects, budget_handles, budget_pages) =
-                    (1 << 20, 16, 12, 80);
+                    (1 << 20, 16 + stream_objects, 12, 80);
                 let budget = OwnedHandle::from_raw(axon_sys::scope_create(
                     scope.as_handle(),
                     budget_bytes,

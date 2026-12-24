@@ -117,16 +117,21 @@ impl RootServer {
         let layout = layout()?;
         let (channel, client) = unsafe {
             let (left, right) =
-                axon_sys::chan_create(self.scope, layout.entries().into(), ENTRY as u64)?;
+                axon_sys::chan_create(self.scope, layout.entries().into(), ENTRY as u64)
+                    .inspect_err(|error| {
+                        axon_rt::println!("vfsd: channel allocation: {error:?}")
+                    })?;
             let server = OwnedHandle::from_raw(left);
             let client = OwnedHandle::from_raw(right);
             (
-                MappedChannel::map(self.region, server, layout, Side::A)?,
+                MappedChannel::map(self.region, server, layout, Side::A)
+                    .inspect_err(|error| axon_rt::println!("vfsd: channel mapping: {error:?}"))?,
                 client,
             )
         };
-        let grant =
-            client.restrict(Rights::MAP | Rights::WAIT | Rights::SIGNAL | Rights::TRANSFER)?;
+        let grant = client
+            .restrict(Rights::MAP | Rights::WAIT | Rights::SIGNAL | Rights::TRANSFER)
+            .inspect_err(|error| axon_rt::println!("vfsd: channel grant: {error:?}"))?;
         streams.push(Box::pin(serve_file(
             self.fs.clone(),
             inode,
