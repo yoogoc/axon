@@ -263,7 +263,7 @@ mod tests {
 
         let mut cycle = image();
         cycle.0[512 + 6..512 + 8].copy_from_slice(&2u16.to_le_bytes());
-        cycle.0[33 * 512 + 28..33 * 512 + 32].copy_from_slice(&1024u32.to_le_bytes());
+        cycle.0[33 * 512 + 28..33 * 512 + 32].copy_from_slice(&1536u32.to_le_bytes());
         let mut fs = Fat16::mount(cycle).unwrap();
         assert!(matches!(fs.read_file("README.TXT"), Err(Error::Invalid)));
     }
