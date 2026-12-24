@@ -838,10 +838,20 @@ pub fn test_devices(release: bool) -> Result<()> {
     for profile in [qemu::Profile::Minimal, qemu::Profile::Server] {
         let mut options = minimal_options(release)?;
         options.profile = profile;
+        let echo_addr = if profile == qemu::Profile::Server {
+            let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+            options.echo_port = std::num::NonZeroU16::new(addr.port());
+            Some(addr)
+        } else {
+            None
+        };
         crate::image::prepare(release, &options.cmdline, profile)?;
         let path = format!(
-            "target/test-devices-{}-{}.journal",
+            "target/test-devices-{}-{}-{}.journal",
             profile.name(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
             std::process::id()
         );
         crate::journal::provision(&path, true)?;
@@ -854,6 +864,8 @@ pub fn test_devices(release: bool) -> Result<()> {
         if profile == qemu::Profile::Server {
             check_log_write(&mut term, BOOT)?;
             check_kvd(&mut term, || Ok(()))?;
+            check_rebound(&mut term, "dev.net.0", 2)?;
+            echo(echo_addr.ok_or("missing forwarded port")?)?;
             shutdown(term, child)?;
         } else {
             term.check(r#"call events publish {"event":{"name":"ash/disk","realm":0,"payload":[0,255,7],"durable":true},"mode":"Emit"}"#, r#"{"Ok":[]}"#)?;
@@ -870,6 +882,23 @@ pub fn test_devices(release: bool) -> Result<()> {
                 return Err("journal worker changed durable records across reboot".into());
             }
             check_driver_recovery(&mut term)?;
+            check_rebound(&mut term, "dev.blk.0", 2)?;
+            term.exact("mmap /pages.txt", "mmap offset=0 bytes=16389 faults=5 fnv1a=245069af06b47aab readonly=ok eof=ok stream=ok")?;
+            check_rebound(&mut term, "journal", 2)?;
+            term.check(r#"call events publish {"event":{"name":"ash/recovered","realm":0,"payload":[77],"durable":true},"mode":"Emit"}"#, r#"{"Ok":[]}"#)?;
+            let history = journal::range(&mut term, 0, 32)?;
+            if !history
+                .iter()
+                .skip(9)
+                .any(|entry| entry.kind == axon_realmd::journal::wire::EventKind::DurableEvent)
+            {
+                return Err("no durable append after journal recovery".into());
+            }
+            shutdown(term, child)?;
+            let (mut term, child, _) = launch(&options)?;
+            if journal::range(&mut term, 0, history.len())? != history {
+                return Err("journal changed after worker replacement and reboot".into());
+            }
             shutdown(term, child)?;
         }
         std::fs::remove_file(path)?;
@@ -1527,23 +1556,72 @@ fn graph_snapshot(term: &mut Terminal) -> Result<axon_realmd::sysgraph::wire::Sn
         .map_err(|_| "invalid graph response".into())
 }
 
+fn driver_scope(term: &mut Terminal, key: &str) -> Result<(u64, u64)> {
+    let rows = graph_snapshot(term)?;
+    let host = rows.first().ok_or("missing root realm")?;
+    let index = host
+        .bindings
+        .iter()
+        .position(|binding| binding.key == key)
+        .ok_or("missing device binding")?;
+    let scope = host.scopes.get(index + 1).ok_or("missing driver scope")?;
+    if !scope.dma || scope.id == 0 || scope.memory_limit != 256 << 10 || scope.handle_limit != 8 {
+        return Err(format!("wrong worker scope for {key}: {scope:?}").into());
+    }
+    Ok((host.bindings[index].provider, scope.id))
+}
+
+fn check_rebound(term: &mut Terminal, key: &str, generation: u64) -> Result<()> {
+    let (instance, old) = driver_scope(term, key)?;
+    term.check(
+        &format!("realm driver crash {key}"),
+        &format!("{key} generation={generation} healthy"),
+    )?;
+    let (current, fresh) = driver_scope(term, key)?;
+    if current != instance || old == fresh {
+        return Err(
+            format!("{key} must retain its declaration and replace its process scope").into(),
+        );
+    }
+    let events = term.command("events")?;
+    let transition = format!(
+        "instance/state {key} id={instance} generation={} Failed\nservice/rebound {key} id={instance} generation={generation}\ninstance/state {key} id={instance} generation={generation} Active",
+        generation - 1
+    );
+    if events
+        .lines()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .matches(&transition)
+        .count()
+        != 1
+    {
+        return Err(format!("missing or duplicate driver transition: {events}").into());
+    }
+    Ok(())
+}
+
 fn check_driver_recovery(term: &mut Terminal) -> Result<()> {
     let before = term.command("realm scope")?;
-    term.check(
-        "realm driver crash dev.console.0",
-        "dev.console.0 generation=2 healthy",
-    )?;
+    check_rebound(term, "dev.console.0", 2)?;
     term.exact("realm scope", &before)?;
     for generation in 2..=4 {
-        term.check(
-            "realm driver crash dev.rng.0",
-            &format!("dev.rng.0 generation={generation} healthy"),
-        )?;
+        check_rebound(term, "dev.rng.0", generation)?;
         term.check(r#"call dev.rng.0 read {"len":16}"#, r#"{"Ok":["#)?;
         term.exact("realm scope", &before)?;
     }
     term.check("realm driver crash dev.rng.0", "dev.rng.0 circuit=open")?;
-    term.check(r#"call dev.rng.0 read {"len":16}"#, r#"{"Err":"#)?;
+    term.exact(r#"call dev.rng.0 read {"len":16}"#, r#"{"Err":"NotReady"}"#)?;
+    term.check("realm ls", "Failed generation=4 restarts=3")?;
+    term.check("events service/removed", "service/removed dev.rng.0 id=")?;
+    term.check("call devmgr list {}", r#""driver_instance":null"#)?;
+    if graph_snapshot(term)?.iter().any(|row| {
+        row.bindings
+            .iter()
+            .any(|binding| binding.key == "dev.rng.0")
+    }) {
+        return Err("circuit-open driver still published in sysgraph".into());
+    }
     term.check("mmap /etc/motd", "readonly=ok eof=ok stream=ok")?;
     println!("DRIVER PASS: three fresh RNG generations, stable Scope and isolated circuit breaker");
     Ok(())
@@ -1788,7 +1866,17 @@ fn check_graph(term: &mut Terminal, parent: u64) -> Result<()> {
         || host.bindings.len() != host.realm.instances.len()
         || host.scopes.len() != host.bindings.len() + 1
         || !host.scopes[0].dma
-        || host.scopes[1..].iter().any(|s| s.dma)
+        || host
+            .bindings
+            .iter()
+            .zip(&host.scopes[1..])
+            .any(|(binding, scope)| {
+                scope.dma
+                    != matches!(
+                        binding.key.as_str(),
+                        "dev.rng.0" | "dev.blk.0" | "journal" | "dev.console.0" | "dev.net.0"
+                    )
+            })
         || scopes.contains(&0)
         || scopes.len() != host.scopes.len() + 2
         || !matches!(team.scopes.as_slice(), [s] if !s.dma && s.memory_limit == 512 << 10 && s.handle_limit == 16)

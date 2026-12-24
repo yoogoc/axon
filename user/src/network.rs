@@ -56,7 +56,7 @@ impl Ethernet for Nic {
         self.mac
     }
     fn link_up(&self) -> Option<bool> {
-        net::link_up(&self.worker.driver.device.0)
+        net::link_up(&self.worker.driver.borrow().device.0)
     }
     fn receive(&mut self, frame: &mut [u8]) -> Option<usize> {
         let len = self.worker.read(frame).ok()?;

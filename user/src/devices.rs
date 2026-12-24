@@ -1,5 +1,6 @@
 //! Trusted boot driver supervisor. Only this process gets the driver record.
 use crate::{plugin_process::PluginProcess, rng_wire::*};
+use alloc::rc::{Rc, Weak};
 use axon_abi::{
     Handle, Instant, Status,
     bootstrap::{DriverMemory, VirtioLayout},
@@ -11,8 +12,10 @@ use axon_virtio::{
     dma::{Mmio, Queue},
     drivers::{BLOCK_DEVICE_ID, RNG_DEVICE_ID},
 };
+use core::cell::RefCell;
 
 pub struct Devices {
+    drivers: Drivers,
     scope: Handle,
     dma_resource: alloc::rc::Rc<axon_sys::OwnedHandle>,
     irq_resource: axon_sys::OwnedHandle,
@@ -84,6 +87,9 @@ fn driver_error(error: Error) -> Status {
     Status::BAD_STATE
 }
 
+pub type DriverRef = Rc<RefCell<Driver>>;
+pub type Drivers = alloc::collections::BTreeMap<&'static str, Weak<RefCell<Driver>>>;
+
 pub struct Driver {
     supervisor: axon_realmd::Supervisor,
     features: u64,
@@ -100,6 +106,16 @@ pub struct Driver {
 }
 
 impl Driver {
+    pub fn generation(&self) -> Option<u64> {
+        self.process
+            .as_ref()
+            .map(|_| u64::from(self.supervisor.attempts()) + 1)
+    }
+
+    pub fn scope_handle(&self) -> Option<Handle> {
+        self.process.as_ref().map(PluginProcess::scope_handle)
+    }
+
     fn identity(device: &Device, protocol: u32) -> Result<u64, Status> {
         match protocol {
             crate::block_wire::PROTOCOL | crate::block_wire::JOURNAL => {
@@ -116,11 +132,11 @@ impl Driver {
     }
 
     fn open(
-        devices: &Devices,
+        devices: &mut Devices,
         fs: &axon_boot::BootFs<'static>,
         device: Device,
         protocol: u32,
-    ) -> Result<Self, Status> {
+    ) -> Result<DriverRef, Status> {
         let (key, name, queues) = match protocol {
             PROTOCOL => ("dev.rng.0", "virtio-rng", 1),
             crate::block_wire::PROTOCOL => ("dev.blk.0", "virtio-blk", 1),
@@ -146,6 +162,8 @@ impl Driver {
         driver.launch()?;
         let rings = if queues == 1 { "queue=0" } else { "queues=0,1" };
         axon_rt::println!("devmgr: {key} worker={name} {rings} irq=bound");
+        let driver = Rc::new(RefCell::new(driver));
+        devices.drivers.insert(key, Rc::downgrade(&driver));
         Ok(driver)
     }
 
@@ -357,6 +375,7 @@ impl Devices {
         Ok((
             Self {
                 scope,
+                drivers: Drivers::new(),
                 dma_resource: alloc::rc::Rc::new(_dma_resource),
                 irq_resource,
                 layout,
@@ -376,6 +395,10 @@ impl Devices {
         }
         Ok(())
     }
+    pub fn take_drivers(&mut self) -> Drivers {
+        core::mem::take(&mut self.drivers)
+    }
+
     pub fn finish_inventory(&mut self) -> axon_devmgr::DeviceTree {
         core::mem::replace(&mut self.inventory, axon_devmgr::DeviceTree::new(0))
     }
@@ -408,13 +431,13 @@ impl Devices {
 }
 
 pub struct Rng {
-    driver: Driver,
+    driver: DriverRef,
 }
 
 pub struct BlockWorker {
     protocol: u32,
     frame: alloc::vec::Vec<u8>,
-    driver: Driver,
+    driver: DriverRef,
     sectors: u64,
 }
 
@@ -459,7 +482,7 @@ impl BlockWorker {
     }
 
     fn transfer(&mut self, method: u16, payload: &[u8], output: &mut [u8]) -> Result<(), Status> {
-        self.driver.supervise()?;
+        self.driver.borrow_mut().supervise()?;
         let result = self.transfer_once(method, payload, output);
         if matches!(
             result,
@@ -468,7 +491,7 @@ impl BlockWorker {
                 | Status::PROTOCOL_MISMATCH
                 | Status::CANCELED)
         ) {
-            self.driver.recover()?;
+            self.driver.borrow_mut().recover()?;
         }
         result
     }
@@ -483,7 +506,7 @@ impl BlockWorker {
         if !crate::block_wire::permits(self.protocol, header(method, payload.len())) {
             return Err(Status::NOT_SUPPORTED);
         }
-        let endpoint = self.driver.endpoint()?;
+        let endpoint = self.driver.borrow().endpoint()?;
         let deadline = Instant(
             unsafe { axon_sys::clock_get()? }
                 .0
@@ -500,14 +523,14 @@ impl BlockWorker {
             return Err(Status::PROTOCOL_MISMATCH);
         }
         drop(ack);
-        self.driver.device.0.notify_queue(0);
+        self.driver.borrow_mut().device.0.notify_queue(0);
         loop {
             let reply =
                 axon_sys::ipc::call(endpoint, header(COLLECT, 0), &[], &mut self.frame, deadline)?;
             if reply.header != header(COLLECT, reply.payload.len()) {
                 return Err(Status::PROTOCOL_MISMATCH);
             }
-            self.driver.ack()?;
+            self.driver.borrow_mut().ack()?;
             match reply.payload {
                 [] => continue,
                 [2] => return Err(Status::NOT_SUPPORTED),
@@ -564,7 +587,7 @@ impl BlockWorker {
 
 impl Driver {
     pub fn crash(&mut self) -> Result<u32, Status> {
-        if self.protocol == crate::duplex_wire::PROTOCOL && self.supervisor.attempts() >= 3 {
+        if self.protocol != PROTOCOL && self.supervisor.attempts() >= 3 {
             return Err(Status::NO_RESOURCES);
         }
         let endpoint = self.endpoint()?;
@@ -589,10 +612,6 @@ impl Driver {
 }
 
 impl Rng {
-    pub fn crash(&mut self) -> Result<u32, Status> {
-        self.driver.crash()
-    }
-
     pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
         let device = devices.take(RNG_DEVICE_ID, 0, 0)?;
         Ok(Self {
@@ -608,7 +627,7 @@ impl Rng {
     }
 
     pub fn supervise(&mut self) -> Result<(), Status> {
-        self.driver.supervise().map(|_| ())
+        self.driver.borrow_mut().supervise().map(|_| ())
     }
 
     pub fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Status> {
@@ -622,7 +641,7 @@ impl Rng {
                 | Status::CANCELED)
         ) {
             bytes.fill(0);
-            self.driver.recover()?;
+            self.driver.borrow_mut().recover()?;
         }
         result
     }
@@ -637,7 +656,7 @@ impl Rng {
                 .0
                 .saturating_add(1_000_000_000),
         );
-        let endpoint = self.driver.endpoint()?;
+        let endpoint = self.driver.borrow().endpoint()?;
         let mut frame = alloc::vec![0; MAX_FRAME];
         while !bytes.is_empty() {
             let ack = axon_sys::ipc::call(
@@ -651,7 +670,7 @@ impl Rng {
                 return Err(Status::PROTOCOL_MISMATCH);
             }
             drop(ack);
-            self.driver.device.0.notify_queue(0);
+            self.driver.borrow_mut().device.0.notify_queue(0);
             loop {
                 let sample = axon_sys::ipc::call(
                     endpoint,
@@ -664,7 +683,7 @@ impl Rng {
                 if sample.header != header(COLLECT, len) || len > bytes.len() {
                     return Err(Status::PROTOCOL_MISMATCH);
                 }
-                self.driver.ack()?;
+                self.driver.borrow_mut().ack()?;
                 if len != 0 {
                     bytes[..len].copy_from_slice(sample.payload);
                     bytes = &mut bytes[len..];

@@ -253,6 +253,78 @@ impl Services {
         }
     }
 
+    pub fn poll_drivers(&mut self) -> Result<(), Status> {
+        let mut changes = alloc::vec::Vec::new();
+        for (&key, weak) in &self.drivers {
+            let instance = self
+                .realm
+                .declaration_id(RealmId::ROOT, key)
+                .ok_or(Status::BAD_STATE)?;
+            let Some(previous) = self.inventory.driver_generation(instance) else {
+                continue;
+            };
+            let generation = if let Some(driver) = weak.upgrade() {
+                let mut driver = driver.borrow_mut();
+                if driver.generation().is_some()
+                    && let Err(error) = driver.supervise()
+                {
+                    axon_rt::println!("devmgr: {key} supervision failed: {error:?}");
+                }
+                driver.generation()
+            } else {
+                None
+            };
+            if generation != Some(previous) {
+                changes.push((key, instance, previous, generation));
+            }
+        }
+        for (key, instance, previous, generation) in changes {
+            let mut old = self.realm.get(key).ok_or(Status::BAD_STATE)?;
+            if old.generation != previous {
+                return Err(Status::BAD_STATE);
+            }
+            old.lifecycle = Lifecycle::Failed;
+            if let Some(generation) = generation {
+                if generation <= previous {
+                    return Err(Status::BAD_STATE);
+                }
+                for retired in previous..generation {
+                    self.realm.restart(key).map_err(|_| Status::BAD_STATE)?;
+                    self.realm
+                        .provider_mut(key)
+                        .ok_or(Status::BAD_STATE)?
+                        .driver = self.drivers.get(key).cloned();
+                    self.inventory
+                        .advance_driver(instance, retired)
+                        .map_err(|_| Status::BAD_STATE)?;
+                    old.generation = retired;
+                    self.instance_state(instance, old);
+                    self.binding_event(key, ServiceChange::Rebound);
+                }
+            } else {
+                self.realm
+                    .report_exit(
+                        key,
+                        previous,
+                        true,
+                        unsafe { axon_sys::clock_get()? }.0,
+                        axon_realmd::RestartLimits {
+                            policy: axon_realmd::RestartPolicy::OnFailure,
+                            max_retries: 0,
+                            initial_delay: 0,
+                            max_delay: 0,
+                        },
+                    )
+                    .map_err(|_| Status::BAD_STATE)?;
+                self.inventory
+                    .unbind_instance(instance)
+                    .map_err(|_| Status::BAD_STATE)?;
+                self.binding_event(key, ServiceChange::Removed);
+            }
+        }
+        Ok(())
+    }
+
     pub fn observe_link(&mut self) {
         let Some(up) = self.network.as_ref().and_then(|nic| nic.link_up()) else {
             return;

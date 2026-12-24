@@ -38,6 +38,13 @@ pub struct FileStream {
 }
 
 impl FileStream {
+    pub fn wait_handle(&self) -> Result<Option<OwnedHandle>, Status> {
+        self.channel
+            .as_ref()
+            .map(|lease| lease.mapping.end().try_clone())
+            .transpose()
+    }
+
     fn grant(
         &mut self,
         group: Handle,

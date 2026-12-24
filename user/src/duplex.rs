@@ -1,16 +1,16 @@
-use crate::{devices::Driver, duplex_wire::*};
+use crate::{devices::DriverRef, duplex_wire::*};
 use axon_abi::{Instant, Status, ipc::MAX_FRAME};
 use axon_virtio::dma::CAPACITY;
 
 pub struct Duplex {
     probe_rx: bool,
-    pub driver: Driver,
+    pub driver: DriverRef,
     protocol: u32,
     frame: alloc::vec::Vec<u8>,
 }
 
 impl Duplex {
-    pub fn new(driver: Driver, protocol: u32) -> Self {
+    pub fn new(driver: DriverRef, protocol: u32) -> Self {
         Self {
             probe_rx: true,
             driver,
@@ -28,7 +28,7 @@ impl Duplex {
     }
 
     fn call(&mut self, method: u16, data: &[u8], deadline: Instant) -> Result<&[u8], Status> {
-        let endpoint = self.driver.endpoint()?;
+        let endpoint = self.driver.borrow().endpoint()?;
         let request = header_for(self.protocol, method, data.len());
         if !valid_request(request, data.len()) {
             return Err(Status::INVALID_ARGS);
@@ -47,11 +47,17 @@ impl Duplex {
     }
 
     pub fn read(&mut self, data: &mut [u8]) -> Result<usize, Status> {
-        self.probe_rx |= self.driver.supervise()?;
+        if self.protocol == NET
+            && !self.probe_rx
+            && self.driver.borrow().device.0.interrupt_status() == 0
+        {
+            return Ok(0);
+        }
+        self.probe_rx |= self.driver.borrow_mut().supervise()?;
         match self.read_once(data) {
             Ok(len) => Ok(len),
             Err(_) => {
-                self.driver.recover()?;
+                self.driver.borrow_mut().recover()?;
                 self.probe_rx = true;
                 Ok(0)
             }
@@ -59,9 +65,6 @@ impl Duplex {
     }
 
     fn read_once(&mut self, data: &mut [u8]) -> Result<usize, Status> {
-        if self.protocol == NET && !self.probe_rx && self.driver.device.0.interrupt_status() == 0 {
-            return Ok(0);
-        }
         self.probe_rx = false;
         let reply = self.call(READ, &[], Self::deadline()?)?;
         if reply.is_empty() {
@@ -81,19 +84,19 @@ impl Duplex {
             self.ack_interrupt()?;
         }
         if flags & COMPLETE != 0 {
-            self.driver.device.0.notify_queue(0);
+            self.driver.borrow_mut().device.0.notify_queue(0);
         }
         Ok(len)
     }
 
     fn ack_interrupt(&mut self) -> Result<(), Status> {
         self.probe_rx = true;
-        self.driver.ack()
+        self.driver.borrow_mut().ack()
     }
 
     pub fn wait_input(&mut self, timeout: Instant) -> Result<(), Status> {
         if self.wait(WAIT, timeout).is_err() {
-            self.driver.recover()?;
+            self.driver.borrow_mut().recover()?;
             self.probe_rx = true;
         }
         Ok(())
@@ -124,9 +127,9 @@ impl Duplex {
             return Err(Status::INVALID_ARGS);
         }
         for part in data.chunks(CAPACITY) {
-            self.probe_rx |= self.driver.supervise()?;
+            self.probe_rx |= self.driver.borrow_mut().supervise()?;
             if let Err(error) = self.send_once(part) {
-                self.driver.recover()?;
+                self.driver.borrow_mut().recover()?;
                 self.probe_rx = true;
                 if self.protocol == NET {
                     return Err(error);
@@ -142,7 +145,7 @@ impl Duplex {
         if !self.call(WRITE, part, deadline)?.is_empty() {
             return Err(Status::PROTOCOL_MISMATCH);
         }
-        self.driver.device.0.notify_queue(1);
+        self.driver.borrow_mut().device.0.notify_queue(1);
         self.wait(COLLECT, deadline)
     }
 }

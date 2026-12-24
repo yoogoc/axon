@@ -197,6 +197,10 @@ pub struct PluginProcess {
 }
 
 impl PluginProcess {
+    pub fn scope_handle(&self) -> Handle {
+        self.scope.as_handle()
+    }
+
     pub fn driver(
         parent: Handle,
         image: &Elf<'_>,
