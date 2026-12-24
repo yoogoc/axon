@@ -33,6 +33,7 @@ enum Case {
     Port,
     Futex,
 }
+#[inline(never)]
 fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
     let caller = Box::new(process(root, "ipc-caller")?);
     let resources = caller
