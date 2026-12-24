@@ -15,6 +15,11 @@ use axon_vfsd::BlockDevice;
 use core::cell::RefCell;
 use core::fmt::{self, Write};
 
+#[allow(dead_code)]
+pub(crate) mod block_axi {
+    include!(concat!(env!("OUT_DIR"), "/axon_dev_block.rs"));
+}
+
 pub struct Services {
     pub processes: crate::process_group::Group<'static>,
     pub runtime: axon_rt::executor::Runtime,
@@ -99,6 +104,26 @@ pub struct Provider {
     pub(super) driver: Option<alloc::rc::Weak<RefCell<crate::devices::Driver>>>,
     pub(super) endpoint: OwnedHandle,
     scope: OwnedHandle,
+}
+
+#[derive(Clone)]
+struct BlockProvider {
+    id: alloc::string::String,
+    geometry: block_axi::Geometry,
+}
+
+impl block_axi::BlockServer for BlockProvider {
+    async fn get_id(&self, _: block_axi::GetIdRequest) -> block_axi::GetIdResponse {
+        self.id.clone()
+    }
+
+    async fn geometry(&self, _: block_axi::GeometryRequest) -> block_axi::GeometryResponse {
+        self.geometry.clone()
+    }
+
+    async fn open_queue(&self, _: block_axi::OpenQueueRequest) -> block_axi::OpenQueueResponse {
+        Err(block_axi::DeviceError::Io { code: 95 })
+    }
 }
 
 impl LifecycleBackend for Host {
@@ -195,6 +220,45 @@ fn scope_info(scope: Handle) -> Result<axon_abi::scope_info::ScopeInfo, Status> 
 }
 
 impl Services {
+    pub fn serve_block_control(&mut self) -> Result<(), Status> {
+        let id = self.block_id.clone()?;
+        let geometry = block_axi::Geometry {
+            block_size: axon_vfsd::SECTOR_SIZE as u32,
+            block_count: self.sectors,
+            read_only: true,
+        };
+        let endpoint = self
+            .realm
+            .provider_mut("dev.blk.0")
+            .ok_or(Status::NOT_FOUND)?
+            .endpoint
+            .try_clone()?;
+        let reactor = self.runtime.reactor();
+        self.runtime.spawn_local(async move {
+            let server = axon_rt::executor::Endpoint::new(&reactor, &endpoint, 2)?;
+            let provider = BlockProvider { id, geometry };
+            server
+                .serve(move |request| {
+                    let provider = provider.clone();
+                    async move {
+                        if !request.handles.is_empty() {
+                            return Err(Status::PROTOCOL_MISMATCH);
+                        }
+                        block_axi::dispatch(
+                            &provider,
+                            request.header.protocol,
+                            request.header.method,
+                            &request.payload,
+                        )
+                        .await
+                        .map_err(|_| Status::PROTOCOL_MISMATCH)
+                    }
+                })
+                .await
+        })?;
+        Ok(())
+    }
+
     pub fn start(
         scope: Handle,
         region: Handle,

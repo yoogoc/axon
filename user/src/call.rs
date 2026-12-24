@@ -317,6 +317,20 @@ impl Services {
             _ => self.realm.slot(key),
         }
         .ok_or(Status::NOT_FOUND)?;
+        if key == "dev.blk.0" {
+            use axon_axi::Message;
+            return match ordinal {
+                0 => Message::encode(&self.block_id.clone().map_err(|e| e)?)
+                    .map_err(|_| Status::PROTOCOL_MISMATCH),
+                1 => Message::encode(&crate::services::block_axi::Geometry {
+                    block_size: axon_vfsd::SECTOR_SIZE as u32,
+                    block_count: self.sectors,
+                    read_only: true,
+                })
+                .map_err(|_| Status::PROTOCOL_MISMATCH),
+                _ => Err(Status::NOT_SUPPORTED),
+            };
+        }
         if axon_rt::axi::protocol_id(slot)? != schema.protocol_id() {
             return Err(Status::PROTOCOL_MISMATCH);
         }

@@ -147,6 +147,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             &fs,
             kernel_log,
         )?;
+        host.serve_block_control()?;
         host.replay_patches(startup)?;
         host.processes = process_group::Group::start(
             scope,
