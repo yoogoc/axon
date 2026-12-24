@@ -816,7 +816,7 @@ fn check_writeback(term: &mut Terminal) -> Result<()> {
     )?;
     term.exact(
         &format!(r#"{file} | write {{"offset":4096,"data":[70,71]}}"#),
-        r#"{"Ok":"wrote 2"}"#,
+        r#"{"Ok":2}"#,
     )?;
     term.exact("call fs sync {}", r#"{"Ok":null}"#)?;
     term.exact(
