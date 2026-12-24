@@ -292,7 +292,7 @@ impl PluginProcess {
         // once; closing the controller on early return disposes partial loads.
         unsafe {
             let pages = match startup {
-                Startup::Driver { .. } => 16,
+                Startup::Driver { .. } => 20,
                 Startup::Provider | Startup::Interceptor => 128,
                 Startup::Instance(..) => 256,
                 // Keep one page of the command's 256 in the Channel owner's
@@ -391,7 +391,7 @@ impl PluginProcess {
             if let Some(bootstrap) = bootstrap {
                 let (budget_bytes, budget_objects, budget_handles, budget_pages) =
                     if matches!(startup, Startup::Driver { .. }) {
-                        (128 << 10, 8, 4, 16)
+                        (192 << 10, 8, 5, 20)
                     } else {
                         (1 << 20, 16, 12, 80)
                     };
