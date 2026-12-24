@@ -785,11 +785,36 @@ fn mount_profiles(release: bool) -> Result<()> {
     crate::image::prepare(release, &options.cmdline, options.profile)?;
     let (mut term, child, _) = launch(&options)?;
     check_mount_realms(&mut term)?;
+    check_writeback(&mut term)?;
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!(
         "MOUNT PROFILE PASS: read-only and absent tmpfs, AXI access, mount events and private bootstrap root"
     );
+    Ok(())
+}
+
+fn check_writeback(term: &mut Terminal) -> Result<()> {
+    let mount = r#"call fs mount {"device":"tmpfs","read_only":false}"#;
+    let file = format!(r#"{mount} | lookup {{"name":"dirty"}}"#);
+    term.exact(
+        &format!(r#"{mount} | create {{"name":"dirty","kind":"File","mode":384}} | write {{"offset":8192,"data":[65]}}"#),
+        r#"{"Ok":1}"#,
+    )?;
+    term.exact(
+        &format!(r#"{file} | mmap {{"offset":0,"length":8193,"writable":true}} | write {{"offset":4095,"data":[66,67]}} | write {{"offset":4096,"data":[68]}} | write {{"offset":8192,"data":[69]}}"#),
+        r#"[{"Ok":2},{"Ok":1},{"Ok":1}]"#,
+    )?;
+    term.exact("call fs sync {}", r#"{"Ok":null}"#)?;
+    term.exact(
+        &format!(r#"{file} | read {{"offset":4094,"len":4}}"#),
+        r#"{"Ok":[0,66,68,0]}"#,
+    )?;
+    term.exact(
+        &format!(r#"{file} | read {{"offset":8192,"len":4}}"#),
+        r#"{"Ok":[69]}"#,
+    )?;
+    println!("WRITEBACK PASS: cross-page stores, repeated writes and partial EOF drain");
     Ok(())
 }
 
