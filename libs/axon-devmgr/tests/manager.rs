@@ -120,9 +120,15 @@ fn manager_reports_atomic_rebind_immediately() {
     let mut tree = DeviceTree::new(1);
     tree.enumerate(FIRST).unwrap();
     tree.bind_driver(FIRST.name, 11).unwrap();
-    assert_eq!(describe(&tree, FIRST.name).unwrap().driver_instance, Some(11));
+    assert_eq!(
+        describe(&tree, FIRST.name).unwrap().driver_instance,
+        Some(11)
+    );
     tree.rebind_driver(FIRST.name, 11, 12).unwrap();
-    assert_eq!(describe(&tree, FIRST.name).unwrap().driver_instance, Some(12));
+    assert_eq!(
+        describe(&tree, FIRST.name).unwrap().driver_instance,
+        Some(12)
+    );
     assert_eq!(list(&tree)[0].driver_instance, Some(12));
 }
 

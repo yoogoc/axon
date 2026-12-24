@@ -122,11 +122,18 @@ impl DeviceTree {
     }
 
     pub fn driver_generation(&self, instance: u64) -> Option<u64> {
-        self.devices.iter().find(|entry| entry.driver_instance == Some(instance)).map(|entry| entry.generation)
+        self.devices
+            .iter()
+            .find(|entry| entry.driver_instance == Some(instance))
+            .map(|entry| entry.generation)
     }
 
     pub fn advance_driver(&mut self, instance: u64, previous: u64) -> Result<(), Error> {
-        let entry = self.devices.iter_mut().find(|entry| entry.driver_instance == Some(instance)).ok_or(Error::NotFound)?;
+        let entry = self
+            .devices
+            .iter_mut()
+            .find(|entry| entry.driver_instance == Some(instance))
+            .ok_or(Error::NotFound)?;
         if entry.generation != previous {
             return Err(Error::BindingMismatch);
         }
@@ -230,10 +237,20 @@ mod tests {
     #[test]
     fn membership_events_require_committed_changes_and_detached_workers() {
         let mut tree = DeviceTree::new(1);
-        let device = Device { name: "/bus/0", compatible: "test,device", irq: Some(78) };
+        let device = Device {
+            name: "/bus/0",
+            compatible: "test,device",
+            irq: Some(78),
+        };
         let added = tree.add(device).unwrap();
         assert_eq!(tree.add(device), Err(Error::Duplicate));
-        assert_eq!(tree.add(Device { name: "/bus/1", ..device }), Err(Error::Capacity));
+        assert_eq!(
+            tree.add(Device {
+                name: "/bus/1",
+                ..device
+            }),
+            Err(Error::Capacity)
+        );
         tree.bind_driver(device.name, 12).unwrap();
         tree.advance_driver(12, 1).unwrap();
         assert_eq!(tree.remove(device.name), Err(Error::BindingMismatch));
@@ -246,7 +263,15 @@ mod tests {
         assert_eq!(removed.irq, added.irq);
         assert_eq!(tree.remove(device.name), Err(Error::NotFound));
         assert!(tree.is_empty());
-        assert_eq!(tree.add(Device { irq: None, ..device }).unwrap().irq, None);
+        assert_eq!(
+            tree.add(Device {
+                irq: None,
+                ..device
+            })
+            .unwrap()
+            .irq,
+            None
+        );
     }
     #[test]
     fn enumerates_and_matches_devices() {
@@ -311,8 +336,18 @@ mod tests {
     #[test]
     fn unbind_instance_clears_only_owned_devices() {
         let mut tree = DeviceTree::new(2);
-        tree.enumerate(Device { name: "a", compatible: "v", irq: None }).unwrap();
-        tree.enumerate(Device { name: "b", compatible: "v", irq: None }).unwrap();
+        tree.enumerate(Device {
+            name: "a",
+            compatible: "v",
+            irq: None,
+        })
+        .unwrap();
+        tree.enumerate(Device {
+            name: "b",
+            compatible: "v",
+            irq: None,
+        })
+        .unwrap();
         tree.bind_driver("a", 7).unwrap();
         tree.bind_driver("b", 8).unwrap();
         assert_eq!(tree.unbind_instance(0), Err(Error::InvalidInstance));
@@ -325,7 +360,12 @@ mod tests {
     #[test]
     fn stale_generation_cannot_advance_a_restarted_device() {
         let mut tree = DeviceTree::new(1);
-        tree.enumerate(Device { name: "rng", compatible: "virtio,mmio", irq: None }).unwrap();
+        tree.enumerate(Device {
+            name: "rng",
+            compatible: "virtio,mmio",
+            irq: None,
+        })
+        .unwrap();
         tree.bind_driver("rng", 4).unwrap();
         tree.advance_driver(4, 1).unwrap();
         assert_eq!(tree.advance_driver(4, 1), Err(Error::BindingMismatch));
@@ -340,8 +380,18 @@ mod tests {
     #[test]
     fn rebind_is_atomic_and_rejects_stale_or_duplicate_instances() {
         let mut tree = DeviceTree::new(2);
-        tree.enumerate(Device { name: "a", compatible: "v", irq: None }).unwrap();
-        tree.enumerate(Device { name: "b", compatible: "v", irq: None }).unwrap();
+        tree.enumerate(Device {
+            name: "a",
+            compatible: "v",
+            irq: None,
+        })
+        .unwrap();
+        tree.enumerate(Device {
+            name: "b",
+            compatible: "v",
+            irq: None,
+        })
+        .unwrap();
         tree.bind_driver("a", 7).unwrap();
         tree.bind_driver("b", 8).unwrap();
         assert_eq!(tree.rebind_driver("a", 6, 9), Err(Error::BindingMismatch));

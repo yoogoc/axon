@@ -3,13 +3,13 @@
 extern crate alloc;
 mod ash;
 mod block_wire;
-mod duplex_wire;
-mod duplex;
 mod call;
 mod console;
 mod counter;
 mod devices;
 mod disk;
+mod duplex;
+mod duplex_wire;
 mod durable;
 mod editor;
 mod file_call;

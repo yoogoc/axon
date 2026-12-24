@@ -45,7 +45,10 @@ fn printable_packet_uses_one_console_write() {
     }
     let mut output = Writes::default();
     let mut packet = b"call events publish".as_slice();
-    assert_eq!(Editor::new().input_batch(&mut packet, &mut output), Ok(None));
+    assert_eq!(
+        Editor::new().input_batch(&mut packet, &mut output),
+        Ok(None)
+    );
     assert_eq!(output.0, ["call events publish"]);
 }
 
