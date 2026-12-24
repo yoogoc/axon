@@ -311,7 +311,7 @@ impl Services {
         self.runtime.spawn_local(async move {
             let server = axon_rt::executor::Endpoint::new(&reactor, &endpoint, 2)?;
             server
-                .serve_resources(move |request| {
+                .serve_axi_resources(move |request| {
                     let provider = provider.clone();
                     async move {
                         block_axi::dispatch_resources(
@@ -324,10 +324,10 @@ impl Services {
                             },
                         )
                         .await
-                        .map_err(|_| Status::PROTOCOL_MISMATCH)
                     }
                 })
                 .await
+                .inspect_err(|error| axon_rt::println!("vfsd: block control stopped: {error:?}"))
         })?;
         Ok(())
     }
