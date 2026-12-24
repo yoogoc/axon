@@ -361,20 +361,29 @@ impl PluginProcess {
             )?;
             let _ = send.into_raw();
             if let Some((address, physical, irq, port)) = driver {
-                use crate::rng_wire::{START, header};
                 let mut payload = [0; 16];
                 payload[..8].copy_from_slice(&address.to_le_bytes());
                 payload[8..].copy_from_slice(&physical.to_le_bytes());
                 let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];
+                let header = if protocol as u32 == crate::block_wire::PROTOCOL {
+                    crate::block_wire::header(crate::block_wire::START, 16)
+                } else {
+                    crate::rng_wire::header(crate::rng_wire::START, 16)
+                };
                 let ack = axon_sys::ipc::call_with_handles(
                     endpoint.as_handle(),
-                    header(START, 16),
+                    header,
                     &payload,
                     [irq, port],
                     &mut frame,
                     deadline()?,
                 )?;
-                if ack.header != header(START, 0) {
+                let expected = if protocol as u32 == crate::block_wire::PROTOCOL {
+                    crate::block_wire::header(crate::block_wire::START, 0)
+                } else {
+                    crate::rng_wire::header(crate::rng_wire::START, 0)
+                };
+                if ack.header != expected {
                     return Err(Status::PROTOCOL_MISMATCH);
                 }
             }
