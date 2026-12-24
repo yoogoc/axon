@@ -469,6 +469,14 @@ impl Services {
                 removed += 1;
             }
         }
+        for driver in self.drivers.values() {
+            driver
+                .upgrade()
+                .ok_or(Status::BAD_STATE)?
+                .borrow_mut()
+                .shutdown()?;
+        }
+        axon_rt::println!("devmgr: revoked {} slot claims", self.drivers.len());
         axon_rt::println!("events: observed {removed} service removals");
         Ok(())
     }

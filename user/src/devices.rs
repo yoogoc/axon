@@ -40,7 +40,7 @@ pub struct Device(
     pub Transport<Registers>,
     u16,
     Option<DmaWindow>,
-    Rc<axon_sys::OwnedHandle>,
+    Option<Rc<axon_sys::OwnedHandle>>,
 );
 
 struct DmaWindow {
@@ -84,6 +84,9 @@ impl DmaWindow {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if self.3.is_none() {
+            return;
+        }
         // Do not reclaim the driver's DMA pages while its queues are live.
         if let Err(error) = self.0.reset() {
             if let Some(page) = self.2.take() {
@@ -159,7 +162,7 @@ impl Driver {
             crate::duplex_wire::NET => ("dev.net.0", "virtio-net", 2),
             _ => return Err(Status::INVALID_ARGS),
         };
-        let realm_scope = device.3.clone();
+        let realm_scope = device.3.clone().ok_or(Status::BAD_STATE)?;
         let mut driver = Self {
             supervisor: axon_realmd::Supervisor::default(),
             features: device.0.negotiated_features(),
@@ -242,6 +245,21 @@ impl Driver {
         drop(self.irq.take());
         self.device.0.reset().map_err(driver_error)?;
         drop(self.device.2.take());
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), Status> {
+        self.retire()?;
+        self.device.3.take();
+        let handle = self.device.0.registers().0.as_handle();
+        unsafe {
+            axon_sys::scope_dispose(self.realm_scope.as_handle(), Instant(0))?;
+            if axon_sys::virtio_read(handle, 8) != Err(Status::BAD_STATE)
+                || axon_sys::virtio_write(handle, 0x70, 0) != Err(Status::BAD_STATE)
+            {
+                return Err(Status::BAD_STATE);
+            }
+        }
         Ok(())
     }
 
@@ -446,7 +464,20 @@ impl Devices {
                 8,
                 pages,
             )?);
-            axon_sys::virtio_claim(transport.registers().0.as_handle(), scope.as_handle())?;
+            let handle = transport.registers().0.as_handle();
+            if axon_sys::virtio_read(handle, 0x70) != Err(Status::ACCESS_DENIED)
+                || axon_sys::virtio_write(handle, 0x70, 0) != Err(Status::ACCESS_DENIED)
+                || axon_sys::virtio_claim(handle, self.scope) != Err(Status::ACCESS_DENIED)
+            {
+                return Err(Status::BAD_STATE);
+            }
+            axon_sys::virtio_claim(handle, scope.as_handle())?;
+            if axon_sys::virtio_claim(handle, scope.as_handle()) != Err(Status::BAD_STATE)
+                || axon_sys::virtio_read(handle, VirtioLayout::STRIDE) != Err(Status::ACCESS_DENIED)
+                || axon_sys::virtio_write(handle, 0x80, 0) != Err(Status::ACCESS_DENIED)
+            {
+                return Err(Status::BAD_STATE);
+            }
             Rc::new(scope)
         };
         transport
@@ -458,7 +489,12 @@ impl Devices {
             "devmgr: virtio-mmio[{i}] device={id} path=/virtio_mmio@{address:x} irq={}",
             self.layout.irqs[i]
         );
-        Ok(Device(transport, self.layout.irqs[i], None, realm_scope))
+        Ok(Device(
+            transport,
+            self.layout.irqs[i],
+            None,
+            Some(realm_scope),
+        ))
     }
 }
 
