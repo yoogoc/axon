@@ -1573,11 +1573,13 @@ fn driver_scope(term: &mut Terminal, key: &str) -> Result<(u64, u64)> {
 
 fn check_rebound(term: &mut Terminal, key: &str, generation: u64) -> Result<()> {
     let (instance, old) = driver_scope(term, key)?;
+    let budget = term.command("realm scope")?;
     term.check(
         &format!("realm driver crash {key}"),
         &format!("{key} generation={generation} healthy"),
     )?;
     let (current, fresh) = driver_scope(term, key)?;
+    term.exact("realm scope", &budget)?;
     if current != instance || old == fresh {
         return Err(
             format!("{key} must retain its declaration and replace its process scope").into(),
@@ -1665,20 +1667,20 @@ fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
     if boot.contains("devmgr: dev.net.0 worker=") != network
         || (network
             && !boot
-                .contains("devmgr: dev.net.0 worker=virtio-net queues=0,1 irq=bound dma_pages=2"))
-        || !boot.contains("devmgr: dev.rng.0 worker=virtio-rng queue=0 irq=bound dma_pages=1")
+                .contains("devmgr: dev.net.0 worker=virtio-net queues=0,1 irq=bound dma_pages=2 grant=one-shot"))
+        || !boot.contains("devmgr: dev.rng.0 worker=virtio-rng queue=0 irq=bound dma_pages=1 grant=one-shot")
     {
         return Err("network or RNG driver resources do not match profile".into());
     }
     for disk in ["dev.blk.0", "journal"] {
         if !boot.contains(&format!(
-            "devmgr: {disk} worker=virtio-blk queue=0 irq=bound dma_pages=1"
+            "devmgr: {disk} worker=virtio-blk queue=0 irq=bound dma_pages=1 grant=one-shot"
         )) {
             return Err(format!("missing isolated {disk} worker").into());
         }
     }
     if !boot
-        .contains("devmgr: dev.console.0 worker=virtio-console queues=0,1 irq=bound dma_pages=2")
+        .contains("devmgr: dev.console.0 worker=virtio-console queues=0,1 irq=bound dma_pages=2 grant=one-shot")
     {
         return Err("missing independent console driver".into());
     }

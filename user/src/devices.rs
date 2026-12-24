@@ -164,7 +164,9 @@ impl Driver {
         };
         driver.launch()?;
         let rings = if queues == 1 { "queue=0" } else { "queues=0,1" };
-        axon_rt::println!("devmgr: {key} worker={name} {rings} irq=bound dma_pages={queues}");
+        axon_rt::println!(
+            "devmgr: {key} worker={name} {rings} irq=bound dma_pages={queues} grant=one-shot"
+        );
         let driver = Rc::new(RefCell::new(driver));
         devices.drivers.insert(key, Rc::downgrade(&driver));
         Ok(driver)
@@ -177,8 +179,9 @@ impl Driver {
         let image = axon_boot::elf::Elf::parse(self.image, 183, 0x6000_0000)
             .map_err(|_| Status::INVALID_ARGS)?;
         let issuer = unsafe {
-            axon_sys::OwnedHandle::from_raw(axon_sys::dma_resource_restrict(
+            axon_sys::OwnedHandle::from_raw(axon_sys::dma_queue_grant(
                 self.authority.as_handle(),
+                self.queues,
             )?)
         };
         let window = self

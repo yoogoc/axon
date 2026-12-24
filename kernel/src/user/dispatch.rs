@@ -377,6 +377,9 @@ impl<H: Handler> Handler for Running<'_, H> {
     fn dma_resource_restrict(&mut self, resource: Handle) -> Result<Handle, Status> {
         self.basic.dma_resource_restrict(resource)
     }
+    fn dma_queue_grant(&mut self, resource: Handle, pages: u64) -> Result<Handle, Status> {
+        self.basic.dma_queue_grant(resource, pages)
+    }
     fn irq_create(&mut self, resource: Handle, number: u64) -> Result<Handle, Status> {
         let handle = self.basic.irq_create(resource, number)?;
         let object = self

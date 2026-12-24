@@ -2,7 +2,7 @@
 
 > 本文只盘点，不实现功能。
 >
-> 初始盘点基线：`50df3d9`。T2.6–T2.8 的驱动进展更新至 `9729f01`。进程插件的复现命令见[开发说明](../development.md#进程插件组合)。
+> 初始盘点基线：`50df3d9`。T2.6–T2.8 的驱动进展更新至 `cc28e59`。进程插件的复现命令见[开发说明](../development.md#进程插件组合)。
 > M2 阶段整体仍未完成，M3 尚未开始。
 
 ## 判定口径
@@ -48,7 +48,7 @@
 
 ### T2.6 新增内核接口
 
-1. **独立 driver DMA Resource**：驱动进程已绑定 IRQ；监督者销毁旧 Scope、检查 IRQ 撤销并在设备 reset 后释放 DMA pin。引导期十页固定映射及永久 pin 已移除，启动协议 method 8 不再传递队列物理地址。`test-devices --release` 已验证每个驱动按队列数使用一或两页。仍需按驱动 Realm 限制 DMA 授权；当前 pin 和部分 MMIO 操作仍由 init 管理。
+1. **独立 driver DMA Resource**：引导期十页固定映射及永久 pin 已移除。监督者为每代驱动调用 `dma_queue_grant`（系统调用 79），取得仅有 MANAGE 权限、不可再派生的一次性授权。内核限制窗口大小和对齐至一或两页，发布失败返还额度。驱动绑定 IRQ；监督者销毁旧 Scope、检查 IRQ 撤销并在设备 reset 后释放 pin。仍需按驱动 Realm 隔离授权；当前根授权、pin 和部分 MMIO 操作仍由 init 管理。
 2. **异常回收**：补充设备 reset 失败、重新授权失败和正常替换时的逐设备页与 pin 记账验证。进程异常恢复后的 Scope 总量检查不能替代这些测试。
 
 ### T2.7 devmgr
@@ -60,7 +60,7 @@
 
 ### T2.8 virtio 驱动
 
-`cargo xtask test-devices --release` 已通过 Minimal 三次启动与 Server 一次启动。控制台、RNG、根盘、日志盘和网卡均在进程故障后保留声明、替换 Scope，并发送 Failed → Rebound → Active。验收覆盖 RNG 第四次故障熔断、根盘五页映射、日志盘恢复后写入及重启回读、网卡恢复后 TCP 回显。
+`cargo xtask test-devices --release` 已通过 Minimal 三次启动与 Server 一次启动。控制台、RNG、根盘、日志盘和网卡均在进程故障后保留声明、替换 Scope，并发送 Failed → Rebound → Active。验收逐一比对五种驱动恢复前后的 `realm scope` 记账，并覆盖 RNG 第四次故障熔断、根盘五页映射、日志盘恢复后写入及重启回读、网卡恢复后 TCP 回显。
 
 1. 按 T2.6 的授权边界收敛宿主保留的硬件操作，并在 profile 中声明资源上限。
 2. 将宿主仍需周期检查的完成事件和异常通知接入统一等待路径，验证并发和空闲时行为。
