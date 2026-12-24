@@ -1114,7 +1114,18 @@ fn check_startup(
         MINIMAL_BUILTINS
     };
     let events = term.command("events")?;
-    let mut lines: Vec<_> = events.lines().collect();
+    let mut callbacks = events.lines();
+    for index in (32 - term.expected_claims)..32 {
+        let path = format!("/virtio_mmio@{:x}", 0xa000000 + index * 512);
+        let irq = 48 + index;
+        let expected = format!("device/added {path} virtio,mmio irq=Some({irq})");
+        if callbacks.next() != Some(expected.as_str())
+            || !boot.contains(&format!("path={path} irq={irq}"))
+        {
+            return Err(format!("missing device probe or callback: {expected}").into());
+        }
+    }
+    let mut lines: Vec<_> = callbacks.collect();
     if counter && lines.pop() != Some(counter_event(1, "Active").as_str()) {
         return Err(format!("missing restored interceptor: {events}").into());
     }
@@ -1737,6 +1748,10 @@ fn check_driver_replacement(term: &mut Terminal) -> Result<()> {
 }
 
 fn check_driver_recovery(term: &mut Terminal) -> Result<()> {
+    let devices = term.command("events device/added")?;
+    if devices.lines().count() != term.expected_claims {
+        return Err("wrong device addition count".into());
+    }
     let before = term.command("realm scope")?;
     check_rebound(term, "dev.console.0", 2)?;
     term.exact("realm scope", &before)?;
@@ -1754,6 +1769,8 @@ fn check_driver_recovery(term: &mut Terminal) -> Result<()> {
     term.exact(r#"call dev.rng.0 read {"len":16}"#, r#"{"Err":"NotReady"}"#)?;
     term.check("realm ls", "Failed generation=4 restarts=3")?;
     term.check("events service/removed", "service/removed dev.rng.0 id=")?;
+    term.exact("events device/added", &devices)?;
+    term.exact("events device/removed", "")?;
     term.check("call devmgr list {}", r#""driver_instance":null"#)?;
     if graph_snapshot(term)?.iter().any(|row| {
         row.bindings
@@ -2836,6 +2853,10 @@ fn shutdown(mut term: Terminal, mut child: ChildGuard) -> Result<()> {
     term.input.write_all(b"exit\r")?;
     let stopped = term.expect("Service host stopped", TIMEOUT)?;
     if !stopped.contains(&format!("events: observed {count} service removals"))
+        || !stopped.contains(&format!(
+            "events: observed {} device removals",
+            term.expected_claims
+        ))
         || !stopped.contains(&format!(
             "devmgr: revoked {} slot claims",
             term.expected_claims
