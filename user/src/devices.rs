@@ -245,8 +245,12 @@ impl Driver {
     }
 
     pub fn supervise(&mut self) -> Result<bool, Status> {
+        self.check_exception(Instant(0))
+    }
+
+    fn check_exception(&mut self, until: Instant) -> Result<bool, Status> {
         let process = self.process.as_ref().ok_or(Status::BAD_STATE)?;
-        if process.exception(Instant(0))?.is_none() {
+        if process.exception(until)?.is_none() {
             return Ok(false);
         }
         self.recover()?;
@@ -559,6 +563,29 @@ impl BlockWorker {
 }
 
 impl Rng {
+    pub fn crash(&mut self) -> Result<u32, Status> {
+        let endpoint = self.driver.endpoint()?;
+        let [lo, hi] = axon_abi::MsgHeader {
+            flags: axon_abi::MsgHeader::ONEWAY,
+            ..header(START, 0)
+        }
+        .words()?;
+        unsafe { axon_sys::ipc_send(endpoint, lo, hi, 0)? };
+        match self
+            .driver
+            .check_exception(crate::plugin_process::deadline()?)
+        {
+            Ok(true) => Ok(self.driver.supervisor.attempts() + 1),
+            Ok(false) => Err(Status::TIMED_OUT),
+            Err(Status::NO_RESOURCES)
+                if self.driver.supervisor.status() == axon_realmd::RestartStatus::CircuitOpen =>
+            {
+                Ok(0)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
         let device = devices.take(RNG_DEVICE_ID, 0, 0)?;
         Ok(Self {
