@@ -701,6 +701,10 @@ fn account_allocator<A: BlockAllocator>(account: &AccountRef<A>) -> ScopeAllocat
         },
     )
 }
+
+fn bootstrap_allocator<A: BlockAllocator>(account: &AccountRef<A>) -> ScopeAllocator<A> {
+    BudgetAllocator::new(account.backend.clone(), ScopeBudget { account: None })
+}
 impl<A: BlockAllocator> Drop for Scope<A> {
     fn drop(&mut self) {
         if self.dispose_on_drop {
