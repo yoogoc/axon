@@ -14,10 +14,16 @@ use axon_sys::OwnedHandle;
 use axon_vfsd::{BlockDevice, BlockError, Ext4Error, Ext4Fs, ROOT_INODE, SECTOR_SIZE};
 use core::{cell::RefCell, ops::ControlFlow};
 
-#[allow(dead_code)]
-mod root {
-    include!(concat!(env!("OUT_DIR"), "/axon_vfs_root.rs"));
-}
+mod root_stream;
+use alloc::boxed::Box;
+use axon_abi::{Handle, Rights};
+use axon_rt::executor::Reactor;
+use core::{
+    future::{Future, poll_fn},
+    pin::Pin,
+    task::{Poll, Waker},
+};
+use root_stream::{ENTRY, LIMIT, MAX_READ, layout, root};
 
 #[allow(dead_code)]
 mod block {
@@ -37,7 +43,102 @@ mod vfs {
 )]
 struct Vfsd;
 
-struct RootServer(RefCell<Ext4Fs<RootDisk>>);
+type Mount = Rc<RefCell<Ext4Fs<RootDisk>>>;
+type Stream = Pin<Box<dyn Future<Output = Result<(), Status>>>>;
+
+struct RootServer {
+    fs: Mount,
+    scope: Handle,
+    region: Handle,
+    reactor: Reactor,
+    streams: RefCell<Vec<Stream>>,
+    driver: RefCell<Option<Waker>>,
+}
+
+async fn serve_file(
+    fs: Mount,
+    inode: u32,
+    mut channel: MappedChannel,
+    reactor: Reactor,
+) -> Result<(), Status> {
+    let mut scratch = [0; ENTRY];
+    loop {
+        if reactor.channel(channel.end()).await? & signals::PEER_CLOSED != 0 {
+            return Ok(());
+        }
+        for _ in 0..layout()?.entries() {
+            let range = match channel
+                .ring_buffer()?
+                .pop_message::<root::Range>(&mut scratch)
+            {
+                Ok(range) => range,
+                Err(Status::SHOULD_WAIT) => break,
+                Err(error) => return Err(error),
+            };
+            let data =
+                if range.len > MAX_READ || range.offset.checked_add(range.len.into()).is_none() {
+                    Err(root::RootError::InvalidRange)
+                } else {
+                    let mut bytes = alloc::vec![0; range.len as usize];
+                    fs.borrow_mut()
+                        .read_at(inode, range.offset, &mut bytes)
+                        .map(|count| {
+                            bytes.truncate(count);
+                            Bytes(bytes)
+                        })
+                        .map_err(root_error)
+                };
+            channel
+                .ring_buffer()?
+                .push_message(&root::Chunk { data }, &mut scratch)?;
+            channel.notify()?;
+        }
+        reactor.sleep(1).await?;
+    }
+}
+
+impl RootServer {
+    async fn drive(&self) {
+        poll_fn(|cx| {
+            self.driver.replace(Some(cx.waker().clone()));
+            self.streams
+                .borrow_mut()
+                .retain_mut(|stream| stream.as_mut().poll(cx).is_pending());
+            Poll::<()>::Pending
+        })
+        .await
+    }
+
+    fn open_file(&self, inode: u32) -> Result<OwnedHandle, Status> {
+        let mut streams = self.streams.borrow_mut();
+        if streams.len() >= LIMIT {
+            return Err(Status::NO_RESOURCES);
+        }
+        let layout = layout()?;
+        let (channel, client) = unsafe {
+            let (left, right) =
+                axon_sys::chan_create(self.scope, layout.entries().into(), ENTRY as u64)?;
+            let server = OwnedHandle::from_raw(left);
+            let client = OwnedHandle::from_raw(right);
+            (
+                MappedChannel::map(self.region, server, layout, Side::A)?,
+                client,
+            )
+        };
+        let grant =
+            client.restrict(Rights::MAP | Rights::WAIT | Rights::SIGNAL | Rights::TRANSFER)?;
+        streams.push(Box::pin(serve_file(
+            self.fs.clone(),
+            inode,
+            channel,
+            self.reactor.clone(),
+        )));
+        if let Some(driver) = self.driver.take() {
+            driver.wake();
+        }
+        Ok(grant)
+    }
+}
 
 const QUEUE_ENTRIES: u64 = 8;
 const QUEUE_ENTRY: u64 = 64;
@@ -183,14 +284,14 @@ fn root_error(error: Ext4Error) -> root::RootError {
     }
 }
 
-impl root::RootServer for RootServer {
-    async fn read(&self, request: root::ReadRequest) -> root::ReadResponse {
+impl RootServer {
+    fn read_path(&self, request: root::ReadRequest) -> root::ReadResponse {
         if request.len > 3072 || request.offset.checked_add(request.len.into()).is_none() {
             return Err(root::RootError::InvalidRange);
         }
         let mut bytes = alloc::vec![0; request.len as usize];
         let count = self
-            .0
+            .fs
             .borrow_mut()
             .read_file(request.path, request.offset, &mut bytes)
             .map_err(root_error)?;
@@ -198,11 +299,11 @@ impl root::RootServer for RootServer {
         Ok(Bytes(bytes))
     }
 
-    async fn readdir(&self, request: root::ReaddirRequest) -> root::ReaddirResponse {
+    fn list(&self, request: root::ReaddirRequest) -> root::ReaddirResponse {
         if !(1..=12).contains(&request.limit) {
             return Err(root::RootError::InvalidRange);
         }
-        let mut fs = self.0.borrow_mut();
+        let mut fs = self.fs.borrow_mut();
         let directory = fs.resolve_path(request.path).map_err(root_error)?;
         let mut entries = Vec::new();
         let stop = fs
@@ -229,6 +330,44 @@ impl root::RootServer for RootServer {
     }
 }
 
+type Owned<T> = Packet<T, OwnedHandle>;
+
+impl root::RootResourceServer<OwnedHandle> for RootServer {
+    async fn read(&self, request: Owned<root::ReadRequest>) -> Owned<root::ReadResponse> {
+        Packet {
+            body: self.read_path(request.body),
+            handles: Vec::new(),
+        }
+    }
+
+    async fn readdir(&self, request: Owned<root::ReaddirRequest>) -> Owned<root::ReaddirResponse> {
+        Packet {
+            body: self.list(request.body),
+            handles: Vec::new(),
+        }
+    }
+
+    async fn open(&self, request: Owned<root::OpenRequest>) -> Owned<root::OpenResponse> {
+        let mut handles = Vec::new();
+        let body = self
+            .fs
+            .borrow_mut()
+            .resolve_path(request.body.path)
+            .map_err(root_error)
+            .and_then(|inode| {
+                if !inode.is_file() {
+                    return Err(root::RootError::NotFile);
+                }
+                handles.push(
+                    self.open_file(inode.number)
+                        .map_err(|_| root::RootError::Io)?,
+                );
+                Ok(HandleIndex(0))
+            });
+        Packet { body, handles }
+    }
+}
+
 impl Plugin for Vfsd {
     type Config = ();
 
@@ -249,21 +388,29 @@ impl Plugin for Vfsd {
         let fs = mount_root(ctx, &client, geometry.block_count)
             .await
             .inspect_err(|error| axon_rt::println!("vfsd: root mount failed: {error:?}"))?;
-        let server = Rc::new(RootServer(RefCell::new(fs)));
-        ctx.provide_remote("vfs.root", move |request| {
+        let server = Rc::new(RootServer {
+            fs: Rc::new(RefCell::new(fs)),
+            scope: ctx.scope()?,
+            region: ctx.region()?,
+            reactor: ctx.reactor()?,
+            streams: RefCell::new(Vec::new()),
+            driver: RefCell::new(None),
+        });
+        let driver = server.clone();
+        ctx.spawn(async move { driver.drive().await })?;
+        ctx.provide_remote_resources("vfs.root", move |request| {
             let server = server.clone();
             async move {
-                if !request.handles.is_empty() {
-                    return Err(Status::PROTOCOL_MISMATCH);
-                }
-                root::dispatch(
+                root::dispatch_resources(
                     server.as_ref(),
                     request.header.protocol,
                     request.header.method,
-                    &request.payload,
+                    Packet {
+                        body: request.payload,
+                        handles: request.handles,
+                    },
                 )
                 .await
-                .map_err(|_| Status::PROTOCOL_MISMATCH)
             }
         })?;
         let status = vfs::Status {
