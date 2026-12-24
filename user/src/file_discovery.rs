@@ -245,6 +245,20 @@ impl<'a> Session<'a> {
         Ok(fault)
     }
 
+    pub async fn wait_io(&self, reactor: &axon_rt::executor::Reactor) -> Result<(), Status> {
+        let stream = self.stream.borrow().wait_handle()?;
+        let Some(stream) = stream else {
+            return reactor.sleep(500_000).await;
+        };
+        axon_rt::select! {
+            ready = reactor.wait_signals(&stream, axon_abi::signals::READABLE | axon_abi::signals::PEER_CLOSED) => match ready {
+                Ok(_) | Err(Status::PEER_CLOSED) => Ok(()),
+                Err(error) => Err(error),
+            },
+            tick = reactor.sleep(500_000) => tick,
+        }
+    }
+
     fn poll_file(&self) -> Result<Option<u64>, Status> {
         let mut host = self.host.borrow_mut();
         if let Some(pager) = self.tmp_pager.borrow_mut().as_mut() {
