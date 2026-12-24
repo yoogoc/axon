@@ -33,6 +33,44 @@ fn create(parent: u64, name: &str) -> wire::CreateChildRealmRequest {
 }
 
 #[test]
+fn driver_realms_are_visible_but_cannot_inherit_delegate_or_be_removed_by_clients() {
+    let mut tree = Realm::from_plan(&RealmPlan::build(SERVICES).unwrap());
+    assert!(tree.attach_driver_realm("fs", PlanOnly).is_err());
+    tree.start_all().unwrap();
+    let driver = tree.attach_driver_realm("fs", PlanOnly).unwrap();
+    assert!(driver.is_driver());
+    assert_eq!(tree.resolve_path(ROOT, "/driver-fs"), Some(driver));
+    assert!(tree.attach_driver_realm("fs", PlanOnly).is_err());
+    assert!(tree.resolve(driver, "fs").is_none());
+    assert!(tree.namespace(driver).is_none());
+    assert!(tree.create_child_realm(driver, &[], PlanOnly).is_err());
+    assert!(tree.dispose_realm(driver).is_err());
+    let realm = driver.as_u64();
+    let manager = Manager::new(&mut tree, ROOT, &|_| panic!("unexpected revocation"))
+        .approve_disposal_once(realm);
+    assert_eq!(
+        ready(manager.describe(wire::DescribeRequest { realm }))
+            .unwrap()
+            .parent,
+        Some(0)
+    );
+    assert_eq!(
+        ready(manager.create_child_realm(create(realm, "nested"))),
+        Err(RealmError::PermissionDenied)
+    );
+    assert_eq!(
+        ready(manager.dispose_realm(wire::DisposeRealmRequest { realm })),
+        Err(RealmError::PermissionDenied)
+    );
+    assert_eq!(
+        ready(manager.create_child_realm(create(0, "client"))),
+        Ok(1)
+    );
+    tree.restart("fs").unwrap();
+    assert_eq!(tree.resolve_path(ROOT, "/driver-fs"), Some(driver));
+}
+
+#[test]
 fn subtree_authority_hides_ancestors_and_siblings_and_revokes_descendants_first() {
     let mut tree = Realm::from_plan(&RealmPlan::build(SERVICES).unwrap());
     let branch = tree.create_child_realm(ROOT, SERVICES, PlanOnly).unwrap();
