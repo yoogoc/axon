@@ -227,8 +227,7 @@ pub fn test_mounts(release: bool) -> Result<()> {
     let path = format!("target/test-vfsd-{}.journal", std::process::id());
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
-    let (mut term, child, _) = open_terminal(&options, false, None)?;
-    check_vfsd(&mut term)?;
+    let (mut term, child, _) = launch(&options)?;
     for (command, expected) in [
         (
             r#"call vfs.root read {"path":"/etc/motd","offset":0,"len":3}"#,
@@ -1205,6 +1204,23 @@ fn check_startup(
     let mounts = term.command("mount")?;
     if mounts.lines().ne(table.iter().map(String::as_str)) {
         return Err(format!("wrong mount table: {mounts}").into());
+    }
+    if network {
+        let first = lines
+            .iter()
+            .position(|line| line.starts_with("service/added supervisor "))
+            .ok_or("missing vfsd supervisor export")?;
+        let identity = lines[first]
+            .strip_prefix("service/added supervisor ")
+            .unwrap();
+        if lines.get(first + 1).copied()
+            != Some(format!("service/added vfs.root {identity}").as_str())
+            || lines.get(first + 2).copied()
+                != Some(format!("instance/state vfsd {identity} Active").as_str())
+        {
+            return Err(format!("inconsistent vfsd activation: {events}").into());
+        }
+        lines.drain(first..first + 3);
     }
     if lines.len() != expected * 2 + announcements.len() || lines[expected * 2..] != announcements {
         return Err(format!("missing or replayed startup notifications: {events}").into());
