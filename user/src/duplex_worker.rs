@@ -63,8 +63,19 @@ pub fn run(endpoint: Handle, protocol: u32) -> Result<(), Status> {
         match method {
             READ => {
                 reply = header(READ, 0);
+                output[0] = 0;
+                if network {
+                    match unsafe { axon_sys::port_wait(port.as_handle(), Instant(0)) } {
+                        Ok(_) => {
+                            output[0] = INTERRUPT;
+                            reply = header(READ, 1);
+                        }
+                        Err(Status::TIMED_OUT) => (),
+                        Err(error) => return Err(error),
+                    }
+                }
                 if let Some(len) = rx.poll().map_err(|_| Status::BAD_STATE)? {
-                    output[0] = COMPLETE;
+                    output[0] |= COMPLETE;
                     let len = if network {
                         ethernet_len(len).unwrap_or(0)
                     } else {

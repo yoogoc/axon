@@ -3,6 +3,7 @@ use axon_abi::{Instant, Status, ipc::MAX_FRAME};
 use axon_virtio::dma::CAPACITY;
 
 pub struct Duplex {
+    probe_rx: bool,
     pub device: Device,
     protocol: u32,
     process: Option<PluginProcess>,
@@ -20,6 +21,7 @@ impl Drop for Duplex {
 impl Duplex {
     pub fn new(device: Device, process: PluginProcess, protocol: u32) -> Self {
         Self {
+            probe_rx: true,
             device,
             protocol,
             process: Some(process),
@@ -60,17 +62,40 @@ impl Duplex {
     }
 
     pub fn read(&mut self, data: &mut [u8]) -> Result<usize, Status> {
+        if self.protocol == NET && !self.probe_rx && self.device.0.interrupt_status() == 0 {
+            return Ok(0);
+        }
+        self.probe_rx = false;
         let reply = self.call(READ, &[], Self::deadline()?)?;
         if reply.is_empty() {
             return Ok(0);
         }
         let len = reply.len() - 1;
-        if reply[0] != COMPLETE || len > data.len() {
+        let flags = reply[0];
+        if flags == 0
+            || flags & !(COMPLETE | INTERRUPT) != 0
+            || (flags & COMPLETE == 0 && len != 0)
+            || len > data.len()
+        {
             return Err(Status::PROTOCOL_MISMATCH);
         }
         data[..len].copy_from_slice(&reply[1..]);
-        self.device.0.notify_queue(0);
+        if flags & INTERRUPT != 0 {
+            self.ack_interrupt()?;
+        }
+        if flags & COMPLETE != 0 {
+            self.device.0.notify_queue(0);
+        }
         Ok(len)
+    }
+
+    fn ack_interrupt(&mut self) -> Result<(), Status> {
+        let status = self.device.0.interrupt_status();
+        if status != 0 {
+            self.device.0.acknowledge_interrupt(status);
+        }
+        self.probe_rx = true;
+        unsafe { axon_sys::irq_ack(self.device.1.as_handle()) }
     }
 
     pub fn wait_input(&mut self, timeout: Instant) -> Result<(), Status> {
@@ -86,11 +111,7 @@ impl Duplex {
                 return Err(Status::PROTOCOL_MISMATCH);
             }
             if flags & INTERRUPT != 0 {
-                let status = self.device.0.interrupt_status();
-                if status != 0 {
-                    self.device.0.acknowledge_interrupt(status);
-                }
-                unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
+                self.ack_interrupt()?;
             }
             if method == WAIT || flags & COMPLETE != 0 {
                 return Ok(());
