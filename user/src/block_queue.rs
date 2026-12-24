@@ -9,6 +9,17 @@ pub const ENTRIES: usize = 8;
 pub const ENTRY: usize = 64;
 pub const BUFFER: u64 = 4096;
 
+fn valid_read(lba: u64, len: u32, buf_off: u32, sectors: u64) -> bool {
+    let len = u64::from(len);
+    len != 0
+        && len.is_multiple_of(axon_vfsd::SECTOR_SIZE as u64)
+        && u64::from(buf_off)
+            .checked_add(len)
+            .is_some_and(|end| end <= BUFFER)
+        && lba < sectors
+        && len / axon_vfsd::SECTOR_SIZE as u64 <= sectors - lba
+}
+
 pub fn layout() -> Result<axon_abi::channel::Layout, Status> {
     axon_abi::channel::Layout::new(ENTRIES as u64, ENTRY as u64)
 }
@@ -25,13 +36,12 @@ impl Queue {
         let done = match request.operation {
             block_axi::Operation::Read => {
                 let len = request.len as usize;
-                if len == 0
-                    || !len.is_multiple_of(axon_vfsd::SECTOR_SIZE)
-                    || request.buf_off as u64 + request.len as u64 > BUFFER
-                    || request.lba >= self.worker.borrow().sector_count()
-                    || (len / axon_vfsd::SECTOR_SIZE) as u64
-                        > self.worker.borrow().sector_count() - request.lba
-                {
+                if !valid_read(
+                    request.lba,
+                    request.len,
+                    request.buf_off,
+                    self.worker.borrow().sector_count(),
+                ) {
                     block_axi::IoDone {
                         transferred: 0,
                         error: Some(block_axi::DeviceError::OutOfRange),
@@ -112,6 +122,27 @@ impl Queue {
             };
             self.complete(request)?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_read;
+
+    #[test]
+    fn read_bounds_require_aligned_nonempty_in_range_buffer() {
+        assert!(valid_read(0, 512, 0, 8));
+        assert!(valid_read(7, 512, 3584, 8));
+        assert!(!valid_read(0, 0, 0, 8));
+        assert!(!valid_read(0, 511, 0, 8));
+        assert!(!valid_read(8, 512, 0, 8));
+        assert!(!valid_read(7, 1024, 0, 8));
+        assert!(!valid_read(0, 512, 3585, 8));
+    }
+
+    #[test]
+    fn read_bounds_reject_overflowing_offsets() {
+        assert!(!valid_read(0, 512, u32::MAX, u64::MAX));
     }
 }
 
