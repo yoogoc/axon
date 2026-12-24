@@ -1146,7 +1146,7 @@ fn check_startup(
         || !seen.contains("fs")
         || !seen.contains("dev.rng.0")
         || !boot.contains("(ext4, ro), /etc/motd verified via PageRequest")
-        || !boot.contains("devmgr: 10 contiguous DMA pages, alignment 65536")
+        || !boot.contains("devmgr: dev.rng.0 worker=virtio-rng queue=0 irq=bound dma_pages=1")
         || !boot.contains("devmgr: dev.rng.0 returned 16 bytes")
     {
         return Err("wrong service announcement set".into());
@@ -1662,17 +1662,24 @@ fn check_entropy(term: &mut Terminal) -> Result<()> {
 }
 
 fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
-    if boot.contains("devmgr: dev.net.0 worker=virtio-net queues=0,1 irq=bound") != network {
-        return Err("network driver process does not match profile".into());
+    if boot.contains("devmgr: dev.net.0 worker=") != network
+        || (network
+            && !boot
+                .contains("devmgr: dev.net.0 worker=virtio-net queues=0,1 irq=bound dma_pages=2"))
+        || !boot.contains("devmgr: dev.rng.0 worker=virtio-rng queue=0 irq=bound dma_pages=1")
+    {
+        return Err("network or RNG driver resources do not match profile".into());
     }
     for disk in ["dev.blk.0", "journal"] {
         if !boot.contains(&format!(
-            "devmgr: {disk} worker=virtio-blk queue=0 irq=bound"
+            "devmgr: {disk} worker=virtio-blk queue=0 irq=bound dma_pages=1"
         )) {
             return Err(format!("missing isolated {disk} worker").into());
         }
     }
-    if !boot.contains("devmgr: dev.console.0 worker=virtio-console queues=0,1 irq=bound") {
+    if !boot
+        .contains("devmgr: dev.console.0 worker=virtio-console queues=0,1 irq=bound dma_pages=2")
+    {
         return Err("missing independent console driver".into());
     }
     use axon_axi::{

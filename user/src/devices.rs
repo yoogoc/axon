@@ -57,6 +57,9 @@ impl DmaWindow {
             let pin = OwnedHandle::from_raw(pin);
             let physical = addresses[0];
             if count != pages
+                || physical == 0
+                || !physical.is_multiple_of(size)
+                || physical.checked_add(size).is_none()
                 || (pages == 2 && physical.checked_add(DriverMemory::PAGE) != Some(addresses[1]))
             {
                 return Err(Status::BAD_STATE);
@@ -161,7 +164,7 @@ impl Driver {
         };
         driver.launch()?;
         let rings = if queues == 1 { "queue=0" } else { "queues=0,1" };
-        axon_rt::println!("devmgr: {key} worker={name} {rings} irq=bound");
+        axon_rt::println!("devmgr: {key} worker={name} {rings} irq=bound dma_pages={queues}");
         let driver = Rc::new(RefCell::new(driver));
         devices.drivers.insert(key, Rc::downgrade(&driver));
         Ok(driver)
