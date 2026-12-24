@@ -90,20 +90,6 @@ impl<T, A: AllocatorClone> Registry<T, A> {
         self.len -= 1;
         Some(value)
     }
-
-    pub fn trim_trailing_free(&mut self) {
-        while matches!(self.slots.last(), Some(Slot::Free(_))) {
-            self.slots.pop();
-        }
-        self.free = None;
-        for index in (0..self.slots.len()).rev() {
-            if let Slot::Free(next) = &mut self.slots[index] {
-                *next = self.free;
-                self.free = Some(index);
-            }
-        }
-        self.slots.shrink_to_fit();
-    }
     pub fn pop(&mut self) -> Option<T> {
         let index = self.head?;
         let Slot::Used { id, .. } = self.slots[index] else {

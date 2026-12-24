@@ -188,11 +188,13 @@ impl<A: BlockAllocator> Node<A> {
         let (removed, storage) = {
             let mut children = self.children.lock();
             let removed = children.remove(key);
-            children.trim_trailing_free();
-            (
-                removed,
-                None::<Registry<ScopedWeak<Self, A>, ScopeAllocator<A>>>,
-            )
+            let storage = (children.len() == 0).then(|| {
+                core::mem::replace(
+                    &mut *children,
+                    Registry::new_in(account_allocator(&self.account)),
+                )
+            });
+            (removed, storage)
         };
         drop((removed, storage));
     }
