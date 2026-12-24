@@ -20,8 +20,7 @@
 
 ### T2.2 AXI IDL
 
-1. 运行并记录远端 GitHub Actions 的 AXI compatibility workflow；当前只有本地检查证据，`PROGRESS.md` 明确记录远端 Actions 尚未实际运行。
-2. 将后续通用插件/资源协议接入同一套编译、反射、动态 codec 和 compatibility baseline，而不是只在现有协议集合上验证。
+远端 AXI compatibility 工作流已通过，见[验收记录](PROGRESS.md#t22-远端-axi-兼容性验收)。仍需将后续通用插件/资源协议接入同一套编译、反射、动态 codec 和 compatibility baseline。
 
 ### T2.3 `axon-plugin`
 
