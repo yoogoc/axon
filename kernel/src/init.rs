@@ -35,6 +35,7 @@ type Created = axon_process::CreatedProcess<A, RamFrames, Table>;
 pub(crate) struct VirtioDevice {
     header: axon_object::ObjectHeader<A>,
     pub slot: axon_hal::devices::VirtioSlot,
+    pub issuer: axon_abi::Koid,
     pub irq: u32,
     pub queues: u32,
     pub gate: axon_hal::sync::SpinLock<Option<axon_object::scope::ScopeControl<A>>>,
@@ -143,6 +144,7 @@ fn driver_memory(
                 Ok(VirtioDevice {
                     header,
                     slot,
+                    issuer: root.id(),
                     irq: irqs[index].into(),
                     queues,
                     gate: axon_hal::sync::SpinLock::new(None),

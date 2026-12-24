@@ -451,7 +451,7 @@ impl<H: Handler> Handler for Running<'_, H> {
             self.table
                 .lookup_object::<ScopeObject<SlabAllocator>>(scope, now, Rights::MANAGE)?;
         controller.with_scope(|owner| {
-            if owner.info().parent != self.owner.id() {
+            if owner.info().parent != device.issuer || owner.id() == self.owner.id() {
                 return Err(Status::ACCESS_DENIED);
             }
             let mut claim = device.gate.lock();
