@@ -33,12 +33,21 @@ impl<A: BlockAllocator + Send + Sync + 'static, C> Basic<'_, A, C> {
         object: axon_object::ObjectRef<A>,
         now: Instant,
     ) -> Result<Handle, Status> {
+        self.publish_with_rights(owner, object, now, axon_abi::Rights::ALL)
+    }
+    fn publish_with_rights(
+        &self,
+        owner: &Scope<A>,
+        object: axon_object::ObjectRef<A>,
+        now: Instant,
+        rights: axon_abi::Rights,
+    ) -> Result<Handle, Status> {
         use axon_object::capability::{CapTree, Grant};
         let cap = CapTree::new(
             owner,
             object,
             Grant {
-                rights: axon_abi::Rights::ALL,
+                rights,
                 badge: 0,
                 expiry: None,
             },
@@ -554,6 +563,16 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
             .ok_or(Status::BAD_HANDLE)?;
         let restricted = object.restrict(self.owner, &authority, now)?;
         self.publish(self.owner, restricted, now)
+    }
+    fn dma_queue_grant(&mut self, resource: Handle, pages: u64) -> Result<Handle, Status> {
+        use axon_abi::Rights;
+        let now = (self.clock)();
+        let authority = self.table.lookup(resource, now, Rights::MANAGE)?;
+        let object = (authority.object().as_ref() as &dyn core::any::Any)
+            .downcast_ref::<axon_object::resource::DmaResource<A>>()
+            .ok_or(Status::BAD_HANDLE)?;
+        let grant = object.queue_grant(self.owner, &authority, now, pages)?;
+        self.publish_with_rights(self.owner, grant, now, Rights::MANAGE)
     }
     fn irq_create(&mut self, resource: Handle, number: u64) -> Result<Handle, Status> {
         let number = u32::try_from(number).map_err(|_| Status::INVALID_ARGS)?;

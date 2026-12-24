@@ -23,6 +23,63 @@ fn issuer(f: &RwFixture, rights: Rights) -> Handle {
 }
 
 #[test]
+fn queue_grant_is_local_and_releases_pages_after_unpin() {
+    use axon_syscall::{Basic, Handler};
+    let fixture = RwFixture::new();
+    let resource = issuer(&fixture, Rights::MANAGE);
+    let read = issuer(&fixture, Rights::READ);
+    let mut basic = Basic::new(&fixture.caller, &fixture.table, || Instant(1)).unwrap();
+    let calls = fixture.calls();
+    assert_eq!(basic.dma_queue_grant(read, 1), Err(Status::ACCESS_DENIED));
+    assert_eq!(
+        basic.dma_queue_grant(resource, 3),
+        Err(Status::INVALID_ARGS)
+    );
+    let before = fixture.caller.info();
+    let mut warmed = None;
+    for pages in [1, 2, 1, 2] {
+        let queue = basic.dma_queue_grant(resource, pages).unwrap();
+        assert_eq!(
+            fixture
+                .table
+                .lookup(queue, Instant(1), Rights::MANAGE)
+                .unwrap()
+                .grant(),
+            grant(Rights::MANAGE)
+        );
+        assert_eq!(
+            basic.dma_resource_restrict(queue),
+            Err(Status::ACCESS_DENIED)
+        );
+        assert_eq!(basic.dma_queue_grant(queue, 1), Err(Status::ACCESS_DENIED));
+        let bytes = pages * 4096;
+        let create = |size| {
+            calls.create_contiguous(&fixture.caller, queue, size, bytes, fixture.source.clone())
+        };
+        assert_eq!(create(bytes + 1), Err(Status::ACCESS_DENIED));
+        let vmo = create(bytes).unwrap();
+        assert_eq!(create(bytes), Err(Status::NO_RESOURCES));
+        let mut mem = MockMemory::new(4096, 16);
+        let (pin, count) = calls
+            .pin(&fixture.caller, queue, vmo, 0, bytes, 4096, 2, &mut mem)
+            .unwrap();
+        assert_eq!(count, pages);
+        fixture.table.close(queue).unwrap();
+        fixture.table.close(vmo).unwrap();
+        assert_eq!(fixture.caller.info().quota.used.phys_pages, pages);
+        calls.unpin(pin).unwrap();
+        let after = fixture.caller.info();
+        assert_eq!(after.quota.used.phys_pages, before.quota.used.phys_pages);
+        assert_eq!(after.quota.used.objects, before.quota.used.objects);
+        assert_eq!(after.quota.used.handles, before.quota.used.handles);
+        assert_eq!(after.effects, before.effects);
+        assert_eq!(after.pending_charges, before.pending_charges);
+        assert_eq!(after, *warmed.get_or_insert(after));
+    }
+    fixture.recovered();
+}
+
+#[test]
 fn local_handles_and_typed_unpin_survive_resource_revocation() {
     let f = RwFixture::new();
     let resource = issuer(&f, Rights::ALL);
