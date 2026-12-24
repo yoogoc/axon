@@ -5,3 +5,11 @@ struct Status { device_id: string, block_size: u32, block_count: u64, read_only:
 protocol Supervisor {
     @effect(read) @idempotent status() -> Status;
 }
+
+enum RootError { NotFound, NotDirectory, NotFile, InvalidPath, InvalidRange, Io }
+struct Entry { name: string, inode: u32, next_cookie: u64 }
+
+protocol Root {
+    @effect(read) @idempotent read(path: string, offset: u64, len: u32) -> Result<bytes, RootError>;
+    @effect(read) @idempotent readdir(path: string, cookie: u64, limit: u32) -> Result<vec<Entry>, RootError>;
+}
