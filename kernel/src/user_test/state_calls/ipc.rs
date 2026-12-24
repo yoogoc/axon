@@ -891,6 +891,7 @@ fn slot_case_rebind_loop(
     filter_pc: u64,
 ) -> Result {
     use axon_object::endpoint::Endpoint;
+    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     let resources = client
         .created
         .process
