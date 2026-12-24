@@ -320,7 +320,7 @@ impl Services {
         if key == "dev.blk.0" {
             use axon_axi::Message;
             return match ordinal {
-                0 => Message::encode(&self.block_id.clone().map_err(|e| e)?)
+                0 => Message::encode(&self.block_id.clone()?)
                     .map_err(|_| Status::PROTOCOL_MISMATCH),
                 1 => Message::encode(&crate::services::block_axi::Geometry {
                     block_size: axon_vfsd::SECTOR_SIZE as u32,
