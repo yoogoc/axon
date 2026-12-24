@@ -838,7 +838,6 @@ fn slot_case_port_and_rebind(
     server_pc: u64,
     filter_pc: u64,
 ) -> Result {
-    use axon_object::endpoint::Endpoint;
     let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     let changed = client.start(calls::notify_take(slot, axon_abi::signals::PEER_CHANGED))?;
     if response::notify_take(client.reply(changed, Status::OK)?)
@@ -864,6 +863,23 @@ fn slot_case_port_and_rebind(
     if response::slot_protocol(client.reply(p, Status::OK)?) != Ok(protocol) {
         return Err("bound slot protocol changed");
     }
+    slot_case_rebind_loop(client, slot, a, b, call, ping, pong, server_pc, filter_pc)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn slot_case_rebind_loop(
+    client: &mut Client<'_>,
+    slot: Handle,
+    a: Handle,
+    b: Handle,
+    call: Call,
+    ping: u64,
+    pong: u64,
+    server_pc: u64,
+    filter_pc: u64,
+) -> Result {
+    use axon_object::endpoint::Endpoint;
     let resources = client
         .created
         .process
