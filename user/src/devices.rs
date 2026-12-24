@@ -337,6 +337,7 @@ impl BlockWorker {
         if len == 0 {
             self.device.0.notify_queue(0);
             let len = self.call(crate::block_wire::COLLECT, &[], &mut output)?;
+            unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
             if len != output.len() {
                 return Err(Status::BAD_STATE);
             }
@@ -364,6 +365,7 @@ impl BlockWorker {
         if len == 0 {
             self.device.0.notify_queue(0);
             let len = self.call(crate::block_wire::COLLECT, &[], &mut reply)?;
+            unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
             if len != reply.len() {
                 return Err(Status::BAD_STATE);
             }
