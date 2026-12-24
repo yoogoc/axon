@@ -39,13 +39,11 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                     let pager = &host.files.reader;
                     write!(host.console, "ext4 supplied={} prefetched={} hits={}\r\n", pager.supplied, pager.prefetched, pager.hits).map_err(|_| Status::BAD_STATE)?;
                 }
-                "realm" if matches!(arg, "driver crash dev.rng.0" | "driver crash dev.console.0") => {
+                "realm" if arg.starts_with("driver crash ") => {
                     use core::fmt::Write;
-                    let (key, result) = if arg == "driver crash dev.rng.0" {
-                        ("dev.rng.0", host.rng.crash())
-                    } else {
-                        ("dev.console.0", host.console.crash())
-                    };
+                    let key = arg[13..].trim();
+                    let result = host.drivers.get(key).and_then(alloc::rc::Weak::upgrade)
+                        .ok_or(Status::NOT_FOUND).and_then(|driver| driver.borrow_mut().crash());
                     match result {
                         Ok(0) => write!(host.console, "{key} circuit=open\r\n"),
                         Ok(generation) => write!(host.console, "{key} generation={generation} healthy\r\n"),
