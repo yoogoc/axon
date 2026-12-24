@@ -105,7 +105,22 @@ fn realm_queue_charges_the_target_and_publishes_both_handles_or_neither() {
         assert_eq!(info.quota.used, Quota::ZERO);
         assert_eq!((info.effects, info.pending_charges), (0, 0));
     }
-    let (vmo, pin, _) = create(scope, resource, 2).unwrap();
+    let baseline = fixture.caller.info();
+    let empty = controller.scope_info().unwrap();
+    let mut published = None;
+    for step in 0..128 {
+        fixture.backend.fail_after(step);
+        let result = create(scope, resource, 2);
+        fixture.backend.fail_after(usize::MAX);
+        if let Ok(handles) = result {
+            published = Some(handles);
+            break;
+        }
+        assert_eq!(result, Err(Status::NO_MEMORY), "allocation {step}");
+        assert_eq!(controller.scope_info().unwrap(), empty, "allocation {step}");
+        assert_eq!(fixture.caller.info(), baseline, "allocation {step}");
+    }
+    let (vmo, pin, _) = published.expect("queue must publish after all allocation sites");
     fixture.table.close(view).unwrap();
     fixture.table.close(scope).unwrap();
     assert_eq!(
