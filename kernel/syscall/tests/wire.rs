@@ -9,6 +9,8 @@ fn virtio_register_calls_reject_truncated_handles_and_values() {
     let mut backend = Backend::default();
     let device = Handle::from_raw(42);
     let read = request::virtio_read(device, u64::MAX);
+    let claim = request::virtio_claim(device, Handle::from_raw(43));
+    assert_eq!(response::virtio_claim(dispatch(&mut backend, claim)), Ok(()));
     let write = request::virtio_write(device, u64::MAX, u32::MAX);
     let bind = request::virtio_queue_bind(device, Handle::from_raw(43), Handle::from_raw(44), 1);
     assert_eq!(
@@ -25,6 +27,8 @@ fn virtio_register_calls_reject_truncated_handles_and_values() {
     );
     for (mut call, index) in [
         (read, 0),
+        (claim, 0),
+        (claim, 1),
         (write, 0),
         (write, 2),
         (bind, 0),
@@ -38,7 +42,7 @@ fn virtio_register_calls_reject_truncated_handles_and_values() {
             Reply::error(Status::INVALID_ARGS)
         );
     }
-    assert_eq!(backend.calls.len(), 3);
+    assert_eq!(backend.calls.len(), 4);
 }
 
 #[test]
@@ -355,6 +359,10 @@ impl Handler for Backend {
     fn virtio_write(&mut self, device: Handle, offset: u64, value: u32) -> Result<(), Status> {
         assert_eq!((offset, value), (u64::MAX, u32::MAX));
         self.operation("virtio_write", device)
+    }
+    fn virtio_claim(&mut self, device: Handle, scope: Handle) -> Result<(), Status> {
+        assert_eq!(scope.as_raw(), 43);
+        self.operation("virtio_claim", device)
     }
     fn virtio_queue_bind(
         &mut self,
@@ -985,15 +993,16 @@ fn public_numbers_rights_and_error_catalog_are_stable() {
             number::VIRTIO_READ,
             number::VIRTIO_WRITE,
             number::VIRTIO_QUEUE_BIND,
+            number::VIRTIO_CLAIM,
         ],
         [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
             46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
-            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84
+            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85
         ]
     );
-    assert_eq!(syscall::CALLS.len(), 85);
+    assert_eq!(syscall::CALLS.len(), 86);
     assert_eq!(syscall::CALLS[77].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[73].rights[0].rights, Rights::MANAGE);
     assert_eq!(syscall::CALLS[74].rights[0].rights, Rights::MANAGE);

@@ -467,6 +467,9 @@ impl<A: BlockAllocator + Send + Sync + 'static, C: FnMut() -> Instant> Handler f
         // The native adapter supplies its owned-RAM frame source.
         Err(Status::BAD_STATE)
     }
+    fn virtio_claim(&mut self, _: Handle, _: Handle) -> Result<(), Status> {
+        Err(Status::BAD_STATE)
+    }
     fn virtio_read(&mut self, _: Handle, _: u64) -> Result<u32, Status> {
         Err(Status::BAD_STATE)
     }
