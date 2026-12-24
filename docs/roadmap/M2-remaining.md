@@ -2,7 +2,7 @@
 
 > 本文只盘点，不实现功能。
 >
-> 当前基线：`main` 的 `50df3d9`。进程插件的复现命令见[开发说明](../development.md#进程插件组合)。
+> 初始盘点基线：`50df3d9`。T2.6–T2.8 的驱动进展更新至 `b3b5a19`。进程插件的复现命令见[开发说明](../development.md#进程插件组合)。
 > M2 阶段整体仍未完成，M3 尚未开始。
 
 ## 判定口径
@@ -48,23 +48,22 @@
 
 ### T2.6 新增内核接口
 
-1. **独立 driver DMA Resource**：当前 virtio 队列使用 init 预留的固定连续 DMA 映射；尚未按独立驱动 Realm 签发、限制和撤销 `Resource(DMA)`。现有宿主路径已保证队列绑定失败不消耗 DMA 页，并在设备销毁时避免 reset 错误导致 panic。
-2. **DMA 关闭回收**：驱动停止、崩溃、替换或 Scope disposal 后的 DMA VMO、pin、queue 和物理页回收尚未形成独立驱动生命周期验收；内核 `DmaPin` 已有 last-close、Scope disposal、保留 lease 和分配失败回收测试，virtio 宿主也已保证队列绑定失败不消耗 DMA 页。
-3. **设备 IRQ 内核接口的完整使用路径**：已有基础 syscall/对象能力，且内核测试覆盖重复绑定、Scope disposal 撤销、触发停止和 `ack` 失败；devmgr 已提供单设备旧实例校验后的原子 `rebind_driver`，但尚未把 IRQ 授权、绑定、转移、屏蔽和撤销接到独立驱动运行模型。`test-plugins --release` 与 `test-builtin-interceptors --release` 已在 QEMU 验证现有 init-host 路径正常退出。
+1. **独立 driver DMA Resource**：驱动进程已绑定 IRQ；监督者销毁旧 Scope、检查 IRQ 撤销并在设备 reset 后释放 DMA pin。仍需按驱动 Realm 限制 DMA 授权，并清理引导期固定映射。当前 pin 和部分 MMIO 操作仍由 init 管理。
+2. **异常回收**：补充设备 reset 失败、重新授权失败和正常替换时的逐设备页与 pin 记账验证。进程异常恢复后的 Scope 总量检查不能替代这些测试。
 
 ### T2.7 devmgr
 
-1. 为每个匹配设备真正创建独立 driver child Realm/process，而不是由 init 直接持有所有驱动实现。
+1. 已有独立进程和 Scope，仍需为每个匹配设备建立独立的 child Realm 与权限上限。
 2. 将 DTB 的 MMIO、IRQ 和必要的 DMA Resource 按最小权限交付给对应驱动，并在驱动结束或失败时回收。
-3. 完成 devmgr 对驱动实例的启动、异常监督、替换、解绑和资源撤销。
+3. 已支持异常重启、原 Slot 换绑和熔断解绑；仍需支持经授权的主动替换和失败回滚。
 4. 实现路线图预留的 `device/added`、`device/removed` 热插拔事件接口；virtio-mmio 当前不需要它，但能力尚未完成。
 
 ### T2.8 virtio 驱动
 
-1. 将 virtio-blk、virtio-net、virtio-console、virtio-rng 从 init/service host 内实现拆为独立、可监督的驱动进程。
-2. 将 virtqueue 的 DMA buffer、MMIO、IRQ 和配置空间访问绑定到每个驱动自己的 Resource/Scope，而不是复用 init 的引导期固定映射。
-3. 用 IRQ 驱动队列处理替代固定轮询，并验证驱动重启、关闭和异常退出后的队列及 DMA 回收。
-4. 维持现有 virtio-mmio 功能的同时，补齐独立驱动的启动 profile、sysgraph 资源显示和生命周期通知。
+`cargo xtask test-devices --release` 已通过 Minimal 三次启动与 Server 一次启动。控制台、RNG、根盘、日志盘和网卡均在进程故障后保留声明、替换 Scope，并发送 Failed → Rebound → Active。验收覆盖 RNG 第四次故障熔断、根盘五页映射、日志盘恢复后写入及重启回读、网卡恢复后 TCP 回显。
+
+1. 按 T2.6 的授权边界收敛宿主保留的硬件操作，并在 profile 中声明资源上限。
+2. 将宿主仍需周期检查的完成事件和异常通知接入统一等待路径，验证并发和空闲时行为。
 
 ### T2.9 vfsd 与文件系统
 
