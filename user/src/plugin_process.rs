@@ -318,7 +318,9 @@ impl PluginProcess {
             let driver = if let Startup::Driver { vmo, physical, irq } = startup {
                 let queues = match protocol as u32 {
                     crate::console_wire::PROTOCOL => 2,
-                    crate::block_wire::PROTOCOL | crate::rng_wire::PROTOCOL => 1,
+                    crate::block_wire::PROTOCOL
+                    | crate::block_wire::JOURNAL
+                    | crate::rng_wire::PROTOCOL => 1,
                     _ => return Err(Status::PROTOCOL_MISMATCH),
                 };
                 let address = axon_sys::vmar_map(
@@ -374,7 +376,7 @@ impl PluginProcess {
                 payload[8..].copy_from_slice(&physical.to_le_bytes());
                 let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];
                 let header = match protocol as u32 {
-                    crate::block_wire::PROTOCOL => {
+                    crate::block_wire::PROTOCOL | crate::block_wire::JOURNAL => {
                         crate::block_wire::header(crate::block_wire::START, 16)
                     }
                     crate::rng_wire::PROTOCOL => {
