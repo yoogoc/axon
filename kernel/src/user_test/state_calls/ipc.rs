@@ -755,7 +755,17 @@ fn slot_case(
     server_pc: u64,
     filter_pc: u64,
 ) -> Result {
-    // The wire protocol stays zero, but reflection must retain the upper bits.
+    let (slot, a, b, protocol) = slot_case_setup(client, target)?;
+    slot_case_tail(
+        client, target, slot, a, b, protocol, ping, pong, server_pc, filter_pc,
+    )
+}
+
+#[inline(never)]
+fn slot_case_setup(
+    client: &mut Client<'_>,
+    target: Handle,
+) -> Result<(Handle, Handle, Handle, u64)> {
     let protocol = 0xfedc_ba98_0000_0000;
     let p = client.start(calls::slot_create(target, 42, protocol))?;
     let slot = response::slot_create(client.reply(p, Status::OK)?).map_err(|_| "slot creation")?;
@@ -769,9 +779,7 @@ fn slot_case(
     };
     let a = make(0)?;
     let b = make(0)?;
-    slot_case_tail(
-        client, target, slot, a, b, protocol, ping, pong, server_pc, filter_pc,
-    )
+    Ok((slot, a, b, protocol))
 }
 
 #[inline(never)]
