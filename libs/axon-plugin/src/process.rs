@@ -43,6 +43,38 @@ impl Ctx {
     where
         F: core::future::Future<Output = Result<Vec<u8>, Status>> + 'static,
     {
+        self.register_provider(key, move |reactor, handle| async move {
+            let endpoint =
+                axon_rt::executor::Endpoint::new(&reactor, &handle, 1).expect("provider endpoint");
+            endpoint.serve(handler).await.expect("provider stopped");
+        })
+    }
+
+    pub fn provide_remote_resources<F>(
+        &self,
+        key: &str,
+        handler: impl FnMut(axon_rt::executor::Request) -> F + 'static,
+    ) -> Result<(), crate::Error>
+    where
+        F: core::future::Future<
+                Output = axon_axi::message::WireResult<axon_axi::rpc::Packet<Vec<u8>, OwnedHandle>>,
+            > + 'static,
+    {
+        self.register_provider(key, move |reactor, handle| async move {
+            let endpoint =
+                axon_rt::executor::Endpoint::new(&reactor, &handle, 1).expect("provider endpoint");
+            endpoint
+                .serve_axi_resources(handler)
+                .await
+                .expect("provider stopped");
+        })
+    }
+
+    fn register_provider<F: core::future::Future<Output = ()> + 'static>(
+        &self,
+        key: &str,
+        serve: impl FnOnce(axon_rt::executor::Reactor, Rc<OwnedHandle>) -> F,
+    ) -> Result<(), crate::Error> {
         if self.is_disposed() {
             return Err(crate::Error::Disposed);
         }
@@ -56,12 +88,7 @@ impl Ctx {
             .borrow()
             .clone()
             .ok_or(crate::Error::AlreadyRegistered)?;
-        let reactor = provider.reactor.clone();
-        self.spawn(async move {
-            let endpoint =
-                axon_rt::executor::Endpoint::new(&reactor, &handle, 1).expect("provider endpoint");
-            endpoint.serve(handler).await.expect("provider stopped");
-        })?;
+        self.spawn(serve(provider.reactor.clone(), handle))?;
         provider.endpoint.take();
         Ok(())
     }
