@@ -115,6 +115,7 @@ fn bootstrap_header() -> MsgHeader {
 }
 
 /// Complete the startup handshake before publishing the provider Slot.
+#[allow(clippy::too_many_arguments)]
 pub fn bootstrap(
     endpoint: &OwnedHandle,
     budget: OwnedHandle,

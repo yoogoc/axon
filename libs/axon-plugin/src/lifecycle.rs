@@ -1,7 +1,7 @@
 //! One Instance endpoint per plugin generation. Lifecycle requests are
 //! serialized; a slow import cannot race export or disposal.
 use crate::{Ctx, Error, Host, Plugin};
-use alloc::{rc::Rc, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use axon_abi::{Instant, Status};
 use axon_axi::{Message, rpc::Packet};
 use axon_rt::executor::{Endpoint, Reactor};
@@ -34,7 +34,7 @@ pub trait State {
 impl State for () {}
 
 enum Phase<P: Plugin> {
-    Pending(Ctx),
+    Pending(Box<Ctx>),
     Loading,
     Active(Host<P>),
     Disposing(Host<P>),
@@ -50,7 +50,7 @@ pub struct Instance<P: Plugin, S = ()> {
 impl<P: Plugin, S: State> Instance<P, S> {
     pub fn new(ctx: Ctx, state: S, reactor: Reactor) -> Self {
         Self {
-            phase: RefCell::new(Phase::Pending(ctx)),
+            phase: RefCell::new(Phase::Pending(Box::new(ctx))),
             state: RefCell::new(Some(Rc::new(state))),
             reactor,
         }
@@ -84,7 +84,7 @@ impl<P: Plugin, S: State> Instance<P, S> {
             }
         }
         let _applying = Applying(self);
-        let mut host = Host::<P>::start(ctx, config, Ok(snapshot));
+        let mut host = Host::<P>::start(*ctx, config, Ok(snapshot));
         if let Err(error) = host.take_apply_future().unwrap().await {
             return Err(match error {
                 Error::InvalidConfig => LifecycleError::InvalidConfig,

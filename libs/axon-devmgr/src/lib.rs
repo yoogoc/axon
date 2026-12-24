@@ -256,7 +256,10 @@ mod tests {
         assert_eq!(tree.remove(device.name), Err(Error::BindingMismatch));
         assert_eq!(tree.driver_generation(12), Some(2));
         tree.unbind_driver(device.name, 12).unwrap();
-        assert_eq!(tree.additions().collect::<Vec<_>>(), [added.clone()]);
+        assert_eq!(
+            tree.additions().collect::<Vec<_>>(),
+            core::slice::from_ref(&added)
+        );
         let removed = tree.remove(device.name).unwrap();
         assert_eq!(removed.path, added.path);
         assert_eq!(removed.compatible, added.compatible);
