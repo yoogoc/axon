@@ -20,7 +20,7 @@ use core::{
     fmt::{self, Write},
 };
 
-const LIMIT: usize = 32;
+const LIMIT: usize = 64;
 
 pub struct Observer<J> {
     endpoint: OwnedHandle,
@@ -228,6 +228,10 @@ impl Services {
     }
 
     pub fn announce(&mut self) {
+        let devices: alloc::vec::Vec<_> = self.inventory.additions().collect();
+        for device in devices {
+            self.notify(Notification::DeviceAdded(device));
+        }
         // Recovery selects a final generation before any boot announcements.
         let services: alloc::vec::Vec<_> = self.realm.instances().collect();
         for item in services {
@@ -441,6 +445,16 @@ impl Services {
                     )?,
                     Notification::LinkUp(e) => self.console.write_str(&e.iface)?,
                     Notification::LinkDown(e) => self.console.write_str(&e.iface)?,
+                    Notification::DeviceAdded(device) => write!(
+                        self.console,
+                        "{} {} irq={:?}",
+                        device.path, device.compatible, device.irq
+                    )?,
+                    Notification::DeviceRemoved(device) => write!(
+                        self.console,
+                        "{} {} irq={:?}",
+                        device.path, device.compatible, device.irq
+                    )?,
                 }
                 self.console.write_str("\r\n")?;
             }
@@ -525,6 +539,20 @@ impl Services {
                 .shutdown()?;
         }
         axon_rt::println!("devmgr: revoked {} slot claims", self.drivers.len());
+        let devices: alloc::vec::Vec<_> = self.inventory.additions().collect();
+        let count = devices.len();
+        for device in devices.into_iter().rev() {
+            let removed_device = self
+                .inventory
+                .remove(&device.path)
+                .map_err(|_| Status::BAD_STATE)?;
+            let event = Notification::DeviceRemoved(removed_device);
+            self.notify(event.clone());
+            if self.observer.recent.borrow().back() != Some(&event) {
+                return Err(Status::BAD_STATE);
+            }
+        }
+        axon_rt::println!("events: observed {count} device removals");
         axon_rt::println!("events: observed {removed} service removals");
         Ok(())
     }

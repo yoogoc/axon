@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 axon-abi = { path = "../axon-abi" }
+axon-events = { path = "../axon-events" }
 axon-axi = { path = "../axon-axi" }
 axon-virtio = { path = "../axon-virtio" }
 

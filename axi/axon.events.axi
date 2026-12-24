@@ -11,6 +11,8 @@ struct PatchApplied { patch_id: u64 }
 struct FsMounted { path: string, device: string, filesystem: string, read_only: bool }
 struct LinkUp { iface: string }
 struct LinkDown { iface: string }
+struct DeviceAdded { path: string, compatible: string, irq: option<u32> }
+struct DeviceRemoved { path: string, compatible: string, irq: option<u32> }
 
 enum Dispatch { Emit, Waterfall, Parallel, Serial, Bail }
 struct Event { name: string, realm: u64, payload: bytes, durable: bool }

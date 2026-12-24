@@ -38,6 +38,11 @@ cargo +nightly-2026-10-01 xtask check-arch
 候选启动失败时，监督进程重新加载上次成功的镜像，保留原 Slot、代号和驱动域，不保留旧进程内存或在途 I/O。
 仅 `test-devices` 的测试镜像包含故意返回错误启动应答的 `virtio-blk.next`，用于验证日志盘回滚后可继续写入。
 
+`events device/added` 显示启动时按槽位顺序枚举的设备，Minimal 为 4 个，Server 为 5 个。
+`device/added` 和 `device/removed` 是受保护的系统通知，载荷见 `axi/axon.events.axi`，包含路径、兼容类型和可选 IRQ。
+驱动重启、替换或熔断不改变设备清单。关机时先解绑驱动并撤销槽授权，再逆序移除设备，逐条核对订阅回调。
+ash 的 `events` 保留最近 64 条通知；普通 Bus 客户端不能发布或持久化这些系统事件。
+
 Apple Silicon 的普通启动默认 HVF，其他宿主默认 TCG；测试默认 TCG。
 TCG 测试使用固定指令时钟 `-icount shift=3,align=off,sleep=off`，验证虚拟计时与
 唤醒逻辑，避免宿主暂停 vCPU 导致偶发超过一个 tick。该模式不能用于硬件性能结论；

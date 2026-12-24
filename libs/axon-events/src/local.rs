@@ -66,6 +66,8 @@ pub mod names {
     pub const FS_MOUNTED: &str = "fs/mounted";
     pub const NET_LINK_UP: &str = "net/link-up";
     pub const NET_LINK_DOWN: &str = "net/link-down";
+    pub const DEVICE_ADDED: &str = "device/added";
+    pub const DEVICE_REMOVED: &str = "device/removed";
 }
 
 /// The event itself is the typed payload. Fan-out requires `Clone`; a

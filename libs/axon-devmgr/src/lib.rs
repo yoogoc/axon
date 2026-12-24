@@ -2,6 +2,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use axon_events::system::{DeviceAdded, DeviceRemoved};
 
 mod drivers;
 pub mod entropy;
@@ -33,6 +34,16 @@ struct Entry {
     generation: u64,
 }
 
+impl Entry {
+    fn added(&self) -> DeviceAdded {
+        DeviceAdded {
+            path: self.path.clone(),
+            compatible: self.compatible.into(),
+            irq: self.irq,
+        }
+    }
+}
+
 pub struct DeviceTree {
     capacity: usize,
     devices: Vec<Entry>,
@@ -49,6 +60,28 @@ impl DeviceTree {
             .iter()
             .position(|entry| entry.path == path)
             .ok_or(Error::NotFound)
+    }
+
+    pub fn additions(&self) -> impl ExactSizeIterator<Item = DeviceAdded> + '_ {
+        self.devices.iter().map(Entry::added)
+    }
+
+    pub fn add(&mut self, device: Device<'_>) -> Result<DeviceAdded, Error> {
+        self.enumerate(device)?;
+        Ok(self.devices.last().unwrap().added())
+    }
+
+    pub fn remove(&mut self, path: &str) -> Result<DeviceRemoved, Error> {
+        let index = self.index(path)?;
+        if self.devices[index].driver_instance.is_some() {
+            return Err(Error::BindingMismatch);
+        }
+        let entry = self.devices.remove(index);
+        Ok(DeviceRemoved {
+            path: entry.path,
+            compatible: entry.compatible.into(),
+            irq: entry.irq,
+        })
     }
 
     pub fn enumerate(&mut self, device: Device) -> Result<(), Error> {
@@ -194,6 +227,27 @@ impl DeviceTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn membership_events_require_committed_changes_and_detached_workers() {
+        let mut tree = DeviceTree::new(1);
+        let device = Device { name: "/bus/0", compatible: "test,device", irq: Some(78) };
+        let added = tree.add(device).unwrap();
+        assert_eq!(tree.add(device), Err(Error::Duplicate));
+        assert_eq!(tree.add(Device { name: "/bus/1", ..device }), Err(Error::Capacity));
+        tree.bind_driver(device.name, 12).unwrap();
+        tree.advance_driver(12, 1).unwrap();
+        assert_eq!(tree.remove(device.name), Err(Error::BindingMismatch));
+        assert_eq!(tree.driver_generation(12), Some(2));
+        tree.unbind_driver(device.name, 12).unwrap();
+        assert_eq!(tree.additions().collect::<Vec<_>>(), [added.clone()]);
+        let removed = tree.remove(device.name).unwrap();
+        assert_eq!(removed.path, added.path);
+        assert_eq!(removed.compatible, added.compatible);
+        assert_eq!(removed.irq, added.irq);
+        assert_eq!(tree.remove(device.name), Err(Error::NotFound));
+        assert!(tree.is_empty());
+        assert_eq!(tree.add(Device { irq: None, ..device }).unwrap().irq, None);
+    }
     #[test]
     fn enumerates_and_matches_devices() {
         let mut tree = DeviceTree::new(2);

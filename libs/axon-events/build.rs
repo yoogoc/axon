@@ -12,6 +12,8 @@ fn main() {
         "FsMounted",
         "LinkUp",
         "LinkDown",
+        "DeviceAdded",
+        "DeviceRemoved",
     ];
     let source = events.generate_rust_types(&names, &[&realm]).unwrap();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

@@ -46,4 +46,6 @@ notifications! {
     FsMounted => FS_MOUNTED,
     LinkUp => NET_LINK_UP,
     LinkDown => NET_LINK_DOWN,
+    DeviceAdded => DEVICE_ADDED,
+    DeviceRemoved => DEVICE_REMOVED,
 }
