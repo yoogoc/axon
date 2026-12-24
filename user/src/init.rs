@@ -2,6 +2,7 @@
 #![no_main]
 extern crate alloc;
 mod ash;
+mod block_wire;
 mod call;
 mod console;
 mod counter;

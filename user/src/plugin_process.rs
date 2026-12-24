@@ -204,11 +204,31 @@ impl PluginProcess {
         physical: u64,
         irq: &OwnedHandle,
     ) -> Result<Self, Status> {
-        Self::start(
+        Self::driver(
             parent,
             image,
             "virtio-rng",
-            crate::rng_wire::PROTOCOL.into(),
+            crate::rng_wire::PROTOCOL,
+            vmo,
+            physical,
+            irq,
+        )
+    }
+
+    pub fn driver(
+        parent: Handle,
+        image: &Elf<'_>,
+        name: &str,
+        protocol: u32,
+        vmo: Handle,
+        physical: u64,
+        irq: &OwnedHandle,
+    ) -> Result<Self, Status> {
+        Self::start(
+            parent,
+            image,
+            name,
+            protocol.into(),
             Startup::Driver { vmo, physical, irq },
         )
     }
