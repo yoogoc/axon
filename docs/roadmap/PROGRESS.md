@@ -1552,6 +1552,12 @@
 - **T2.3 声明式截获能力元数据**：`ae257f6` 为 `#[plugin]` 和 `plugin.toml` 增加 `intercept` 声明，交叉校验 key、协议、optional 语义，并将其编码为 `axon.realm.Manifest@1` 末尾的 `intercepts: vec<Service>` 字段；builtin manifest 显式使用空声明。该提交仅建立 authority ceiling，不自动授予 Slot、执行 `slot_intercept` 或实现通用 process injection。plugin macro / xtask / realmd 测试、AXI dynamic/evolution 测试、workspace 测试、格式检查、`git diff --check`、触及 crate 的 strict Clippy 及 `cargo xtask axi-check --baseline HEAD` 均通过；测试明确验证旧 Manifest body 必须经显式 `Transcoder` 补齐新字段后才能按新 typed schema 解码。
 - **仍待交付**：驱动、日志服务与 ash 同进程，设备轮询。通用插件注入、Realm 补丁与内置事件、通用资源型动态调用、独立驱动 DMA 授权与停机回收、长期多文件服务与多路并发 Stream、独立回写线程、其余文件系统和网络数据面、日志动态扩段与回收、profile 组合等尚不完整。
 
+## T2.2 远端 AXI 兼容性验收
+
+2026-12-24 复核 GitHub Actions 的 `AXI compatibility` 工作流。`main` 的设备事件合并 `460046f` 触发的[运行 51526131737](https://github.com/yoogoc/axon/actions/runs/51526131737/job/159241191712)中，事件基线检查、AXI 测试和 Git fixture 测试均成功。针对该次合并的上一版 `56560a7`，本地 `cargo xtask axi-check --baseline 56560a7` 也将 `axi/axon.events.axi` 判为兼容变更。
+
+驱动授权合并 `a4a0ec7` 的[运行 51543088102](https://github.com/yoogoc/axon/actions/runs/51543088102/job/159296518624)同样成功。本地 `cargo test --locked -p axon-axi` 通过 79 项，`cargo test --locked -p xtask axi::` 通过 4 项。这些结果仅覆盖 AXI 工作流，不代表独立的 Kernel 工作流通过。
+
 ## 后续阶段
 
 M3–M6 尚未开始。具体范围和验收标准以各阶段 roadmap 为准。
