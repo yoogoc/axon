@@ -177,9 +177,10 @@ pub fn run(
     memory: u64,
 ) -> Result<bool, Status> {
     let archive_pages = archive.len().div_ceil(PAGE) as u64;
+    const DRIVER_QUEUE_OBJECTS: u64 = 5 * 2;
     let quota = Quota {
         kernel_bytes: 36 << 20,
-        objects: 672,
+        objects: 672 + DRIVER_QUEUE_OBJECTS,
         handles: 608,
         phys_pages: 2304 + archive_pages,
     };
