@@ -14,7 +14,7 @@ use axon_vfsd::Inode;
 use core::cell::RefCell;
 
 #[allow(dead_code)]
-mod node {
+pub(crate) mod node {
     include!(concat!(env!("OUT_DIR"), "/axon_fs_node.rs"));
 }
 use node::*;
