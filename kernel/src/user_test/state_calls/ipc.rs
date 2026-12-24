@@ -174,7 +174,7 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
             .map_err(|_| "ipc anchor")?,
     );
     let irq = sync::disable_interrupts();
-    let result = (|| {
+    let mut result: Box<dyn FnMut() -> Result> = Box::new(|| {
         let mut client = Client {
             created: &caller,
             tasks: &mut tasks,
