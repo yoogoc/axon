@@ -759,7 +759,7 @@ fn slot_case(
     let (wrong, protocol) = slot_case_tail(client, target, slot, a, b, protocol)?;
     slot_case_port_setup(client, target, slot, a, wrong, protocol)?;
     let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
-    slot_case_rebind_loop(client, slot, a, b, call, ping, pong, server_pc, filter_pc)
+    slot_case_rebind_loop(client, slot, a, b, ping, pong, server_pc, filter_pc)
 }
 
 #[inline(never)]
