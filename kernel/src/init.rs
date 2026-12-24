@@ -192,7 +192,7 @@ pub fn run(
         Quota {
             kernel_bytes: 12 << 20,
             objects: 128,
-            handles: 176,
+            handles: 192,
             phys_pages: 512 + archive_pages,
         },
         "init",
