@@ -862,7 +862,23 @@ fn slot_case_tail(
             .map_err(|_| "old reply")?;
         client.finish(pending, Status::OK)?;
     }
+    slot_case_cleanup(client, slot, a, b)?;
     slot_case_intercept(client, slot, a, b, ping, pong, server_pc, filter_pc)
+}
+
+#[inline(never)]
+fn slot_case_cleanup(client: &mut Client<'_>, slot: Handle, a: Handle, b: Handle) -> Result {
+    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
+    client.invoke(calls::slot_quiesce(slot, 2), Status::INVALID_ARGS)?;
+    client.invoke(calls::slot_quiesce(slot, 1), Status::OK)?;
+    client.invoke(call, Status::SHOULD_WAIT)?;
+    client.invoke(calls::slot_quiesce(slot, 0), Status::OK)?;
+    client.invoke(calls::slot_unbind(slot), Status::OK)?;
+    client.invoke(calls::slot_quiesce(slot, 1), Status::NOT_FOUND)?;
+    client.invoke(calls::slot_unbind(slot), Status::NOT_FOUND)?;
+    client.invoke(call, Status::SHOULD_WAIT)?;
+    client.invoke(calls::slot_rebind(slot, b), Status::OK)?;
+    Ok(())
 }
 
 #[inline(never)]
@@ -878,21 +894,12 @@ fn slot_case_intercept(
     filter_pc: u64,
 ) -> Result {
     use axon_object::endpoint::Endpoint;
-    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     let resources = client
         .created
         .process
         .resources()
         .map_err(|_| "slot resources")?;
-    client.invoke(calls::slot_quiesce(slot, 2), Status::INVALID_ARGS)?;
-    client.invoke(calls::slot_quiesce(slot, 1), Status::OK)?;
-    client.invoke(call, Status::SHOULD_WAIT)?;
-    client.invoke(calls::slot_quiesce(slot, 0), Status::OK)?;
-    client.invoke(calls::slot_unbind(slot), Status::OK)?;
-    client.invoke(calls::slot_quiesce(slot, 1), Status::NOT_FOUND)?;
-    client.invoke(calls::slot_unbind(slot), Status::NOT_FOUND)?;
-    client.invoke(call, Status::SHOULD_WAIT)?;
-    client.invoke(calls::slot_rebind(slot, b), Status::OK)?;
+    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     let p = client.start(calls::slot_intercept(slot, a, 0))?;
     let id = response::slot_intercept(client.reply(p, Status::OK)?).map_err(|_| "intercept")?;
     let provider = resources
