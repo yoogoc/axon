@@ -23,6 +23,8 @@ mod dir {
 }
 
 type Owned<T> = Packet<T, OwnedHandle>;
+mod owner;
+pub use owner::{Operation, TmpOwner};
 fn plain<T>(body: T) -> Owned<T> {
     Packet {
         body,

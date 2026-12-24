@@ -1,11 +1,12 @@
 use crate::{
+    file_discovery::{Operation, TmpOwner},
     root_stream::{ENTRY, LIMIT, MAX_READ, layout, root},
     services::Services,
 };
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use axon_abi::{Rights, Status, channel::Side, signals};
 use axon_axi::{
-    message::HandleIndex,
+    message::{Bytes, HandleIndex},
     rpc::{CallError, Packet},
 };
 use axon_rt::{axi::Slot, channel::MappedChannel};
@@ -14,6 +15,7 @@ use axon_rt::{axi::Slot, channel::MappedChannel};
 pub(super) struct Files {
     next: u64,
     active: Vec<File>,
+    tmp: Vec<(u64, TmpOwner)>,
 }
 
 struct File {
@@ -32,6 +34,22 @@ impl Files {
     }
 
     fn execute(&mut self, host: &mut Services, args: &str) -> Result<String, Status> {
+        if let Some(name) = args
+            .strip_prefix("create /tmp/")
+            .or_else(|| args.strip_prefix("open /tmp/"))
+        {
+            let id = self.reserve_id()?;
+            let owner = match TmpOwner::open(host, name, args.starts_with("create "))? {
+                Ok(owner) => owner,
+                Err(error) => return Ok(error),
+            };
+            self.tmp.push((id, owner));
+            self.next = id;
+            return Ok(format!("opened {id}"));
+        }
+        if args.starts_with("create ") {
+            return Err(Status::ACCESS_DENIED);
+        }
         if let Some(path) = args.strip_prefix("open /") {
             return self.open(host, &format!("/{path}"));
         }
@@ -44,6 +62,42 @@ impl Files {
             .next()
             .and_then(|word| word.parse().ok())
             .ok_or(Status::INVALID_ARGS)?;
+        if let Some(index) = self.tmp.iter().position(|(key, _)| *key == id) {
+            let operation = match (method, words.next(), words.next(), words.next()) {
+                ("close", None, None, None) => {
+                    self.tmp.swap_remove(index);
+                    return Ok(format!("closed {id}"));
+                }
+                ("read", Some(offset), Some(len), None) => {
+                    let range = parse_range(offset, len)?;
+                    Operation::Read {
+                        offset: range.offset,
+                        len: range.len,
+                    }
+                }
+                ("write", Some(offset), Some(hex), None) => {
+                    if !hex.len().is_multiple_of(2)
+                        || hex.len() > MAX_READ as usize * 2
+                        || !hex.is_ascii()
+                    {
+                        return Err(Status::INVALID_ARGS);
+                    }
+                    let data = (0..hex.len())
+                        .step_by(2)
+                        .map(|start| {
+                            u8::from_str_radix(&hex[start..start + 2], 16)
+                                .map_err(|_| Status::INVALID_ARGS)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Operation::Write {
+                        offset: offset.parse().map_err(|_| Status::INVALID_ARGS)?,
+                        data: Bytes(data),
+                    }
+                }
+                _ => return Err(Status::INVALID_ARGS),
+            };
+            return self.tmp[index].1.perform(host, operation);
+        }
         let index = self
             .active
             .iter()
@@ -51,6 +105,7 @@ impl Files {
             .ok_or(Status::NOT_FOUND)?;
         let file = &mut self.active[index];
         let result = match (method, words.next(), words.next(), words.next()) {
+            ("write", _, _, _) => return Err(Status::ACCESS_DENIED),
             ("close", None, None, None) => {
                 self.active.swap_remove(index);
                 return Ok(format!("closed {id}"));
@@ -119,11 +174,15 @@ impl Files {
         Ok(format!("queued {total}"))
     }
 
-    fn open(&mut self, host: &mut Services, path: &str) -> Result<String, Status> {
-        if self.active.len() >= LIMIT {
+    fn reserve_id(&self) -> Result<u64, Status> {
+        if self.active.len() + self.tmp.len() >= LIMIT {
             return Err(Status::NO_RESOURCES);
         }
-        let id = self.next.checked_add(1).ok_or(Status::NO_RESOURCES)?;
+        self.next.checked_add(1).ok_or(Status::NO_RESOURCES)
+    }
+
+    fn open(&mut self, host: &mut Services, path: &str) -> Result<String, Status> {
+        let id = self.reserve_id()?;
         let slot = host.processes.slot("vfs.root").ok_or(Status::NOT_FOUND)?;
         let reactor = host.runtime.reactor();
         let client = root::RootClient {

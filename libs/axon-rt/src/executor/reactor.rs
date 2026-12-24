@@ -361,11 +361,15 @@ pub struct Runtime {
 impl Runtime {
     pub fn new(parent: Handle) -> Result<Self, Status> {
         let reactor = Reactor::new(parent)?;
+        Ok(Self::with_reactor(reactor))
+    }
+
+    pub fn with_reactor(reactor: Reactor) -> Self {
         let executor = Executor {
             bell: Arc::downgrade(&reactor.0.bell),
             ..Executor::default()
         };
-        Ok(Self { executor, reactor })
+        Self { executor, reactor }
     }
     pub fn reactor(&self) -> Reactor {
         self.reactor.clone()
