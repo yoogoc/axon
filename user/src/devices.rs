@@ -106,6 +106,9 @@ pub type DriverRef = Rc<RefCell<Driver>>;
 pub type Drivers = alloc::collections::BTreeMap<&'static str, Weak<RefCell<Driver>>>;
 
 pub struct Driver {
+    generation: u64,
+    original: &'static [u8],
+    candidate: Option<&'static [u8]>,
     supervisor: axon_realmd::Supervisor,
     features: u64,
     identity: u64,
@@ -124,9 +127,7 @@ pub struct Driver {
 
 impl Driver {
     pub fn generation(&self) -> Option<u64> {
-        self.process
-            .as_ref()
-            .map(|_| u64::from(self.supervisor.attempts()) + 1)
+        self.process.as_ref().map(|_| self.generation)
     }
 
     pub fn scope_handle(&self) -> Option<Handle> {
@@ -163,7 +164,11 @@ impl Driver {
             _ => return Err(Status::INVALID_ARGS),
         };
         let realm_scope = device.3.clone().ok_or(Status::BAD_STATE)?;
+        let original = fs.get(name).ok_or(Status::NOT_FOUND)?;
         let mut driver = Self {
+            generation: 1,
+            original,
+            candidate: fs.get(&alloc::format!("{name}.next")),
             supervisor: axon_realmd::Supervisor::default(),
             features: device.0.negotiated_features(),
             identity: Self::identity(&device, protocol)?,
@@ -173,7 +178,7 @@ impl Driver {
             irq_resource: devices.irq_resource.clone(),
             realm_scope,
             authority: devices.dma_resource.clone(),
-            image: fs.get(name).ok_or(Status::NOT_FOUND)?,
+            image: original,
             protocol,
             name,
             key,
@@ -280,6 +285,43 @@ impl Driver {
         if self.supervisor.take_due(now).is_none() {
             return Err(Status::NO_RESOURCES);
         }
+        let generation = self.generation.checked_add(1).ok_or(Status::NO_RESOURCES)?;
+        self.relaunch()?;
+        self.generation = generation;
+        axon_rt::println!(
+            "devmgr: {} recovered generation={} irq=bound dma=fresh",
+            self.key,
+            generation
+        );
+        Ok(())
+    }
+
+    pub fn replace(&mut self, expected: u64, target: &str) -> Result<u64, Status> {
+        if self.generation() != Some(expected) {
+            return Err(Status::BAD_STATE);
+        }
+        let generation = expected.checked_add(1).ok_or(Status::NO_RESOURCES)?;
+        let candidate = match target {
+            "original" => self.original,
+            "next" => self.candidate.ok_or(Status::NOT_FOUND)?,
+            _ => return Err(Status::INVALID_ARGS),
+        };
+        axon_boot::elf::Elf::parse(candidate, 183, 0x6000_0000)
+            .map_err(|_| Status::INVALID_ARGS)?;
+        self.retire()?;
+        let previous = core::mem::replace(&mut self.image, candidate);
+        if let Err(error) = self.relaunch() {
+            self.image = previous;
+            self.retire()?;
+            self.relaunch()?;
+            axon_rt::println!("devmgr: {} rolled back generation={expected}", self.key);
+            return Err(error);
+        }
+        self.generation = generation;
+        Ok(generation)
+    }
+
+    fn relaunch(&mut self) -> Result<(), Status> {
         let optional = if self.protocol == crate::block_wire::JOURNAL {
             1 << 5
         } else {
@@ -299,11 +341,6 @@ impl Driver {
             self.retire()?;
             return Err(error);
         }
-        axon_rt::println!(
-            "devmgr: {} recovered generation={} irq=bound dma=fresh",
-            self.key,
-            self.supervisor.attempts() + 1
-        );
         Ok(())
     }
 
@@ -654,7 +691,7 @@ impl BlockWorker {
 }
 
 impl Driver {
-    pub fn crash(&mut self) -> Result<u32, Status> {
+    pub fn crash(&mut self) -> Result<u64, Status> {
         if self.protocol != PROTOCOL && self.supervisor.attempts() >= 3 {
             return Err(Status::NO_RESOURCES);
         }
@@ -667,7 +704,7 @@ impl Driver {
         .words()?;
         unsafe { axon_sys::ipc_send(endpoint, lo, hi, 0)? };
         match self.check_exception(crate::plugin_process::deadline()?) {
-            Ok(true) => Ok(self.supervisor.attempts() + 1),
+            Ok(true) => Ok(self.generation),
             Ok(false) => Err(Status::TIMED_OUT),
             Err(Status::NO_RESOURCES)
                 if self.supervisor.status() == axon_realmd::RestartStatus::CircuitOpen =>
