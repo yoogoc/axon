@@ -819,6 +819,7 @@ fn slot_case_tail(
     client.invoke(batch, Status::OK)?;
     client.invoke(calls::slot_unbind(second), Status::OK)?;
     client.invoke(calls::handle_close(second), Status::OK)?;
+    client.invoke(calls::slot_unbind(slot), Status::OK)?;
     Ok((wrong, protocol))
 }
 
