@@ -35,7 +35,7 @@ mod runtime_test;
 mod services;
 mod tmp_pager;
 #[global_allocator]
-static HEAP: axon_rt::heap::Heap = axon_rt::heap::Heap::new();
+static HEAP: axon_rt::heap::Heap<96> = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, Status, ipc::RegisterMessage, syscall::number};
 use axon_boot::{BootFs, elf::Elf};
 
