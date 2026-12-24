@@ -213,6 +213,9 @@ impl<R: RegisterIo> Transport<R> {
             negotiated: 0,
         })
     }
+    pub fn registers(&self) -> &R {
+        &self.io
+    }
     pub fn info(&self) -> DeviceInfo {
         self.info
     }

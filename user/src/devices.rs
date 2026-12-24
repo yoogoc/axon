@@ -8,11 +8,23 @@ use axon_abi::{
 };
 use axon_devmgr::MatchedTransport;
 use axon_virtio::{
-    Error, Transport,
-    dma::{Mmio, Queue},
+    Error, RegisterIo, Transport,
     drivers::{BLOCK_DEVICE_ID, RNG_DEVICE_ID},
 };
 use core::cell::RefCell;
+
+pub struct Registers(axon_sys::OwnedHandle);
+
+impl RegisterIo for Registers {
+    fn read32(&self, offset: usize) -> u32 {
+        unsafe { axon_sys::virtio_read(self.0.as_handle(), offset as u64) }.expect("virtio read")
+    }
+
+    fn write32(&mut self, offset: usize, value: u32) {
+        unsafe { axon_sys::virtio_write(self.0.as_handle(), offset as u64, value) }
+            .expect("virtio write")
+    }
+}
 
 pub struct Devices {
     drivers: Drivers,
@@ -20,16 +32,16 @@ pub struct Devices {
     dma_resource: alloc::rc::Rc<axon_sys::OwnedHandle>,
     irq_resource: Rc<axon_sys::OwnedHandle>,
     layout: VirtioLayout,
-    available: [Option<MatchedTransport<Mmio>>; 32],
+    available: [Option<MatchedTransport<Registers>>; 32],
     inventory: axon_devmgr::DeviceTree,
     pending: Option<alloc::string::String>,
 }
-pub struct Device(pub Transport<Mmio>, u16, Option<DmaWindow>);
+pub struct Device(pub Transport<Registers>, u16, Option<DmaWindow>);
 
 struct DmaWindow {
     vmo: axon_sys::OwnedHandle,
     physical: u64,
-    _pin: axon_sys::OwnedHandle,
+    pin: axon_sys::OwnedHandle,
     _owner: Rc<axon_sys::OwnedHandle>,
 }
 
@@ -58,7 +70,7 @@ impl DmaWindow {
             Ok(Self {
                 vmo,
                 physical,
-                _pin: pin,
+                pin,
                 _owner: owner.clone(),
             })
         }
@@ -197,12 +209,14 @@ impl Driver {
             self.queues,
         )?);
         for index in 0..self.queues {
-            Queue::configure(
-                &mut self.device.0,
-                index as u32,
-                window.physical + index * DriverMemory::PAGE,
-            )
-            .map_err(driver_error)?;
+            unsafe {
+                axon_sys::virtio_queue_bind(
+                    self.device.0.registers().0.as_handle(),
+                    irq.as_handle(),
+                    window.pin.as_handle(),
+                    index as u32,
+                )?;
+            }
         }
         self.process = Some(PluginProcess::driver(
             self.realm_scope.as_handle(),
@@ -341,7 +355,6 @@ impl Devices {
     }
     /// # Safety
     /// Called once with the initial process's kernel-only bootstrap endpoint.
-    /// Its VMAR mappings must be retained while any driver is live.
     pub unsafe fn receive(
         endpoint: Handle,
         scope: Handle,
@@ -356,9 +369,11 @@ impl Devices {
         let mut available = core::array::from_fn(|_| None);
         for (i, slot) in available.iter_mut().enumerate() {
             let offset = i as u64 * VirtioLayout::STRIDE;
-            // SAFETY: the kernel validated the complete aperture. Construct each
-            // exclusive register view once; probing only reads identification.
-            let regs = unsafe { Mmio::new((memory.mmio + offset) as usize) };
+            let handle = memory.devices[i];
+            if handle == Handle::INVALID {
+                continue;
+            }
+            let regs = Registers(unsafe { axon_sys::OwnedHandle::from_raw(handle) });
             match Transport::new(regs) {
                 Ok(transport) => {
                     let path = alloc::format!("/virtio_mmio@{:x}", layout.base + offset);
