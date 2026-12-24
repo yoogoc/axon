@@ -167,7 +167,12 @@ pub fn create(name: &'static str, entry: extern "C" fn() -> !) -> Option<Context
     assert!(bank.initialized, "context backend not initialized");
     let slot = (1..CAPACITY)
         .find(|&slot| bank.slots[slot].is_none() && bank.generations[slot] != u64::MAX)?;
-    let stack = KernelStack::allocate(slot)?;
+    let size = if name.starts_with("axon_kernel::ktest_cases::") {
+        super::mmu::KTEST_STACK_SIZE
+    } else {
+        super::mmu::STACK_SIZE
+    };
+    let stack = KernelStack::allocate(slot, size)?;
     let mut registers = Registers {
         callee: [0; 12],
         sp: stack.bounds().end as u64,
