@@ -521,6 +521,7 @@ fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
         Ok(())
     });
     let result = operation();
+    drop(operation);
     // Native ktest does not unwind; reap every published client before errors.
     controller
         .request_dispose(Instant(0), crate::time::now())
