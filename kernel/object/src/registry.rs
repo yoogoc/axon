@@ -88,12 +88,22 @@ impl<T, A: AllocatorClone> Registry<T, A> {
         }
         self.free = Some(key.index);
         self.len -= 1;
-        if self.len == 0 {
-            self.slots.clear();
-            self.free = None;
-            self.slots.shrink_to_fit();
-        }
+        self.trim_free_tail();
         Some(value)
+    }
+
+    fn trim_free_tail(&mut self) {
+        while matches!(self.slots.last(), Some(Slot::Free(_))) {
+            self.slots.pop();
+        }
+        self.free = None;
+        for index in (0..self.slots.len()).rev() {
+            if let Slot::Free(next) = &mut self.slots[index] {
+                *next = self.free;
+                self.free = Some(index);
+            }
+        }
+        self.slots.shrink_to_fit();
     }
     pub fn pop(&mut self) -> Option<T> {
         let index = self.head?;
