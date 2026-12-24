@@ -47,6 +47,12 @@ impl Duplex {
     }
 
     pub fn read(&mut self, data: &mut [u8]) -> Result<usize, Status> {
+        if self.protocol == NET
+            && !self.probe_rx
+            && self.driver.borrow().device.0.interrupt_status() == 0
+        {
+            return Ok(0);
+        }
         self.probe_rx |= self.driver.borrow_mut().supervise()?;
         match self.read_once(data) {
             Ok(len) => Ok(len),
@@ -59,12 +65,6 @@ impl Duplex {
     }
 
     fn read_once(&mut self, data: &mut [u8]) -> Result<usize, Status> {
-        if self.protocol == NET
-            && !self.probe_rx
-            && self.driver.borrow().device.0.interrupt_status() == 0
-        {
-            return Ok(0);
-        }
         self.probe_rx = false;
         let reply = self.call(READ, &[], Self::deadline()?)?;
         if reply.is_empty() {

@@ -75,6 +75,7 @@ struct DiskFile {
     mapped: RefCell<MappedFile>,
 }
 pub struct Session<'a> {
+    next_service_poll: Cell<i64>,
     stream: RefCell<FileStream>,
     tmp_pager: RefCell<Option<crate::tmp_pager::TmpPager>>,
     group: Handle,
@@ -112,6 +113,7 @@ impl<'a> Session<'a> {
             .endpoint
             .try_clone()?;
         Ok(Self {
+            next_service_poll: Cell::new(0),
             group,
             realm,
             namespace,
@@ -234,8 +236,17 @@ impl<'a> Session<'a> {
         Ok(())
     }
     pub fn poll(&self) -> Result<Option<u64>, Status> {
+        let fault = self.poll_file()?;
+        let now = crate::devices::now_ms()?;
+        if now >= self.next_service_poll.get() {
+            self.next_service_poll.set(now.saturating_add(10));
+            crate::ash::poll_services(&mut self.host.borrow_mut())?;
+        }
+        Ok(fault)
+    }
+
+    fn poll_file(&self) -> Result<Option<u64>, Status> {
         let mut host = self.host.borrow_mut();
-        crate::ash::poll_services(&mut host)?;
         if let Some(pager) = self.tmp_pager.borrow_mut().as_mut() {
             pager.tick(&mut host.files.tmp)?;
         }
