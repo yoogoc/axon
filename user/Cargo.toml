@@ -29,6 +29,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "virtio-net"
+path = "src/virtio_net.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "virtio-console"
 path = "src/virtio_console.rs"
 test = false
