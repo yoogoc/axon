@@ -29,6 +29,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
             match cmd {
                 "" => {}
                 "help" => {
+                    host.console.send(b"file create /tmp/name | file write <id> <offset> <hex-bytes> (tmpfs only)\r\n")?;
                     host.console
                         .send(b"file batch <id> <offset> <len>, <id> <offset> <len> ...\r\n")?;
                     host.console.send(
