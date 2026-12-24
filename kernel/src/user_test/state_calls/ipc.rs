@@ -1,4 +1,5 @@
 use super::*;
+use alloc::boxed::Box;
 use axon_abi::{Handle, syscall::response};
 use axon_object::scope_object::ScopeObject;
 type Controller = ScopeObject<SlabAllocator>;
@@ -33,7 +34,7 @@ enum Case {
     Futex,
 }
 fn fixture(root: &Scope<SlabAllocator>, case: Case) -> Result {
-    let caller = process(root, "ipc-caller")?;
+    let caller = Box::new(process(root, "ipc-caller")?);
     let resources = caller
         .process
         .resources()
