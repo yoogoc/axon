@@ -234,8 +234,11 @@ impl BlockDevice for Disk {
         if sector > self.sectors || count > self.sectors - sector {
             return Err(BlockError::OutOfBounds);
         }
-        let max = (self.queue.as_ref().ok_or(BlockError::Io)?.capacity() - 17) / SECTOR_SIZE
-            * SECTOR_SIZE;
+        let max = if self.worker.is_some() {
+            SECTOR_SIZE
+        } else {
+            (self.queue.as_ref().ok_or(BlockError::Io)?.capacity() - 17) / SECTOR_SIZE * SECTOR_SIZE
+        };
         for chunk in out.chunks_mut(max) {
             self.read_chunk(sector, chunk)?;
             sector += (chunk.len() / SECTOR_SIZE) as u64;
