@@ -274,7 +274,9 @@ fn stress(scope: Handle, image: &[u8], host: &mut Services) -> Result<(), Status
             return Err(Status::BAD_STATE);
         }
         for key in 0..end as u64 {
-            crate::ash::poll_services(host)?;
+            if key.is_multiple_of(8) {
+                crate::ash::poll_services(host)?;
+            }
             if client.get(slot, key)? != value(key) {
                 return Err(Status::BAD_STATE);
             }
