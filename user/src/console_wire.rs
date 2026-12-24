@@ -14,3 +14,15 @@ pub fn header(method: u16, len: usize) -> MsgHeader {
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_headers_are_type_stable() {
+        assert_eq!(header(READ, 0).protocol, PROTOCOL);
+        assert_eq!(header(WRITE, 4).len, 4);
+        assert_ne!(header(WAIT, 8).method, READ);
+    }
+}
