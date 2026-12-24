@@ -306,6 +306,7 @@ pub struct Rng {
 }
 
 pub struct BlockWorker {
+    protocol: u32,
     frame: alloc::vec::Vec<u8>,
     device: Device,
     process: Option<PluginProcess>,
@@ -320,13 +321,35 @@ impl BlockWorker {
 
 impl BlockWorker {
     pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
+        Self::start(devices, fs, crate::block_wire::PROTOCOL)
+    }
+
+    pub fn journal(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
+        Self::start(devices, fs, crate::block_wire::JOURNAL)
+    }
+
+    fn start(
+        devices: &mut Devices,
+        fs: &axon_boot::BootFs<'static>,
+        protocol: u32,
+    ) -> Result<Self, Status> {
+        const READ_ONLY: u64 = 1 << 5;
+        const FLUSH: u64 = 1 << 9;
+        let (name, required, optional) = match protocol {
+            crate::block_wire::PROTOCOL => ("dev.blk.0", READ_ONLY, 0),
+            crate::block_wire::JOURNAL => ("journal", FLUSH, READ_ONLY),
+            _ => return Err(Status::INVALID_ARGS),
+        };
         let image = axon_boot::elf::Elf::parse(
             fs.get("virtio-blk").ok_or(Status::NOT_FOUND)?,
             183,
             0x6000_0000,
         )
         .map_err(|_| Status::INVALID_ARGS)?;
-        let mut device = devices.take(BLOCK_DEVICE_ID, 1 << 5, 0)?;
+        let mut device = devices.take(BLOCK_DEVICE_ID, required, optional)?;
+        if device.0.negotiated_features() & optional != 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
         let issuer = unsafe {
             axon_sys::OwnedHandle::from_raw(axon_sys::dma_resource_restrict(
                 devices.dma_resource.as_handle(),
@@ -339,14 +362,15 @@ impl BlockWorker {
             devices.scope,
             &image,
             "virtio-blk",
-            crate::block_wire::PROTOCOL,
+            protocol,
             page.vmo.as_handle(),
             page.physical,
             &device.1,
         )?;
         device.0.driver_ready().map_err(driver_error)?;
-        axon_rt::println!("devmgr: dev.blk.0 worker=virtio-blk queue=0 irq=bound");
+        axon_rt::println!("devmgr: {name} worker=virtio-blk queue=0 irq=bound");
         Ok(Self {
+            protocol,
             frame: alloc::vec![0; MAX_FRAME],
             device,
             process: Some(process),
@@ -356,6 +380,9 @@ impl BlockWorker {
 
     fn transfer(&mut self, method: u16, payload: &[u8], output: &mut [u8]) -> Result<(), Status> {
         use crate::block_wire::{COLLECT, header};
+        if !crate::block_wire::permits(self.protocol, header(method, payload.len())) {
+            return Err(Status::NOT_SUPPORTED);
+        }
         let process = self.process.as_ref().ok_or(Status::BAD_STATE)?;
         let endpoint = process.endpoint.as_handle();
         let deadline = Instant(
@@ -423,6 +450,20 @@ impl BlockWorker {
         payload[..8].copy_from_slice(&sector.to_le_bytes());
         payload[8..].copy_from_slice(&(output.len() as u32).to_le_bytes());
         self.transfer(crate::block_wire::READ, &payload, output)
+    }
+
+    pub fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> Result<(), Status> {
+        if sector >= self.sectors {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut payload = [0; 520];
+        payload[..8].copy_from_slice(&sector.to_le_bytes());
+        payload[8..].copy_from_slice(data);
+        self.transfer(crate::block_wire::WRITE, &payload, &mut [])
+    }
+
+    pub fn flush(&mut self) -> Result<(), Status> {
+        self.transfer(crate::block_wire::FLUSH, &[], &mut [])
     }
 }
 

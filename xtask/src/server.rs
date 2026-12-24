@@ -854,8 +854,23 @@ pub fn test_devices(release: bool) -> Result<()> {
         if profile == qemu::Profile::Server {
             check_log_write(&mut term, BOOT)?;
             check_kvd(&mut term, || Ok(()))?;
+            shutdown(term, child)?;
+        } else {
+            term.check(r#"call events publish {"event":{"name":"ash/disk","realm":0,"payload":[0,255,7],"durable":true},"mode":"Emit"}"#, r#"{"Ok":[]}"#)?;
+            let records = journal::range(&mut term, 0, 6)?;
+            if records.len() != 5
+                || records[4].kind != axon_realmd::journal::wire::EventKind::DurableEvent
+            {
+                return Err("journal worker did not append durable event".into());
+            }
+            shutdown(term, child)?;
+            let (mut term, child, boot) = launch(&options)?;
+            journal::backfill(&mut term, &boot, 5, MINIMAL_BUILTINS)?;
+            if journal::range(&mut term, 0, 5)? != records {
+                return Err("journal worker changed durable records across reboot".into());
+            }
+            shutdown(term, child)?;
         }
-        shutdown(term, child)?;
         std::fs::remove_file(path)?;
     }
     println!("DEVICES PASS");
@@ -1546,6 +1561,13 @@ fn check_entropy(term: &mut Terminal) -> Result<()> {
 }
 
 fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
+    for disk in ["dev.blk.0", "journal"] {
+        if !boot.contains(&format!(
+            "devmgr: {disk} worker=virtio-blk queue=0 irq=bound"
+        )) {
+            return Err(format!("missing isolated {disk} worker").into());
+        }
+    }
     if !boot.contains("devmgr: dev.console.0 worker=virtio-console queues=0,1 irq=bound") {
         return Err("missing independent console driver".into());
     }
