@@ -3,7 +3,8 @@
 extern crate alloc;
 mod ash;
 mod block_wire;
-mod console_wire;
+mod duplex_wire;
+mod duplex;
 mod call;
 mod console;
 mod counter;

@@ -292,7 +292,12 @@ impl PluginProcess {
         // once; closing the controller on early return disposes partial loads.
         unsafe {
             let pages = match startup {
-                Startup::Driver { .. } if protocol == u64::from(crate::console_wire::PROTOCOL) => {
+                Startup::Driver { .. }
+                    if matches!(
+                        protocol as u32,
+                        crate::duplex_wire::PROTOCOL | crate::duplex_wire::NET
+                    ) =>
+                {
                     24
                 }
                 Startup::Driver { .. } => 20,
@@ -317,7 +322,7 @@ impl PluginProcess {
             let (entry, sp) = axon_rt::loader::load(scope.as_handle(), region.as_handle(), image)?;
             let driver = if let Startup::Driver { vmo, physical, irq } = startup {
                 let queues = match protocol as u32 {
-                    crate::console_wire::PROTOCOL => 2,
+                    crate::duplex_wire::PROTOCOL | crate::duplex_wire::NET => 2,
                     crate::block_wire::PROTOCOL
                     | crate::block_wire::JOURNAL
                     | crate::rng_wire::PROTOCOL => 1,
@@ -382,8 +387,12 @@ impl PluginProcess {
                     crate::rng_wire::PROTOCOL => {
                         crate::rng_wire::header(crate::rng_wire::START, 16)
                     }
-                    crate::console_wire::PROTOCOL => {
-                        crate::console_wire::header(crate::console_wire::START, 16)
+                    crate::duplex_wire::PROTOCOL | crate::duplex_wire::NET => {
+                        crate::duplex_wire::header_for(
+                            protocol as u32,
+                            crate::duplex_wire::START,
+                            16,
+                        )
                     }
                     _ => return Err(Status::PROTOCOL_MISMATCH),
                 };

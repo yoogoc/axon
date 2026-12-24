@@ -93,17 +93,20 @@ fn driver_error(error: Error) -> Status {
     Status::BAD_STATE
 }
 impl Devices {
-    pub fn console_worker(
+    pub fn duplex_worker(
         &mut self,
         fs: &axon_boot::BootFs<'static>,
-    ) -> Result<(Device, PluginProcess), Status> {
-        let image = axon_boot::elf::Elf::parse(
-            fs.get("virtio-console").ok_or(Status::NOT_FOUND)?,
-            183,
-            0x6000_0000,
-        )
-        .map_err(|_| Status::INVALID_ARGS)?;
-        let mut device = self.take(axon_virtio::drivers::CONSOLE_DEVICE_ID, 0, 0)?;
+        mut device: Device,
+        protocol: u32,
+    ) -> Result<crate::duplex::Duplex, Status> {
+        let (key, name) = match protocol {
+            crate::duplex_wire::PROTOCOL => ("dev.console.0", "virtio-console"),
+            crate::duplex_wire::NET => ("dev.net.0", "virtio-net"),
+            _ => return Err(Status::INVALID_ARGS),
+        };
+        let image =
+            axon_boot::elf::Elf::parse(fs.get(name).ok_or(Status::NOT_FOUND)?, 183, 0x6000_0000)
+                .map_err(|_| Status::INVALID_ARGS)?;
         let issuer = unsafe {
             axon_sys::OwnedHandle::from_raw(axon_sys::dma_resource_restrict(
                 self.dma_resource.as_handle(),
@@ -116,16 +119,16 @@ impl Devices {
         let process = PluginProcess::driver(
             self.scope,
             &image,
-            "virtio-console",
-            crate::console_wire::PROTOCOL,
+            name,
+            protocol,
             window.vmo.as_handle(),
             window.physical,
             &device.1,
         )?;
         device.0.driver_ready().map_err(driver_error)?;
         device.0.notify_queue(0);
-        axon_rt::println!("devmgr: dev.console.0 worker=virtio-console queues=0,1 irq=bound");
-        Ok((device, process))
+        axon_rt::println!("devmgr: {key} worker={name} queues=0,1 irq=bound");
+        Ok(crate::duplex::Duplex::new(device, process, protocol))
     }
 
     pub fn resource_authority(&self, key: &str) -> Option<&axon_sys::OwnedHandle> {
