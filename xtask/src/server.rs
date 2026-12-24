@@ -228,6 +228,7 @@ pub fn test_mounts(release: bool) -> Result<()> {
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
     let (mut term, child, _) = launch(&options)?;
+    check_file_owners(&mut term)?;
     for (command, expected) in [
         (
             r#"call vfs.root read {"path":"/etc/motd","offset":0,"len":3}"#,
@@ -262,6 +263,33 @@ pub fn test_mounts(release: bool) -> Result<()> {
         "VFSD PASS: Server root reads, directory cookies and recovery after rejected requests"
     );
     mount_profiles(release)
+}
+
+fn check_file_owners(term: &mut Terminal) -> Result<()> {
+    term.exact("file open /etc", "file: NotFile")?;
+    term.exact("file open /etc/motd", "opened 1")?;
+    term.exact("file open /pages.txt", "opened 2")?;
+    term.exact("file open /etc/motd", "file: Status(-5)")?;
+    term.exact("file read 1 0 3", "[87, 101, 108]")?;
+    term.exact("file read 2 4094 4", "[65, 65, 66, 66]")?;
+    term.exact("file read 1 14 8", "[110, 10]")?;
+    term.exact("file close 1", "closed 1")?;
+    term.exact("file read 1 0 1", "file: Status(-10)")?;
+    term.exact("file read 2 16384 8", "[116, 97, 105, 108, 10]")?;
+    term.exact("file close 2", "closed 2")?;
+    let baseline = settled_scope(term)?;
+    for id in 3..=6 {
+        term.exact("file open /etc/motd", &format!("opened {id}"))?;
+        term.exact(&format!("file read {id} 16 8"), "[]")?;
+        term.exact(&format!("file close {id}"), &format!("closed {id}"))?;
+    }
+    let after = settled_scope(term)?;
+    if after != baseline {
+        return Err(format!("file owner scope drift: {baseline} -> {after}").into());
+    }
+    term.exact("file open /pages.txt", "opened 7")?;
+    println!("FILE OWNER PASS: interleaved reads, peer close, reuse and stable Scope");
+    Ok(())
 }
 
 pub fn test_plugins(release: bool) -> Result<()> {
