@@ -134,6 +134,43 @@ fn driver_issuers_require_one_matching_claim_and_no_outstanding_queue() {
 }
 
 #[test]
+fn driver_claim_is_released_by_scope_disposal() {
+    use axon_object::{
+        effect::EffectEntry,
+        resource::{DriverClaim, DriverClaims},
+    };
+    let backend = TestAllocator::new();
+    let root = Scope::root(
+        Quota {
+            objects: 32,
+            ..Quota::kernel_bytes(1024 * 1024)
+        },
+        backend.clone(),
+    )
+    .unwrap();
+    let child = root
+        .child(Quota {
+            objects: 8,
+            ..Quota::kernel_bytes(128 << 10)
+        })
+        .unwrap();
+    let claims = root.allocate_arc(DriverClaims::default()).unwrap();
+    claims.claim(child.id(), 78, 1).unwrap();
+    let target = child
+        .allocate_arc(DriverClaim::new(claims.clone(), child.id()))
+        .unwrap();
+    child
+        .register_effect(EffectEntry::DriverClaim(target))
+        .unwrap()
+        .persist();
+    child.begin_dispose();
+    child.try_finish_dispose().unwrap();
+    claims.claim(root.id(), 78, 1).unwrap();
+    drop((child, claims));
+    recovered(root, backend);
+}
+
+#[test]
 fn irq_authority_only_accepts_exact_platform_lines() {
     use axon_object::resource::IrqResource;
     let backend = TestAllocator::new();

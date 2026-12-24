@@ -35,6 +35,7 @@ pub enum EffectEntry<A: BlockAllocator> {
     SlotPublish(ScopedArc<dyn EffectTarget, A>),
     Intercept(ScopedArc<dyn EffectTarget, A>),
     IrqBind(ScopedArc<dyn EffectTarget, A>),
+    DriverClaim(ScopedArc<dyn EffectTarget, A>),
 }
 impl<A: BlockAllocator> Clone for EffectEntry<A> {
     fn clone(&self) -> Self {
@@ -47,6 +48,7 @@ impl<A: BlockAllocator> Clone for EffectEntry<A> {
             Self::SlotPublish(target) => Self::SlotPublish(target.clone()),
             Self::Intercept(target) => Self::Intercept(target.clone()),
             Self::IrqBind(target) => Self::IrqBind(target.clone()),
+            Self::DriverClaim(target) => Self::DriverClaim(target.clone()),
         }
     }
 }
@@ -70,7 +72,8 @@ impl<A: BlockAllocator> EffectEntry<A> {
             Self::Mapping(target)
             | Self::SlotPublish(target)
             | Self::Intercept(target)
-            | Self::IrqBind(target) => target.undo(),
+            | Self::IrqBind(target)
+            | Self::DriverClaim(target) => target.undo(),
         }
     }
 }
@@ -191,7 +194,7 @@ pub struct EffectRegistration<A: BlockAllocator> {
 impl<A: BlockAllocator> EffectRegistration<A> {
     /// Commit provisional ownership to the Scope. Drop still releases the weak
     /// journal reference, but the record remains for ordinary Scope disposal.
-    pub(crate) fn persist(mut self) {
+    pub fn persist(mut self) {
         self.key = None;
     }
 }

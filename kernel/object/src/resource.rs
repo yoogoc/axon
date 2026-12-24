@@ -2,6 +2,7 @@
 use crate::{
     KernelObject, ObjectBase, ObjectHeader,
     capability::CapRef,
+    effect::EffectTarget,
     scope::{Scope, ScopeBudget, ScopedArc},
 };
 use axon_abi::{Instant, Koid, ObjKind, Rights, Status};
@@ -72,6 +73,35 @@ impl DriverClaims {
             claims: self,
             index,
         })
+    }
+
+    pub fn release(&self, owner: Koid) -> bool {
+        let mut claims = self.0.lock();
+        let Some(entry) = claims
+            .iter_mut()
+            .find(|entry| entry.as_ref().is_some_and(|claim| claim.owner == owner))
+        else {
+            return false;
+        };
+        *entry = None;
+        true
+    }
+}
+
+pub struct DriverClaim<A: BlockAllocator> {
+    claims: ScopedArc<DriverClaims, A>,
+    owner: Koid,
+}
+
+impl<A: BlockAllocator + Send + Sync + 'static> DriverClaim<A> {
+    pub fn new(claims: ScopedArc<DriverClaims, A>, owner: Koid) -> Self {
+        Self { claims, owner }
+    }
+}
+
+impl<A: BlockAllocator + Send + Sync + 'static> EffectTarget for DriverClaim<A> {
+    fn undo(&self) {
+        self.claims.release(self.owner);
     }
 }
 
