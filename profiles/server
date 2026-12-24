@@ -5,7 +5,7 @@ drivers:
   - { key: dev.console.0, plugin: virtio-console, slot: 28, irq: 76, dma_pages: 2 }
   - { key: journal, plugin: virtio-blk, slot: 31, irq: 79, dma_pages: 1 }
   - { key: dev.net.0, plugin: virtio-net, slot: 27, irq: 75, dma_pages: 2 }
-process_bundles: [logd]
+process_bundles: [logd, vfsd]
 packages: [demo-instance, demo-counter]
 mount:
   /: { fs: ext4, dev: dev.blk.0, read_only: true }
