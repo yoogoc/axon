@@ -323,7 +323,20 @@ impl BlockWorker {
             payload,
             &mut frame,
             deadline()?,
-        )?;
+        );
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Ok(Some(report)) = process.exception(Instant(0)) {
+                    axon_rt::println!(
+                        "dev.blk.0 worker exception kind={:?} pc={:#x}",
+                        report.kind,
+                        report.pc
+                    );
+                }
+                return Err(error);
+            }
+        };
         if reply.payload.len() > output.len() {
             return Err(Status::NO_RESOURCES);
         }
