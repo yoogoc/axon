@@ -1,4 +1,4 @@
-use crate::devices::{Device, Devices, wait};
+use crate::devices::{BlockWorker, Device, Devices, wait};
 use crate::{file_pager::FilePager, files::Files};
 use alloc::string::String;
 use axon_abi::Status;
@@ -10,15 +10,23 @@ use axon_virtio::{
 };
 
 pub struct Disk {
-    device: Device,
-    queue: Queue,
+    device: Option<Device>,
+    queue: Option<Queue>,
     sectors: u64,
+    worker: Option<BlockWorker>,
 }
 
 impl Disk {
-    pub fn open(devices: &mut Devices) -> Result<Self, Status> {
+    pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
         const READ_ONLY: u64 = 1 << 5;
-        Self::attach(devices, READ_ONLY, 1)
+        let worker = BlockWorker::open(devices, fs)?;
+        let sectors = worker.sector_count();
+        Ok(Self {
+            device: None,
+            queue: None,
+            sectors,
+            worker: Some(worker),
+        })
     }
 
     fn attach(devices: &mut Devices, required: u64, pages: usize) -> Result<Self, Status> {
@@ -27,17 +35,23 @@ impl Disk {
         let sectors = u64::from(device.0.config32(0)) | (u64::from(device.0.config32(4)) << 32);
         device.0.driver_ready().map_err(|_| Status::BAD_STATE)?;
         Ok(Self {
-            device,
-            queue,
+            device: Some(device),
+            queue: Some(queue),
             sectors,
+            worker: None,
         })
     }
 
     /// Query the immutable serial before handing the root queue to ext4.
     pub fn get_id(&mut self) -> Result<String, Status> {
-        block::submit_get_id(&mut self.device.0, &mut self.queue).map_err(|_| Status::BAD_STATE)?;
-        let written = wait(&mut self.queue)?;
-        block::finish_get_id(&self.queue, written, &mut [0; block::ID_LEN])
+        if let Some(worker) = &mut self.worker {
+            return worker.get_id();
+        }
+        let device = self.device.as_mut().ok_or(Status::BAD_STATE)?;
+        let queue = self.queue.as_mut().ok_or(Status::BAD_STATE)?;
+        block::submit_get_id(&mut device.0, queue).map_err(|_| Status::BAD_STATE)?;
+        let written = wait(queue)?;
+        block::finish_get_id(queue, written, &mut [0; block::ID_LEN])
             .map(String::from)
             .map_err(|error| match error {
                 IdError::Unsupported => Status::NOT_SUPPORTED,
@@ -79,16 +93,23 @@ impl Disk {
     }
 
     fn read_chunk(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError> {
+        if let Some(worker) = &mut self.worker {
+            let output: &mut [u8; SECTOR_SIZE] =
+                out.try_into().map_err(|_| BlockError::Unaligned)?;
+            return worker
+                .read_sector(sector, output)
+                .map_err(|_| BlockError::Io);
+        }
         let mut header = [0; 16]; // VIRTIO_BLK_T_IN, reserved, sector
         header[8..].copy_from_slice(&sector.to_le_bytes());
         let status = 16 + out.len();
-        self.queue.write(0, &header).map_err(|_| BlockError::Io)?;
-        self.queue
-            .write(status, &[0xff])
-            .map_err(|_| BlockError::Io)?;
-        self.queue
+        let device = self.device.as_mut().ok_or(BlockError::Io)?;
+        let queue = self.queue.as_mut().ok_or(BlockError::Io)?;
+        queue.write(0, &header).map_err(|_| BlockError::Io)?;
+        queue.write(status, &[0xff]).map_err(|_| BlockError::Io)?;
+        queue
             .submit(
-                &mut self.device.0,
+                &mut device.0,
                 &[
                     Buffer {
                         offset: 0,
@@ -108,15 +129,15 @@ impl Disk {
                 ],
             )
             .map_err(|_| BlockError::Io)?;
-        let written = wait(&mut self.queue).map_err(|_| BlockError::Io)?;
+        let written = wait(queue).map_err(|_| BlockError::Io)?;
         let mut result = [0xff];
-        self.queue
+        queue
             .read(status, &mut result)
             .map_err(|_| BlockError::Io)?;
         if written != out.len() + 1 || result != [0] {
             return Err(BlockError::Io);
         }
-        self.queue.read(16, out).map_err(|_| BlockError::Io)
+        queue.read(16, out).map_err(|_| BlockError::Io)
     }
 }
 use axon_journald::volume::{self, Error, Sector};
@@ -146,16 +167,18 @@ impl JournalDisk {
         let mut header = [0; 16];
         header[0] = if data.is_some() { 1 } else { 4 }; // VIRTIO_BLK_T_OUT / FLUSH
         header[8..].copy_from_slice(&sector.to_le_bytes());
-        disk.queue.write(0, &header).map_err(|_| Error::Io)?;
+        let device = disk.device.as_mut().ok_or(Error::Io)?;
+        let queue = disk.queue.as_mut().ok_or(Error::Io)?;
+        queue.write(0, &header).map_err(|_| Error::Io)?;
         let mut len = header.len();
         if let Some(data) = data {
-            disk.queue.write(len, data).map_err(|_| Error::Io)?;
+            queue.write(len, data).map_err(|_| Error::Io)?;
             len += data.len();
         }
-        disk.queue.write(len, &[0xff]).map_err(|_| Error::Io)?;
-        disk.queue
+        queue.write(len, &[0xff]).map_err(|_| Error::Io)?;
+        queue
             .submit(
-                &mut disk.device.0,
+                &mut device.0,
                 &[
                     Buffer {
                         offset: 0,
@@ -170,9 +193,9 @@ impl JournalDisk {
                 ],
             )
             .map_err(|_| Error::Io)?;
-        let written = wait(&mut disk.queue).map_err(|_| Error::Io)?;
+        let written = wait(queue).map_err(|_| Error::Io)?;
         let mut status = [0xff];
-        disk.queue.read(len, &mut status).map_err(|_| Error::Io)?;
+        queue.read(len, &mut status).map_err(|_| Error::Io)?;
         if written != 1 || status != [0] {
             return Err(Error::Io);
         }
@@ -211,7 +234,8 @@ impl BlockDevice for Disk {
         if sector > self.sectors || count > self.sectors - sector {
             return Err(BlockError::OutOfBounds);
         }
-        let max = (self.queue.capacity() - 17) / SECTOR_SIZE * SECTOR_SIZE;
+        let max = (self.queue.as_ref().ok_or(BlockError::Io)?.capacity() - 17) / SECTOR_SIZE
+            * SECTOR_SIZE;
         for chunk in out.chunks_mut(max) {
             self.read_chunk(sector, chunk)?;
             sector += (chunk.len() / SECTOR_SIZE) as u64;
