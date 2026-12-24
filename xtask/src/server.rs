@@ -1546,6 +1546,9 @@ fn check_entropy(term: &mut Terminal) -> Result<()> {
 }
 
 fn check_devices(term: &mut Terminal, boot: &str, network: bool) -> Result<()> {
+    if !boot.contains("devmgr: dev.console.0 worker=virtio-console queues=0,1 irq=bound") {
+        return Err("missing independent console driver".into());
+    }
     use axon_axi::{
         Message,
         dynamic::{self, Part},
