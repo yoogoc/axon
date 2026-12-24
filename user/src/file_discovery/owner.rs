@@ -65,11 +65,18 @@ impl TmpOwner {
             return Err(Status::INVALID_ARGS);
         }
         let scope = unsafe {
-            OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 1 << 20, 24, 16, 0)?)
+            OwnedHandle::from_raw(
+                axon_sys::scope_create(host.scope, 1 << 20, 24, 16, 0)
+                    .inspect_err(|error| axon_rt::println!("tmpfs: owner scope: {error:?}"))?,
+            )
         };
-        let mut runtime = Runtime::new(scope.as_handle())?;
+        let mut runtime = Runtime::new(scope.as_handle())
+            .inspect_err(|error| axon_rt::println!("tmpfs: owner runtime: {error:?}"))?;
         let reactor = runtime.reactor();
-        let session = Session::new(host, scope.as_handle(), axon_realmd::RealmId::ROOT)?;
+        let session = Session::new(host, scope.as_handle(), axon_realmd::RealmId::ROOT)
+            .inspect_err(|error| {
+                axon_rt::println!("tmpfs: publish directory and node: {error:?}")
+            })?;
         let read_only = !create
             && session
                 .namespace
@@ -88,7 +95,8 @@ impl TmpOwner {
                         read_only,
                     }))
                     .await
-                    .map_err(transport)?;
+                    .map_err(transport)
+                    .inspect_err(|error| axon_rt::println!("tmpfs: mount: {error:?}"))?;
                 let slot = match grant(mount)? {
                     Ok(slot) => slot,
                     Err(error) => return Ok(Err(error)),
@@ -107,7 +115,8 @@ impl TmpOwner {
                     dir.lookup_resources(plain(dir::LookupRequest { name: name.into() }))
                         .await
                 }
-                .map_err(transport)?;
+                .map_err(transport)
+                .inspect_err(|error| axon_rt::println!("tmpfs: directory call: {error:?}"))?;
                 grant(packet)
             };
             let work = async {
@@ -117,7 +126,12 @@ impl TmpOwner {
                     result = directory.serve_resources(|req| session.directory_reply(req)) => result.and(Err(Status::BAD_STATE)),
                 }
             };
-            match runtime.block_on(Box::pin(reactor.timeout(work, deadline()?)))??? {
+            match runtime
+                .block_on(Box::pin(reactor.timeout(work, deadline()?)))
+                .flatten()
+                .flatten()
+                .inspect_err(|error| axon_rt::println!("tmpfs: discover: {error:?}"))?
+            {
                 Ok(slot) => slot,
                 Err(error) => return Ok(Err(error)),
             }
