@@ -219,7 +219,7 @@ pub fn run(
     let archive_pages = archive.len().div_ceil(PAGE) as u64;
     let quota = Quota {
         kernel_bytes: 36 << 20,
-        objects: 640,
+        objects: 672,
         handles: 608,
         phys_pages: 2304 + archive_pages,
     };
