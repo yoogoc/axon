@@ -2,8 +2,11 @@
 use crate::{console::INPUT, devices::now_ms, editor::Editor, services::Services};
 use axon_abi::{Instant, Status};
 
+mod owners;
+
 pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
     let mut editor = Editor::new();
+    let mut owners = owners::Files::default();
     let mut input = [0; INPUT];
     host.console.send(b"ash> ")?;
     loop {
@@ -27,10 +30,14 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                 "" => {}
                 "help" => {
                     host.console.send(
+                        b"file open /path | file read <id> <offset> <len> | file close <id>\r\n",
+                    )?;
+                    host.console.send(
                         b"realm driver replace --approve <key> <generation> original|next\r\n",
                     )?;
                     host.console.send(b"help  ls [path]  cat [-o offset] path  mmap [-o offset] path  cd [path]  pwd  mount  pager  dentries  exit\r\nrealm ls [path]  realm scope  realm replace net  slot ls  slot describe <key>\r\nrealm mounts <path>  realm remount-ro <child> <mount>  call --realm <path> fs mount <json>\r\ncall <key> <method> <json>\r\nafter net.socket connect or accept: stream {\"Send\":{\"data\":[65]}}  stream {\"Receive\":{\"limit\":448}}  stream close\r\ncall fs mount <json> [| lookup <json> | read <json>]  (attachments close at end)\r\ncall fs mount {\"device\":\"tmpfs\",\"read_only\":false} | create {\"name\":\"note\",\"kind\":\"File\",\"mode\":384} | write {\"offset\":0,\"data\":[65]}\r\nafter lookup: | open_stream {\"mode\":\"ReadWrite\"} | write <json> | read <json>  (FIFO, max 4 ops, 448 bytes each)\r\nafter lookup: | mmap {\"offset\":0,\"length\":4096,\"writable\":true} | write <json> | read <json>  (view-relative, same limits)\r\ncall --approve realm apply_patch|revert_patch|dispose_realm <json>\r\nrealm egress deny <port>|redirect <port> <new-port>|off  (temporary TCP rule)\r\nrealm counter on|off|status|crash  realm kvd stress  events [domain/name]\r\npatch apply <file>  patch revert <id>  patch ls  journal tail  journal query apply|revert|event|log\r\ncall journal tail {\"follow\":true}  journal range {\"first_seq\":0,\"limit\":16}  journal next  journal close\r\n")?
                 }
+                "file" => owners.command(&mut host, arg.trim())?,
                 "mmap" => crate::mmap::command(&mut host, mmap, arg.trim())
                     .map_err(|_| Status::BAD_STATE)?,
                 "dentries" if arg.is_empty() => {
@@ -134,7 +141,10 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                 "events" => host
                     .show_events(arg.trim())
                     .map_err(|_| Status::BAD_STATE)?,
-                "exit" if arg.is_empty() => return host.shutdown(),
+                "exit" if arg.is_empty() => {
+                    drop(owners);
+                    return host.shutdown();
+                }
                 _ => host.console.send(b"ash: unknown command\r\n")?,
             }
             host.console.send(b"ash> ")?;
