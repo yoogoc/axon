@@ -838,13 +838,25 @@ fn slot_case_port_and_rebind(
     server_pc: u64,
     filter_pc: u64,
 ) -> Result {
-    let call = calls::ipc_call(slot, 0, 0, 0, REPORT + 3600, Instant(u64::MAX));
     let changed = client.start(calls::notify_take(slot, axon_abi::signals::PEER_CHANGED))?;
     if response::notify_take(client.reply(changed, Status::OK)?)
         != Ok(axon_abi::signals::PEER_CHANGED)
     {
         return Err("batch slot peer change");
     }
+    slot_case_port_setup(client, target, slot, a, wrong, protocol)?;
+    slot_case_rebind_loop(client, slot, a, b, ping, pong, server_pc, filter_pc)
+}
+
+#[inline(never)]
+fn slot_case_port_setup(
+    client: &mut Client<'_>,
+    target: Handle,
+    slot: Handle,
+    a: Handle,
+    wrong: Handle,
+    protocol: u64,
+) -> Result {
     let p = client.start(calls::port_create(target, 1))?;
     let port = response::port_create(client.reply(p, Status::OK)?).map_err(|_| "slot port")?;
     client.invoke(
@@ -863,7 +875,7 @@ fn slot_case_port_and_rebind(
     if response::slot_protocol(client.reply(p, Status::OK)?) != Ok(protocol) {
         return Err("bound slot protocol changed");
     }
-    slot_case_rebind_loop(client, slot, a, b, call, ping, pong, server_pc, filter_pc)
+    Ok(())
 }
 
 #[inline(never)]
@@ -873,7 +885,6 @@ fn slot_case_rebind_loop(
     slot: Handle,
     a: Handle,
     b: Handle,
-    call: Call,
     ping: u64,
     pong: u64,
     server_pc: u64,
