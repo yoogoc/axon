@@ -334,6 +334,13 @@ impl BlockWorker {
     pub fn get_id(&mut self) -> Result<alloc::string::String, Status> {
         let mut output = [0; axon_virtio::block::ID_LEN + 1];
         let len = self.call(crate::block_wire::GET_ID, &[], &mut output)?;
+        if len == 0 {
+            self.device.0.notify_queue(0);
+            let len = self.call(crate::block_wire::COLLECT, &[], &mut output)?;
+            if len != output.len() {
+                return Err(Status::BAD_STATE);
+            }
+        }
         if len != output.len() || output[axon_virtio::block::ID_LEN] != 0 {
             return Err(Status::BAD_STATE);
         }
@@ -354,6 +361,13 @@ impl BlockWorker {
         payload.copy_from_slice(&sector.to_le_bytes());
         let mut reply = [0; 513];
         let len = self.call(crate::block_wire::READ, &payload, &mut reply)?;
+        if len == 0 {
+            self.device.0.notify_queue(0);
+            let len = self.call(crate::block_wire::COLLECT, &[], &mut reply)?;
+            if len != reply.len() {
+                return Err(Status::BAD_STATE);
+            }
+        }
         if len != 513 || reply[512] != 0 {
             return Err(Status::BAD_STATE);
         }

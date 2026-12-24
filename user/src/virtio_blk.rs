@@ -35,6 +35,7 @@ fn serve(endpoint: Handle) -> Result<(), Status> {
     };
     let mut output = [0; SECTOR + 1];
     let mut reply = header(START, 0);
+    let mut pending = false;
     loop {
         let request = ipc::reply_recv(
             endpoint,
@@ -43,6 +44,9 @@ fn serve(endpoint: Handle) -> Result<(), Status> {
             forever,
         )?;
         if request.header == header(GET_ID, 0) {
+            if pending {
+                return Err(Status::SHOULD_WAIT);
+            }
             let request_bytes = [8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             queue
                 .write(0, &request_bytes)
@@ -72,22 +76,12 @@ fn serve(endpoint: Handle) -> Result<(), Status> {
                     },
                 ])
                 .map_err(|_| Status::BAD_STATE)?;
-            unsafe { axon_sys::port_wait(port.as_handle(), forever)? };
-            let written = queue
-                .poll()
-                .map_err(|_| Status::BAD_STATE)?
-                .ok_or(Status::SHOULD_WAIT)?;
-            if written != axon_virtio::block::ID_LEN + 1 {
-                return Err(Status::BAD_STATE);
-            }
-            queue
-                .read(HEADER, &mut output[..axon_virtio::block::ID_LEN])
-                .map_err(|_| Status::BAD_STATE)?;
-            queue
-                .read(STATUS, &mut output[axon_virtio::block::ID_LEN..])
-                .map_err(|_| Status::BAD_STATE)?;
-            reply = header(GET_ID, axon_virtio::block::ID_LEN + 1);
+            pending = true;
+            reply = header(GET_ID, 0);
         } else if request.header == header(READ, 8) {
+            if pending {
+                return Err(Status::SHOULD_WAIT);
+            }
             let sector = u64::from_le_bytes(request.payload.try_into().unwrap());
             let mut request_bytes = [0; HEADER];
             request_bytes[8..].copy_from_slice(&sector.to_le_bytes());
@@ -116,21 +110,37 @@ fn serve(endpoint: Handle) -> Result<(), Status> {
                     },
                 ])
                 .map_err(|_| Status::BAD_STATE)?;
+            pending = true;
+            reply = header(READ, 0);
+        } else if request.header == header(COLLECT, 0) {
+            if !pending {
+                return Err(Status::BAD_STATE);
+            }
             unsafe { axon_sys::port_wait(port.as_handle(), forever)? };
             let written = queue
                 .poll()
                 .map_err(|_| Status::BAD_STATE)?
                 .ok_or(Status::SHOULD_WAIT)?;
-            if written != SECTOR + 1 {
+            if written == axon_virtio::block::ID_LEN + 1 {
+                queue
+                    .read(HEADER, &mut output[..axon_virtio::block::ID_LEN])
+                    .map_err(|_| Status::BAD_STATE)?;
+                queue
+                    .read(STATUS, &mut output[axon_virtio::block::ID_LEN..])
+                    .map_err(|_| Status::BAD_STATE)?;
+                reply = header(COLLECT, axon_virtio::block::ID_LEN + 1);
+            } else if written == SECTOR + 1 {
+                queue
+                    .read(HEADER, &mut output[..SECTOR])
+                    .map_err(|_| Status::BAD_STATE)?;
+                queue
+                    .read(STATUS, &mut output[SECTOR..])
+                    .map_err(|_| Status::BAD_STATE)?;
+                reply = header(COLLECT, SECTOR + 1);
+            } else {
                 return Err(Status::BAD_STATE);
             }
-            queue
-                .read(HEADER, &mut output[..SECTOR])
-                .map_err(|_| Status::BAD_STATE)?;
-            queue
-                .read(STATUS, &mut output[SECTOR..])
-                .map_err(|_| Status::BAD_STATE)?;
-            reply = header(READ, SECTOR + 1);
+            pending = false;
         } else {
             return Err(Status::PROTOCOL_MISMATCH);
         }
