@@ -702,7 +702,7 @@ fn account_allocator<A: BlockAllocator>(account: &AccountRef<A>) -> ScopeAllocat
     )
 }
 
-pub(super) fn bootstrap_allocator<A: BlockAllocator>(account: &AccountRef<A>) -> ScopeAllocator<A> {
+fn bootstrap_allocator<A: BlockAllocator>(account: &AccountRef<A>) -> ScopeAllocator<A> {
     BudgetAllocator::new(account.backend.clone(), ScopeBudget { account: None })
 }
 impl<A: BlockAllocator> Drop for Scope<A> {
