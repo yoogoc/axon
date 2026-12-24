@@ -230,7 +230,7 @@ impl Services {
                 "dev.console.0" => console = Some(Console::open(devices, bootfs)?),
                 "journal" => {
                     // The boot disk must have claimed the first block device.
-                    let (volume, layers) = crate::disk::JournalDisk::open(devices)?;
+                    let (volume, layers) = crate::disk::JournalDisk::open(devices, bootfs)?;
                     journal = Some((Rc::new(RefCell::new(volume)), layers));
                 }
                 "events" => {
