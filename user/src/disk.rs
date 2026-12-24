@@ -18,7 +18,6 @@ pub struct Disk {
 
 impl Disk {
     pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
-        const READ_ONLY: u64 = 1 << 5;
         let worker = BlockWorker::open(devices, fs)?;
         let sectors = worker.sector_count();
         Ok(Self {
@@ -94,11 +93,7 @@ impl Disk {
 
     fn read_chunk(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError> {
         if let Some(worker) = &mut self.worker {
-            let output: &mut [u8; SECTOR_SIZE] =
-                out.try_into().map_err(|_| BlockError::Unaligned)?;
-            return worker
-                .read_sector(sector, output)
-                .map_err(|_| BlockError::Io);
+            return worker.read_sectors(sector, out).map_err(|_| BlockError::Io);
         }
         let mut header = [0; 16]; // VIRTIO_BLK_T_IN, reserved, sector
         header[8..].copy_from_slice(&sector.to_le_bytes());
@@ -235,7 +230,7 @@ impl BlockDevice for Disk {
             return Err(BlockError::OutOfBounds);
         }
         let max = if self.worker.is_some() {
-            SECTOR_SIZE
+            crate::block_wire::MAX_READ
         } else {
             (self.queue.as_ref().ok_or(BlockError::Io)?.capacity() - 17) / SECTOR_SIZE * SECTOR_SIZE
         };

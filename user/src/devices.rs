@@ -306,6 +306,7 @@ pub struct Rng {
 }
 
 pub struct BlockWorker {
+    frame: alloc::vec::Vec<u8>,
     device: Device,
     process: Option<PluginProcess>,
     sectors: u64,
@@ -346,48 +347,61 @@ impl BlockWorker {
         device.0.driver_ready().map_err(driver_error)?;
         axon_rt::println!("devmgr: dev.blk.0 worker=virtio-blk queue=0 irq=bound");
         Ok(Self {
+            frame: alloc::vec![0; MAX_FRAME],
             device,
             process: Some(process),
             sectors,
         })
     }
 
-    fn call(&mut self, method: u16, payload: &[u8], output: &mut [u8]) -> Result<usize, Status> {
-        let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];
+    fn transfer(&mut self, method: u16, payload: &[u8], output: &mut [u8]) -> Result<(), Status> {
+        use crate::block_wire::{COLLECT, header};
         let process = self.process.as_ref().ok_or(Status::BAD_STATE)?;
-        let reply = axon_sys::ipc::call(
-            process.endpoint.as_handle(),
-            crate::block_wire::header(method, payload.len()),
-            payload,
-            &mut frame,
-            Instant(
-                unsafe { axon_sys::clock_get()? }
-                    .0
-                    .saturating_add(10_000_000_000),
-            ),
+        let endpoint = process.endpoint.as_handle();
+        let deadline = Instant(
+            unsafe { axon_sys::clock_get()? }
+                .0
+                .saturating_add(10_000_000_000),
         );
-        let reply = reply?;
-        if reply.payload.len() > output.len() {
-            return Err(Status::NO_RESOURCES);
+        let ack = axon_sys::ipc::call(
+            endpoint,
+            header(method, payload.len()),
+            payload,
+            &mut self.frame,
+            deadline,
+        )?;
+        if ack.header != header(method, 0) {
+            return Err(Status::PROTOCOL_MISMATCH);
         }
-        output[..reply.payload.len()].copy_from_slice(reply.payload);
-        Ok(reply.payload.len())
+        drop(ack);
+        self.device.0.notify_queue(0);
+        loop {
+            let reply =
+                axon_sys::ipc::call(endpoint, header(COLLECT, 0), &[], &mut self.frame, deadline)?;
+            if reply.header != header(COLLECT, reply.payload.len()) {
+                return Err(Status::PROTOCOL_MISMATCH);
+            }
+            let status = self.device.0.interrupt_status();
+            if status != 0 {
+                self.device.0.acknowledge_interrupt(status);
+            }
+            unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
+            match reply.payload {
+                [] => continue,
+                [2] => return Err(Status::NOT_SUPPORTED),
+                [1] => return Err(Status::BAD_STATE),
+                [data @ .., 0] if data.len() == output.len() => {
+                    output.copy_from_slice(data);
+                    return Ok(());
+                }
+                _ => return Err(Status::PROTOCOL_MISMATCH),
+            }
+        }
     }
 
     pub fn get_id(&mut self) -> Result<alloc::string::String, Status> {
-        let mut output = [0; axon_virtio::block::ID_LEN + 1];
-        let mut len = self.call(crate::block_wire::GET_ID, &[], &mut output)?;
-        if len == 0 {
-            self.device.0.notify_queue(0);
-            len = self.call(crate::block_wire::COLLECT, &[], &mut output)?;
-            unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
-            if len != output.len() {
-                return Err(Status::BAD_STATE);
-            }
-        }
-        if len != output.len() || output[axon_virtio::block::ID_LEN] != 0 {
-            return Err(Status::BAD_STATE);
-        }
+        let mut output = [0; axon_virtio::block::ID_LEN];
+        self.transfer(crate::block_wire::GET_ID, &[], &mut output)?;
         let end = output[..axon_virtio::block::ID_LEN]
             .iter()
             .position(|&byte| byte == 0)
@@ -397,27 +411,18 @@ impl BlockWorker {
             .map_err(|_| Status::INVALID_ARGS)
     }
 
-    pub fn read_sector(&mut self, sector: u64, output: &mut [u8; 512]) -> Result<(), Status> {
-        if sector >= self.sectors {
+    pub fn read_sectors(&mut self, sector: u64, output: &mut [u8]) -> Result<(), Status> {
+        if output.is_empty()
+            || !output.len().is_multiple_of(512)
+            || output.len() > crate::block_wire::MAX_READ
+            || (output.len() / 512) as u64 > self.sectors.saturating_sub(sector)
+        {
             return Err(Status::INVALID_ARGS);
         }
-        let mut payload = [0; 8];
-        payload.copy_from_slice(&sector.to_le_bytes());
-        let mut reply = [0; 513];
-        let mut len = self.call(crate::block_wire::READ, &payload, &mut reply)?;
-        if len == 0 {
-            self.device.0.notify_queue(0);
-            len = self.call(crate::block_wire::COLLECT, &[], &mut reply)?;
-            unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
-            if len != reply.len() {
-                return Err(Status::BAD_STATE);
-            }
-        }
-        if len != 513 || reply[512] != 0 {
-            return Err(Status::BAD_STATE);
-        }
-        output.copy_from_slice(&reply[..512]);
-        Ok(())
+        let mut payload = [0; 12];
+        payload[..8].copy_from_slice(&sector.to_le_bytes());
+        payload[8..].copy_from_slice(&(output.len() as u32).to_le_bytes());
+        self.transfer(crate::block_wire::READ, &payload, output)
     }
 }
 

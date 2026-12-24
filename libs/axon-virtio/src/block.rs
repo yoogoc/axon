@@ -16,38 +16,38 @@ pub fn submit_read<R: RegisterIo>(
     sector: u64,
     bytes: usize,
 ) -> Result<usize, Error> {
-    if bytes == 0 || !bytes.is_multiple_of(512) {
+    let status = publish_read(queue, sector, bytes)?;
+    device.notify_queue(queue.index);
+    Ok(status)
+}
+
+pub fn publish_read(queue: &mut Queue, sector: u64, bytes: usize) -> Result<usize, Error> {
+    if bytes == 0 || !bytes.is_multiple_of(512) || bytes > queue.capacity() - HEADER_LEN - 1 {
         return Err(Error::InvalidBuffer);
     }
     let status = HEADER_LEN + bytes;
-    if status >= DATA_CAPACITY {
-        return Err(Error::InvalidBuffer);
-    }
     let mut header = [0; HEADER_LEN];
     header[..4].copy_from_slice(&READ.to_le_bytes());
     header[8..].copy_from_slice(&sector.to_le_bytes());
     queue.write(0, &header)?;
     queue.write(status, &[0xff])?;
-    queue.submit(
-        device,
-        &[
-            Buffer {
-                offset: 0,
-                len: HEADER_LEN,
-                writable: false,
-            },
-            Buffer {
-                offset: HEADER_LEN,
-                len: bytes,
-                writable: true,
-            },
-            Buffer {
-                offset: status,
-                len: 1,
-                writable: true,
-            },
-        ],
-    )?;
+    queue.publish(&[
+        Buffer {
+            offset: 0,
+            len: HEADER_LEN,
+            writable: false,
+        },
+        Buffer {
+            offset: HEADER_LEN,
+            len: bytes,
+            writable: true,
+        },
+        Buffer {
+            offset: status,
+            len: 1,
+            writable: true,
+        },
+    ])?;
     Ok(status)
 }
 
@@ -68,39 +68,40 @@ pub fn finish_read(
     queue.read(HEADER_LEN, output)
 }
 
-const DATA_CAPACITY: usize = 4096 - crate::dma::DATA;
-
 /// Post VIRTIO_BLK_T_GET_ID on the same request queue as sector reads.
 pub fn submit_get_id<R: RegisterIo>(
     device: &mut Transport<R>,
     queue: &mut Queue,
 ) -> Result<(), Error> {
+    publish_get_id(queue)?;
+    device.notify_queue(queue.index);
+    Ok(())
+}
+
+pub fn publish_get_id(queue: &mut Queue) -> Result<(), Error> {
     // Reserved and sector are zero. Clear the reused bounce bytes as a device
     // may write only the serial and its NUL, even with a full used length.
     let mut request = [0; STATUS + 1];
     request[..4].copy_from_slice(&GET_ID.to_le_bytes());
     request[STATUS] = 0xff;
     queue.write(0, &request)?;
-    queue.submit(
-        device,
-        &[
-            Buffer {
-                offset: 0,
-                len: HEADER_LEN,
-                writable: false,
-            },
-            Buffer {
-                offset: HEADER_LEN,
-                len: ID_LEN,
-                writable: true,
-            },
-            Buffer {
-                offset: STATUS,
-                len: 1,
-                writable: true,
-            },
-        ],
-    )
+    queue.publish(&[
+        Buffer {
+            offset: 0,
+            len: HEADER_LEN,
+            writable: false,
+        },
+        Buffer {
+            offset: HEADER_LEN,
+            len: ID_LEN,
+            writable: true,
+        },
+        Buffer {
+            offset: STATUS,
+            len: 1,
+            writable: true,
+        },
+    ])
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -255,6 +256,12 @@ mod tests {
         let mut queue =
             unsafe { Queue::attach(&mut device, 0, page.0.as_mut_ptr() as usize, PHYSICAL) }
                 .unwrap();
+        for invalid in [0, 513, 4096, usize::MAX & !511] {
+            assert_eq!(
+                publish_read(&mut queue, 7, invalid),
+                Err(Error::InvalidBuffer)
+            );
+        }
         let status = submit_read(&mut device, &mut queue, 7, 3 * 512).unwrap();
         assert_eq!(status, 16 + 3 * 512);
         assert_eq!(page.0[DATA..DATA + 4], 0u32.to_le_bytes());
