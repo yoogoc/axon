@@ -3,6 +3,12 @@ use crate::{NodeKind, PathSource, ResolveError};
 use alloc::{string::String, vec::Vec};
 
 const ROOT: u64 = 0;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    NotFound,
+    NotFile,
+    OutOfRange,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FatEntry {
     pub name: String,
@@ -35,6 +41,45 @@ impl FatFs {
             .iter()
             .find(|e| e.name == name)
             .map(|e| e.data.as_slice())
+    }
+    pub fn file_id(&self, name: &str) -> Result<u64, Error> {
+        self.entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .map(|index| index as u64 + 1)
+            .ok_or(Error::NotFound)
+    }
+    fn entry(&self, id: u64) -> Result<&FatEntry, Error> {
+        if id == ROOT {
+            return Err(Error::NotFile);
+        }
+        self.entries.get((id - 1) as usize).ok_or(Error::NotFound)
+    }
+    fn entry_mut(&mut self, id: u64) -> Result<&mut FatEntry, Error> {
+        if id == ROOT {
+            return Err(Error::NotFile);
+        }
+        self.entries
+            .get_mut((id - 1) as usize)
+            .ok_or(Error::NotFound)
+    }
+    pub fn read_at(&self, id: u64, offset: usize, out: &mut [u8]) -> Result<usize, Error> {
+        let entry = self.entry(id)?;
+        if offset > entry.data.len() {
+            return Err(Error::OutOfRange);
+        }
+        let count = out.len().min(entry.data.len() - offset);
+        out[..count].copy_from_slice(&entry.data[offset..offset + count]);
+        Ok(count)
+    }
+    pub fn write_at(&mut self, id: u64, offset: usize, data: &[u8]) -> Result<usize, Error> {
+        let entry = self.entry_mut(id)?;
+        let end = offset.checked_add(data.len()).ok_or(Error::OutOfRange)?;
+        if end > entry.data.len() {
+            return Err(Error::OutOfRange);
+        }
+        entry.data[offset..end].copy_from_slice(data);
+        Ok(data.len())
     }
     pub fn write(&mut self, name: &str, offset: usize, data: &[u8]) -> bool {
         let Some(entry) = self.entries.iter_mut().find(|e| e.name == name) else {
@@ -115,5 +160,19 @@ mod tests {
             fs.lookup_child(ROOT, b"missing"),
             Err(ResolveError::NotFound)
         );
+    }
+
+    #[test]
+    fn file_ids_support_bounded_short_reads_and_writes() {
+        let mut fs = FatFs::new();
+        fs.create("boot.cfg", b"profile=boot");
+        let id = fs.file_id("boot.cfg").unwrap();
+        let mut out = [0; 5];
+        assert_eq!(fs.read_at(id, 8, &mut out), Ok(4));
+        assert_eq!(&out[..4], b"boot");
+        assert_eq!(fs.write_at(id, 8, b"safe"), Ok(4));
+        assert_eq!(fs.read("boot.cfg"), Some(&b"profile=safe"[..]));
+        assert_eq!(fs.read_at(id, 99, &mut out), Err(Error::OutOfRange));
+        assert_eq!(fs.write_at(99, 0, b"x"), Err(Error::NotFound));
     }
 }
