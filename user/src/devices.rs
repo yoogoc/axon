@@ -374,6 +374,12 @@ impl Devices {
                 continue;
             }
             let regs = Registers(unsafe { axon_sys::OwnedHandle::from_raw(handle) });
+            if unsafe { axon_sys::virtio_read(handle, VirtioLayout::STRIDE) }
+                != Err(Status::ACCESS_DENIED)
+                || unsafe { axon_sys::virtio_write(handle, 0x80, 0) } != Err(Status::ACCESS_DENIED)
+            {
+                return Err(Status::BAD_STATE);
+            }
             match Transport::new(regs) {
                 Ok(transport) => {
                     let path = alloc::format!("/virtio_mmio@{:x}", layout.base + offset);
