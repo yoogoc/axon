@@ -99,6 +99,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "vfsd"
+path = "src/vfsd.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "stats-probe"
 path = "src/stats_probe.rs"
 test = false

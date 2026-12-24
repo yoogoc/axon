@@ -31,6 +31,34 @@ pub use node::{Error as NodeError, Node, NodeKind, Tree};
 pub use path::{PathSource, ResolveError, ResolvedPath};
 pub use tmpfs::{Error as TmpfsError, File, Tmpfs};
 
+pub fn valid_read(lba: u64, len: u32, buf_off: u32, buffer: u64, sectors: u64) -> bool {
+    let len = u64::from(len);
+    len != 0
+        && len.is_multiple_of(SECTOR_SIZE as u64)
+        && u64::from(buf_off)
+            .checked_add(len)
+            .is_some_and(|end| end <= buffer)
+        && lba < sectors
+        && len / SECTOR_SIZE as u64 <= sectors - lba
+}
+
+#[cfg(test)]
+mod block_bounds_tests {
+    use super::valid_read;
+
+    #[test]
+    fn validates_aligned_reads_and_offsets() {
+        assert!(valid_read(0, 512, 0, 4096, 8));
+        assert!(valid_read(7, 512, 3584, 4096, 8));
+        assert!(!valid_read(0, 0, 0, 4096, 8));
+        assert!(!valid_read(0, 511, 0, 4096, 8));
+        assert!(!valid_read(8, 512, 0, 4096, 8));
+        assert!(!valid_read(7, 1024, 0, 4096, 8));
+        assert!(!valid_read(0, 512, 3585, 4096, 8));
+        assert!(!valid_read(0, 512, u32::MAX, 4096, u64::MAX));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     NotFound,

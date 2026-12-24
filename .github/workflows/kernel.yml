@@ -98,3 +98,20 @@ jobs:
             target/ktest-*.log
             target/boot-smp*.log
           if-no-files-found: ignore
+  server-mounts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and firmware
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm qemu-efi-aarch64
+      - name: Install pinned Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+      - name: Verify server filesystem mounts
+        run: cargo xtask test-mounts --release

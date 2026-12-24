@@ -2,6 +2,7 @@
 #![no_main]
 extern crate alloc;
 mod ash;
+mod block_queue;
 mod block_wire;
 mod call;
 mod console;
@@ -147,6 +148,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             &fs,
             kernel_log,
         )?;
+        host.serve_block_control()?;
         host.replay_patches(startup)?;
         host.processes = process_group::Group::start(
             scope,

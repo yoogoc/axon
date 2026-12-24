@@ -1,0 +1,3 @@
+packages: [vfsd]
+launch:
+  - {package: vfsd}

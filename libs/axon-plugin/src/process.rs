@@ -28,6 +28,13 @@ pub(super) struct Import {
 }
 
 impl Ctx {
+    pub fn reactor(&self) -> Result<axon_rt::executor::Reactor, crate::Error> {
+        if self.is_disposed() {
+            return Err(crate::Error::Disposed);
+        }
+        self.reactor.clone().ok_or(crate::Error::NotFound)
+    }
+
     pub fn provide_remote<F>(
         &self,
         key: &str,
@@ -207,6 +214,8 @@ pub unsafe fn enter<P: Plugin, S: State + Default>(
     let mut runtime = Runtime::new(scope)?;
     let mut ctx = Ctx::new(&[]);
     ctx.scope = Some(scope);
+    ctx.region = Some(region);
+    ctx.reactor = Some(runtime.reactor());
     for _ in 0..resource_count {
         ctx.resources
             .push(request.take_handle().ok_or(Status::BAD_HANDLE)?);

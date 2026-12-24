@@ -258,6 +258,8 @@ pub struct Ctx {
     registry: Registry,
     events: Option<axon_events::Realm>,
     scope: Option<axon_abi::Handle>,
+    region: Option<axon_abi::Handle>,
+    reactor: Option<axon_rt::executor::Reactor>,
     config: Option<Box<dyn Any>>,
     disposed: Cell<bool>,
     effects: Effects,
@@ -285,6 +287,8 @@ impl Ctx {
             registry,
             events: None,
             scope: None,
+            region: None,
+            reactor: None,
             config: None,
             disposed: Cell::new(false),
             effects: Effects::default(),
@@ -312,6 +316,13 @@ impl Ctx {
     }
     pub fn is_disposed(&self) -> bool {
         self.disposed.get()
+    }
+
+    pub fn region(&self) -> Result<axon_abi::Handle, Error> {
+        if self.is_disposed() {
+            return Err(Error::Disposed);
+        }
+        self.region.ok_or(Error::NotFound)
     }
     pub const fn service_count(&self) -> usize {
         self.services.len() + self.imports.len()
