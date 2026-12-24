@@ -30,6 +30,7 @@ struct Entry {
     compatible: &'static str,
     irq: Option<u32>,
     driver_instance: Option<u64>,
+    generation: u64,
 }
 
 pub struct DeviceTree {
@@ -62,6 +63,7 @@ impl DeviceTree {
             compatible: device.compatible,
             irq: device.irq,
             driver_instance: None,
+            generation: 0,
         });
         Ok(())
     }
@@ -82,6 +84,20 @@ impl DeviceTree {
             return Err(Error::Duplicate);
         }
         self.devices[index].driver_instance = Some(instance);
+        self.devices[index].generation = 1;
+        Ok(())
+    }
+
+    pub fn driver_generation(&self, instance: u64) -> Option<u64> {
+        self.devices.iter().find(|entry| entry.driver_instance == Some(instance)).map(|entry| entry.generation)
+    }
+
+    pub fn advance_driver(&mut self, instance: u64, previous: u64) -> Result<(), Error> {
+        let entry = self.devices.iter_mut().find(|entry| entry.driver_instance == Some(instance)).ok_or(Error::NotFound)?;
+        if entry.generation != previous {
+            return Err(Error::BindingMismatch);
+        }
+        entry.generation = previous.checked_add(1).ok_or(Error::InvalidInstance)?;
         Ok(())
     }
 
@@ -119,6 +135,9 @@ impl DeviceTree {
             return Err(Error::Duplicate);
         }
         self.devices[index].driver_instance = Some(new);
+        if old != new {
+            self.devices[index].generation = 1;
+        }
         Ok(())
     }
 
@@ -247,6 +266,21 @@ mod tests {
         assert_eq!(tree.unbind_instance(7), Ok(0));
         tree.bind_driver("a", 9).unwrap();
         assert_eq!(tree.bind_driver("b", 9), Err(Error::Duplicate));
+    }
+
+    #[test]
+    fn stale_generation_cannot_advance_a_restarted_device() {
+        let mut tree = DeviceTree::new(1);
+        tree.enumerate(Device { name: "rng", compatible: "virtio,mmio", irq: None }).unwrap();
+        tree.bind_driver("rng", 4).unwrap();
+        tree.advance_driver(4, 1).unwrap();
+        assert_eq!(tree.advance_driver(4, 1), Err(Error::BindingMismatch));
+        assert_eq!(tree.driver_generation(4), Some(2));
+        tree.rebind_driver("rng", 4, 7).unwrap();
+        assert_eq!(tree.advance_driver(4, 2), Err(Error::NotFound));
+        assert_eq!(tree.driver_generation(7), Some(1));
+        tree.unbind_instance(7).unwrap();
+        assert_eq!(tree.driver_generation(7), None);
     }
 
     #[test]
