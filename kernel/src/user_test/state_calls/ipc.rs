@@ -897,6 +897,7 @@ fn slot_case_cleanup(client: &mut Client<'_>, slot: Handle, _a: Handle, b: Handl
     client.invoke(calls::slot_quiesce(slot, 1), Status::OK)?;
     client.invoke(call, Status::SHOULD_WAIT)?;
     client.invoke(calls::slot_quiesce(slot, 0), Status::OK)?;
+    client.invoke(calls::slot_unbind(slot), Status::OK)?;
     client.invoke(calls::slot_quiesce(slot, 1), Status::NOT_FOUND)?;
     client.invoke(calls::slot_unbind(slot), Status::NOT_FOUND)?;
     client.invoke(call, Status::SHOULD_WAIT)?;
