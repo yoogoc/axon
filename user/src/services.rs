@@ -146,6 +146,11 @@ impl block_axi::BlockResourceServer<OwnedHandle> for BlockProvider {
         if request.body.buffer.0 != 0 || request.handles.len() != 1 {
             return block_plain(Err(block_axi::DeviceError::OutOfRange));
         }
+        if self.queues.borrow().len() >= crate::block_queue::MAX_QUEUES {
+            return block_plain(Err(block_axi::DeviceError::Io {
+                code: Status::NO_RESOURCES.as_raw().unsigned_abs() as u32,
+            }));
+        }
         match crate::block_queue::open(
             self.parent,
             self.region,

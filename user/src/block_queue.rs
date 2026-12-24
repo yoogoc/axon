@@ -8,6 +8,8 @@ use core::cell::RefCell;
 pub const ENTRIES: usize = 8;
 pub const ENTRY: usize = 64;
 pub const BUFFER: u64 = 4096;
+pub const MAX_QUEUES: usize = 8;
+const MAX_REQUESTS_PER_POLL: usize = 4;
 
 pub fn layout() -> Result<axon_abi::channel::Layout, Status> {
     axon_abi::channel::Layout::new(ENTRIES as u64, ENTRY as u64)
@@ -109,7 +111,7 @@ impl Queue {
                     Err(error)
                 }
             })?;
-        loop {
+        for _ in 0..MAX_REQUESTS_PER_POLL {
             let request = {
                 let mut ring = self.channel.ring_buffer()?;
                 if ring.writable()? == 0 {
@@ -123,6 +125,18 @@ impl Queue {
             };
             self.complete(request)?;
         }
+        Ok(!closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_QUEUES, MAX_REQUESTS_PER_POLL};
+
+    #[test]
+    fn admission_limits_are_bounded() {
+        assert_eq!(MAX_QUEUES, 8);
+        assert_eq!(MAX_REQUESTS_PER_POLL, 4);
     }
 }
 
