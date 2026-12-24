@@ -317,21 +317,6 @@ impl Services {
             _ => self.realm.slot(key),
         }
         .ok_or(Status::NOT_FOUND)?;
-        if key == "dev.blk.0" {
-            use axon_axi::Message;
-            return match ordinal {
-                0 => {
-                    Message::encode(&self.block_id.clone()?).map_err(|_| Status::PROTOCOL_MISMATCH)
-                }
-                1 => Message::encode(&crate::services::block_axi::Geometry {
-                    block_size: axon_vfsd::SECTOR_SIZE as u32,
-                    block_count: self.sectors,
-                    read_only: true,
-                })
-                .map_err(|_| Status::PROTOCOL_MISMATCH),
-                _ => Err(Status::NOT_SUPPORTED),
-            };
-        }
         if axon_rt::axi::protocol_id(slot)? != schema.protocol_id() {
             return Err(Status::PROTOCOL_MISMATCH);
         }
@@ -449,9 +434,6 @@ impl Services {
                     body,
                 ))?
                 .map_err(|_| Status::PROTOCOL_MISMATCH)
-        } else if key == "dev.blk.0" && method == "get_id" {
-            axon_axi::Message::encode(self.block_id.as_ref().map_err(|e| *e)?)
-                .map_err(|_| Status::PROTOCOL_MISMATCH)
         } else if key == "devmgr" {
             match axon_devmgr::manager::Manager::new(&self.inventory) {
                 Ok(manager) => self
@@ -509,6 +491,7 @@ impl Services {
                 r#"{{"block_size":512,"block_count":{},"read_only":true}}"#,
                 self.sectors
             )),
+            ("dev.blk.0", "get_id") => Ok(format!("{:?}", self.block_id.as_ref().map_err(|e| *e)?)),
             ("dev.net.0", "mac") => Ok(format!("{:?}", net.ok_or(Status::NOT_FOUND)?.mac())),
             ("dev.net.0", "link_up") => {
                 let up = net
