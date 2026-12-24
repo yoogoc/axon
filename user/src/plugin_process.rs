@@ -171,6 +171,11 @@ pub fn deadline() -> Result<Instant, Status> {
 }
 
 enum Startup<'a> {
+    Driver {
+        vmo: Handle,
+        physical: u64,
+        irq: &'a OwnedHandle,
+    },
     Interceptor,
     Provider,
     Instance(
@@ -192,6 +197,22 @@ pub struct PluginProcess {
 }
 
 impl PluginProcess {
+    pub fn rng(
+        parent: Handle,
+        image: &Elf<'_>,
+        vmo: Handle,
+        physical: u64,
+        irq: &OwnedHandle,
+    ) -> Result<Self, Status> {
+        Self::start(
+            parent,
+            image,
+            "virtio-rng",
+            crate::rng_wire::PROTOCOL.into(),
+            Startup::Driver { vmo, physical, irq },
+        )
+    }
+
     pub fn exception(&self, until: Instant) -> Result<Option<ExceptionReport>, Status> {
         let packet = unsafe { axon_sys::port_wait(self.exceptions.as_handle(), until) };
         let (key, kind, signals, first, second, third, fourth) = match packet {
@@ -244,20 +265,23 @@ impl PluginProcess {
         protocol: u64,
         startup: Startup<'_>,
     ) -> Result<Self, Status> {
-        let needs_bootstrap = !matches!(startup, Startup::Provider | Startup::Interceptor);
+        let needs_bootstrap = matches!(startup, Startup::Instance(..) | Startup::Client { .. });
         let len = name.len() as u64;
         let name = name.as_ptr() as u64;
         // SAFETY: the child has a fresh address space. Adopt every new handle
         // once; closing the controller on early return disposes partial loads.
         unsafe {
             let pages = match startup {
+                Startup::Driver { .. } => 24,
                 Startup::Provider | Startup::Interceptor => 128,
                 Startup::Instance(..) => 256,
                 // Keep one page of the command's 256 in the Channel owner's
                 // Scope. The backing is charged there on first access by either end.
                 Startup::Client { .. } => 255,
             };
-            let (bytes, objects, handles) = if matches!(startup, Startup::Interceptor) {
+            let (bytes, objects, handles) = if matches!(startup, Startup::Driver { .. }) {
+                (512 << 10, 12, 8)
+            } else if matches!(startup, Startup::Interceptor) {
                 (2 << 20, 32, 16)
             } else {
                 (4 << 20, 64, 32)
@@ -268,6 +292,25 @@ impl PluginProcess {
             let process = OwnedHandle::from_raw(process);
             let region = OwnedHandle::from_raw(region);
             let (entry, sp) = axon_rt::loader::load(scope.as_handle(), region.as_handle(), image)?;
+            let driver = if let Startup::Driver { vmo, physical, irq } = startup {
+                let address = axon_sys::vmar_map(
+                    region.as_handle(),
+                    vmo,
+                    0,
+                    0,
+                    axon_abi::bootstrap::DriverMemory::PAGE,
+                    1,
+                )?;
+                let port = OwnedHandle::from_raw(axon_sys::port_create(scope.as_handle(), 4)?);
+                Some((
+                    address,
+                    physical,
+                    irq.restrict(Rights::MANAGE | Rights::TRANSFER)?,
+                    port,
+                ))
+            } else {
+                None
+            };
             let thread =
                 OwnedHandle::from_raw(axon_sys::thread_create(process.as_handle(), name, len)?);
             let create = || {
@@ -297,14 +340,38 @@ impl PluginProcess {
                 send.as_handle(),
             )?;
             let _ = send.into_raw();
+            if let Some((address, physical, irq, port)) = driver {
+                use crate::rng_wire::{START, header};
+                let mut payload = [0; 16];
+                payload[..8].copy_from_slice(&address.to_le_bytes());
+                payload[8..].copy_from_slice(&physical.to_le_bytes());
+                let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];
+                let ack = axon_sys::ipc::call_with_handles(
+                    endpoint.as_handle(),
+                    header(START, 16),
+                    &payload,
+                    [irq, port],
+                    &mut frame,
+                    deadline()?,
+                )?;
+                if ack.header != header(START, 0) {
+                    return Err(Status::PROTOCOL_MISMATCH);
+                }
+            }
             let mut exports = alloc::collections::BTreeMap::new();
             if let Some(bootstrap) = bootstrap {
+                let (budget_bytes, budget_objects, budget_handles, budget_pages) =
+                    if matches!(startup, Startup::Driver { .. }) {
+                        (256 << 10, 8, 6, 24)
+                    } else {
+                        (1 << 20, 16, 12, 80)
+                    };
                 let budget = OwnedHandle::from_raw(axon_sys::scope_create(
                     scope.as_handle(),
-                    1 << 20,
-                    16,
-                    12,
-                    80,
+                    budget_bytes,
+                    budget_objects,
+                    budget_handles,
+                    budget_pages,
                 )?);
                 if let Startup::Client { slot, payload } = startup {
                     let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];

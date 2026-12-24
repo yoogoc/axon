@@ -1,4 +1,5 @@
-//! Trusted, colocated boot drivers. Only this process gets the driver record.
+//! Trusted boot driver supervisor. Only this process gets the driver record.
+use crate::{plugin_process::PluginProcess, rng_wire::*};
 use axon_abi::{
     Handle, Instant, Status,
     bootstrap::{DriverMemory, VirtioLayout},
@@ -9,7 +10,6 @@ use axon_virtio::{
     Error, Transport,
     dma::{Mmio, Queue},
     drivers::RNG_DEVICE_ID,
-    rng::{self, ReadError},
 };
 
 pub struct Devices {
@@ -31,14 +31,13 @@ pub struct Device(
 );
 
 struct DmaPage {
-    region: Handle,
-    address: u64,
+    vmo: axon_sys::OwnedHandle,
     physical: u64,
     _pin: axon_sys::OwnedHandle,
 }
 
 impl DmaPage {
-    fn allocate(region: Handle, issuer: Handle) -> Result<Self, Status> {
+    fn allocate(issuer: Handle) -> Result<Self, Status> {
         use axon_sys::OwnedHandle;
         let size = DriverMemory::PAGE;
         let mut physical = 0u64;
@@ -56,10 +55,8 @@ impl DmaPage {
             if count != 1 {
                 return Err(Status::BAD_STATE);
             }
-            let address = axon_sys::vmar_map(region, vmo.as_handle(), 0, 0, size, 1)?;
             Ok(Self {
-                region,
-                address,
+                vmo,
                 physical,
                 _pin: pin,
             })
@@ -67,15 +64,6 @@ impl DmaPage {
     }
 }
 
-impl Drop for DmaPage {
-    fn drop(&mut self) {
-        if let Err(error) =
-            unsafe { axon_sys::vmar_unmap(self.region, self.address, DriverMemory::PAGE) }
-        {
-            axon_rt::println!("virtio: DMA unmap failed: {error:?}");
-        }
-    }
-}
 pub struct DeviceCaps {
     pub mmio: u64,
     pub irq: u16,
@@ -272,30 +260,38 @@ impl Devices {
 }
 
 pub struct Rng {
+    process: Option<PluginProcess>,
     device: Device,
-    queue: Queue,
-    irq_port: axon_sys::OwnedHandle,
 }
 
 impl Rng {
-    pub fn open(devices: &mut Devices, region: Handle) -> Result<Self, Status> {
+    pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
+        let image = axon_boot::elf::Elf::parse(
+            fs.get("virtio-rng").ok_or(Status::NOT_FOUND)?,
+            183,
+            0x6000_0000,
+        )
+        .map_err(|_| Status::INVALID_ARGS)?;
         let mut device = devices.take(RNG_DEVICE_ID, 0, 0)?;
-        let irq_port = devices.irq_port(&device, 1)?;
         let issuer = unsafe {
             axon_sys::OwnedHandle::from_raw(axon_sys::dma_resource_restrict(
                 devices.dma_resource.as_handle(),
             )?)
         };
-        let page = DmaPage::allocate(region, issuer.as_handle())?;
-        let queue =
-            unsafe { Queue::attach(&mut device.0, 0, page.address as usize, page.physical) }
-                .map_err(driver_error)?;
-        device.3 = Some(page);
+        let page = device.3.insert(DmaPage::allocate(issuer.as_handle())?);
+        Queue::configure(&mut device.0, 0, page.physical).map_err(driver_error)?;
+        let process = PluginProcess::rng(
+            devices.scope,
+            &image,
+            page.vmo.as_handle(),
+            page.physical,
+            &device.1,
+        )?;
         device.0.driver_ready().map_err(driver_error)?;
+        axon_rt::println!("devmgr: dev.rng.0 worker=virtio-rng queue=0 irq=bound");
         Ok(Self {
             device,
-            queue,
-            irq_port,
+            process: Some(process),
         })
     }
 
@@ -306,33 +302,69 @@ impl Rng {
         Ok(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
     }
 
-    pub fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Status> {
+    pub fn fill(&mut self, mut bytes: &mut [u8]) -> Result<(), Status> {
+        if bytes.len() > axon_virtio::dma::CAPACITY {
+            return Err(Status::INVALID_ARGS);
+        }
         // Leave time for the IPC reply before the two-second client deadline.
         let deadline = Instant(
             unsafe { axon_sys::clock_get()? }
                 .0
                 .saturating_add(1_000_000_000),
         );
-        let result = rng::fill_with_wait(
-            &mut self.device.0,
-            &mut self.queue,
-            bytes,
-            || !matches!(unsafe { axon_sys::clock_get() }, Ok(now) if now.0 < deadline.0),
-            |transport| {
-                unsafe { axon_sys::port_wait(self.irq_port.as_handle(), deadline)? };
-                let status = transport.interrupt_status();
-                if status != 0 {
-                    transport.acknowledge_interrupt(status);
+        let endpoint = self
+            .process
+            .as_ref()
+            .ok_or(Status::BAD_STATE)?
+            .endpoint
+            .as_handle();
+        let mut frame = alloc::vec![0; MAX_FRAME];
+        while !bytes.is_empty() {
+            let ack = axon_sys::ipc::call(
+                endpoint,
+                header(SUBMIT, 8),
+                &(bytes.len() as u64).to_le_bytes(),
+                &mut frame,
+                deadline,
+            )?;
+            if ack.header != header(SUBMIT, 0) {
+                return Err(Status::PROTOCOL_MISMATCH);
+            }
+            drop(ack);
+            self.device.0.notify_queue(0);
+            loop {
+                let sample = axon_sys::ipc::call(
+                    endpoint,
+                    header(COLLECT, 8),
+                    &deadline.0.to_le_bytes(),
+                    &mut frame,
+                    deadline,
+                )?;
+                let len = sample.payload.len();
+                if sample.header != header(COLLECT, len) || len > bytes.len() {
+                    return Err(Status::PROTOCOL_MISMATCH);
                 }
-                unsafe { axon_sys::irq_ack(self.device.1.as_handle()) }
-            },
-        );
-        result.map_err(|error| match error {
-            ReadError::Wait(error) => error,
-            ReadError::Timeout => Status::TIMED_OUT,
-            ReadError::Device(Error::QueueUnavailable) => Status::SHOULD_WAIT,
-            ReadError::Device(error) => driver_error(error),
-        })
+                let status = self.device.0.interrupt_status();
+                if status != 0 {
+                    self.device.0.acknowledge_interrupt(status);
+                }
+                unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
+                if len != 0 {
+                    bytes[..len].copy_from_slice(sample.payload);
+                    bytes = &mut bytes[len..];
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Rng {
+    fn drop(&mut self) {
+        if let Some(process) = self.process.take() {
+            let _ = process.dispose_unbound();
+        }
     }
 }
 

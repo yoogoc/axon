@@ -205,7 +205,7 @@ impl Services {
         for &key in plan.iter() {
             match key {
                 "dev.rng.0" => {
-                    let mut driver = crate::devices::Rng::open(devices, region)?;
+                    let mut driver = crate::devices::Rng::open(devices, bootfs)?;
                     seed = Some(driver.seed()?);
                     rng = Some(driver);
                 }
