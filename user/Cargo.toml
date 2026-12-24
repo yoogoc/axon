@@ -29,6 +29,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "driver-bad-ack"
+path = "src/driver_bad_ack.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "virtio-blk"
 path = "src/virtio_blk.rs"
 test = false

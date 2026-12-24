@@ -845,7 +845,7 @@ pub fn test_devices(release: bool) -> Result<()> {
         } else {
             None
         };
-        crate::image::prepare(release, &options.cmdline, profile)?;
+        crate::image::prepare_devices(release, &options.cmdline, profile)?;
         let path = format!(
             "target/test-devices-{}-{}-{}.journal",
             profile.name(),
