@@ -9,7 +9,7 @@ use axon_devmgr::MatchedTransport;
 use axon_virtio::{
     Error, Transport,
     dma::{Mmio, Queue},
-    drivers::RNG_DEVICE_ID,
+    drivers::{BLOCK_DEVICE_ID, RNG_DEVICE_ID},
 };
 
 pub struct Devices {
@@ -262,6 +262,130 @@ impl Devices {
 pub struct Rng {
     process: Option<PluginProcess>,
     device: Device,
+}
+
+pub struct BlockWorker {
+    device: Device,
+    process: Option<PluginProcess>,
+    sectors: u64,
+}
+
+impl BlockWorker {
+    pub fn sector_count(&self) -> u64 {
+        self.sectors
+    }
+}
+
+impl BlockWorker {
+    pub fn open(devices: &mut Devices, fs: &axon_boot::BootFs<'static>) -> Result<Self, Status> {
+        let image = axon_boot::elf::Elf::parse(
+            fs.get("virtio-blk").ok_or(Status::NOT_FOUND)?,
+            183,
+            0x6000_0000,
+        )
+        .map_err(|_| Status::INVALID_ARGS)?;
+        let mut device = devices.take(BLOCK_DEVICE_ID, 1 << 5, 0)?;
+        let issuer = unsafe {
+            axon_sys::OwnedHandle::from_raw(axon_sys::dma_resource_restrict(
+                devices.dma_resource.as_handle(),
+            )?)
+        };
+        let page = device.3.insert(DmaPage::allocate(issuer.as_handle())?);
+        Queue::configure(&mut device.0, 0, page.physical).map_err(driver_error)?;
+        let sectors = u64::from(device.0.config32(0)) | (u64::from(device.0.config32(4)) << 32);
+        let process = PluginProcess::driver(
+            devices.scope,
+            &image,
+            "virtio-blk",
+            crate::block_wire::PROTOCOL,
+            page.vmo.as_handle(),
+            page.physical,
+            &device.1,
+        )?;
+        device.0.driver_ready().map_err(driver_error)?;
+        axon_rt::println!("devmgr: dev.blk.0 worker=virtio-blk queue=0 irq=bound");
+        Ok(Self {
+            device,
+            process: Some(process),
+            sectors,
+        })
+    }
+
+    fn call(&mut self, method: u16, payload: &[u8], output: &mut [u8]) -> Result<usize, Status> {
+        let mut frame = alloc::vec![0; axon_abi::ipc::MAX_FRAME];
+        let process = self.process.as_ref().ok_or(Status::BAD_STATE)?;
+        let reply = axon_sys::ipc::call(
+            process.endpoint.as_handle(),
+            crate::block_wire::header(method, payload.len()),
+            payload,
+            &mut frame,
+            Instant(
+                unsafe { axon_sys::clock_get()? }
+                    .0
+                    .saturating_add(10_000_000_000),
+            ),
+        );
+        let reply = reply?;
+        if reply.payload.len() > output.len() {
+            return Err(Status::NO_RESOURCES);
+        }
+        output[..reply.payload.len()].copy_from_slice(reply.payload);
+        Ok(reply.payload.len())
+    }
+
+    pub fn get_id(&mut self) -> Result<alloc::string::String, Status> {
+        let mut output = [0; axon_virtio::block::ID_LEN + 1];
+        let mut len = self.call(crate::block_wire::GET_ID, &[], &mut output)?;
+        if len == 0 {
+            self.device.0.notify_queue(0);
+            len = self.call(crate::block_wire::COLLECT, &[], &mut output)?;
+            unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
+            if len != output.len() {
+                return Err(Status::BAD_STATE);
+            }
+        }
+        if len != output.len() || output[axon_virtio::block::ID_LEN] != 0 {
+            return Err(Status::BAD_STATE);
+        }
+        let end = output[..axon_virtio::block::ID_LEN]
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(axon_virtio::block::ID_LEN);
+        core::str::from_utf8(&output[..end])
+            .map(alloc::string::String::from)
+            .map_err(|_| Status::INVALID_ARGS)
+    }
+
+    pub fn read_sector(&mut self, sector: u64, output: &mut [u8; 512]) -> Result<(), Status> {
+        if sector >= self.sectors {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut payload = [0; 8];
+        payload.copy_from_slice(&sector.to_le_bytes());
+        let mut reply = [0; 513];
+        let mut len = self.call(crate::block_wire::READ, &payload, &mut reply)?;
+        if len == 0 {
+            self.device.0.notify_queue(0);
+            len = self.call(crate::block_wire::COLLECT, &[], &mut reply)?;
+            unsafe { axon_sys::irq_ack(self.device.1.as_handle())? };
+            if len != reply.len() {
+                return Err(Status::BAD_STATE);
+            }
+        }
+        if len != 513 || reply[512] != 0 {
+            return Err(Status::BAD_STATE);
+        }
+        output.copy_from_slice(&reply[..512]);
+        Ok(())
+    }
+}
+
+impl Drop for BlockWorker {
+    fn drop(&mut self) {
+        if let Some(process) = self.process.take() {
+            let _ = process.dispose_unbound();
+        }
+    }
 }
 
 impl Rng {

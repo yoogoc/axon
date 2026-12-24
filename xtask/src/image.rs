@@ -77,6 +77,7 @@ pub fn prepare_composition(
     let packages = composition.package_files(&bin)?;
     let kvd = fs::read(bin.join("demo-kvd"))?;
     let rng = fs::read(bin.join("virtio-rng"))?;
+    let blk = fs::read(bin.join("virtio-blk"))?;
     for (name, bytes) in [
         ("init", &init),
         ("utest-runner", &runner),
@@ -84,6 +85,7 @@ pub fn prepare_composition(
         ("fuzz", &fuzz),
         ("demo-kvd", &kvd),
         ("virtio-rng", &rng),
+        ("virtio-blk", &blk),
     ] {
         axon_boot::elf::Elf::parse(bytes, 183, 0x6000_0000)
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
@@ -99,6 +101,7 @@ pub fn prepare_composition(
         ("fuzz", &fuzz),
         ("demo-kvd", &kvd),
         ("virtio-rng", &rng),
+        ("virtio-blk", &blk),
         ("profile", &profile_manifest),
         ("realm.patch", realm_patch),
     ];

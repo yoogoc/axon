@@ -210,7 +210,7 @@ impl Services {
                     rng = Some(driver);
                 }
                 "dev.blk.0" => {
-                    let mut dev = Disk::open(devices)?;
+                    let mut dev = Disk::open(devices, bootfs)?;
                     sectors = dev.sector_count();
                     // Only reuse the queue after a completed request. In particular,
                     // never recycle a bounce buffer still owned by a timed-out device.

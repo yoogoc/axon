@@ -5,9 +5,70 @@ use crate::{
 };
 
 const GET_ID: u32 = 8;
+const READ: u32 = 0;
 const HEADER_LEN: usize = 16;
 pub const ID_LEN: usize = 20;
 const STATUS: usize = HEADER_LEN + ID_LEN;
+
+pub fn submit_read<R: RegisterIo>(
+    device: &mut Transport<R>,
+    queue: &mut Queue,
+    sector: u64,
+    bytes: usize,
+) -> Result<usize, Error> {
+    if bytes == 0 || !bytes.is_multiple_of(512) {
+        return Err(Error::InvalidBuffer);
+    }
+    let status = HEADER_LEN + bytes;
+    if status >= DATA_CAPACITY {
+        return Err(Error::InvalidBuffer);
+    }
+    let mut header = [0; HEADER_LEN];
+    header[..4].copy_from_slice(&READ.to_le_bytes());
+    header[8..].copy_from_slice(&sector.to_le_bytes());
+    queue.write(0, &header)?;
+    queue.write(status, &[0xff])?;
+    queue.submit(
+        device,
+        &[
+            Buffer {
+                offset: 0,
+                len: HEADER_LEN,
+                writable: false,
+            },
+            Buffer {
+                offset: HEADER_LEN,
+                len: bytes,
+                writable: true,
+            },
+            Buffer {
+                offset: status,
+                len: 1,
+                writable: true,
+            },
+        ],
+    )?;
+    Ok(status)
+}
+
+pub fn finish_read(
+    queue: &Queue,
+    written: usize,
+    status: usize,
+    output: &mut [u8],
+) -> Result<(), Error> {
+    if output.len() + HEADER_LEN != status || written != output.len() + 1 {
+        return Err(Error::InvalidCompletion);
+    }
+    let mut result = [0];
+    queue.read(status, &mut result)?;
+    if result[0] != 0 {
+        return Err(Error::InvalidCompletion);
+    }
+    queue.read(HEADER_LEN, output)
+}
+
+const DATA_CAPACITY: usize = 4096 - crate::dma::DATA;
 
 /// Post VIRTIO_BLK_T_GET_ID on the same request queue as sector reads.
 pub fn submit_get_id<R: RegisterIo>(
@@ -185,5 +246,20 @@ mod tests {
             response(&mut id, b"\xff", 0, 21),
             Err(IdError::InvalidResponse)
         );
+    }
+
+    #[test]
+    fn read_request_places_status_after_all_data() {
+        let mut page = Page([0; 4096]);
+        let mut device = Transport::new(Registers::default()).unwrap();
+        let mut queue =
+            unsafe { Queue::attach(&mut device, 0, page.0.as_mut_ptr() as usize, PHYSICAL) }
+                .unwrap();
+        let status = submit_read(&mut device, &mut queue, 7, 3 * 512).unwrap();
+        assert_eq!(status, 16 + 3 * 512);
+        assert_eq!(page.0[DATA..DATA + 4], 0u32.to_le_bytes());
+        assert_eq!(page.0[DATA + 8..DATA + 16], 7u64.to_le_bytes());
+        assert_eq!(page.0[DATA + status], 0xff);
+        assert_eq!(page.0[DATA + 16..DATA + 16 + 512], [0; 512]);
     }
 }

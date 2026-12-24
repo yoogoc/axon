@@ -22,6 +22,13 @@ bench = false
 required-features = ["freestanding"]
 
 [[bin]]
+name = "virtio-blk"
+path = "src/virtio_blk.rs"
+test = false
+bench = false
+required-features = ["freestanding"]
+
+[[bin]]
 name = "demo-kvd"
 path = "src/demo_kvd.rs"
 test = false
