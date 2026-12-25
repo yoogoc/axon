@@ -295,12 +295,20 @@ impl<D: BlockDeviceWrite> Fat16<D> {
             }
             cluster = next;
         }
+        let old_fat = chain
+            .iter()
+            .map(|cluster| self.read_fat_entry(*cluster).map(|value| (*cluster, value)))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (cluster, _) in &old_fat {
+            if let Err(error) = self.write_fat_entry(*cluster, 0) {
+                self.restore_fat_entries(&old_fat);
+                return Err(error);
+            }
+        }
         root[entry_index * 32] = 0xe5;
-        self.device
-            .write_sectors(self.root_start, &root)
-            .map_err(Error::Io)?;
-        for cluster in chain {
-            self.write_fat_entry(cluster, 0)?;
+        if let Err(error) = self.device.write_sectors(self.root_start, &root) {
+            self.restore_fat_entries(&old_fat);
+            return Err(Error::Io(error));
         }
         self.device.sync().map_err(Error::Io)
     }
@@ -330,9 +338,10 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         let sector = self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
         let mut block = vec![0; cluster_bytes];
         block[..data.len()].copy_from_slice(data);
-        self.device
-            .write_sectors(sector, &block)
-            .map_err(Error::Io)?;
+        self.device.write_sectors(sector, &block).map_err(|error| {
+            let _ = self.write_fat_entry(cluster, 0);
+            Error::Io(error)
+        })?;
         let raw = &mut root.as_chunks_mut::<32>().0[slot];
         raw[..11].copy_from_slice(&short);
         raw[11] = 0x20;
@@ -340,7 +349,10 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         raw[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
         self.device
             .write_sectors(self.root_start, &root)
-            .map_err(Error::Io)?;
+            .map_err(|error| {
+                let _ = self.write_fat_entry(cluster, 0);
+                Error::Io(error)
+            })?;
         self.device.sync().map_err(Error::Io)
     }
 
@@ -455,6 +467,12 @@ impl<D: BlockDeviceWrite> Fat16<D> {
             self.device.write_sectors(lba, &sector).map_err(Error::Io)?;
         }
         Ok(())
+    }
+
+    fn restore_fat_entries(&mut self, entries: &[(u16, u16)]) {
+        for (cluster, value) in entries {
+            let _ = self.write_fat_entry(*cluster, *value);
+        }
     }
 
     pub fn write_file_path(
