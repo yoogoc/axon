@@ -85,12 +85,17 @@ impl<D: BlockDevice> Fat16<D> {
             .checked_add(u64::from(fats) * u64::from(sectors_per_fat))
             .ok_or(Error::Invalid)?;
         let data_start = root_start.checked_add(root_sectors).ok_or(Error::Invalid)?;
+        let fat_end = fat_start
+            .checked_add(u64::from(fats) * u64::from(sectors_per_fat))
+            .ok_or(Error::Invalid)?;
         if sectors_per_cluster == 0
             || !sectors_per_cluster.is_power_of_two()
             || fats == 0
+            || reserved == 0
             || sectors_per_fat == 0
             || root_entries == 0
             || data_start >= total
+            || fat_end > total
             || total > device.sector_count()
         {
             return Err(Error::Invalid);
@@ -98,6 +103,11 @@ impl<D: BlockDevice> Fat16<D> {
         let data_sectors = total - data_start;
         let cluster_count = data_sectors / u64::from(sectors_per_cluster);
         if !(4085..=65524).contains(&cluster_count) {
+            return Err(Error::Invalid);
+        }
+        if !data_sectors.is_multiple_of(u64::from(sectors_per_cluster))
+            || u64::from(sectors_per_fat) * (SECTOR_SIZE as u64 / 2) < cluster_count + 2
+        {
             return Err(Error::Invalid);
         }
         Ok(Self {
@@ -1379,6 +1389,13 @@ mod tests {
         bad_chain.0[512 + 5] = 0;
         let mut fs = Fat16::mount(bad_chain).unwrap();
         assert!(matches!(fs.read_file("README.TXT"), Err(Error::Invalid)));
+
+        let mut truncated = image();
+        truncated.0[13] = 2;
+        assert!(matches!(Fat16::mount(truncated), Err(Error::Invalid)));
+        let mut undersized_fat = image();
+        undersized_fat.0[22..24].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(Fat16::mount(undersized_fat), Err(Error::Invalid)));
 
         let mut cycle = image();
         cycle.0[512 + 6..512 + 8].copy_from_slice(&2u16.to_le_bytes());
