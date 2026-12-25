@@ -652,6 +652,10 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         block[..data.len()].copy_from_slice(data);
         if let Err(error) = self.device.write_sectors(data_sector, &block) {
             let _ = self.write_fat_entry(cluster, 0);
+            if let Some((last, grown)) = grown_cluster {
+                let _ = self.write_fat_entry(last, 0xffff);
+                let _ = self.write_fat_entry(grown, 0);
+            }
             return Err(Error::Io(error));
         }
         let raw = &mut directory_data.as_chunks_mut::<32>().0[slot];
