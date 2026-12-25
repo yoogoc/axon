@@ -268,7 +268,7 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         let target_name = target.pop().ok_or(Error::Invalid)?;
         let short = encode_short_name(target_name).ok_or(Error::Invalid)?;
         if source != target {
-            return Err(Error::Invalid);
+            return self.rename_cross_directory(&source, source_name, &target, target_name, short);
         }
         if source.is_empty() {
             let mut root = vec![0; self.root_sectors as usize * SECTOR_SIZE];
@@ -360,6 +360,119 @@ impl<D: BlockDeviceWrite> Fat16<D> {
                 .map_err(Error::Io)?;
         }
         self.device.sync().map_err(Error::Io)
+    }
+
+    fn rename_cross_directory(
+        &mut self,
+        source_parent: &[&str],
+        source_name: &str,
+        target_parent: &[&str],
+        target_name: &str,
+        short: [u8; 11],
+    ) -> Result<(), Error<crate::BlockError>> {
+        let source_cluster = self.resolve_directory_cluster(source_parent)?;
+        let target_cluster = self.resolve_directory_cluster(target_parent)?;
+        if source_cluster == target_cluster {
+            return Err(Error::Invalid);
+        }
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        let mut source_bytes = self.read_directory_storage(source_cluster)?;
+        let mut target_bytes = self.read_directory_storage(target_cluster)?;
+        let source_entries = source_bytes.as_chunks_mut::<32>().0;
+        let source_index = source_entries
+            .iter()
+            .position(|raw| {
+                raw[0] != 0
+                    && raw[0] != 0xe5
+                    && raw[11] != 0x0f
+                    && short_name(&raw[..11]).as_deref() == Some(source_name)
+            })
+            .ok_or(Error::NotFound)?;
+        let moved = source_entries[source_index];
+        let target_entries = target_bytes.as_chunks_mut::<32>().0;
+        if target_entries.iter().any(|raw| {
+            raw[0] != 0
+                && raw[0] != 0xe5
+                && raw[11] != 0x0f
+                && short_name(&raw[..11]).as_deref() == Some(target_name)
+        }) {
+            return Err(Error::Invalid);
+        }
+        let target_index = target_entries
+            .iter()
+            .position(|raw| raw[0] == 0 || raw[0] == 0xe5)
+            .ok_or(Error::Invalid)?;
+        target_entries[target_index] = moved;
+        target_entries[target_index][..11].copy_from_slice(&short);
+        source_entries[source_index][0] = 0xe5;
+        self.write_directory_storage(target_cluster, &target_bytes, cluster_bytes)?;
+        self.write_directory_storage(source_cluster, &source_bytes, cluster_bytes)?;
+        self.device.sync().map_err(Error::Io)
+    }
+
+    fn resolve_directory_cluster(
+        &mut self,
+        parts: &[&str],
+    ) -> Result<u16, Error<crate::BlockError>> {
+        if parts.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let mut entry = self
+            .entries()?
+            .into_iter()
+            .find(|entry| entry.name == parts[0])
+            .ok_or(Error::NotFound)?;
+        for part in &parts[1..] {
+            if entry.kind != NodeKind::Directory {
+                return Err(Error::NotFound);
+            }
+            entry = self
+                .directory_entries(entry.cluster)?
+                .into_iter()
+                .find(|child| child.name == *part)
+                .ok_or(Error::NotFound)?;
+        }
+        if entry.kind != NodeKind::Directory {
+            return Err(Error::NotFound);
+        }
+        Ok(entry.cluster)
+    }
+
+    fn read_directory_storage(&mut self, start: u16) -> Result<Vec<u8>, Error<crate::BlockError>> {
+        let clusters = self.chain_clusters(start)?;
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        let mut bytes = vec![0; clusters.len() * cluster_bytes];
+        for (index, cluster) in clusters.iter().enumerate() {
+            let sector =
+                self.data_start + u64::from(*cluster - 2) * u64::from(self.sectors_per_cluster);
+            self.device
+                .read_sectors(
+                    sector,
+                    &mut bytes[index * cluster_bytes..(index + 1) * cluster_bytes],
+                )
+                .map_err(Error::Io)?;
+        }
+        Ok(bytes)
+    }
+
+    fn write_directory_storage(
+        &mut self,
+        start: u16,
+        bytes: &[u8],
+        cluster_bytes: usize,
+    ) -> Result<(), Error<crate::BlockError>> {
+        let clusters = self.chain_clusters(start)?;
+        for (index, cluster) in clusters.iter().enumerate() {
+            let sector =
+                self.data_start + u64::from(*cluster - 2) * u64::from(self.sectors_per_cluster);
+            self.device
+                .write_sectors(
+                    sector,
+                    &bytes[index * cluster_bytes..(index + 1) * cluster_bytes],
+                )
+                .map_err(Error::Io)?;
+        }
+        Ok(())
     }
 
     pub fn create_root_directory(&mut self, name: &str) -> Result<(), Error<crate::BlockError>> {
@@ -1193,6 +1306,14 @@ mod tests {
         assert!(matches!(
             fs.rename_path("REN.DIR/NEW.BIN", "REN.DIR/bad-name.txt"),
             Err(Error::Invalid)
+        ));
+        fs.create_root_directory("DEST.DIR").unwrap();
+        fs.rename_path("REN.DIR/NEW.BIN", "DEST.DIR/MOVED.BIN")
+            .unwrap();
+        assert_eq!(fs.read_file_path("DEST.DIR/MOVED.BIN").unwrap(), b"x");
+        assert!(matches!(
+            fs.read_file_path("REN.DIR/NEW.BIN"),
+            Err(Error::NotFound)
         ));
     }
 
