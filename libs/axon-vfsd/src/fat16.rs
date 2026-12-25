@@ -597,7 +597,7 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         if data.len() > cluster_bytes {
             return Err(Error::Invalid);
         }
-        let clusters = self.chain_clusters(directory_cluster)?;
+        let mut clusters = self.chain_clusters(directory_cluster)?;
         let mut directory_data = vec![0; clusters.len() * cluster_bytes];
         for (index, cluster) in clusters.iter().enumerate() {
             let sector =
@@ -617,12 +617,33 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         }) {
             return Err(Error::Invalid);
         }
-        let slot = directory_data
+        let mut slot = directory_data
             .as_chunks::<32>()
             .0
             .iter()
-            .position(|raw| raw[0] == 0 || raw[0] == 0xe5)
-            .ok_or(Error::Invalid)?;
+            .position(|raw| raw[0] == 0 || raw[0] == 0xe5);
+        let mut grown_cluster = None;
+        if slot.is_none() {
+            let new_cluster = self.find_free_cluster()?;
+            let last = *clusters.last().ok_or(Error::Invalid)?;
+            self.write_fat_entry(last, new_cluster)?;
+            if let Err(error) = self.write_fat_entry(new_cluster, 0xffff) {
+                let _ = self.write_fat_entry(last, 0xffff);
+                return Err(error);
+            }
+            let sector =
+                self.data_start + u64::from(new_cluster - 2) * u64::from(self.sectors_per_cluster);
+            if let Err(error) = self.device.write_sectors(sector, &vec![0; cluster_bytes]) {
+                let _ = self.write_fat_entry(last, 0xffff);
+                let _ = self.write_fat_entry(new_cluster, 0);
+                return Err(Error::Io(error));
+            }
+            clusters.push(new_cluster);
+            directory_data.resize(directory_data.len() + cluster_bytes, 0);
+            slot = Some(directory_data.len() / 32 - cluster_bytes / 32);
+            grown_cluster = Some((last, new_cluster));
+        }
+        let slot = slot.ok_or(Error::Invalid)?;
         let cluster = self.find_free_cluster()?;
         self.write_fat_entry(cluster, 0xffff)?;
         let data_sector =
@@ -646,6 +667,10 @@ impl<D: BlockDeviceWrite> Fat16<D> {
                 &directory_data[index * cluster_bytes..(index + 1) * cluster_bytes],
             ) {
                 let _ = self.write_fat_entry(cluster, 0);
+                if let Some((last, grown)) = grown_cluster {
+                    let _ = self.write_fat_entry(last, 0xffff);
+                    let _ = self.write_fat_entry(grown, 0);
+                }
                 return Err(Error::Io(error));
             }
         }
@@ -1135,6 +1160,7 @@ fn valid_short_byte(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     use alloc::vec;
 
     struct Disk(Vec<u8>);
@@ -1367,6 +1393,31 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.kind, NodeKind::File);
         assert_eq!(resolved.local_path, b"/DIR/INNER.TXT");
+    }
+
+    #[test]
+    fn grows_subdirectory_when_entries_are_full() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        fs.create_root_directory("GROW.DIR").unwrap();
+        for index in 0..31 {
+            fs.create_file_path(&format!("GROW.DIR/F{index:02}.BIN"), b"x")
+                .unwrap();
+        }
+        fs.create_file_path("GROW.DIR/GROW.BIN", b"grown").unwrap();
+        assert_eq!(fs.read_file_path("GROW.DIR/GROW.BIN").unwrap(), b"grown");
+        let grow_cluster = fs
+            .entries()
+            .unwrap()
+            .iter()
+            .find(|e| e.name == "GROW.DIR")
+            .unwrap()
+            .cluster;
+        assert!(
+            fs.directory_entries(grow_cluster)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name == "GROW.BIN")
+        );
     }
 
     #[test]
