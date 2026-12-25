@@ -255,6 +255,56 @@ impl<D: BlockDevice> Fat16<D> {
 }
 
 impl<D: BlockDeviceWrite> Fat16<D> {
+    pub fn delete_root_file(&mut self, name: &str) -> Result<(), Error<crate::BlockError>> {
+        let mut root = vec![0; self.root_sectors as usize * SECTOR_SIZE];
+        self.device
+            .read_sectors(self.root_start, &mut root)
+            .map_err(Error::Io)?;
+        let entry_index = root
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .position(|raw| {
+                raw[0] != 0
+                    && raw[0] != 0xe5
+                    && raw[11] != 0x0f
+                    && short_name(&raw[..11]).as_deref() == Some(name)
+            })
+            .ok_or(Error::NotFound)?;
+        let raw = &root.as_chunks::<32>().0[entry_index];
+        if raw[11] & 0x10 != 0 {
+            return Err(Error::NotFile);
+        }
+        let start = u16::from_le_bytes([raw[26], raw[27]]);
+        let mut chain = Vec::new();
+        let mut cluster = start;
+        let mut visited = vec![false; self.cluster_count as usize];
+        loop {
+            if cluster < 2 || u32::from(cluster) >= self.cluster_count + 2 {
+                return Err(Error::Invalid);
+            }
+            let index = usize::from(cluster - 2);
+            if visited[index] {
+                return Err(Error::Invalid);
+            }
+            visited[index] = true;
+            chain.push(cluster);
+            let next = self.read_fat_entry(cluster)?;
+            if next >= 0xfff8 {
+                break;
+            }
+            cluster = next;
+        }
+        root[entry_index * 32] = 0xe5;
+        self.device
+            .write_sectors(self.root_start, &root)
+            .map_err(Error::Io)?;
+        for cluster in chain {
+            self.write_fat_entry(cluster, 0)?;
+        }
+        self.device.sync().map_err(Error::Io)
+    }
+
     pub fn create_root_file(
         &mut self,
         name: &str,
@@ -627,6 +677,30 @@ mod tests {
         assert!(matches!(
             fs.create_root_file("README.TXT", b"x"),
             Err(Error::Invalid)
+        ));
+    }
+
+    #[test]
+    fn deletes_root_file_and_reclaims_clusters() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        fs.create_root_file("NEW.BIN", b"new").unwrap();
+        assert_eq!(fs.read_file("NEW.BIN").unwrap(), b"new");
+        fs.delete_root_file("NEW.BIN").unwrap();
+        assert!(matches!(fs.read_file("NEW.BIN"), Err(Error::NotFound)));
+        fs.create_root_file("AGAIN.BIN", b"again").unwrap();
+        assert_eq!(fs.read_file("AGAIN.BIN").unwrap(), b"again");
+    }
+
+    #[test]
+    fn delete_rejects_directories_and_missing_files() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        assert!(matches!(
+            fs.delete_root_file("DIR"),
+            Err(Error::NotFile)
+        ));
+        assert!(matches!(
+            fs.delete_root_file("MISSING.BIN"),
+            Err(Error::NotFound)
         ));
     }
 
