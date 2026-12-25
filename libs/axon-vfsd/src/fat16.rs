@@ -255,6 +255,42 @@ impl<D: BlockDevice> Fat16<D> {
 }
 
 impl<D: BlockDeviceWrite> Fat16<D> {
+    pub fn create_root_directory(&mut self, name: &str) -> Result<(), Error<crate::BlockError>> {
+        let short = encode_short_name(name).ok_or(Error::Invalid)?;
+        if self.entries()?.iter().any(|entry| entry.name == name) {
+            return Err(Error::Invalid);
+        }
+        let mut root = vec![0; self.root_sectors as usize * SECTOR_SIZE];
+        self.device
+            .read_sectors(self.root_start, &mut root)
+            .map_err(Error::Io)?;
+        let slot = root
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .position(|raw| raw[0] == 0 || raw[0] == 0xe5)
+            .ok_or(Error::Invalid)?;
+        let cluster = self.find_free_cluster()?;
+        self.write_fat_entry(cluster, 0xffff)?;
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        let sector = self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
+        let block = vec![0; cluster_bytes];
+        if let Err(error) = self.device.write_sectors(sector, &block) {
+            let _ = self.write_fat_entry(cluster, 0);
+            return Err(Error::Io(error));
+        }
+        let raw = &mut root.as_chunks_mut::<32>().0[slot];
+        raw[..11].copy_from_slice(&short);
+        raw[11] = 0x10;
+        raw[26..28].copy_from_slice(&cluster.to_le_bytes());
+        raw[28..32].copy_from_slice(&0u32.to_le_bytes());
+        if let Err(error) = self.device.write_sectors(self.root_start, &root) {
+            let _ = self.write_fat_entry(cluster, 0);
+            return Err(Error::Io(error));
+        }
+        self.device.sync().map_err(Error::Io)
+    }
+
     pub fn create_file_path(
         &mut self,
         path: &str,
@@ -839,6 +875,31 @@ mod tests {
         assert_eq!(fs.read_file_path("DIR/NEW.BIN").unwrap(), b"nested");
         assert!(matches!(
             fs.create_file_path("DIR/bad-name.txt", b"x"),
+            Err(Error::Invalid)
+        ));
+    }
+
+    #[test]
+    fn creates_root_directory_and_files_inside_it() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        fs.create_root_directory("NEW.DIR").unwrap();
+        assert_eq!(
+            fs.entries()
+                .unwrap()
+                .iter()
+                .find(|entry| entry.name == "NEW.DIR")
+                .unwrap()
+                .kind,
+            NodeKind::Directory
+        );
+        fs.create_file_path("NEW.DIR/INNER.BIN", b"inside").unwrap();
+        assert_eq!(fs.read_file_path("NEW.DIR/INNER.BIN").unwrap(), b"inside");
+        assert!(matches!(
+            fs.create_root_directory("bad-name"),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            fs.create_root_directory("NEW.DIR"),
             Err(Error::Invalid)
         ));
     }
