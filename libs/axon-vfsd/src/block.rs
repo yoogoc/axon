@@ -19,6 +19,11 @@ pub trait BlockDevice {
     fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError>;
 }
 
+pub trait BlockDeviceWrite: BlockDevice {
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<(), BlockError>;
+    fn sync(&mut self) -> Result<(), BlockError>;
+}
+
 impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
     fn sector_count(&self) -> u64 {
         (**self).sector_count()
