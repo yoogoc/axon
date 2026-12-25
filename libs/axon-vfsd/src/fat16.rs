@@ -1,4 +1,4 @@
-use crate::{BlockDevice, NodeKind, SECTOR_SIZE};
+use crate::{BlockDevice, BlockDeviceWrite, NodeKind, SECTOR_SIZE};
 use alloc::{string::String, vec, vec::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +249,78 @@ impl<D: BlockDevice> Fat16<D> {
             return Err(Error::Invalid);
         }
         Ok(next)
+    }
+}
+
+impl<D: BlockDeviceWrite> Fat16<D> {
+    pub fn write_file_path(
+        &mut self,
+        path: &str,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<usize, Error<crate::BlockError>> {
+        let mut components = path.split('/').filter(|part| !part.is_empty());
+        let first = components.next().ok_or(Error::NotFound)?;
+        let mut entry = self
+            .entries()?
+            .into_iter()
+            .find(|entry| entry.name == first)
+            .ok_or(Error::NotFound)?;
+        for component in components {
+            if entry.kind != NodeKind::Directory {
+                return Err(Error::NotFound);
+            }
+            entry = self
+                .directory_entries(entry.cluster)?
+                .into_iter()
+                .find(|child| child.name == component)
+                .ok_or(Error::NotFound)?;
+        }
+        if entry.kind != NodeKind::File
+            || offset
+                .checked_add(data.len())
+                .is_none_or(|end| end > entry.size as usize)
+        {
+            return Err(Error::NotFile);
+        }
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        let mut cluster = entry.cluster;
+        let remaining = data;
+        let mut file_offset = 0usize;
+        while !remaining.is_empty() {
+            let next = if file_offset + cluster_bytes < entry.size as usize {
+                Some(self.next_cluster(cluster)?)
+            } else {
+                None
+            };
+            let cluster_end = file_offset + cluster_bytes;
+            let write_start = offset.saturating_sub(file_offset);
+            let write_end = (offset + data.len())
+                .min(cluster_end)
+                .saturating_sub(file_offset);
+            if write_start < write_end {
+                let sector =
+                    self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
+                let mut block = vec![0; cluster_bytes];
+                self.device
+                    .read_sectors(sector, &mut block)
+                    .map_err(Error::Io)?;
+                let source_start = file_offset + write_start - offset;
+                block[write_start..write_end]
+                    .copy_from_slice(&data[source_start..source_start + write_end - write_start]);
+                self.device
+                    .write_sectors(sector, &block)
+                    .map_err(Error::Io)?;
+            }
+            file_offset = cluster_end;
+            if let Some(next) = next {
+                cluster = next;
+            } else {
+                break;
+            }
+        }
+        self.device.sync().map_err(Error::Io)?;
+        Ok(data.len())
     }
 }
 
