@@ -86,6 +86,45 @@ impl<D: BlockDevice> Fat16<D> {
         self.device
             .read_sectors(self.root_start, &mut bytes)
             .map_err(Error::Io)?;
+        self.parse_entries(&bytes)
+    }
+
+    pub fn directory_entries(
+        &mut self,
+        cluster: u16,
+    ) -> Result<Vec<Entry>, Error<crate::BlockError>> {
+        if cluster < 2 || u32::from(cluster) >= self.cluster_count + 2 {
+            return Err(Error::Invalid);
+        }
+        let bytes = self.read_chain(cluster)?;
+        self.parse_entries(&bytes)
+    }
+
+    pub fn read_file_path(&mut self, path: &str) -> Result<Vec<u8>, Error<crate::BlockError>> {
+        let mut components = path.split('/').filter(|part| !part.is_empty());
+        let first = components.next().ok_or(Error::NotFound)?;
+        let mut entry = self
+            .entries()?
+            .into_iter()
+            .find(|entry| entry.name == first)
+            .ok_or(Error::NotFound)?;
+        for component in components {
+            if entry.kind != NodeKind::Directory {
+                return Err(Error::NotFound);
+            }
+            entry = self
+                .directory_entries(entry.cluster)?
+                .into_iter()
+                .find(|child| child.name == component)
+                .ok_or(Error::NotFound)?;
+        }
+        if entry.kind != NodeKind::File {
+            return Err(Error::NotFile);
+        }
+        self.read_entry(entry)
+    }
+
+    fn parse_entries(&self, bytes: &[u8]) -> Result<Vec<Entry>, Error<crate::BlockError>> {
         let mut out = Vec::new();
         for raw in bytes.as_chunks::<32>().0 {
             if raw[0] == 0 {
@@ -119,6 +158,10 @@ impl<D: BlockDevice> Fat16<D> {
         if entry.kind != NodeKind::File {
             return Err(Error::NotFile);
         }
+        self.read_entry(entry)
+    }
+
+    fn read_entry(&mut self, entry: Entry) -> Result<Vec<u8>, Error<crate::BlockError>> {
         let mut out = vec![0; entry.size as usize];
         if out.is_empty() {
             return Ok(out);
@@ -149,6 +192,42 @@ impl<D: BlockDevice> Fat16<D> {
             cluster = self.next_cluster(cluster)?;
         }
         Ok(out)
+    }
+
+    fn read_chain(&mut self, start: u16) -> Result<Vec<u8>, Error<crate::BlockError>> {
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        let mut bytes = Vec::new();
+        let mut cluster = start;
+        let mut visited = vec![false; self.cluster_count as usize];
+        loop {
+            if cluster < 2 || u32::from(cluster) >= self.cluster_count + 2 {
+                return Err(Error::Invalid);
+            }
+            let index = usize::from(cluster - 2);
+            if visited[index] {
+                return Err(Error::Invalid);
+            }
+            visited[index] = true;
+            let sector =
+                self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
+            let mut data = vec![0; cluster_bytes];
+            self.device
+                .read_sectors(sector, &mut data)
+                .map_err(Error::Io)?;
+            bytes.extend_from_slice(&data);
+            let offset = u64::from(cluster) * 2;
+            let fat_sector = self.fat_start + offset / 512;
+            let mut fat = [0; 512];
+            self.device
+                .read_sectors(fat_sector, &mut fat)
+                .map_err(Error::Io)?;
+            let within = (offset % 512) as usize;
+            let next = u16::from_le_bytes([fat[within], fat[within + 1]]);
+            if next >= 0xfff8 {
+                return Ok(bytes);
+            }
+            cluster = next;
+        }
     }
 
     fn next_cluster(&mut self, cluster: u16) -> Result<u16, Error<crate::BlockError>> {
@@ -234,9 +313,20 @@ mod tests {
         bytes[root + 11] = 0x20;
         bytes[root + 26..root + 28].copy_from_slice(&2u16.to_le_bytes());
         bytes[root + 28..root + 32].copy_from_slice(&513u32.to_le_bytes());
+        bytes[root + 32..root + 43].copy_from_slice(b"DIR        ");
+        bytes[root + 32 + 11] = 0x10;
+        bytes[root + 32 + 26..root + 32 + 28].copy_from_slice(&4u16.to_le_bytes());
         let data = 34 * 512;
         bytes[data..data + 512].fill(b'A');
         bytes[data + 512..data + 513].fill(b'B');
+        let subdir = 36 * 512;
+        bytes[subdir..subdir + 11].copy_from_slice(b"INNER   TXT");
+        bytes[subdir + 11] = 0x20;
+        bytes[subdir + 26..subdir + 28].copy_from_slice(&5u16.to_le_bytes());
+        bytes[subdir + 28..subdir + 32].copy_from_slice(&3u32.to_le_bytes());
+        bytes[512 + 8..512 + 10].copy_from_slice(&5u16.to_le_bytes());
+        bytes[512 + 10..512 + 12].copy_from_slice(&0xffffu16.to_le_bytes());
+        bytes[37 * 512..37 * 512 + 3].copy_from_slice(b"sub");
         Disk(bytes)
     }
 
@@ -248,6 +338,11 @@ mod tests {
         assert_eq!(data.len(), 513);
         assert_eq!(data[0], b'A');
         assert_eq!(data[512], b'B');
+        assert_eq!(fs.read_file_path("DIR/INNER.TXT").unwrap(), b"sub");
+        assert!(matches!(
+            fs.read_file_path("README.TXT/nope"),
+            Err(Error::NotFound)
+        ));
     }
 
     #[test]
