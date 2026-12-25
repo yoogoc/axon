@@ -255,6 +255,45 @@ impl<D: BlockDevice> Fat16<D> {
 }
 
 impl<D: BlockDeviceWrite> Fat16<D> {
+    pub fn create_root_file(
+        &mut self,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), Error<crate::BlockError>> {
+        let short = encode_short_name(name).ok_or(Error::Invalid)?;
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        if data.len() > cluster_bytes || self.entries()?.iter().any(|entry| entry.name == name) {
+            return Err(Error::Invalid);
+        }
+        let mut root = vec![0; self.root_sectors as usize * SECTOR_SIZE];
+        self.device
+            .read_sectors(self.root_start, &mut root)
+            .map_err(Error::Io)?;
+        let slot = root
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .position(|raw| raw[0] == 0 || raw[0] == 0xe5)
+            .ok_or(Error::Invalid)?;
+        let cluster = self.find_free_cluster()?;
+        self.write_fat_entry(cluster, 0xffff)?;
+        let sector = self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
+        let mut block = vec![0; cluster_bytes];
+        block[..data.len()].copy_from_slice(data);
+        self.device
+            .write_sectors(sector, &block)
+            .map_err(Error::Io)?;
+        let raw = &mut root.as_chunks_mut::<32>().0[slot];
+        raw[..11].copy_from_slice(&short);
+        raw[11] = 0x20;
+        raw[26..28].copy_from_slice(&cluster.to_le_bytes());
+        raw[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        self.device
+            .write_sectors(self.root_start, &root)
+            .map_err(Error::Io)?;
+        self.device.sync().map_err(Error::Io)
+    }
+
     pub fn append_root_file(
         &mut self,
         name: &str,
@@ -457,6 +496,26 @@ fn short_name(raw: &[u8]) -> Option<String> {
     }
 }
 
+fn encode_short_name(name: &str) -> Option<[u8; 11]> {
+    let (base, ext) = name.split_once('.').unwrap_or((name, ""));
+    if base.is_empty()
+        || base.len() > 8
+        || ext.len() > 3
+        || !base.bytes().all(valid_short_byte)
+        || !ext.bytes().all(valid_short_byte)
+    {
+        return None;
+    }
+    let mut raw = [b' '; 11];
+    raw[..base.len()].copy_from_slice(base.as_bytes());
+    raw[8..8 + ext.len()].copy_from_slice(ext.as_bytes());
+    Some(raw)
+}
+
+fn valid_short_byte(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || byte.is_ascii_digit() || b"_$%'-_@~`!(){}^#&".contains(&byte)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +613,21 @@ mod tests {
         assert_eq!(data.len(), 1025);
         assert_eq!(&data[513..], &[b'X'; 512]);
         assert_eq!(fs.entries().unwrap()[0].size, 1025);
+    }
+
+    #[test]
+    fn creates_single_cluster_root_file_with_short_name() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        fs.create_root_file("NEW.BIN", b"new").unwrap();
+        assert_eq!(fs.read_file("NEW.BIN").unwrap(), b"new");
+        assert!(matches!(
+            fs.create_root_file("bad-name.txt", b"x"),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            fs.create_root_file("README.TXT", b"x"),
+            Err(Error::Invalid)
+        ));
     }
 
     #[test]
