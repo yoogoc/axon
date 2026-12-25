@@ -1,4 +1,4 @@
-use crate::{BlockDevice, BlockDeviceWrite, NodeKind, SECTOR_SIZE};
+use crate::{BlockDevice, BlockDeviceWrite, NodeKind, PathSource, ResolveError, SECTOR_SIZE};
 use alloc::{string::String, vec, vec::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +27,36 @@ pub struct Fat16<D> {
     root_sectors: u64,
     data_start: u64,
     cluster_count: u32,
+}
+
+impl<D: BlockDevice> PathSource for Fat16<D> {
+    fn root_id(&mut self) -> u64 {
+        0
+    }
+
+    fn lookup_child(&mut self, parent: u64, name: &[u8]) -> Result<(u64, NodeKind), ResolveError> {
+        let name = core::str::from_utf8(name).map_err(|_| ResolveError::NotFound)?;
+        if parent == 0 {
+            let entry = self
+                .entries()
+                .map_err(|_| ResolveError::NotFound)?
+                .into_iter()
+                .find(|entry| entry.name == name)
+                .ok_or(ResolveError::NotFound)?;
+            return Ok((u64::from(entry.cluster), entry.kind));
+        }
+        let entry = self
+            .directory_entries(parent as u16)
+            .map_err(|_| ResolveError::NotFound)?
+            .into_iter()
+            .find(|entry| entry.name == name)
+            .ok_or(ResolveError::NotFound)?;
+        Ok((u64::from(entry.cluster), entry.kind))
+    }
+
+    fn link_target(&mut self, _: u64) -> Result<Vec<u8>, ResolveError> {
+        Err(ResolveError::NotFound)
+    }
 }
 
 impl<D: BlockDevice> Fat16<D> {
@@ -1315,6 +1345,18 @@ mod tests {
             fs.read_file_path("REN.DIR/NEW.BIN"),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn resolves_real_fat_paths_through_namespace_source() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        let namespace = crate::Namespace::with_root("fat", true);
+        let mut sources: [(&str, &mut dyn PathSource); 1] = [("fat", &mut fs)];
+        let resolved = namespace
+            .resolve_path("/DIR/INNER.TXT", &mut sources)
+            .unwrap();
+        assert_eq!(resolved.kind, NodeKind::File);
+        assert_eq!(resolved.local_path, b"/DIR/INNER.TXT");
     }
 
     #[test]
