@@ -472,6 +472,49 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         self.device.sync().map_err(Error::Io)
     }
 
+    pub fn delete_root_directory(&mut self, name: &str) -> Result<(), Error<crate::BlockError>> {
+        let mut root = vec![0; self.root_sectors as usize * SECTOR_SIZE];
+        self.device
+            .read_sectors(self.root_start, &mut root)
+            .map_err(Error::Io)?;
+        let entry_index = root
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .position(|raw| {
+                raw[0] != 0
+                    && raw[0] != 0xe5
+                    && raw[11] != 0x0f
+                    && short_name(&raw[..11]).as_deref() == Some(name)
+            })
+            .ok_or(Error::NotFound)?;
+        let raw = &root.as_chunks::<32>().0[entry_index];
+        if raw[11] & 0x10 == 0 {
+            return Err(Error::NotFile);
+        }
+        let start = u16::from_le_bytes([raw[26], raw[27]]);
+        if !self.directory_entries(start)?.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let chain = self.chain_clusters(start)?;
+        let old_fat = chain
+            .iter()
+            .map(|cluster| self.read_fat_entry(*cluster).map(|value| (*cluster, value)))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (cluster, _) in &old_fat {
+            if let Err(error) = self.write_fat_entry(*cluster, 0) {
+                self.restore_fat_entries(&old_fat);
+                return Err(error);
+            }
+        }
+        root[entry_index * 32] = 0xe5;
+        if let Err(error) = self.device.write_sectors(self.root_start, &root) {
+            self.restore_fat_entries(&old_fat);
+            return Err(Error::Io(error));
+        }
+        self.device.sync().map_err(Error::Io)
+    }
+
     pub fn create_root_file(
         &mut self,
         name: &str,
@@ -901,6 +944,35 @@ mod tests {
         assert!(matches!(
             fs.create_root_directory("NEW.DIR"),
             Err(Error::Invalid)
+        ));
+    }
+
+    #[test]
+    fn deletes_only_empty_root_directories_and_reclaims_cluster() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        fs.create_root_directory("EMPTY.DIR").unwrap();
+        fs.delete_root_directory("EMPTY.DIR").unwrap();
+        assert!(
+            !fs.entries()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name == "EMPTY.DIR")
+        );
+        fs.create_root_directory("AGAIN.DIR").unwrap();
+        assert!(
+            fs.entries()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name == "AGAIN.DIR")
+        );
+        fs.create_file_path("AGAIN.DIR/FILE.BIN", b"x").unwrap();
+        assert!(matches!(
+            fs.delete_root_directory("AGAIN.DIR"),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            fs.delete_root_directory("README.TXT"),
+            Err(Error::NotFile)
         ));
     }
 
