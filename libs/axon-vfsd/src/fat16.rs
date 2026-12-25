@@ -255,6 +255,113 @@ impl<D: BlockDevice> Fat16<D> {
 }
 
 impl<D: BlockDeviceWrite> Fat16<D> {
+    pub fn rename_path(&mut self, from: &str, to: &str) -> Result<(), Error<crate::BlockError>> {
+        let mut source = from
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        let mut target = to
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        let source_name = source.pop().ok_or(Error::NotFound)?;
+        let target_name = target.pop().ok_or(Error::Invalid)?;
+        let short = encode_short_name(target_name).ok_or(Error::Invalid)?;
+        if source != target {
+            return Err(Error::Invalid);
+        }
+        if source.is_empty() {
+            let mut root = vec![0; self.root_sectors as usize * SECTOR_SIZE];
+            self.device
+                .read_sectors(self.root_start, &mut root)
+                .map_err(Error::Io)?;
+            let entries = root.as_chunks_mut::<32>().0;
+            let index = entries
+                .iter()
+                .position(|raw| {
+                    raw[0] != 0
+                        && raw[0] != 0xe5
+                        && raw[11] != 0x0f
+                        && short_name(&raw[..11]).as_deref() == Some(source_name)
+                })
+                .ok_or(Error::NotFound)?;
+            if entries.iter().any(|raw| {
+                raw[0] != 0
+                    && raw[0] != 0xe5
+                    && raw[11] != 0x0f
+                    && short_name(&raw[..11]).as_deref() == Some(target_name)
+            }) {
+                return Err(Error::Invalid);
+            }
+            entries[index][..11].copy_from_slice(&short);
+            self.device
+                .write_sectors(self.root_start, &root)
+                .map_err(Error::Io)?;
+            return self.device.sync().map_err(Error::Io);
+        }
+        let mut directory = self
+            .entries()?
+            .into_iter()
+            .find(|entry| entry.name == source[0])
+            .ok_or(Error::NotFound)?;
+        for component in source.iter().skip(1) {
+            if directory.kind != NodeKind::Directory {
+                return Err(Error::NotFound);
+            }
+            directory = self
+                .directory_entries(directory.cluster)?
+                .into_iter()
+                .find(|entry| entry.name == *component)
+                .ok_or(Error::NotFound)?;
+        }
+        if directory.kind != NodeKind::Directory {
+            return Err(Error::NotFound);
+        }
+        let clusters = self.chain_clusters(directory.cluster)?;
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        let mut bytes = vec![0; clusters.len() * cluster_bytes];
+        for (index, cluster) in clusters.iter().enumerate() {
+            let sector =
+                self.data_start + u64::from(*cluster - 2) * u64::from(self.sectors_per_cluster);
+            self.device
+                .read_sectors(
+                    sector,
+                    &mut bytes[index * cluster_bytes..(index + 1) * cluster_bytes],
+                )
+                .map_err(Error::Io)?;
+        }
+        let entries = bytes.as_chunks_mut::<32>().0;
+        let index = entries
+            .iter()
+            .position(|raw| {
+                raw[0] != 0
+                    && raw[0] != 0xe5
+                    && raw[11] != 0x0f
+                    && short_name(&raw[..11]).as_deref() == Some(source_name)
+            })
+            .ok_or(Error::NotFound)?;
+        if entries.iter().any(|raw| {
+            raw[0] != 0
+                && raw[0] != 0xe5
+                && raw[11] != 0x0f
+                && short_name(&raw[..11]).as_deref() == Some(target_name)
+        }) {
+            return Err(Error::Invalid);
+        }
+        entries[index][..11].copy_from_slice(&short);
+        for (index, cluster) in clusters.iter().enumerate() {
+            let sector =
+                self.data_start + u64::from(*cluster - 2) * u64::from(self.sectors_per_cluster);
+            self.device
+                .write_sectors(
+                    sector,
+                    &bytes[index * cluster_bytes..(index + 1) * cluster_bytes],
+                )
+                .map_err(Error::Io)?;
+        }
+        self.device.sync().map_err(Error::Io)
+    }
+
     pub fn create_root_directory(&mut self, name: &str) -> Result<(), Error<crate::BlockError>> {
         let short = encode_short_name(name).ok_or(Error::Invalid)?;
         if self.entries()?.iter().any(|entry| entry.name == name) {
@@ -1070,6 +1177,22 @@ mod tests {
         assert!(matches!(
             fs.delete_directory_path("PARENT.DIR/CHILD.DIR"),
             Err(Error::NotFile)
+        ));
+    }
+
+    #[test]
+    fn renames_root_and_subdirectory_entries() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        fs.rename_path("README.TXT", "NOTICE.TXT").unwrap();
+        assert_eq!(fs.read_file("NOTICE.TXT").unwrap().len(), 513);
+        fs.create_root_directory("REN.DIR").unwrap();
+        fs.create_file_path("REN.DIR/OLD.BIN", b"x").unwrap();
+        fs.rename_path("REN.DIR/OLD.BIN", "REN.DIR/NEW.BIN")
+            .unwrap();
+        assert_eq!(fs.read_file_path("REN.DIR/NEW.BIN").unwrap(), b"x");
+        assert!(matches!(
+            fs.rename_path("REN.DIR/NEW.BIN", "REN.DIR/bad-name.txt"),
+            Err(Error::Invalid)
         ));
     }
 
