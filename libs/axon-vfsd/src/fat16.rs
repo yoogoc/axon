@@ -551,6 +551,101 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         self.device.sync().map_err(Error::Io)
     }
 
+    pub fn create_directory_path(&mut self, path: &str) -> Result<(), Error<crate::BlockError>> {
+        let mut parts = path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        let name = parts.pop().ok_or(Error::Invalid)?;
+        if parts.is_empty() {
+            return self.create_root_directory(name);
+        }
+        let first = parts.remove(0);
+        let mut parent = self
+            .entries()?
+            .into_iter()
+            .find(|entry| entry.name == first)
+            .ok_or(Error::NotFound)?;
+        for component in parts {
+            if parent.kind != NodeKind::Directory {
+                return Err(Error::NotFound);
+            }
+            parent = self
+                .directory_entries(parent.cluster)?
+                .into_iter()
+                .find(|entry| entry.name == component)
+                .ok_or(Error::NotFound)?;
+        }
+        if parent.kind != NodeKind::Directory {
+            return Err(Error::NotFile);
+        }
+        self.create_directory_in(parent.cluster, name)
+    }
+
+    fn create_directory_in(
+        &mut self,
+        directory_cluster: u16,
+        name: &str,
+    ) -> Result<(), Error<crate::BlockError>> {
+        let short = encode_short_name(name).ok_or(Error::Invalid)?;
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        let mut clusters = self.chain_clusters(directory_cluster)?;
+        let mut bytes = self.read_directory_storage(directory_cluster)?;
+        if bytes.as_chunks::<32>().0.iter().any(|raw| {
+            raw[0] != 0
+                && raw[0] != 0xe5
+                && raw[11] != 0x0f
+                && short_name(&raw[..11]).as_deref() == Some(name)
+        }) {
+            return Err(Error::Invalid);
+        }
+        let mut slot = bytes
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .position(|raw| raw[0] == 0 || raw[0] == 0xe5);
+        if slot.is_none() {
+            let last = *clusters.last().ok_or(Error::Invalid)?;
+            let grown = self.find_free_cluster()?;
+            self.write_fat_entry(last, grown)?;
+            self.write_fat_entry(grown, 0xffff)?;
+            let sector =
+                self.data_start + u64::from(grown - 2) * u64::from(self.sectors_per_cluster);
+            if let Err(error) = self.device.write_sectors(sector, &vec![0; cluster_bytes]) {
+                let _ = self.write_fat_entry(last, 0xffff);
+                let _ = self.write_fat_entry(grown, 0);
+                return Err(Error::Io(error));
+            }
+            clusters.push(grown);
+            bytes.resize(bytes.len() + cluster_bytes, 0);
+            slot = Some(bytes.len() / 32 - cluster_bytes / 32);
+        }
+        let slot = slot.ok_or(Error::Invalid)?;
+        let child = self.find_free_cluster()?;
+        self.write_fat_entry(child, 0xffff)?;
+        let sector = self.data_start + u64::from(child - 2) * u64::from(self.sectors_per_cluster);
+        if let Err(error) = self.device.write_sectors(sector, &vec![0; cluster_bytes]) {
+            let _ = self.write_fat_entry(child, 0);
+            return Err(Error::Io(error));
+        }
+        let raw = &mut bytes.as_chunks_mut::<32>().0[slot];
+        raw[..11].copy_from_slice(&short);
+        raw[11] = 0x10;
+        raw[26..28].copy_from_slice(&child.to_le_bytes());
+        for (index, cluster) in clusters.iter().enumerate() {
+            let sector =
+                self.data_start + u64::from(*cluster - 2) * u64::from(self.sectors_per_cluster);
+            if let Err(error) = self.device.write_sectors(
+                sector,
+                &bytes[index * cluster_bytes..(index + 1) * cluster_bytes],
+            ) {
+                let _ = self.write_fat_entry(child, 0);
+                return Err(Error::Io(error));
+            }
+        }
+        self.device.sync().map_err(Error::Io)
+    }
+
     pub fn create_file_path(
         &mut self,
         path: &str,
@@ -1421,6 +1516,19 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|entry| entry.name == "GROW.BIN")
+        );
+    }
+
+    #[test]
+    fn creates_nested_directories_by_path() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        fs.create_root_directory("PARENT.DIR").unwrap();
+        fs.create_directory_path("PARENT.DIR/CHILD.DIR").unwrap();
+        fs.create_file_path("PARENT.DIR/CHILD.DIR/FILE.BIN", b"nested")
+            .unwrap();
+        assert_eq!(
+            fs.read_file_path("PARENT.DIR/CHILD.DIR/FILE.BIN").unwrap(),
+            b"nested"
         );
     }
 
