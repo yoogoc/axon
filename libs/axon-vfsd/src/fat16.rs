@@ -694,10 +694,7 @@ mod tests {
     #[test]
     fn delete_rejects_directories_and_missing_files() {
         let mut fs = Fat16::mount(image()).unwrap();
-        assert!(matches!(
-            fs.delete_root_file("DIR"),
-            Err(Error::NotFile)
-        ));
+        assert!(matches!(fs.delete_root_file("DIR"), Err(Error::NotFile)));
         assert!(matches!(
             fs.delete_root_file("MISSING.BIN"),
             Err(Error::NotFound)
