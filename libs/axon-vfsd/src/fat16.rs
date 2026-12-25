@@ -515,6 +515,92 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         self.device.sync().map_err(Error::Io)
     }
 
+    pub fn delete_directory_path(&mut self, path: &str) -> Result<(), Error<crate::BlockError>> {
+        let mut parts = path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        let name = parts.pop().ok_or(Error::NotFound)?;
+        if parts.is_empty() {
+            return self.delete_root_directory(name);
+        }
+        let first = parts.remove(0);
+        let mut parent = self
+            .entries()?
+            .into_iter()
+            .find(|entry| entry.name == first)
+            .ok_or(Error::NotFound)?;
+        for component in parts {
+            if parent.kind != NodeKind::Directory {
+                return Err(Error::NotFound);
+            }
+            parent = self
+                .directory_entries(parent.cluster)?
+                .into_iter()
+                .find(|entry| entry.name == component)
+                .ok_or(Error::NotFound)?;
+        }
+        if parent.kind != NodeKind::Directory {
+            return Err(Error::NotFound);
+        }
+        let clusters = self.chain_clusters(parent.cluster)?;
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        let mut bytes = vec![0; clusters.len() * cluster_bytes];
+        for (index, cluster) in clusters.iter().enumerate() {
+            let sector =
+                self.data_start + u64::from(*cluster - 2) * u64::from(self.sectors_per_cluster);
+            self.device
+                .read_sectors(
+                    sector,
+                    &mut bytes[index * cluster_bytes..(index + 1) * cluster_bytes],
+                )
+                .map_err(Error::Io)?;
+        }
+        let entry_index = bytes
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .position(|raw| {
+                raw[0] != 0
+                    && raw[0] != 0xe5
+                    && raw[11] != 0x0f
+                    && short_name(&raw[..11]).as_deref() == Some(name)
+            })
+            .ok_or(Error::NotFound)?;
+        let raw = &bytes.as_chunks::<32>().0[entry_index];
+        if raw[11] & 0x10 == 0 {
+            return Err(Error::NotFile);
+        }
+        let start = u16::from_le_bytes([raw[26], raw[27]]);
+        if !self.directory_entries(start)?.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let old_fat = self
+            .chain_clusters(start)?
+            .into_iter()
+            .map(|cluster| self.read_fat_entry(cluster).map(|value| (cluster, value)))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (cluster, _) in &old_fat {
+            if let Err(error) = self.write_fat_entry(*cluster, 0) {
+                self.restore_fat_entries(&old_fat);
+                return Err(error);
+            }
+        }
+        bytes[entry_index * 32] = 0xe5;
+        for (index, cluster) in clusters.iter().enumerate() {
+            let sector =
+                self.data_start + u64::from(*cluster - 2) * u64::from(self.sectors_per_cluster);
+            if let Err(error) = self.device.write_sectors(
+                sector,
+                &bytes[index * cluster_bytes..(index + 1) * cluster_bytes],
+            ) {
+                self.restore_fat_entries(&old_fat);
+                return Err(Error::Io(error));
+            }
+        }
+        self.device.sync().map_err(Error::Io)
+    }
+
     pub fn create_root_file(
         &mut self,
         name: &str,
@@ -972,6 +1058,17 @@ mod tests {
         ));
         assert!(matches!(
             fs.delete_root_directory("README.TXT"),
+            Err(Error::NotFile)
+        ));
+    }
+
+    #[test]
+    fn deletes_empty_directory_inside_subdirectory() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        fs.create_root_directory("PARENT.DIR").unwrap();
+        fs.create_file_path("PARENT.DIR/CHILD.DIR", b"").unwrap();
+        assert!(matches!(
+            fs.delete_directory_path("PARENT.DIR/CHILD.DIR"),
             Err(Error::NotFile)
         ));
     }
