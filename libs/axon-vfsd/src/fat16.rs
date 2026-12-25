@@ -22,6 +22,7 @@ pub struct Fat16<D> {
     sectors_per_cluster: u8,
     fat_start: u64,
     sectors_per_fat: u16,
+    fat_count: u8,
     root_start: u64,
     root_sectors: u64,
     data_start: u64,
@@ -74,6 +75,7 @@ impl<D: BlockDevice> Fat16<D> {
             sectors_per_cluster,
             fat_start,
             sectors_per_fat,
+            fat_count: fats,
             root_start,
             root_sectors,
             data_start,
@@ -253,6 +255,119 @@ impl<D: BlockDevice> Fat16<D> {
 }
 
 impl<D: BlockDeviceWrite> Fat16<D> {
+    pub fn append_root_file(
+        &mut self,
+        name: &str,
+        data: &[u8],
+    ) -> Result<usize, Error<crate::BlockError>> {
+        let mut root = vec![0; self.root_sectors as usize * SECTOR_SIZE];
+        self.device
+            .read_sectors(self.root_start, &mut root)
+            .map_err(Error::Io)?;
+        let entry_index = root
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .position(|raw| {
+                raw[0] != 0
+                    && raw[0] != 0xe5
+                    && raw[11] != 0x0f
+                    && short_name(&raw[..11]).as_deref() == Some(name)
+            })
+            .ok_or(Error::NotFound)?;
+        let raw = &root.as_chunks::<32>().0[entry_index];
+        if raw[11] & 0x10 != 0 {
+            return Err(Error::NotFile);
+        }
+        let old_size = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]) as usize;
+        let start = u16::from_le_bytes([raw[26], raw[27]]);
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        if data.len() > cluster_bytes || old_size.checked_add(data.len()).is_none() {
+            return Err(Error::Invalid);
+        }
+        let needed = old_size.div_ceil(cluster_bytes);
+        let new_size = old_size + data.len();
+        if new_size.div_ceil(cluster_bytes) > needed + 1 {
+            return Err(Error::Invalid);
+        }
+        let mut chain = vec![start];
+        while chain.len() < needed {
+            chain.push(self.read_fat_entry(*chain.last().unwrap())?);
+        }
+        if new_size.div_ceil(cluster_bytes) > needed {
+            let free = self.find_free_cluster()?;
+            self.write_fat_entry(*chain.last().unwrap(), free)?;
+            self.write_fat_entry(free, 0xffff)?;
+            chain.push(free);
+        }
+        let mut offset = old_size;
+        for cluster in chain.iter().skip(needed.saturating_sub(1)) {
+            let sector =
+                self.data_start + u64::from(*cluster - 2) * u64::from(self.sectors_per_cluster);
+            let mut block = vec![0; cluster_bytes];
+            self.device
+                .read_sectors(sector, &mut block)
+                .map_err(Error::Io)?;
+            let source = offset - old_size;
+            let count = (data.len() - source).min(cluster_bytes - (offset % cluster_bytes));
+            block[offset % cluster_bytes..offset % cluster_bytes + count]
+                .copy_from_slice(&data[source..source + count]);
+            self.device
+                .write_sectors(sector, &block)
+                .map_err(Error::Io)?;
+            offset += count;
+        }
+        let size = (new_size as u32).to_le_bytes();
+        let dir_offset = entry_index * 32 + 28;
+        root[dir_offset..dir_offset + 4].copy_from_slice(&size);
+        self.device
+            .write_sectors(self.root_start, &root)
+            .map_err(Error::Io)?;
+        self.device.sync().map_err(Error::Io)?;
+        Ok(data.len())
+    }
+
+    fn read_fat_entry(&mut self, cluster: u16) -> Result<u16, Error<crate::BlockError>> {
+        let offset = u64::from(cluster) * 2;
+        let mut sector = [0; 512];
+        self.device
+            .read_sectors(self.fat_start + offset / 512, &mut sector)
+            .map_err(Error::Io)?;
+        Ok(u16::from_le_bytes([
+            sector[(offset % 512) as usize],
+            sector[(offset % 512) as usize + 1],
+        ]))
+    }
+
+    fn find_free_cluster(&mut self) -> Result<u16, Error<crate::BlockError>> {
+        for cluster in 2..(self.cluster_count as u16 + 2) {
+            if self.read_fat_entry(cluster)? == 0 {
+                return Ok(cluster);
+            }
+        }
+        Err(Error::Invalid)
+    }
+
+    fn write_fat_entry(
+        &mut self,
+        cluster: u16,
+        value: u16,
+    ) -> Result<(), Error<crate::BlockError>> {
+        let offset = u64::from(cluster) * 2;
+        let mut sector = [0; 512];
+        for copy in 0..self.fat_count {
+            let lba =
+                self.fat_start + u64::from(copy) * u64::from(self.sectors_per_fat) + offset / 512;
+            self.device
+                .read_sectors(lba, &mut sector)
+                .map_err(Error::Io)?;
+            let at = (offset % 512) as usize;
+            sector[at..at + 2].copy_from_slice(&value.to_le_bytes());
+            self.device.write_sectors(lba, &sector).map_err(Error::Io)?;
+        }
+        Ok(())
+    }
+
     pub fn write_file_path(
         &mut self,
         path: &str,
@@ -363,6 +478,20 @@ mod tests {
             Ok(())
         }
     }
+    impl BlockDeviceWrite for Disk {
+        fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<(), crate::BlockError> {
+            let start = sector as usize * SECTOR_SIZE;
+            let end = start + data.len();
+            self.0
+                .get_mut(start..end)
+                .ok_or(crate::BlockError::OutOfBounds)?
+                .copy_from_slice(data);
+            Ok(())
+        }
+        fn sync(&mut self) -> Result<(), crate::BlockError> {
+            Ok(())
+        }
+    }
 
     fn image() -> Disk {
         let total = 4120usize;
@@ -415,6 +544,16 @@ mod tests {
             fs.read_file_path("README.TXT/nope"),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn appends_with_a_new_cluster_and_updates_directory_size() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        assert_eq!(fs.append_root_file("README.TXT", &[b'X'; 512]), Ok(512));
+        let data = fs.read_file("README.TXT").unwrap();
+        assert_eq!(data.len(), 1025);
+        assert_eq!(&data[513..], &[b'X'; 512]);
+        assert_eq!(fs.entries().unwrap()[0].size, 1025);
     }
 
     #[test]
