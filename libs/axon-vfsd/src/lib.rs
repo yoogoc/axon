@@ -64,6 +64,30 @@ pub trait ReadOnlyFilesystem {
     fn statfs(&mut self) -> Result<ProviderStats, Self::Error>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilesystemKind {
+    Ext4,
+    Fat16,
+}
+
+pub fn probe_filesystem<D: BlockDevice>(device: &mut D) -> Result<FilesystemKind, BlockError> {
+    let mut boot = [0; SECTOR_SIZE];
+    device.read_sectors(0, &mut boot)?;
+    if boot[510..512] == [0x55, 0xaa]
+        && u16::from_le_bytes([boot[11], boot[12]]) == SECTOR_SIZE as u16
+        && boot[16] != 0
+        && boot[13] != 0
+    {
+        return Ok(FilesystemKind::Fat16);
+    }
+    let mut superblock = [0; 1024];
+    device.read_sectors(2, &mut superblock)?;
+    if u16::from_le_bytes([superblock[56], superblock[57]]) == 0xef53 {
+        return Ok(FilesystemKind::Ext4);
+    }
+    Err(BlockError::Io)
+}
+
 pub fn valid_read(lba: u64, len: u32, buf_off: u32, buffer: u64, sectors: u64) -> bool {
     let len = u64::from(len);
     len != 0
@@ -89,6 +113,39 @@ mod block_bounds_tests {
         assert!(!valid_read(7, 1024, 0, 4096, 8));
         assert!(!valid_read(0, 512, 3585, 4096, 8));
         assert!(!valid_read(0, 512, u32::MAX, 4096, u64::MAX));
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::{probe_filesystem, BlockDevice, BlockError, FilesystemKind, SECTOR_SIZE};
+
+    struct Image([u8; 4096]);
+    impl BlockDevice for Image {
+        fn sector_count(&self) -> u64 { 8 }
+        fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError> {
+            let start = usize::try_from(sector).unwrap() * SECTOR_SIZE;
+            out.copy_from_slice(&self.0[start..start + out.len()]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn probes_fat16_boot_signature() {
+        let mut image = Image([0; 4096]);
+        image.0[11..13].copy_from_slice(&(SECTOR_SIZE as u16).to_le_bytes());
+        image.0[13] = 1;
+        image.0[16] = 2;
+        image.0[510..512].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(probe_filesystem(&mut image), Ok(FilesystemKind::Fat16));
+    }
+
+    #[test]
+    fn probes_ext4_superblock_magic() {
+        let mut image = Image([0; 4096]);
+        image.0[2 * SECTOR_SIZE + 56..2 * SECTOR_SIZE + 58]
+            .copy_from_slice(&0xef53u16.to_le_bytes());
+        assert_eq!(probe_filesystem(&mut image), Ok(FilesystemKind::Ext4));
     }
 }
 
