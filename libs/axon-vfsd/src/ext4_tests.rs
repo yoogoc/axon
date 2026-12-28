@@ -562,6 +562,35 @@ fn looks_up_raw_names_and_lists_only_live_entries_across_blocks() {
 }
 
 #[test]
+fn cached_provider_preserves_inode_reads_and_directory_offsets() {
+    use crate::{FilesystemProvider, ReadOnlyFilesystem};
+    use core::ops::ControlFlow;
+
+    let mut disk = directory();
+    put32(&mut disk, FILE + 4, 3);
+    put16(&mut disk, FILE + 42, 1);
+    extent(&mut disk, FILE + 52, 0, 1, 9);
+    disk[9 * B..9 * B + 3].copy_from_slice(b"abc");
+    let mut provider = FilesystemProvider::mount_cached(disk.as_slice(), 4).unwrap();
+    let mut out = [0; 2];
+    assert_eq!(provider.read_file_at("/file", 1, &mut out), Ok(2));
+    assert_eq!(&out, b"bc");
+    let FilesystemProvider::Ext4(mut fs) = provider else {
+        panic!("wrong backend");
+    };
+    let inode = fs.lookup(ROOT_INODE, "file").unwrap();
+    assert_eq!(fs.dentry_stats().hits, 1);
+    assert_eq!(fs.read_at(inode.number, 0, &mut out), Ok(2));
+    assert_eq!(&out, b"ab");
+    assert_eq!(
+        fs.read_dir_from(ROOT_INODE, B as u64 + 28, |entry, next| {
+            ControlFlow::Break((entry.inode, next))
+        }),
+        Ok(Some((inode.number, 2 * B as u64 - 12)))
+    );
+}
+
+#[test]
 fn directory_cookies_resume_across_blocks_and_reject_interior_positions() {
     use core::ops::ControlFlow;
     let disk = directory();
