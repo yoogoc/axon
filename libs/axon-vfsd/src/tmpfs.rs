@@ -1,7 +1,8 @@
 //! Flat, bounded in-memory mount. Node capabilities bind to IDs, not names:
 //! unlink and recreation cannot redirect an old writer to a new file.
 use crate::{NodeKind, PathSource, ResolveError};
-use alloc::{string::String, vec::Vec};
+use alloc::{rc::Rc, string::String, vec::Vec};
+use core::cell::RefCell;
 
 const ROOT: u64 = 1;
 
@@ -19,7 +20,7 @@ pub struct File {
     pub kind: NodeKind,
     pub mode: u32,
     pub modified_ns: u64,
-    pub data: Vec<u8>,
+    pub data: Rc<RefCell<Vec<u8>>>,
 }
 pub struct Tmpfs {
     capacity: usize,
@@ -77,7 +78,7 @@ impl Tmpfs {
             kind: NodeKind::File,
             mode: mode & 0o777,
             modified_ns: 0,
-            data: bytes,
+            data: Rc::new(RefCell::new(bytes)),
         });
         self.next = next;
         self.remaining -= data.len();
@@ -113,7 +114,7 @@ impl Tmpfs {
             kind: NodeKind::Symlink,
             mode: 0o777,
             modified_ns: 0,
-            data,
+            data: Rc::new(RefCell::new(data)),
         });
         self.next = next;
         self.remaining -= target.len();
@@ -128,15 +129,15 @@ impl Tmpfs {
             .find(|f| f.id == id)
             .ok_or(Error::NotFound)
     }
-    pub fn read(&self, name: &str) -> Result<&[u8], Error> {
+    pub fn read(&self, name: &str) -> Result<Vec<u8>, Error> {
         self.files
             .iter()
             .find(|f| f.name == name)
-            .map(|f| f.data.as_slice())
+            .map(|f| f.data.borrow().clone())
             .ok_or(Error::NotFound)
     }
     pub fn read_at(&self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
-        let bytes = &self.file(id)?.data;
+        let bytes = self.file(id)?.data.borrow();
         let start = offset.min(bytes.len() as u64) as usize;
         let n = out.len().min(bytes.len() - start);
         out[..n].copy_from_slice(&bytes[start..start + n]);
@@ -150,7 +151,8 @@ impl Tmpfs {
             .iter_mut()
             .find(|f| f.id == id)
             .ok_or(Error::NotFound)?
-            .data;
+            .data
+            .borrow_mut();
         if data.is_empty() {
             return Ok(0);
         }
@@ -188,15 +190,16 @@ impl Tmpfs {
             .ok_or(Error::NotFound)?;
         if let Some(size) = size {
             let new = usize::try_from(size).map_err(|_| Error::Full)?;
-            let old = file.data.len();
+            let mut data = file.data.borrow_mut();
+            let old = data.len();
             if new < old {
                 let mut prefix = Vec::new();
                 prefix.try_reserve_exact(new).map_err(|_| Error::Full)?;
-                prefix.extend_from_slice(&file.data[..new]);
-                file.data = prefix;
+                prefix.extend_from_slice(&data[..new]);
+                *data = prefix;
                 self.remaining += old - new;
             } else if new > old {
-                Self::grow(&mut file.data, new, &mut self.remaining)?;
+                Self::grow(&mut data, new, &mut self.remaining)?;
             }
         }
         if let Some(mode) = mode {
@@ -219,8 +222,42 @@ impl Tmpfs {
             .iter()
             .position(|file| file.name == name)
             .ok_or(Error::NotFound)?;
-        self.remaining += self.files.remove(index).data.len();
+        let file = self.files.remove(index);
+        if Rc::strong_count(&file.data) == 1 {
+            self.remaining += file.data.borrow().len();
+        }
         Ok(())
+    }
+
+    pub fn link(&mut self, name: &str, target_id: u64) -> Result<u64, Error> {
+        Self::validate_name(name)?;
+        if self.files.iter().any(|file| file.name == name) {
+            return Err(Error::AlreadyExists);
+        }
+        let (mode, modified_ns, data) = {
+            let target = self.file(target_id)?;
+            if target.kind != NodeKind::File {
+                return Err(Error::NotFound);
+            }
+            (target.mode, target.modified_ns, target.data.clone())
+        };
+        let id = self.next;
+        self.next = id.checked_add(1).ok_or(Error::Full)?;
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(name.len())
+            .map_err(|_| Error::Full)?;
+        owned.push_str(name);
+        self.files.try_reserve(1).map_err(|_| Error::Full)?;
+        self.files.push(File {
+            id,
+            name: owned,
+            kind: NodeKind::File,
+            mode,
+            modified_ns,
+            data,
+        });
+        Ok(id)
     }
 
     pub fn rename(&mut self, name: &str, new_name: &str) -> Result<(), Error> {
@@ -267,7 +304,7 @@ impl PathSource for Tmpfs {
         if file.kind != NodeKind::Symlink {
             return Err(ResolveError::NotFound);
         }
-        Ok(file.data.clone())
+        Ok(file.data.borrow().clone())
     }
 }
 
@@ -311,13 +348,13 @@ mod tests {
                 Err(Error::Full)
             );
             let file = fs.file(id).unwrap();
-            assert_eq!(file.data, b"ab");
+            assert_eq!(&*file.data.borrow(), b"ab");
             assert_eq!((file.mode, file.modified_ns), (0o400, 123));
         }
         fs.setattr(id, Some(4), None, None).unwrap();
         assert_eq!(fs.read("log").unwrap(), b"ab\0\0");
         fs.setattr(id, Some(0), None, None).unwrap();
-        assert_eq!(fs.file(id).unwrap().data.capacity(), 0);
+        assert_eq!(fs.file(id).unwrap().data.borrow().capacity(), 0);
         fs.unlink("log").unwrap();
         assert_eq!(fs.setattr(id, None, None, None), Err(Error::NotFound));
     }
@@ -354,11 +391,27 @@ mod tests {
         fs.rename("old", "new").unwrap();
         let file = fs.file(id).unwrap();
         assert_eq!(file.name, "new");
-        assert_eq!(file.data, b"data");
+        assert_eq!(&*file.data.borrow(), b"data");
         assert_eq!((file.mode, file.modified_ns), (0o640, 99));
         assert_eq!(fs.remaining, before);
         assert_eq!(fs.read("old"), Err(Error::NotFound));
-        assert_eq!(fs.read("new"), Ok(&b"data"[..]));
+        assert_eq!(fs.read("new"), Ok(b"data".to_vec()));
+    }
+
+    #[test]
+    fn hardlink_shares_inode_data_and_keeps_storage_until_last_name() {
+        let mut fs = Tmpfs::with_limits(3, 8);
+        let source = fs.insert("source", 0o640, b"abc").unwrap();
+        let alias = fs.link("alias", source).unwrap();
+        assert_ne!(source, alias);
+        assert_eq!(
+            Rc::as_ptr(&fs.file(alias).unwrap().data),
+            Rc::as_ptr(&fs.file(source).unwrap().data)
+        );
+        fs.write_at(alias, 0, b"Z").unwrap();
+        assert_eq!(fs.read("source"), Ok(b"Zbc".to_vec()));
+        fs.unlink("source").unwrap();
+        assert_eq!(fs.read("alias"), Ok(b"Zbc".to_vec()));
     }
 
     #[test]

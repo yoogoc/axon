@@ -185,10 +185,7 @@ fn early_profile_is_private_and_does_not_follow_the_root_switch() {
         Err(crate::TmpfsError::Full)
     ));
     let mut early = files::EarlyRoot::new(b"profile=minimal\n").unwrap();
-    assert_eq!(
-        early.read("/./profile"),
-        Ok(b"profile=minimal\n".as_slice())
-    );
+    assert_eq!(early.read("/./profile"), Ok(b"profile=minimal\n".to_vec()));
     assert!(early.read("/profile/..").is_err());
     assert!(files::mount_root(&[][..]).is_err());
     assert_eq!(early.read("/profile").unwrap(), b"profile=minimal\n");
