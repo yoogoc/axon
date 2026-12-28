@@ -2,9 +2,35 @@ use crate::{
     BlockDevice, BlockError, Ext4Error, Ext4Fs, Fat16, Fat16Error, FilesystemKind,
     ProviderDirEntry, ProviderStats, ReadOnlyFilesystem, probe_filesystem,
 };
+use crate::{BlockLru, SECTOR_SIZE};
 use crate::{DentryStats, DirEntry, Inode, NodeKind, PathSource, ResolveError};
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
+
+pub struct SectorCache<D> {
+    cache: BlockLru<D>,
+    sectors: u64,
+}
+
+impl<D: BlockDevice> BlockDevice for SectorCache<D> {
+    fn sector_count(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError> {
+        if !out.len().is_multiple_of(SECTOR_SIZE) {
+            return Err(BlockError::Unaligned);
+        }
+        let count = (out.len() / SECTOR_SIZE) as u64;
+        if sector > self.sectors || count > self.sectors - sector {
+            return Err(BlockError::OutOfBounds);
+        }
+        for (index, chunk) in out.as_chunks_mut::<SECTOR_SIZE>().0.iter_mut().enumerate() {
+            chunk.copy_from_slice(self.cache.read(sector + index as u64)?);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderError {
@@ -15,7 +41,7 @@ pub enum ProviderError {
 
 pub enum FilesystemProvider<D> {
     Ext4(Ext4Fs<D>),
-    Fat16(Fat16<D>),
+    Fat16(Fat16<SectorCache<D>>),
 }
 
 impl<D: BlockDevice> FilesystemProvider<D> {
@@ -23,23 +49,27 @@ impl<D: BlockDevice> FilesystemProvider<D> {
         Self::mount_cached(device, 0)
     }
 
-    pub fn mount_cached(mut device: D, ext4_blocks: usize) -> Result<Self, ProviderError> {
+    pub fn mount_cached(mut device: D, cache_blocks: usize) -> Result<Self, ProviderError> {
         let kind = probe_filesystem(&mut device).map_err(ProviderError::Probe)?;
-        Self::mount_kind(device, kind, ext4_blocks)
+        Self::mount_kind(device, kind, cache_blocks)
     }
 
     pub fn mount_kind(
         device: D,
         kind: FilesystemKind,
-        ext4_blocks: usize,
+        cache_blocks: usize,
     ) -> Result<Self, ProviderError> {
         match kind {
-            FilesystemKind::Ext4 => Ext4Fs::mount_cached(device, ext4_blocks)
+            FilesystemKind::Ext4 => Ext4Fs::mount_cached(device, cache_blocks)
                 .map(Self::Ext4)
                 .map_err(ProviderError::Ext4),
-            FilesystemKind::Fat16 => Fat16::mount(device)
-                .map(Self::Fat16)
-                .map_err(ProviderError::Fat16),
+            FilesystemKind::Fat16 => Fat16::mount(SectorCache {
+                sectors: device.sector_count(),
+                cache: BlockLru::new(device, SECTOR_SIZE, cache_blocks)
+                    .map_err(|error| ProviderError::Fat16(Fat16Error::Io(error)))?,
+            })
+            .map(Self::Fat16)
+            .map_err(ProviderError::Fat16),
         }
     }
 

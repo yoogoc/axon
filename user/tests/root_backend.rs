@@ -89,6 +89,9 @@ fn fat_root_switches_namespace_and_serves_resolved_file_ids() {
     let file = server.open_regular(&namespace, "/etc/motd").unwrap();
     assert_eq!((file.number, file.size), (35 * 16, 513));
     assert!(file.is_file());
+    reads.borrow_mut().clear();
+    assert_eq!(server.open_regular(&namespace, "/ETC/MOTD"), Ok(file));
+    assert!(reads.borrow().is_empty());
     let mut out = [0; 2];
     assert_eq!(server.read_root_file("/etc/motd", 511, &mut out), Ok(2));
     assert_eq!(&out, b"AB");
@@ -104,7 +107,7 @@ fn fat_root_switches_namespace_and_serves_resolved_file_ids() {
     reads.borrow_mut().clear();
     let stats = server.root.statfs().unwrap();
     assert_eq!((stats.blocks, stats.free_blocks), (4086, 4083));
-    assert_eq!(reads.borrow().len(), 16);
+    assert_eq!(*reads.borrow(), (2..=16).collect::<Vec<_>>());
 }
 
 #[test]
