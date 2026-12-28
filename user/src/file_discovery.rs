@@ -555,7 +555,24 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
     async fn link(&self, _: Owned<LinkRequest>) -> Owned<LinkResponse> {
         plain(Err(FsError::PermissionDenied))
     }
-    async fn symlink(&self, _: Owned<SymlinkRequest>) -> Owned<SymlinkResponse> {
-        plain(Err(FsError::PermissionDenied))
+    async fn symlink(&self, request: Owned<SymlinkRequest>) -> Owned<SymlinkResponse> {
+        if !matches!(self.view.get(), Some(View::Tmp { read_only: false })) {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        let mut host = self.host.borrow_mut();
+        plain(
+            host.files
+                .tmp
+                .symlink(&request.body.name, &request.body.target)
+                .map_err(|error| match error {
+                    axon_vfsd::TmpfsError::AlreadyExists => FsError::AlreadyExists,
+                    axon_vfsd::TmpfsError::Full => FsError::NoSpace,
+                    axon_vfsd::TmpfsError::InvalidName => FsError::Io {
+                        code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
+                    },
+                    axon_vfsd::TmpfsError::NotFound => FsError::NotFound,
+                })
+                .map(|_| ()),
+        )
     }
 }
