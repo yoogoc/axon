@@ -158,7 +158,7 @@ impl<'a> Session<'a> {
                 .map(|f| DirectoryEntry {
                     name: f.name.clone(),
                     inode: f.id,
-                    kind: NodeKind::File,
+                    kind: f.kind,
                     next_cookie: f.id,
                 })
                 .collect());
