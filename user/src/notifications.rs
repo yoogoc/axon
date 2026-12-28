@@ -247,7 +247,7 @@ impl Services {
             self.notify(Notification::FsMounted(FsMounted {
                 path: mount.path.into(),
                 device: mount.filesystem.into(),
-                filesystem: crate::files::filesystem_type(mount.filesystem).into(),
+                filesystem: crate::files::filesystem_type(mount.filesystem, self.root_kind).into(),
                 read_only: mount.read_only,
             }));
         }

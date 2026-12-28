@@ -4,7 +4,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use axon_abi::Status;
 use axon_journald::volume::{self, Error, Sector};
-use axon_vfsd::{BlockDevice, BlockError, FilesystemKind, SECTOR_SIZE, probe_filesystem};
+use axon_vfsd::{BlockDevice, BlockError, FilesystemKind, SECTOR_SIZE};
 use core::cell::RefCell;
 
 pub struct Disk(Rc<RefCell<BlockWorker>>);
@@ -27,12 +27,8 @@ impl Disk {
         scope: axon_abi::Handle,
         early: crate::files::EarlyRoot,
         mounts: axon_vfsd::mounts::MountPlan,
+        kind: FilesystemKind,
     ) -> Result<Files<Self, FilePager>, Status> {
-        let mut device = self;
-        let kind = probe_filesystem(&mut device).map_err(|error| {
-            axon_rt::println!("vfsd: filesystem probe failed: {error:?}");
-            Status::BAD_STATE
-        })?;
         mounts.validate_device_kind(kind).map_err(|error| {
             axon_rt::println!("vfsd: device/filesystem mount mismatch: {error:?}");
             match kind {
@@ -40,7 +36,7 @@ impl Disk {
                 FilesystemKind::Ext4 => Status::BAD_STATE,
             }
         })?;
-        let root = crate::files::mount_root(device).map_err(|e| {
+        let root = crate::files::mount_root(self, kind).map_err(|e| {
             axon_rt::println!("vfsd: mount failed: {e:?}");
             Status::BAD_STATE
         })?;
@@ -60,7 +56,8 @@ impl Disk {
             return Err(Status::BAD_STATE);
         }
         axon_rt::println!(
-            "vfsd: mounted dev.blk.0 on / (ext4, ro), /etc/motd verified via PageRequest"
+            "vfsd: mounted dev.blk.0 on / ({}, ro), /etc/motd verified via PageRequest",
+            kind.name()
         );
         Ok(fs)
     }

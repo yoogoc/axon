@@ -384,6 +384,7 @@ impl Services {
                         scope,
                         early.take().ok_or(Status::BAD_STATE)?,
                         mounts.ok_or(Status::BAD_STATE)?,
+                        root_kind.ok_or(Status::BAD_STATE)?,
                     )?)
                 }
                 "dev.console.0" => console = Some(Console::open(devices, bootfs)?),
@@ -604,7 +605,7 @@ impl Services {
                 else {
                     return out.write_str("realm: not found\r\n");
                 };
-                return crate::files::show_mounts(view, out);
+                return crate::files::show_mounts(view, self.root_kind, out);
             }
             ("realm", args) if args.starts_with("remount-ro ") => {
                 let Some((path, mount)) = args[11..].trim().split_once(' ') else {

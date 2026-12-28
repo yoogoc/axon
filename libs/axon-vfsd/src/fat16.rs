@@ -238,7 +238,7 @@ impl<D: BlockDevice> Fat16<D> {
         Ok(out)
     }
 
-    fn read_entry_at(
+    pub(crate) fn read_entry_at(
         &mut self,
         entry: &Entry,
         offset: u64,
@@ -285,7 +285,7 @@ impl<D: BlockDevice> Fat16<D> {
         }
     }
 
-    fn entry_at_slot(&mut self, slot: u64) -> Result<Entry, Error<crate::BlockError>> {
+    pub(crate) fn entry_at_slot(&mut self, slot: u64) -> Result<Entry, Error<crate::BlockError>> {
         let sector = slot / 16;
         let end =
             self.data_start + u64::from(self.cluster_count) * u64::from(self.sectors_per_cluster);
@@ -458,9 +458,16 @@ impl<D: BlockDevice> ReadOnlyFilesystem for Fat16<D> {
 
     fn statfs(&mut self) -> Result<ProviderStats, Self::Error> {
         let mut free_blocks = 0;
-        for cluster in 2..(self.cluster_count as u16 + 2) {
-            if self.fat_value(cluster)? == 0 {
-                free_blocks += 1;
+        let end = (self.cluster_count + 2).min(0xfff0);
+        for base in (0..end).step_by(SECTOR_SIZE / 2) {
+            let mut sector = [0; SECTOR_SIZE];
+            self.device
+                .read_sectors(self.fat_start + u64::from(base) / 256, &mut sector)
+                .map_err(Error::Io)?;
+            for (index, value) in sector.as_chunks::<2>().0.iter().enumerate() {
+                if (2..end).contains(&(base + index as u32)) && *value == [0, 0] {
+                    free_blocks += 1;
+                }
             }
         }
         Ok(ProviderStats {

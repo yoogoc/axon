@@ -156,6 +156,7 @@ fn namespace_follows_disk_links_from_the_realm_root_and_keeps_raw_names() {
 // Exercise the actual freestanding server adapter with the same in-memory disk.
 #[path = "../../../user/src/files.rs"]
 mod files;
+use crate::{FilesystemKind, FilesystemProvider};
 
 fn mounts(read_only: bool) -> crate::mounts::MountPlan {
     use crate::mounts::{MountConfig, MountPlan, MountSpec};
@@ -187,11 +188,14 @@ fn early_profile_is_private_and_does_not_follow_the_root_switch() {
     let mut early = files::EarlyRoot::new(b"profile=minimal\n").unwrap();
     assert_eq!(early.read("/./profile"), Ok(b"profile=minimal\n".to_vec()));
     assert!(early.read("/profile/..").is_err());
-    assert!(files::mount_root(&[][..]).is_err());
+    assert!(files::mount_root(&[][..], FilesystemKind::Ext4).is_err());
     assert_eq!(early.read("/profile").unwrap(), b"profile=minimal\n");
     let disk = directory();
     let mut fs = early
-        .switch(files::mount_root(disk.as_slice()).unwrap(), mounts(true))
+        .switch(
+            files::mount_root(disk.as_slice(), FilesystemKind::Ext4).unwrap(),
+            mounts(true),
+        )
         .unwrap();
     assert!(fs.namespace.resolve("/tmp").unwrap().read_only);
     assert!(fs.tmp.is_empty());
@@ -235,10 +239,13 @@ fn server_root_reuses_metadata_and_file_blocks() {
         bytes: &bytes,
         reads: Vec::new(),
     };
-    let mut root = files::mount_root(disk).unwrap();
+    let mut root = files::mount_root(disk, FilesystemKind::Ext4).unwrap();
     // Match the boot-time verification followed by reads via the server adapter.
     let mut out = [0; 3];
-    assert_eq!(root.read_file("/file", 0, &mut out), Ok(3));
+    assert_eq!(
+        crate::ReadOnlyFilesystem::read_file_at(&mut root, "/file", 0, &mut out),
+        Ok(3)
+    );
     let mut server = files::EarlyRoot::new(b"boot")
         .unwrap()
         .switch(root, mounts(false))
@@ -249,7 +256,10 @@ fn server_root_reuses_metadata_and_file_blocks() {
         assert_eq!(&out, b"abc");
     }
     // Superblock, descriptor, root inode, directory, file inode, data: once each.
-    assert_eq!(server.root.into_device().reads, [2, 4, 8, 12, 10, 18]);
+    let FilesystemProvider::Ext4(root) = server.root else {
+        panic!("wrong backend");
+    };
+    assert_eq!(root.into_device().reads, [2, 4, 8, 12, 10, 18]);
 }
 
 #[test]
@@ -318,11 +328,11 @@ fn server_reader_only_receives_resolved_root_inodes() {
     impl<D: BlockDevice> files::FileReader<D> for Reads {
         fn read(
             &mut self,
-            root: &mut Ext4Fs<D>,
+            root: &mut FilesystemProvider<D>,
             number: u32,
             offset: u64,
             out: &mut [u8],
-        ) -> Result<usize, Error> {
+        ) -> Result<usize, crate::ResolveError> {
             self.0.push((number, offset, out.len()));
             root.read_at(number, offset, out)
         }
@@ -334,7 +344,7 @@ fn server_reader_only_receives_resolved_root_inodes() {
     put16(&mut disk, link + 26, 1);
     put32(&mut disk, link + 4, 9);
     disk[link + 40..link + 49].copy_from_slice(b"/tmp/file");
-    let root = files::mount_root(disk.as_slice()).unwrap();
+    let root = files::mount_root(disk.as_slice(), FilesystemKind::Ext4).unwrap();
     let mut server = files::EarlyRoot::new(b"boot")
         .unwrap()
         .switch(root, mounts(false))
@@ -414,7 +424,10 @@ fn server_walks_links_and_bind_mounts_before_applying_dotdot() {
     put32(&mut disk, 7 * B + 16, 0);
     let mut files = files::EarlyRoot::new(b"boot")
         .unwrap()
-        .switch(Ext4Fs::mount(disk.as_slice()).unwrap(), mounts(false))
+        .switch(
+            files::mount_root(disk.as_slice(), FilesystemKind::Ext4).unwrap(),
+            mounts(false),
+        )
         .unwrap();
     let mut out = String::new();
     files.command("mount", "", &mut out).unwrap();

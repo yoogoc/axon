@@ -39,6 +39,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
                 ResolveError::NotDirectory => Error::NotDirectory,
                 ResolveError::TooManySymlinks => Error::TooManySymlinks,
                 ResolveError::Ext4(e) => e,
+                ResolveError::Io(error) => Error::Device(error),
                 ResolveError::MissingSource
                 | ResolveError::AmbiguousSource
                 | ResolveError::Fat16(_) => Error::InvalidPath,

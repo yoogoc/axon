@@ -262,7 +262,58 @@ pub fn test_mounts(release: bool) -> Result<()> {
     println!(
         "VFSD PASS: Server root reads, directory cookies and recovery after rejected requests"
     );
+    fat_mount(release)?;
     mount_profiles(release)
+}
+
+fn fat_mount(release: bool) -> Result<()> {
+    let mut options = minimal_options(release)?;
+    options.profile = qemu::Profile::Server;
+    options.fat_root = true;
+    let source = crate::bundles::profile_source(options.profile).replace("fs: ext4", "fs: fat16");
+    crate::image::prepare_composition(release, &options.cmdline, options.profile, &source, None)?;
+    crate::image::prepare_fat_root()?;
+    let path = format!("target/test-fat16-{}.journal", std::process::id());
+    crate::journal::provision(&path, true)?;
+    options.journal = Some(path.clone());
+    let (mut term, child, boot) = open_terminal(&options, false, None)?;
+    if !boot
+        .contains("vfsd: mounted dev.blk.0 on / (fat16, ro), /etc/motd verified via PageRequest")
+    {
+        return Err("FAT16 boot did not supply the motd page".into());
+    }
+    check_vfsd(&mut term)?;
+    term.check("mount", "dev.blk.0 on / type fat16 (ro)")?;
+    term.check("pager", "fat16 supplied=")?;
+    term.check("call fs statfs {}", r#""block_size":2048"#)?;
+    term.check(
+        &format!(r#"{ROOT_CALL} | readdir {{"cookie":0,"limit":1}}"#),
+        r#""name":"ETC""#,
+    )?;
+    term.check(
+        "mmap /etc/motd",
+        "mmap offset=0 bytes=16 faults=1 fnv1a=4a1edf01b49eaada readonly=ok eof=ok",
+    )?;
+    term.exact(
+        r#"call fs mount {"device":"dev.blk.0","read_only":false}"#,
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
+    term.exact(
+        &format!(r#"{ROOT_CALL} | lookup {{"name":"pages.txt"}} | read {{"offset":4094,"len":4}}"#),
+        r#"{"Ok":[65,65,66,66]}"#,
+    )?;
+    term.check(
+        r#"call vfs.root readdir {"path":"/etc","cookie":0,"limit":1}"#,
+        r#""name":"MOTD""#,
+    )?;
+    term.exact("file open /pages.txt", "opened 1")?;
+    term.exact("file read 1 4094 4", "[65, 65, 66, 66]")?;
+    term.exact("file read 1 16384 8", "[116, 97, 105, 108, 10]")?;
+    term.exact("file close 1", "closed 1")?;
+    shutdown(term, child)?;
+    std::fs::remove_file(path)?;
+    println!("FAT16 PASS: read-only root mount, pager, directory and independent stream");
+    Ok(())
 }
 
 fn check_file_owners(term: &mut Terminal) -> Result<()> {

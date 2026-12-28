@@ -5,12 +5,12 @@ use crate::files::FileReader;
 use alloc::vec::Vec;
 use axon_abi::{Handle, Instant, PacketKind, Status};
 use axon_sys::OwnedHandle;
-use axon_vfsd::{BlockDevice, BlockError, Ext4Error, Ext4Fs, Inode};
+use axon_vfsd::{BlockDevice, BlockError, Ext4Error, FilesystemProvider, Inode, ResolveError};
 
 const PAGE: u64 = 4096;
 const WINDOW: u64 = PAGE * 4;
 const WINDOWS: usize = 2;
-const IO: Ext4Error = Ext4Error::Device(BlockError::Io);
+const IO: ResolveError = ResolveError::Io(BlockError::Io);
 
 struct Window {
     number: u32,
@@ -84,10 +84,10 @@ impl FilePager {
 
     fn load<D: BlockDevice>(
         &mut self,
-        root: &mut Ext4Fs<D>,
+        root: &mut FilesystemProvider<D>,
         file: Inode,
         offset: u64,
-    ) -> Result<(), Ext4Error> {
+    ) -> Result<(), ResolveError> {
         self.scratch.fill(0);
         let expected = (file.size - offset).min(PAGE) as usize;
         if root.read_at(file.number, offset, &mut self.scratch)? != expected {
@@ -98,11 +98,11 @@ impl FilePager {
 
     fn serve<D: BlockDevice>(
         &mut self,
-        root: &mut Ext4Fs<D>,
+        root: &mut FilesystemProvider<D>,
         file: Inode,
         window: &Window,
         expected: Option<u64>,
-    ) -> Result<Option<u64>, Ext4Error> {
+    ) -> Result<Option<u64>, ResolveError> {
         // SAFETY: only this pager consumes its private Port.
         let (key, kind, signals, object, page, size, token) =
             match unsafe { axon_sys::port_wait(self.port.as_handle(), Instant(0)) } {
@@ -138,12 +138,12 @@ impl FilePager {
 
     fn read_page<D: BlockDevice>(
         &mut self,
-        root: &mut Ext4Fs<D>,
+        root: &mut FilesystemProvider<D>,
         file: Inode,
         window: &Window,
         offset: u64,
         out: &mut [u8],
-    ) -> Result<(), Ext4Error> {
+    ) -> Result<(), ResolveError> {
         let vmo = window.vmo.as_handle();
         let pos = offset - window.start;
         // SAFETY: out stays exclusively borrowed for each synchronous copy.
@@ -204,10 +204,10 @@ impl MappedFile {
     /// serviced synchronously, never by blocking on our own mapping.
     pub fn read<D: BlockDevice>(
         &mut self,
-        root: &mut Ext4Fs<D>,
+        root: &mut FilesystemProvider<D>,
         offset: u64,
         out: &mut [u8],
-    ) -> Result<(), Ext4Error> {
+    ) -> Result<(), ResolveError> {
         if out.len() as u64 > self.file.size.saturating_sub(offset) {
             return Err(IO);
         }
@@ -231,7 +231,10 @@ impl MappedFile {
         self.pager.supplied
     }
 
-    pub fn poll<D: BlockDevice>(&mut self, root: &mut Ext4Fs<D>) -> Result<Option<u64>, Ext4Error> {
+    pub fn poll<D: BlockDevice>(
+        &mut self,
+        root: &mut FilesystemProvider<D>,
+    ) -> Result<Option<u64>, ResolveError> {
         self.pager.serve(root, self.file, &self.window, None)
     }
 }
@@ -239,14 +242,14 @@ impl MappedFile {
 impl<D: BlockDevice> FileReader<D> for FilePager {
     fn read(
         &mut self,
-        root: &mut Ext4Fs<D>,
+        root: &mut FilesystemProvider<D>,
         number: u32,
         offset: u64,
         out: &mut [u8],
-    ) -> Result<usize, Ext4Error> {
+    ) -> Result<usize, ResolveError> {
         let file = root.inode(number)?;
         if !file.is_file() {
-            return Err(Ext4Error::NotFile);
+            return Err(Ext4Error::NotFile.into());
         }
         let len = file.size.saturating_sub(offset).min(out.len() as u64) as usize;
         let mut done = 0;

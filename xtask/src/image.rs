@@ -219,6 +219,37 @@ fn build_image(
     Ok(())
 }
 
+pub fn prepare_fat_root() -> Result<(), Box<dyn std::error::Error>> {
+    let staging = format!("target/axon-fat-{}.tmp", std::process::id());
+    fs::File::create_new(&staging)?.set_len(32 << 20)?;
+    let build = || -> Result<(), Box<dyn std::error::Error>> {
+        for (tool, args) in [
+            ("mkfs.fat", vec!["-F", "16", "-s", "4", &staging]),
+            ("mmd", vec!["-i", &staging, "::/ETC", "::/TMP"]),
+            (
+                "mcopy",
+                vec!["-i", &staging, "target/axon-root/etc/motd", "::/ETC/MOTD"],
+            ),
+            (
+                "mcopy",
+                vec!["-i", &staging, "target/axon-root/pages.txt", "::/PAGES.TXT"],
+            ),
+            ("fsck.fat", vec!["-n", &staging]),
+        ] {
+            if !Command::new(tool).args(args).status()?.success() {
+                return Err(format!("{tool} failed preparing the FAT16 test volume").into());
+            }
+        }
+        fs::rename(&staging, "target/axon-root.fat16")?;
+        Ok(())
+    };
+    let result = build();
+    if result.is_err() {
+        fs::remove_file(staging)?;
+    }
+    result
+}
+
 fn prepare_root() -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new("target/axon-root");
     fs::create_dir_all(root.join("etc"))?;
