@@ -172,7 +172,7 @@ impl<D: BlockDevice> Fat16<D> {
             if raw[0] == 0 {
                 break;
             }
-            if raw[0] == 0xe5 || raw[11] == 0x0f {
+            if raw[0] == 0xe5 || raw[11] & 0x08 != 0 || is_dot_entry(raw) {
                 continue;
             }
             let kind = if raw[11] & 0x10 != 0 {
@@ -429,6 +429,32 @@ impl<D: BlockDeviceWrite> Fat16<D> {
             })
             .ok_or(Error::NotFound)?;
         let moved = source_entries[source_index];
+        let mut parent_update = None;
+        if moved[11] & 0x10 != 0 {
+            let child = u16::from_le_bytes([moved[26], moved[27]]);
+            if target_parent.starts_with(source_parent)
+                && target_parent.get(source_parent.len()) == Some(&source_name)
+            {
+                return Err(Error::Invalid);
+            }
+            self.chain_clusters(child)?;
+            let sector =
+                self.data_start + u64::from(child - 2) * u64::from(self.sectors_per_cluster);
+            let mut header = [0; SECTOR_SIZE];
+            self.device
+                .read_sectors(sector, &mut header)
+                .map_err(Error::Io)?;
+            if header[..11] != *DOT
+                || header[32..43] != *DOTDOT
+                || header[11] != 0x10
+                || header[43] != 0x10
+                || header[26..28] != child.to_le_bytes()
+                || header[58..60] != source_cluster.to_le_bytes()
+            {
+                return Err(Error::Invalid);
+            }
+            parent_update = Some((sector, header));
+        }
         let target_entries = target_bytes.as_chunks_mut::<32>().0;
         if target_entries.iter().any(|raw| {
             raw[0] != 0
@@ -442,12 +468,34 @@ impl<D: BlockDeviceWrite> Fat16<D> {
             .iter()
             .position(|raw| raw[0] == 0 || raw[0] == 0xe5)
             .ok_or(Error::Invalid)?;
+        let original_target = target_entries[target_index];
         target_entries[target_index] = moved;
         target_entries[target_index][..11].copy_from_slice(&short);
         source_entries[source_index][0] = 0xe5;
-        self.write_directory_storage(target_cluster, &target_bytes, cluster_bytes)?;
-        self.write_directory_storage(source_cluster, &source_bytes, cluster_bytes)?;
-        self.device.sync().map_err(Error::Io)
+        let result = (|| {
+            self.write_directory_storage(target_cluster, &target_bytes, cluster_bytes)?;
+            if let Some((sector, mut header)) = parent_update {
+                header[58..60].copy_from_slice(&target_cluster.to_le_bytes());
+                self.device
+                    .write_sectors(sector, &header)
+                    .map_err(Error::Io)?;
+            }
+            self.write_directory_storage(source_cluster, &source_bytes, cluster_bytes)?;
+            self.device.sync().map_err(Error::Io)
+        })();
+        if result.is_err() {
+            source_bytes.as_chunks_mut::<32>().0[source_index] = moved;
+            target_bytes.as_chunks_mut::<32>().0[target_index] = original_target;
+            self.write_directory_storage(source_cluster, &source_bytes, cluster_bytes)?;
+            if let Some((sector, header)) = parent_update {
+                self.device
+                    .write_sectors(sector, &header)
+                    .map_err(Error::Io)?;
+            }
+            self.write_directory_storage(target_cluster, &target_bytes, cluster_bytes)?;
+            self.device.sync().map_err(Error::Io)?;
+        }
+        result
     }
 
     fn resolve_directory_cluster(
@@ -534,12 +582,13 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         self.write_fat_entry(cluster, 0xffff)?;
         let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
         let sector = self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
-        let block = vec![0; cluster_bytes];
+        let block = directory_block(cluster_bytes, cluster, 0);
         if let Err(error) = self.device.write_sectors(sector, &block) {
             let _ = self.write_fat_entry(cluster, 0);
             return Err(Error::Io(error));
         }
         let raw = &mut root.as_chunks_mut::<32>().0[slot];
+        raw.fill(0);
         raw[..11].copy_from_slice(&short);
         raw[11] = 0x10;
         raw[26..28].copy_from_slice(&cluster.to_le_bytes());
@@ -624,11 +673,13 @@ impl<D: BlockDeviceWrite> Fat16<D> {
         let child = self.find_free_cluster()?;
         self.write_fat_entry(child, 0xffff)?;
         let sector = self.data_start + u64::from(child - 2) * u64::from(self.sectors_per_cluster);
-        if let Err(error) = self.device.write_sectors(sector, &vec![0; cluster_bytes]) {
+        let block = directory_block(cluster_bytes, child, directory_cluster);
+        if let Err(error) = self.device.write_sectors(sector, &block) {
             let _ = self.write_fat_entry(child, 0);
             return Err(Error::Io(error));
         }
         let raw = &mut bytes.as_chunks_mut::<32>().0[slot];
+        raw.fill(0);
         raw[..11].copy_from_slice(&short);
         raw[11] = 0x10;
         raw[26..28].copy_from_slice(&child.to_le_bytes());
@@ -1218,7 +1269,32 @@ impl<D: BlockDeviceWrite> Fat16<D> {
     }
 }
 
+const DOT: &[u8; 11] = b".          ";
+const DOTDOT: &[u8; 11] = b"..         ";
+
+fn directory_block(size: usize, child: u16, parent: u16) -> Vec<u8> {
+    let mut block = vec![0; size];
+    for (raw, (name, cluster)) in block
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip([(DOT, child), (DOTDOT, parent)])
+    {
+        raw[..11].copy_from_slice(name);
+        raw[11] = 0x10;
+        raw[26..28].copy_from_slice(&cluster.to_le_bytes());
+    }
+    block
+}
+
+fn is_dot_entry(raw: &[u8; 32]) -> bool {
+    raw[11] & 0x10 != 0 && (raw[..11] == *DOT || raw[..11] == *DOTDOT)
+}
+
 fn short_name(raw: &[u8]) -> Option<String> {
+    if raw == DOT || raw == DOTDOT {
+        return None;
+    }
     let base = core::str::from_utf8(&raw[..8]).ok()?.trim_end_matches(' ');
     let ext = core::str::from_utf8(&raw[8..11])
         .ok()?

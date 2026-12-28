@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install QEMU and firmware
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm qemu-efi-aarch64
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 dosfstools
       - name: Install pinned Rust toolchain
         run: |
           if ! command -v rustup >/dev/null; then
@@ -53,6 +53,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Host tests
         run: cargo test --workspace
+      - name: Check FAT16 ESP layout with dosfstools
+        run: cargo test -p axon-vfsd --test fat16_image -- --ignored --nocapture
       - name: Host lint
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Kernel lint
