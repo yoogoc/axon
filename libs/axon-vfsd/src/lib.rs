@@ -18,6 +18,7 @@ pub mod fixed_fat;
 pub mod mounts;
 pub mod node;
 mod path;
+pub mod provider;
 pub mod tmpfs;
 pub use block::{
     Block, BlockCache, BlockDevice, BlockDeviceWrite, BlockError, BlockLru, SECTOR_SIZE,
@@ -33,6 +34,7 @@ pub use fat::{FatEntry, FatFs};
 pub use fat16::{Entry as Fat16Entry, Error as Fat16Error, Fat16};
 pub use node::{Error as NodeError, Node, NodeKind, Tree};
 pub use path::{PathSource, ResolveError, ResolvedPath};
+pub use provider::{FilesystemProvider, ProviderError};
 pub use tmpfs::{Error as TmpfsError, File, Tmpfs};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
