@@ -491,8 +491,24 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
         });
         grant
     }
-    async fn unlink(&self, _: Owned<UnlinkRequest>) -> Owned<UnlinkResponse> {
-        plain(Err(FsError::PermissionDenied))
+    async fn unlink(&self, request: Owned<UnlinkRequest>) -> Owned<UnlinkResponse> {
+        if !matches!(self.view.get(), Some(View::Tmp { read_only: false })) {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        let name = request.body.name;
+        if name.is_empty() || name.starts_with('/') || name.contains(['/', '\0']) {
+            return plain(Err(FsError::NotFound));
+        }
+        let mut host = self.host.borrow_mut();
+        plain(host.files.tmp.unlink(&name).map_err(|error| match error {
+            axon_vfsd::TmpfsError::NotFound => FsError::NotFound,
+            axon_vfsd::TmpfsError::InvalidName => FsError::Io {
+                code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
+            },
+            _ => FsError::Io {
+                code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
+            },
+        }))
     }
     async fn rename(&self, _: Owned<RenameRequest>) -> Owned<RenameResponse> {
         plain(Err(FsError::PermissionDenied))
