@@ -70,6 +70,15 @@ pub enum FilesystemKind {
     Fat16,
 }
 
+impl FilesystemKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Fat16 => "fat16",
+        }
+    }
+}
+
 pub fn probe_filesystem<D: BlockDevice>(device: &mut D) -> Result<FilesystemKind, BlockError> {
     let mut boot = [0; SECTOR_SIZE];
     device.read_sectors(0, &mut boot)?;

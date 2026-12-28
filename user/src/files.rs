@@ -1,8 +1,8 @@
 //! ash's working directory in the server's mount namespace.
 use alloc::{string::String, vec::Vec};
 use axon_vfsd::{
-    BlockDevice, Ext4Error, Ext4Fs, Namespace, NodeKind, ResolveError, ResolvedPath, Tmpfs,
-    mounts::MountPlan,
+    BlockDevice, Ext4Error, Ext4Fs, FilesystemKind, Namespace, NodeKind, ResolveError,
+    ResolvedPath, Tmpfs, mounts::MountPlan,
 };
 use core::{fmt::Write, ops::ControlFlow};
 
@@ -10,7 +10,7 @@ pub(crate) use axon_vfsd::mounts::{ROOT_DEVICE, TMP_DEVICE};
 
 pub fn filesystem_type(device: &str) -> &'static str {
     match device {
-        ROOT_DEVICE => "ext4",
+        ROOT_DEVICE => FilesystemKind::Ext4.name(),
         TMP_DEVICE => "tmpfs",
         _ => "unknown",
     }
