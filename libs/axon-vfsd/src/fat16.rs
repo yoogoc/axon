@@ -146,6 +146,11 @@ impl<D: BlockDevice> Fat16<D> {
     }
 
     pub fn read_file_path(&mut self, path: &str) -> Result<Vec<u8>, Error<crate::BlockError>> {
+        let entry = self.resolve_file(path)?;
+        self.read_entry(entry)
+    }
+
+    fn resolve_file(&mut self, path: &str) -> Result<Entry, Error<crate::BlockError>> {
         let mut components = path.split('/').filter(|part| !part.is_empty());
         let first = components.next().ok_or(Error::NotFound)?;
         let mut entry = self
@@ -166,7 +171,7 @@ impl<D: BlockDevice> Fat16<D> {
         if entry.kind != NodeKind::File {
             return Err(Error::NotFile);
         }
-        self.read_entry(entry)
+        Ok(entry)
     }
 
     fn parse_entries(&self, bytes: &[u8]) -> Result<Vec<Entry>, Error<crate::BlockError>> {
@@ -207,36 +212,60 @@ impl<D: BlockDevice> Fat16<D> {
     }
 
     fn read_entry(&mut self, entry: Entry) -> Result<Vec<u8>, Error<crate::BlockError>> {
-        let mut out = vec![0; entry.size as usize];
-        if out.is_empty() {
-            return Ok(out);
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        if (entry.size as usize).div_ceil(cluster_bytes) > self.cluster_count as usize {
+            return Err(Error::Invalid);
         }
+        let mut out = vec![0; entry.size as usize];
+        self.read_entry_at(&entry, 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_entry_at(
+        &mut self,
+        entry: &Entry,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Error<crate::BlockError>> {
+        if offset >= u64::from(entry.size) || out.is_empty() {
+            return Ok(0);
+        }
+        let offset = offset as usize;
+        let count = out.len().min(entry.size as usize - offset);
         let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
         let mut cluster = entry.cluster;
-        let chunk_count = out.len().div_ceil(cluster_bytes);
-        let mut visited = vec![false; self.cluster_count as usize];
-        for (index, chunk) in out.chunks_mut(cluster_bytes).enumerate() {
-            if cluster < 2 || u32::from(cluster) >= self.cluster_count + 2 {
+        let mut visited = vec![0u8; (self.cluster_count as usize).div_ceil(8)];
+        let mut skip = offset;
+        let mut written = 0;
+        loop {
+            if !(2..0xfff0).contains(&cluster) || u32::from(cluster) >= self.cluster_count + 2 {
                 return Err(Error::Invalid);
             }
-            let visited_index = usize::from(cluster - 2);
-            if visited[visited_index] {
+            let index = usize::from(cluster - 2);
+            let mask = 1 << (index % 8);
+            if visited[index / 8] & mask != 0 {
                 return Err(Error::Invalid);
             }
-            visited[visited_index] = true;
-            let sector =
+            visited[index / 8] |= mask;
+            let first =
                 self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
-            let mut cluster_data = vec![0; cluster_bytes];
-            self.device
-                .read_sectors(sector, &mut cluster_data)
-                .map_err(Error::Io)?;
-            chunk.copy_from_slice(&cluster_data[..chunk.len()]);
-            if index + 1 == chunk_count {
-                break;
+            while skip < cluster_bytes {
+                let mut bytes = [0; SECTOR_SIZE];
+                self.device
+                    .read_sectors(first + (skip / SECTOR_SIZE) as u64, &mut bytes)
+                    .map_err(Error::Io)?;
+                let within = skip % SECTOR_SIZE;
+                let take = (count - written).min(SECTOR_SIZE - within);
+                out[written..written + take].copy_from_slice(&bytes[within..within + take]);
+                written += take;
+                if written == count {
+                    return Ok(count);
+                }
+                skip += take;
             }
+            skip -= cluster_bytes;
             cluster = self.next_cluster(cluster)?;
         }
-        Ok(out)
     }
 
     fn read_chain(&mut self, start: u16) -> Result<Vec<u8>, Error<crate::BlockError>> {
@@ -324,54 +353,8 @@ impl<D: BlockDevice> ReadOnlyFilesystem for Fat16<D> {
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize, Self::Error> {
-        let mut components = path.split('/').filter(|part| !part.is_empty());
-        let first = components.next().ok_or(Error::NotFound)?;
-        let mut entry = self
-            .entries()?
-            .into_iter()
-            .find(|entry| entry.name == first)
-            .ok_or(Error::NotFound)?;
-        for component in components {
-            if entry.kind != NodeKind::Directory {
-                return Err(Error::NotFound);
-            }
-            entry = self
-                .directory_entries(entry.cluster)?
-                .into_iter()
-                .find(|child| child.name == component)
-                .ok_or(Error::NotFound)?;
-        }
-        if entry.kind != NodeKind::File {
-            return Err(Error::NotFile);
-        }
-        if offset >= u64::from(entry.size) {
-            return Ok(0);
-        }
-        let count = out.len().min(entry.size as usize - offset as usize);
-        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
-        let skip = usize::try_from(offset).map_err(|_| Error::Invalid)? / cluster_bytes;
-        let mut cluster = entry.cluster;
-        for _ in 0..skip {
-            cluster = self.next_cluster(cluster)?;
-        }
-        let mut written = 0;
-        let mut intra = usize::try_from(offset).map_err(|_| Error::Invalid)? % cluster_bytes;
-        while written < count {
-            let sector =
-                self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
-            let mut bytes = vec![0; cluster_bytes];
-            self.device
-                .read_sectors(sector, &mut bytes)
-                .map_err(Error::Io)?;
-            let take = (count - written).min(cluster_bytes - intra);
-            out[written..written + take].copy_from_slice(&bytes[intra..intra + take]);
-            written += take;
-            intra = 0;
-            if written < count {
-                cluster = self.next_cluster(cluster)?;
-            }
-        }
-        Ok(written)
+        let entry = self.resolve_file(path)?;
+        self.read_entry_at(&entry, offset, out)
     }
 
     fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
@@ -1769,6 +1752,32 @@ mod tests {
             fs.delete_root_file("MISSING.BIN"),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn range_reads_check_initial_skipped_and_repeated_clusters() {
+        for invalid in [0u16, 1, 4088, 0xfff0, 0xfff7, 0xffff] {
+            for (field, offset) in [(33 * 512 + 26, 0), (512 + 4, 512)] {
+                let mut disk = image();
+                disk.0[field..field + 2].copy_from_slice(&invalid.to_le_bytes());
+                let mut fs = Fat16::mount(disk).unwrap();
+                assert_eq!(
+                    fs.read_file_at("README.TXT", offset, &mut [0]),
+                    Err(Error::Invalid)
+                );
+            }
+        }
+        let mut disk = image();
+        disk.0[516..518].copy_from_slice(&2u16.to_le_bytes());
+        let mut fs = Fat16::mount(disk).unwrap();
+        assert_eq!(fs.read_file_at("README.TXT", 511, &mut [0]), Ok(1));
+        for (offset, len) in [(511, 2), (512, 1)] {
+            assert_eq!(
+                fs.read_file_at("README.TXT", offset, &mut [0; 2][..len]),
+                Err(Error::Invalid)
+            );
+        }
+        assert_eq!(fs.read_file_at("README.TXT", u64::MAX, &mut [0]), Ok(0));
     }
 
     #[test]
