@@ -245,6 +245,9 @@ impl TmpNode<'_, '_> {
             .map_err(|_| FsError::NoSpace)
     }
     fn permitted(&self, file: &axon_vfsd::File, mode: &StreamMode) -> bool {
+        if file.kind != axon_vfsd::NodeKind::File {
+            return false;
+        }
         let read = file.mode & 0o400 != 0;
         let write = !self.read_only && file.mode & 0o200 != 0;
         match mode {
@@ -297,7 +300,11 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
                 .file(self.id)
                 .map(|f| Attributes {
                     inode: f.id,
-                    kind: NodeKind::File,
+                    kind: match f.kind {
+                        axon_vfsd::NodeKind::File => NodeKind::File,
+                        axon_vfsd::NodeKind::Directory => NodeKind::Directory,
+                        axon_vfsd::NodeKind::Symlink => NodeKind::Symlink,
+                    },
                     size: f.data.len() as u64,
                     mode: f.mode,
                     modified_ns: f.modified_ns,
