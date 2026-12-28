@@ -510,8 +510,43 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             },
         }))
     }
-    async fn rename(&self, _: Owned<RenameRequest>) -> Owned<RenameResponse> {
-        plain(Err(FsError::PermissionDenied))
+    async fn rename(&self, request: Owned<RenameRequest>) -> Owned<RenameResponse> {
+        if !matches!(self.view.get(), Some(View::Tmp { read_only: false })) {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        let destination = request.body.destination.0 as usize;
+        let Some(destination) = request.handles.get(destination) else {
+            return plain(Err(FsError::PermissionDenied));
+        };
+        if request.handles.len() != 1 {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        let correct_protocol =
+            axon_rt::axi::protocol_id(destination).ok() == Some(dir::PROTOCOL_ID as u64);
+        let same_directory = unsafe { axon_sys::obj_koid(destination.as_handle()) }
+            .ok()
+            .zip(unsafe { axon_sys::obj_koid(self.directory.slot.as_handle()) }.ok())
+            .is_some_and(|(a, b)| a == b);
+        let writable_directory = destination
+            .restrict(Rights::WRITE | Rights::INSPECT)
+            .is_ok();
+        if !correct_protocol || !same_directory || !writable_directory {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        let mut host = self.host.borrow_mut();
+        plain(
+            host.files
+                .tmp
+                .rename(&request.body.name, &request.body.new_name)
+                .map_err(|error| match error {
+                    axon_vfsd::TmpfsError::NotFound => FsError::NotFound,
+                    axon_vfsd::TmpfsError::AlreadyExists => FsError::AlreadyExists,
+                    axon_vfsd::TmpfsError::InvalidName => FsError::Io {
+                        code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
+                    },
+                    axon_vfsd::TmpfsError::Full => FsError::NoSpace,
+                }),
+        )
     }
     async fn link(&self, _: Owned<LinkRequest>) -> Owned<LinkResponse> {
         plain(Err(FsError::PermissionDenied))
