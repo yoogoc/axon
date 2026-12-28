@@ -10,7 +10,7 @@ use axon_abi::{Handle, Rights, Status};
 use axon_axi::{message::HandleIndex, rpc::Packet};
 use axon_rt::executor::Request;
 use axon_sys::OwnedHandle;
-use axon_vfsd::{Inode, ResolveError};
+use axon_vfsd::{Inode, ProviderStats, ReadOnlyFilesystem, ResolveError};
 use core::cell::{Cell, OnceCell, RefCell};
 
 #[allow(dead_code)]
@@ -382,7 +382,26 @@ impl fs::FilesystemResourceServer<OwnedHandle> for Session<'_> {
         export(&self.directory.slot, fs::FsError::NoSpace)
     }
     async fn statfs(&self, _: Owned<fs::StatfsRequest>) -> Owned<fs::StatfsResponse> {
-        let stats = self.host.borrow().files.root.statfs();
+        let stats: Result<ProviderStats, fs::FsError> = {
+            let mut host = self.host.borrow_mut();
+            match self.view.get() {
+                Some(View::Tmp { .. }) => host.files.tmp.statfs().map_err(|_| fs::FsError::Io {
+                    code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
+                }),
+                Some(View::Root) => {
+                    ReadOnlyFilesystem::statfs(&mut host.files.root).map_err(|_| fs::FsError::Io {
+                        code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
+                    })
+                }
+                None => Err(fs::FsError::Io {
+                    code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
+                }),
+            }
+        };
+        let stats = match stats {
+            Ok(stats) => stats,
+            Err(error) => return plain(Err(error)),
+        };
         plain(Ok(fs::FsStats {
             block_size: stats.block_size,
             blocks: stats.blocks,
