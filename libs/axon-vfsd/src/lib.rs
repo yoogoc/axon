@@ -35,15 +35,27 @@ pub use node::{Error as NodeError, Node, NodeKind, Tree};
 pub use path::{PathSource, ResolveError, ResolvedPath};
 pub use tmpfs::{Error as TmpfsError, File, Tmpfs};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderDirEntry {
+    pub name: alloc::string::String,
+    pub kind: NodeKind,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderStats {
+    pub block_size: u32,
+    pub blocks: u64,
+    pub free_blocks: u64,
+}
+
 /// Common read-only filesystem surface used by filesystem providers.
-///
-/// Providers expose paths rather than backend-specific inode handles so the
-/// namespace and protocol layers can share one bounded adapter contract.
 pub trait ReadOnlyFilesystem {
     type Error;
 
     fn read_file(&mut self, path: &str) -> Result<alloc::vec::Vec<u8>, Self::Error>;
-    fn read_dir(&mut self, path: &str) -> Result<alloc::vec::Vec<fat16::Entry>, Self::Error>;
+    fn read_dir(&mut self, path: &str) -> Result<alloc::vec::Vec<ProviderDirEntry>, Self::Error>;
+    fn statfs(&mut self) -> Result<ProviderStats, Self::Error>;
 }
 
 pub fn valid_read(lba: u64, len: u32, buf_off: u32, buffer: u64, sectors: u64) -> bool {
