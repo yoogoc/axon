@@ -29,18 +29,17 @@ impl Disk {
         mounts: axon_vfsd::mounts::MountPlan,
     ) -> Result<Files<Self, FilePager>, Status> {
         let mut device = self;
-        match probe_filesystem(&mut device).map_err(|error| {
+        let kind = probe_filesystem(&mut device).map_err(|error| {
             axon_rt::println!("vfsd: filesystem probe failed: {error:?}");
             Status::BAD_STATE
-        })? {
-            FilesystemKind::Ext4 => {}
-            FilesystemKind::Fat16 => {
-                axon_rt::println!(
-                    "vfsd: FAT16 device detected but system mount is not implemented"
-                );
-                return Err(Status::NOT_SUPPORTED);
+        })?;
+        mounts.validate_device_kind(kind).map_err(|error| {
+            axon_rt::println!("vfsd: device/filesystem mount mismatch: {error:?}");
+            match kind {
+                FilesystemKind::Fat16 => Status::NOT_SUPPORTED,
+                FilesystemKind::Ext4 => Status::BAD_STATE,
             }
-        }
+        })?;
         let root = crate::files::mount_root(device).map_err(|e| {
             axon_rt::println!("vfsd: mount failed: {e:?}");
             Status::BAD_STATE
