@@ -364,7 +364,9 @@ impl RootServer {
         let FilesystemProvider::Ext4(ext4) = &mut *fs else {
             unreachable!()
         };
-        let directory = ext4.resolve_path(request.path).map_err(|error| root_error(ProviderError::Ext4(error)))?;
+        let directory = ext4
+            .resolve_path(request.path)
+            .map_err(|error| root_error(ProviderError::Ext4(error)))?;
         let mut entries = Vec::new();
         let stop = fs
             .read_dir_from(directory.number, request.cookie, |entry, next_cookie| {
@@ -417,18 +419,19 @@ impl root::RootResourceServer<OwnedHandle> for RootServer {
         let mut handles = Vec::new();
         let body = match &mut *self.fs.borrow_mut() {
             FilesystemProvider::Fat16(_) => Err(root::RootError::NotFile),
-            FilesystemProvider::Ext4(fs) => fs.resolve_path(request.body.path)
+            FilesystemProvider::Ext4(fs) => fs
+                .resolve_path(request.body.path)
                 .map_err(|error| root_error(ProviderError::Ext4(error)))
                 .and_then(|inode| {
-                if !inode.is_file() {
-                    return Err(root::RootError::NotFile);
-                }
-                handles.push(
-                    self.open_file(inode.number)
-                        .map_err(|_| root::RootError::Io)?,
-                );
-                Ok(HandleIndex(0))
-            }),
+                    if !inode.is_file() {
+                        return Err(root::RootError::NotFile);
+                    }
+                    handles.push(
+                        self.open_file(inode.number)
+                            .map_err(|_| root::RootError::Io)?,
+                    );
+                    Ok(HandleIndex(0))
+                }),
         };
         Packet { body, handles }
     }
