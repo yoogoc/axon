@@ -42,22 +42,26 @@ impl<D: BlockDevice> PathSource for Fat16<D> {
 
     fn lookup_child(&mut self, parent: u64, name: &[u8]) -> Result<(u64, NodeKind), ResolveError> {
         let name = core::str::from_utf8(name).map_err(|_| ResolveError::NotFound)?;
-        if parent == 0 {
-            let entry = self
-                .entries()
-                .map_err(|_| ResolveError::NotFound)?
-                .into_iter()
-                .find(|entry| entry.name == name)
-                .ok_or(ResolveError::NotFound)?;
-            return Ok((u64::from(entry.cluster), entry.kind));
-        }
-        let entry = self
-            .directory_entries(parent as u16)
-            .map_err(|_| ResolveError::NotFound)?
-            .into_iter()
-            .find(|entry| entry.name == name)
-            .ok_or(ResolveError::NotFound)?;
-        Ok((u64::from(entry.cluster), entry.kind))
+        let directory = if parent == 0 {
+            None
+        } else {
+            let entry = self.entry_at_slot(parent).map_err(ResolveError::Fat16)?;
+            if entry.kind != NodeKind::Directory {
+                return Err(ResolveError::NotDirectory);
+            }
+            Some(entry.cluster)
+        };
+        let mut result = None;
+        self.visit_directory(directory, |slot, entry| {
+            if entry.name.eq_ignore_ascii_case(name) {
+                result = Some((slot, entry.kind));
+                core::ops::ControlFlow::Break(())
+            } else {
+                core::ops::ControlFlow::Continue(())
+            }
+        })
+        .map_err(ResolveError::Fat16)?;
+        result.ok_or(ResolveError::NotFound)
     }
 
     fn link_target(&mut self, _: u64) -> Result<Vec<u8>, ResolveError> {
@@ -281,6 +285,40 @@ impl<D: BlockDevice> Fat16<D> {
         }
     }
 
+    fn entry_at_slot(&mut self, slot: u64) -> Result<Entry, Error<crate::BlockError>> {
+        let sector = slot / 16;
+        let end =
+            self.data_start + u64::from(self.cluster_count) * u64::from(self.sectors_per_cluster);
+        if sector < self.root_start
+            || sector >= end
+            || (sector < self.data_start
+                && slot - self.root_start * 16 >= u64::from(self.root_entries))
+        {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = [0; SECTOR_SIZE];
+        self.device
+            .read_sectors(sector, &mut bytes)
+            .map_err(Error::Io)?;
+        Self::decode_entry(&bytes.as_chunks::<32>().0[(slot % 16) as usize])?.ok_or(Error::NotFound)
+    }
+
+    fn decode_entry(raw: &[u8; 32]) -> Result<Option<Entry>, Error<crate::BlockError>> {
+        if matches!(raw[0], 0 | 0xe5) || raw[11] & 0x08 != 0 || is_dot_entry(raw) {
+            return Ok(None);
+        }
+        Ok(Some(Entry {
+            name: short_name(&raw[..11]).ok_or(Error::Invalid)?,
+            kind: if raw[11] & 0x10 != 0 {
+                NodeKind::Directory
+            } else {
+                NodeKind::File
+            },
+            size: u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]),
+            cluster: u16::from_le_bytes([raw[26], raw[27]]),
+        }))
+    }
+
     pub fn visit_directory(
         &mut self,
         mut cluster: Option<u16>,
@@ -318,18 +356,8 @@ impl<D: BlockDevice> Fat16<D> {
                     {
                         return Ok(());
                     }
-                    if raw[0] == 0xe5 || raw[11] & 0x08 != 0 || is_dot_entry(raw) {
+                    let Some(entry) = Self::decode_entry(raw)? else {
                         continue;
-                    }
-                    let entry = Entry {
-                        name: short_name(&raw[..11]).ok_or(Error::Invalid)?,
-                        kind: if raw[11] & 0x10 != 0 {
-                            NodeKind::Directory
-                        } else {
-                            NodeKind::File
-                        },
-                        size: u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]),
-                        cluster: u16::from_le_bytes([raw[26], raw[27]]),
                     };
                     if visit(slot, entry).is_break() {
                         return Ok(());
@@ -1780,6 +1808,26 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.kind, NodeKind::File);
         assert_eq!(resolved.local_path, b"/DIR/INNER.TXT");
+        assert_eq!(resolved.id, 36 * 16);
+        assert_eq!(fs.entry_at_slot(resolved.id).unwrap().cluster, 5);
+    }
+
+    #[test]
+    fn namespace_ids_distinguish_empty_files_and_root() {
+        let mut disk = image();
+        let start = 33 * 512 + 64;
+        disk.0[start..start + 11].copy_from_slice(b"FIRST   TXT");
+        disk.0[start + 32..start + 43].copy_from_slice(b"SECOND  TXT");
+        let mut fs = Fat16::mount(disk).unwrap();
+        let (first, _) = fs.lookup_child(0, b"first.txt").unwrap();
+        let (second, _) = fs.lookup_child(0, b"SECOND.TXT").unwrap();
+        assert_eq!((first, second), (33 * 16 + 2, 33 * 16 + 3));
+        assert_eq!(
+            fs.lookup_child(first, b"DIR"),
+            Err(ResolveError::NotDirectory)
+        );
+        assert_eq!(fs.entry_at_slot(u64::MAX), Err(Error::Invalid));
+        assert_eq!(fs.entry_at_slot(16), Err(Error::Invalid));
     }
 
     #[test]

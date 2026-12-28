@@ -39,7 +39,9 @@ impl<D: BlockDevice> Ext4Fs<D> {
                 ResolveError::NotDirectory => Error::NotDirectory,
                 ResolveError::TooManySymlinks => Error::TooManySymlinks,
                 ResolveError::Ext4(e) => e,
-                ResolveError::MissingSource | ResolveError::AmbiguousSource => Error::InvalidPath,
+                ResolveError::MissingSource
+                | ResolveError::AmbiguousSource
+                | ResolveError::Fat16(_) => Error::InvalidPath,
             })?;
         u32::try_from(file.id).map_err(|_| Error::InvalidInode)
     }

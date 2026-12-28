@@ -18,6 +18,7 @@ pub enum ResolveError {
     MissingSource,
     AmbiguousSource,
     Ext4(Ext4Error),
+    Fat16(crate::Fat16Error<crate::BlockError>),
 }
 
 /// IDs are local to the selected filesystem. The mount carries the effective
