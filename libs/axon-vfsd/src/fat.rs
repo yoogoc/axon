@@ -1,5 +1,7 @@
 extern crate alloc;
-use crate::{NodeKind, PathSource, ResolveError};
+use crate::{
+    NodeKind, PathSource, ProviderDirEntry, ProviderStats, ReadOnlyFilesystem, ResolveError,
+};
 use alloc::{string::String, vec::Vec};
 
 const ROOT: u64 = 0;
@@ -155,6 +157,47 @@ impl Default for FatFs {
     }
 }
 
+impl ReadOnlyFilesystem for FatFs {
+    type Error = Error;
+
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Self::Error> {
+        let name = path.trim_matches('/');
+        if name.is_empty() || name.contains('/') {
+            return Err(Error::NotFile);
+        }
+        self.read(name)
+            .map(|data| data.to_vec())
+            .ok_or(Error::NotFound)
+    }
+
+    fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
+        if !path.trim_matches('/').is_empty() {
+            return Err(Error::NotFile);
+        }
+        Ok(self
+            .entries
+            .iter()
+            .map(|entry| ProviderDirEntry {
+                name: entry.name.clone(),
+                kind: NodeKind::File,
+                size: entry.data.len() as u64,
+            })
+            .collect())
+    }
+
+    fn statfs(&mut self) -> Result<ProviderStats, Self::Error> {
+        Ok(ProviderStats {
+            block_size: 1,
+            blocks: self
+                .entries
+                .iter()
+                .map(|entry| entry.data.len() as u64)
+                .sum(),
+            free_blocks: 0,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +275,15 @@ mod tests {
         assert_eq!(page[0].id, 2);
         assert_eq!(fs.directory_entry(2), None);
         assert_eq!(fs.read_directory(2, &mut page), 0);
+    }
+
+    #[test]
+    fn generic_provider_exposes_file_directory_and_stats() {
+        let mut fs = FatFs::new();
+        fs.create("boot.cfg", b"profile=boot");
+        assert_eq!(fs.read_file("/boot.cfg").unwrap(), b"profile=boot");
+        assert_eq!(fs.read_dir("/").unwrap()[0].name, "boot.cfg");
+        assert_eq!(fs.statfs().unwrap().blocks, 12);
+        assert_eq!(fs.read_file("missing"), Err(Error::NotFound));
     }
 }
