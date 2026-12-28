@@ -552,8 +552,39 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
                 }),
         )
     }
-    async fn link(&self, _: Owned<LinkRequest>) -> Owned<LinkResponse> {
-        plain(Err(FsError::PermissionDenied))
+    async fn link(&self, request: Owned<LinkRequest>) -> Owned<LinkResponse> {
+        if !matches!(self.view.get(), Some(View::Tmp { read_only: false })) {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        let Some(target) = request.handles.get(request.body.target.0 as usize) else {
+            return plain(Err(FsError::PermissionDenied));
+        };
+        if request.handles.len() != 1
+            || axon_rt::axi::protocol_id(target).ok() != Some(PROTOCOL)
+            || unsafe { axon_sys::obj_koid(target.as_handle()) }.ok()
+                != unsafe { axon_sys::obj_koid(self.node.slot.as_handle()) }.ok()
+            || target.restrict(Rights::INSPECT).is_err()
+        {
+            return plain(Err(FsError::PermissionDenied));
+        }
+        let Some(&Open::Tmp { id, .. }) = self.open.get() else {
+            return plain(Err(FsError::NotFound));
+        };
+        let mut host = self.host.borrow_mut();
+        plain(
+            host.files
+                .tmp
+                .link(&request.body.name, id)
+                .map(|_| ())
+                .map_err(|error| match error {
+                    axon_vfsd::TmpfsError::AlreadyExists => FsError::AlreadyExists,
+                    axon_vfsd::TmpfsError::NotFound => FsError::NotFound,
+                    axon_vfsd::TmpfsError::InvalidName => FsError::Io {
+                        code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
+                    },
+                    axon_vfsd::TmpfsError::Full => FsError::NoSpace,
+                }),
+        )
     }
     async fn symlink(&self, request: Owned<SymlinkRequest>) -> Owned<SymlinkResponse> {
         if !matches!(self.view.get(), Some(View::Tmp { read_only: false })) {
