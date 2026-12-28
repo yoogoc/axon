@@ -4,7 +4,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use axon_abi::Status;
 use axon_journald::volume::{self, Error, Sector};
-use axon_vfsd::{BlockDevice, BlockError, SECTOR_SIZE};
+use axon_vfsd::{BlockDevice, BlockError, FilesystemKind, SECTOR_SIZE, probe_filesystem};
 use core::cell::RefCell;
 
 pub struct Disk(Rc<RefCell<BlockWorker>>);
@@ -28,7 +28,20 @@ impl Disk {
         early: crate::files::EarlyRoot,
         mounts: axon_vfsd::mounts::MountPlan,
     ) -> Result<Files<Self, FilePager>, Status> {
-        let root = crate::files::mount_root(self).map_err(|e| {
+        let mut device = self;
+        match probe_filesystem(&mut device).map_err(|error| {
+            axon_rt::println!("vfsd: filesystem probe failed: {error:?}");
+            Status::BAD_STATE
+        })? {
+            FilesystemKind::Ext4 => {}
+            FilesystemKind::Fat16 => {
+                axon_rt::println!(
+                    "vfsd: FAT16 device detected but system mount is not implemented"
+                );
+                return Err(Status::NOT_SUPPORTED);
+            }
+        }
+        let root = crate::files::mount_root(device).map_err(|e| {
             axon_rt::println!("vfsd: mount failed: {e:?}");
             Status::BAD_STATE
         })?;
