@@ -324,15 +324,54 @@ impl<D: BlockDevice> ReadOnlyFilesystem for Fat16<D> {
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize, Self::Error> {
-        let mut data = self.read_file_path(path)?;
-        let start = usize::try_from(offset).map_err(|_| Error::Invalid)?;
-        if start >= data.len() {
+        let mut components = path.split('/').filter(|part| !part.is_empty());
+        let first = components.next().ok_or(Error::NotFound)?;
+        let mut entry = self
+            .entries()?
+            .into_iter()
+            .find(|entry| entry.name == first)
+            .ok_or(Error::NotFound)?;
+        for component in components {
+            if entry.kind != NodeKind::Directory {
+                return Err(Error::NotFound);
+            }
+            entry = self
+                .directory_entries(entry.cluster)?
+                .into_iter()
+                .find(|child| child.name == component)
+                .ok_or(Error::NotFound)?;
+        }
+        if entry.kind != NodeKind::File {
+            return Err(Error::NotFile);
+        }
+        if offset >= u64::from(entry.size) {
             return Ok(0);
         }
-        let count = out.len().min(data.len() - start);
-        out[..count].copy_from_slice(&data[start..start + count]);
-        data.fill(0);
-        Ok(count)
+        let count = out.len().min(entry.size as usize - offset as usize);
+        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
+        let skip = usize::try_from(offset).map_err(|_| Error::Invalid)? / cluster_bytes;
+        let mut cluster = entry.cluster;
+        for _ in 0..skip {
+            cluster = self.next_cluster(cluster)?;
+        }
+        let mut written = 0;
+        let mut intra = usize::try_from(offset).map_err(|_| Error::Invalid)? % cluster_bytes;
+        while written < count {
+            let sector =
+                self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
+            let mut bytes = vec![0; cluster_bytes];
+            self.device
+                .read_sectors(sector, &mut bytes)
+                .map_err(Error::Io)?;
+            let take = (count - written).min(cluster_bytes - intra);
+            out[written..written + take].copy_from_slice(&bytes[intra..intra + take]);
+            written += take;
+            intra = 0;
+            if written < count {
+                cluster = self.next_cluster(cluster)?;
+            }
+        }
+        Ok(written)
     }
 
     fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
@@ -1511,6 +1550,10 @@ mod tests {
     fn read_only_provider_exposes_files_and_directories_by_path() {
         let mut fs = Fat16::mount(image()).unwrap();
         assert_eq!(fs.read_file("README.TXT").unwrap().len(), 513);
+        let mut out = [0; 20];
+        assert_eq!(fs.read_file_at("README.TXT", 500, &mut out), Ok(13));
+        assert_eq!(&out[..12], &[b'A'; 12]);
+        assert_eq!(out[12], b'B');
         let entries = fs.read_dir("/").unwrap();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().any(|entry| entry.name == "DIR"));
