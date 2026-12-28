@@ -11,7 +11,10 @@ use axon_axi::{
 use axon_plugin::{Ctx, Error, Plugin};
 use axon_rt::channel::MappedChannel;
 use axon_sys::OwnedHandle;
-use axon_vfsd::{BlockDevice, BlockError, Ext4Error, Ext4Fs, ROOT_INODE, SECTOR_SIZE};
+use axon_vfsd::{
+    BlockDevice, BlockError, Ext4Error, Ext4Fs, FilesystemProvider, ProviderError, ROOT_INODE,
+    ReadOnlyFilesystem, SECTOR_SIZE,
+};
 use core::{
     cell::{Cell, RefCell},
     ops::ControlFlow,
@@ -46,7 +49,7 @@ mod vfs {
 )]
 struct Vfsd;
 
-type Mount = Rc<RefCell<Ext4Fs<RootDisk>>>;
+type Mount = Rc<RefCell<FilesystemProvider<RootDisk>>>;
 type Stream = Pin<Box<dyn Future<Output = Result<(), Status>>>>;
 
 struct RootServer {
@@ -263,7 +266,7 @@ async fn mount_root(
     ctx: &Ctx,
     client: &block::BlockClient<axon_rt::axi::Slot>,
     sectors: u64,
-) -> Result<(Ext4Fs<RootDisk>, Rc<Cell<bool>>), Error> {
+) -> Result<(FilesystemProvider<RootDisk>, Rc<Cell<bool>>), Error> {
     let scope = ctx.scope()?;
     let region = ctx.region()?;
     let vmo = unsafe {
@@ -302,24 +305,19 @@ async fn mount_root(
         failed: false,
         failure: failure.clone(),
     };
-    let mut fs = Ext4Fs::mount_cached(disk, 4).map_err(|_| Error::InvalidConfig)?;
-    for name in [".", ".."] {
-        let inode = fs
-            .lookup(ROOT_INODE, name)
-            .map_err(|_| Error::InvalidConfig)?;
-        if inode.number != ROOT_INODE {
-            return Err(Error::InvalidConfig);
-        }
-    }
+    let fs = FilesystemProvider::mount(disk).map_err(|_| Error::InvalidConfig)?;
     Ok((fs, failure))
 }
 
-fn root_error(error: Ext4Error) -> root::RootError {
+fn root_error(error: ProviderError) -> root::RootError {
     match error {
-        Ext4Error::NotFound => root::RootError::NotFound,
-        Ext4Error::NotDirectory => root::RootError::NotDirectory,
-        Ext4Error::NotFile => root::RootError::NotFile,
-        Ext4Error::InvalidPath | Ext4Error::TooManySymlinks => root::RootError::InvalidPath,
+        ProviderError::Ext4(Ext4Error::NotFound)
+        | ProviderError::Fat16(axon_vfsd::Fat16Error::NotFound) => root::RootError::NotFound,
+        ProviderError::Ext4(Ext4Error::NotDirectory)
+        | ProviderError::Fat16(axon_vfsd::Fat16Error::NotFile) => root::RootError::NotDirectory,
+        ProviderError::Ext4(Ext4Error::NotFile) => root::RootError::NotFile,
+        ProviderError::Ext4(Ext4Error::InvalidPath | Ext4Error::TooManySymlinks)
+        | ProviderError::Fat16(axon_vfsd::Fat16Error::Invalid) => root::RootError::InvalidPath,
         _ => root::RootError::Io,
     }
 }
@@ -350,7 +348,23 @@ impl RootServer {
             return Err(root::RootError::InvalidRange);
         }
         let mut fs = self.fs.borrow_mut();
-        let directory = fs.resolve_path(request.path).map_err(root_error)?;
+        if matches!(&*fs, FilesystemProvider::Fat16(_)) {
+            let entries = fs.read_dir(request.path).map_err(root_error)?;
+            return Ok(entries
+                .into_iter()
+                .take(request.limit as usize)
+                .enumerate()
+                .map(|(index, entry)| root::Entry {
+                    name: entry.name.into(),
+                    inode: index as u32 + 1,
+                    next_cookie: index as u64 + 1,
+                })
+                .collect());
+        }
+        let FilesystemProvider::Ext4(ext4) = &mut *fs else {
+            unreachable!()
+        };
+        let directory = ext4.resolve_path(request.path).map_err(|error| root_error(ProviderError::Ext4(error)))?;
         let mut entries = Vec::new();
         let stop = fs
             .read_dir_from(directory.number, request.cookie, |entry, next_cookie| {
@@ -401,12 +415,11 @@ impl root::RootResourceServer<OwnedHandle> for RootServer {
             };
         }
         let mut handles = Vec::new();
-        let body = self
-            .fs
-            .borrow_mut()
-            .resolve_path(request.body.path)
-            .map_err(root_error)
-            .and_then(|inode| {
+        let body = match &mut *self.fs.borrow_mut() {
+            FilesystemProvider::Fat16(_) => Err(root::RootError::NotFile),
+            FilesystemProvider::Ext4(fs) => fs.resolve_path(request.body.path)
+                .map_err(|error| root_error(ProviderError::Ext4(error)))
+                .and_then(|inode| {
                 if !inode.is_file() {
                     return Err(root::RootError::NotFile);
                 }
@@ -415,7 +428,8 @@ impl root::RootResourceServer<OwnedHandle> for RootServer {
                         .map_err(|_| root::RootError::Io)?,
                 );
                 Ok(HandleIndex(0))
-            });
+            }),
+        };
         Packet { body, handles }
     }
 }
