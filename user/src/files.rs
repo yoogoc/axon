@@ -1,5 +1,5 @@
 //! ash's working directory in the server's mount namespace.
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 use axon_vfsd::{
     BlockDevice, Ext4Error, Ext4Fs, Namespace, NodeKind, ResolveError, ResolvedPath, Tmpfs,
     mounts::MountPlan,
@@ -91,13 +91,13 @@ impl EarlyRoot {
         })
     }
 
-    pub fn read(&mut self, path: &str) -> Result<&[u8], ResolveError> {
+    pub fn read(&mut self, path: &str) -> Result<Vec<u8>, ResolveError> {
         let resolved = self
             .namespace
             .resolve_path(path, &mut [(TMP_DEVICE, &mut self.ram)])?;
         self.ram
             .file(resolved.id)
-            .map(|f| f.data.as_slice())
+            .map(|f| f.data.borrow().clone())
             .map_err(|_| ResolveError::NotFound)
     }
 

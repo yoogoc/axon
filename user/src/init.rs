@@ -112,7 +112,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     let mut early = files::EarlyRoot::new(fs.get("profile").ok_or(Status::BAD_STATE)?)
         .map_err(|_| Status::NO_RESOURCES)?;
     let manifest = early.read("/profile").map_err(|_| Status::BAD_STATE)?;
-    let profile = axon_realmd::Profile::from_manifest(manifest).ok_or(Status::INVALID_ARGS)?;
+    let profile = axon_realmd::Profile::from_manifest(&manifest).ok_or(Status::INVALID_ARGS)?;
     let grants = fs.driver_grants().ok_or(Status::ACCESS_DENIED)?;
     let (mut devices, reader) =
         unsafe { devices::Devices::receive(record.drivers, scope, grants)? };
