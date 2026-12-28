@@ -215,7 +215,7 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
                 || !self
                     .tmp
                     .file(path.id)
-                    .is_ok_and(|file| file.mode & 0o400 != 0)
+                    .is_ok_and(|file| *file.mode.borrow() & 0o400 != 0)
             {
                 return Err(ResolveError::InvalidPath);
             }
