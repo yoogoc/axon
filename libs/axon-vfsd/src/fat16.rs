@@ -27,6 +27,7 @@ pub struct Fat16<D> {
     sectors_per_fat: u16,
     fat_count: u8,
     root_start: u64,
+    root_entries: u16,
     root_sectors: u64,
     data_start: u64,
     cluster_count: u32,
@@ -120,6 +121,7 @@ impl<D: BlockDevice> Fat16<D> {
             sectors_per_fat,
             fat_count: fats,
             root_start,
+            root_entries,
             root_sectors,
             data_start,
             cluster_count: cluster_count as u32,
@@ -127,22 +129,26 @@ impl<D: BlockDevice> Fat16<D> {
     }
 
     pub fn entries(&mut self) -> Result<Vec<Entry>, Error<crate::BlockError>> {
-        let mut bytes = vec![0; self.root_sectors as usize * SECTOR_SIZE];
-        self.device
-            .read_sectors(self.root_start, &mut bytes)
-            .map_err(Error::Io)?;
-        self.parse_entries(&bytes)
+        self.collect_directory(None)
     }
 
     pub fn directory_entries(
         &mut self,
         cluster: u16,
     ) -> Result<Vec<Entry>, Error<crate::BlockError>> {
-        if cluster < 2 || u32::from(cluster) >= self.cluster_count + 2 {
-            return Err(Error::Invalid);
-        }
-        let bytes = self.read_chain(cluster)?;
-        self.parse_entries(&bytes)
+        self.collect_directory(Some(cluster))
+    }
+
+    fn collect_directory(
+        &mut self,
+        cluster: Option<u16>,
+    ) -> Result<Vec<Entry>, Error<crate::BlockError>> {
+        let mut entries = Vec::new();
+        self.visit_directory(cluster, |_, entry| {
+            entries.push(entry);
+            core::ops::ControlFlow::Continue(())
+        })?;
+        Ok(entries)
     }
 
     pub fn read_file_path(&mut self, path: &str) -> Result<Vec<u8>, Error<crate::BlockError>> {
@@ -172,31 +178,6 @@ impl<D: BlockDevice> Fat16<D> {
             return Err(Error::NotFile);
         }
         Ok(entry)
-    }
-
-    fn parse_entries(&self, bytes: &[u8]) -> Result<Vec<Entry>, Error<crate::BlockError>> {
-        let mut out = Vec::new();
-        for raw in bytes.as_chunks::<32>().0 {
-            if raw[0] == 0 {
-                break;
-            }
-            if raw[0] == 0xe5 || raw[11] & 0x08 != 0 || is_dot_entry(raw) {
-                continue;
-            }
-            let kind = if raw[11] & 0x10 != 0 {
-                NodeKind::Directory
-            } else {
-                NodeKind::File
-            };
-            let name = short_name(&raw[..11]).ok_or(Error::Invalid)?;
-            out.push(Entry {
-                name,
-                kind,
-                size: u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]),
-                cluster: u16::from_le_bytes([raw[26], raw[27]]),
-            });
-        }
-        Ok(out)
     }
 
     pub fn read_file(&mut self, name: &str) -> Result<Vec<u8>, Error<crate::BlockError>> {
@@ -268,39 +249,69 @@ impl<D: BlockDevice> Fat16<D> {
         }
     }
 
-    fn read_chain(&mut self, start: u16) -> Result<Vec<u8>, Error<crate::BlockError>> {
-        let cluster_bytes = usize::from(self.sectors_per_cluster) * SECTOR_SIZE;
-        let mut bytes = Vec::new();
-        let mut cluster = start;
-        let mut visited = vec![false; self.cluster_count as usize];
+    pub fn visit_directory(
+        &mut self,
+        mut cluster: Option<u16>,
+        mut visit: impl FnMut(u64, Entry) -> core::ops::ControlFlow<()>,
+    ) -> Result<(), Error<crate::BlockError>> {
+        let mut visited = Vec::new();
+        if cluster.is_some() {
+            visited.resize((self.cluster_count as usize).div_ceil(8), 0u8);
+        }
         loop {
-            if cluster < 2 || u32::from(cluster) >= self.cluster_count + 2 {
-                return Err(Error::Invalid);
+            let (first, sectors) = if let Some(current) = cluster {
+                if !(2..0xfff0).contains(&current) || u32::from(current) >= self.cluster_count + 2 {
+                    return Err(Error::Invalid);
+                }
+                let index = usize::from(current - 2);
+                let mask = 1 << (index % 8);
+                if visited[index / 8] & mask != 0 {
+                    return Err(Error::Invalid);
+                }
+                visited[index / 8] |= mask;
+                let sectors = u64::from(self.sectors_per_cluster);
+                (self.data_start + u64::from(current - 2) * sectors, sectors)
+            } else {
+                (self.root_start, self.root_sectors)
+            };
+            for sector in first..first + sectors {
+                let mut bytes = [0; SECTOR_SIZE];
+                self.device
+                    .read_sectors(sector, &mut bytes)
+                    .map_err(Error::Io)?;
+                for (index, raw) in bytes.as_chunks::<32>().0.iter().enumerate() {
+                    let slot = sector * 16 + index as u64;
+                    if raw[0] == 0
+                        || (cluster.is_none() && slot - first * 16 >= u64::from(self.root_entries))
+                    {
+                        return Ok(());
+                    }
+                    if raw[0] == 0xe5 || raw[11] & 0x08 != 0 || is_dot_entry(raw) {
+                        continue;
+                    }
+                    let entry = Entry {
+                        name: short_name(&raw[..11]).ok_or(Error::Invalid)?,
+                        kind: if raw[11] & 0x10 != 0 {
+                            NodeKind::Directory
+                        } else {
+                            NodeKind::File
+                        },
+                        size: u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]),
+                        cluster: u16::from_le_bytes([raw[26], raw[27]]),
+                    };
+                    if visit(slot, entry).is_break() {
+                        return Ok(());
+                    }
+                }
             }
-            let index = usize::from(cluster - 2);
-            if visited[index] {
-                return Err(Error::Invalid);
-            }
-            visited[index] = true;
-            let sector =
-                self.data_start + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
-            let mut data = vec![0; cluster_bytes];
-            self.device
-                .read_sectors(sector, &mut data)
-                .map_err(Error::Io)?;
-            bytes.extend_from_slice(&data);
-            let offset = u64::from(cluster) * 2;
-            let fat_sector = self.fat_start + offset / 512;
-            let mut fat = [0; 512];
-            self.device
-                .read_sectors(fat_sector, &mut fat)
-                .map_err(Error::Io)?;
-            let within = (offset % 512) as usize;
-            let next = u16::from_le_bytes([fat[within], fat[within + 1]]);
+            let Some(current) = cluster else {
+                return Ok(());
+            };
+            let next = self.fat_value(current)?;
             if next >= 0xfff8 {
-                return Ok(bytes);
+                return Ok(());
             }
-            cluster = next;
+            cluster = Some(next);
         }
     }
 
@@ -1527,6 +1538,55 @@ mod tests {
         bytes[512 + 10..512 + 12].copy_from_slice(&0xffffu16.to_le_bytes());
         bytes[37 * 512..37 * 512 + 3].copy_from_slice(b"sub");
         Disk(bytes)
+    }
+
+    #[test]
+    fn directory_scan_bounds_reads_and_reports_physical_slots() {
+        use core::ops::ControlFlow;
+        struct SectorDisk(Disk, Vec<u64>);
+        impl BlockDevice for SectorDisk {
+            fn sector_count(&self) -> u64 {
+                self.0.sector_count()
+            }
+            fn read_sectors(
+                &mut self,
+                sector: u64,
+                out: &mut [u8],
+            ) -> Result<(), crate::BlockError> {
+                assert_eq!(out.len(), SECTOR_SIZE);
+                self.1.push(sector);
+                self.0.read_sectors(sector, out)
+            }
+        }
+        let mut disk = image();
+        disk.0[17..19].copy_from_slice(&145u16.to_le_bytes());
+        disk.0[19..21].copy_from_slice(&4129u16.to_le_bytes());
+        disk.0.resize(4129 * 512, 0);
+        disk.0.copy_within(33 * 512..33 * 512 + 64, 42 * 512);
+        disk.0[33 * 512..42 * 512].fill(0xe5);
+        let mut fs = Fat16::mount(SectorDisk(disk, Vec::new())).unwrap();
+        let mut slots = Vec::new();
+        fs.visit_directory(None, |slot, entry| {
+            slots.push((slot, entry.name));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(slots, [(42 * 16, "README.TXT".into())]);
+        assert_eq!(fs.device.1, [0, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42]);
+    }
+
+    #[test]
+    fn directory_scan_can_stop_before_a_cyclic_tail() {
+        let mut disk = image();
+        disk.0[36 * 512 + 32..37 * 512].fill(0xe5);
+        disk.0[520..522].copy_from_slice(&4u16.to_le_bytes());
+        let mut fs = Fat16::mount(disk).unwrap();
+        fs.visit_directory(Some(4), |slot, _| {
+            assert_eq!(slot, 36 * 16);
+            core::ops::ControlFlow::Break(())
+        })
+        .unwrap();
+        assert_eq!(fs.directory_entries(4), Err(Error::Invalid));
     }
 
     #[test]
