@@ -1,4 +1,4 @@
-use crate::{BlockDevice, BlockDeviceWrite, NodeKind, PathSource, ResolveError, SECTOR_SIZE};
+use crate::{BlockDevice, BlockDeviceWrite, NodeKind, PathSource, ReadOnlyFilesystem, ResolveError, SECTOR_SIZE};
 use alloc::{string::String, vec, vec::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,6 +291,42 @@ impl<D: BlockDevice> Fat16<D> {
             return Err(Error::Invalid);
         }
         Ok(next)
+    }
+}
+
+impl<D: BlockDevice> ReadOnlyFilesystem for Fat16<D> {
+    type Error = Error<crate::BlockError>;
+
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Self::Error> {
+        self.read_file_path(path)
+    }
+
+    fn read_dir(&mut self, path: &str) -> Result<Vec<Entry>, Self::Error> {
+        let path = path.trim_matches('/');
+        if path.is_empty() {
+            return self.entries();
+        }
+        let mut components = path.split('/').filter(|part| !part.is_empty());
+        let first = components.next().ok_or(Error::NotFound)?;
+        let mut entry = self
+            .entries()?
+            .into_iter()
+            .find(|entry| entry.name == first)
+            .ok_or(Error::NotFound)?;
+        for component in components {
+            if entry.kind != NodeKind::Directory {
+                return Err(Error::NotFound);
+            }
+            entry = self
+                .directory_entries(entry.cluster)?
+                .into_iter()
+                .find(|child| child.name == component)
+                .ok_or(Error::NotFound)?;
+        }
+        if entry.kind != NodeKind::Directory {
+            return Err(Error::NotFile);
+        }
+        self.directory_entries(entry.cluster)
     }
 }
 
@@ -1405,6 +1441,16 @@ mod tests {
         bytes[512 + 10..512 + 12].copy_from_slice(&0xffffu16.to_le_bytes());
         bytes[37 * 512..37 * 512 + 3].copy_from_slice(b"sub");
         Disk(bytes)
+    }
+
+    #[test]
+    fn read_only_provider_exposes_files_and_directories_by_path() {
+        let mut fs = Fat16::mount(image()).unwrap();
+        assert_eq!(fs.read_file("README.TXT").unwrap().len(), 513);
+        let entries = fs.read_dir("/").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|entry| entry.name == "DIR"));
+        assert_eq!(fs.read_dir("README.TXT"), Err(Error::NotFile));
     }
 
     #[test]
