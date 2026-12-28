@@ -18,8 +18,8 @@ pub struct File {
     pub id: u64,
     pub name: String,
     pub kind: NodeKind,
-    pub mode: u32,
-    pub modified_ns: u64,
+    pub mode: Rc<RefCell<u32>>,
+    pub modified_ns: Rc<RefCell<u64>>,
     pub data: Rc<RefCell<Vec<u8>>>,
 }
 pub struct Tmpfs {
@@ -76,8 +76,8 @@ impl Tmpfs {
             id,
             name: owned,
             kind: NodeKind::File,
-            mode: mode & 0o777,
-            modified_ns: 0,
+            mode: Rc::new(RefCell::new(mode & 0o777)),
+            modified_ns: Rc::new(RefCell::new(0)),
             data: Rc::new(RefCell::new(bytes)),
         });
         self.next = next;
@@ -112,8 +112,8 @@ impl Tmpfs {
             id,
             name: owned_name,
             kind: NodeKind::Symlink,
-            mode: 0o777,
-            modified_ns: 0,
+            mode: Rc::new(RefCell::new(0o777)),
+            modified_ns: Rc::new(RefCell::new(0)),
             data: Rc::new(RefCell::new(data)),
         });
         self.next = next;
@@ -203,10 +203,10 @@ impl Tmpfs {
             }
         }
         if let Some(mode) = mode {
-            file.mode = mode & 0o777;
+            *file.mode.borrow_mut() = mode & 0o777;
         }
         if let Some(time) = modified_ns {
-            file.modified_ns = time;
+            *file.modified_ns.borrow_mut() = time;
         }
         Ok(())
     }
@@ -239,7 +239,11 @@ impl Tmpfs {
             if target.kind != NodeKind::File {
                 return Err(Error::NotFound);
             }
-            (target.mode, target.modified_ns, target.data.clone())
+            (
+                target.mode.clone(),
+                target.modified_ns.clone(),
+                target.data.clone(),
+            )
         };
         let id = self.next;
         self.next = id.checked_add(1).ok_or(Error::Full)?;
@@ -315,7 +319,7 @@ mod tests {
     fn holes_overwrites_and_failed_growth_share_a_byte_budget() {
         let mut fs = Tmpfs::with_limits(3, 8);
         let a = fs.insert("a", 0o7777, b"ab").unwrap();
-        assert_eq!(fs.file(a).unwrap().mode, 0o777);
+        assert_eq!(*fs.file(a).unwrap().mode.borrow(), 0o777);
         fs.create("b", b"xyz").unwrap();
         assert_eq!(fs.write_at(a, 4, b"z"), Ok(1));
         assert_eq!(fs.write_at(a, 1, b"d"), Ok(1));
@@ -349,7 +353,10 @@ mod tests {
             );
             let file = fs.file(id).unwrap();
             assert_eq!(&*file.data.borrow(), b"ab");
-            assert_eq!((file.mode, file.modified_ns), (0o400, 123));
+            assert_eq!(
+                (*file.mode.borrow(), *file.modified_ns.borrow()),
+                (0o400, 123)
+            );
         }
         fs.setattr(id, Some(4), None, None).unwrap();
         assert_eq!(fs.read("log").unwrap(), b"ab\0\0");
@@ -392,7 +399,10 @@ mod tests {
         let file = fs.file(id).unwrap();
         assert_eq!(file.name, "new");
         assert_eq!(&*file.data.borrow(), b"data");
-        assert_eq!((file.mode, file.modified_ns), (0o640, 99));
+        assert_eq!(
+            (*file.mode.borrow(), *file.modified_ns.borrow()),
+            (0o640, 99)
+        );
         assert_eq!(fs.remaining, before);
         assert_eq!(fs.read("old"), Err(Error::NotFound));
         assert_eq!(fs.read("new"), Ok(b"data".to_vec()));
@@ -410,6 +420,12 @@ mod tests {
         );
         fs.write_at(alias, 0, b"Z").unwrap();
         assert_eq!(fs.read("source"), Ok(b"Zbc".to_vec()));
+        fs.setattr(alias, None, Some(0o400), Some(7)).unwrap();
+        let source = fs.file(source).unwrap();
+        assert_eq!(
+            (*source.mode.borrow(), *source.modified_ns.borrow()),
+            (0o400, 7)
+        );
         fs.unlink("source").unwrap();
         assert_eq!(fs.read("alias"), Ok(b"Zbc".to_vec()));
     }

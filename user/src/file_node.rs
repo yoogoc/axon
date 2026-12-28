@@ -248,8 +248,8 @@ impl TmpNode<'_, '_> {
         if file.kind != axon_vfsd::NodeKind::File {
             return false;
         }
-        let read = file.mode & 0o400 != 0;
-        let write = !self.read_only && file.mode & 0o200 != 0;
+        let read = *file.mode.borrow() & 0o400 != 0;
+        let write = !self.read_only && *file.mode.borrow() & 0o200 != 0;
         match mode {
             StreamMode::Read => read,
             StreamMode::Write => write,
@@ -306,8 +306,8 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
                         axon_vfsd::NodeKind::Symlink => NodeKind::Symlink,
                     },
                     size: f.data.borrow().len() as u64,
-                    mode: f.mode,
-                    modified_ns: f.modified_ns,
+                    mode: *f.mode.borrow(),
+                    modified_ns: *f.modified_ns.borrow(),
                 })
                 .map_err(|_| FsError::NotFound),
         )
