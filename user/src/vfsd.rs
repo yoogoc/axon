@@ -11,7 +11,9 @@ use axon_axi::{
 use axon_plugin::{Ctx, Error, Plugin};
 use axon_rt::channel::MappedChannel;
 use axon_sys::OwnedHandle;
-use axon_vfsd::{BlockDevice, BlockError, Ext4Error, Ext4Fs, ROOT_INODE, SECTOR_SIZE};
+use axon_vfsd::{
+    BlockDevice, BlockError, Ext4Error, Ext4Fs, FilesystemProvider, ROOT_INODE, SECTOR_SIZE,
+};
 use core::{
     cell::{Cell, RefCell},
     ops::ControlFlow,
@@ -302,7 +304,11 @@ async fn mount_root(
         failed: false,
         failure: failure.clone(),
     };
-    let mut fs = Ext4Fs::mount_cached(disk, 4).map_err(|_| Error::InvalidConfig)?;
+    let FilesystemProvider::Ext4(mut fs) =
+        FilesystemProvider::mount_cached(disk, 4).map_err(|_| Error::InvalidConfig)?
+    else {
+        return Err(Error::InvalidConfig);
+    };
     for name in [".", ".."] {
         let inode = fs
             .lookup(ROOT_INODE, name)

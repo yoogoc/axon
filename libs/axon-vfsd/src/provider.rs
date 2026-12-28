@@ -17,9 +17,13 @@ pub enum FilesystemProvider<D> {
 }
 
 impl<D: BlockDevice> FilesystemProvider<D> {
-    pub fn mount(mut device: D) -> Result<Self, ProviderError> {
+    pub fn mount(device: D) -> Result<Self, ProviderError> {
+        Self::mount_cached(device, 0)
+    }
+
+    pub fn mount_cached(mut device: D, ext4_blocks: usize) -> Result<Self, ProviderError> {
         match probe_filesystem(&mut device).map_err(ProviderError::Probe)? {
-            FilesystemKind::Ext4 => Ext4Fs::mount(device)
+            FilesystemKind::Ext4 => Ext4Fs::mount_cached(device, ext4_blocks)
                 .map(Self::Ext4)
                 .map_err(ProviderError::Ext4),
             FilesystemKind::Fat16 => Fat16::mount(device)
