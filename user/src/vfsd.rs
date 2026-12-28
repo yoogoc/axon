@@ -12,7 +12,10 @@ use axon_plugin::{Ctx, Error, Plugin};
 use axon_rt::channel::MappedChannel;
 use axon_sys::OwnedHandle;
 use axon_vfsd::{BlockDevice, BlockError, Ext4Error, Ext4Fs, ROOT_INODE, SECTOR_SIZE};
-use core::{cell::RefCell, ops::ControlFlow};
+use core::{
+    cell::{Cell, RefCell},
+    ops::ControlFlow,
+};
 
 mod root_stream;
 use alloc::boxed::Box;
@@ -48,6 +51,7 @@ type Stream = Pin<Box<dyn Future<Output = Result<(), Status>>>>;
 
 struct RootServer {
     fs: Mount,
+    failed: Rc<Cell<bool>>,
     scope: Handle,
     region: Handle,
     reactor: Reactor,
@@ -57,6 +61,7 @@ struct RootServer {
 
 async fn serve_file(
     fs: Mount,
+    failed: Rc<Cell<bool>>,
     inode: u32,
     mut channel: MappedChannel,
     reactor: Reactor,
@@ -64,6 +69,9 @@ async fn serve_file(
 ) -> Result<(), Status> {
     let mut scratch = [0; ENTRY];
     loop {
+        if failed.get() {
+            return Ok(());
+        }
         if reactor.channel(channel.end()).await? & signals::PEER_CLOSED != 0 {
             return Ok(());
         }
@@ -110,6 +118,10 @@ impl RootServer {
         .await
     }
 
+    fn healthy(&self) -> bool {
+        !self.failed.get()
+    }
+
     fn open_file(&self, inode: u32) -> Result<OwnedHandle, Status> {
         let mut streams = self.streams.borrow_mut();
         if streams.len() >= LIMIT {
@@ -144,6 +156,7 @@ impl RootServer {
             .inspect_err(|error| axon_rt::println!("vfsd: channel grant: {error:?}"))?;
         streams.push(Box::pin(serve_file(
             self.fs.clone(),
+            self.failed.clone(),
             inode,
             channel,
             self.reactor.clone(),
@@ -166,6 +179,7 @@ struct RootDisk {
     port: OwnedHandle,
     sectors: u64,
     failed: bool,
+    failure: Rc<Cell<bool>>,
 }
 
 impl RootDisk {
@@ -232,6 +246,7 @@ impl BlockDevice for RootDisk {
         self.read(sector, out).map_err(|error| {
             axon_rt::println!("vfsd: root sector {sector} failed: {error:?}");
             self.failed = true;
+            self.failure.set(true);
             BlockError::Io
         })
     }
@@ -241,7 +256,7 @@ async fn mount_root(
     ctx: &Ctx,
     client: &block::BlockClient<axon_rt::axi::Slot>,
     sectors: u64,
-) -> Result<Ext4Fs<RootDisk>, Error> {
+) -> Result<(Ext4Fs<RootDisk>, Rc<Cell<bool>>), Error> {
     let scope = ctx.scope()?;
     let region = ctx.region()?;
     let vmo = unsafe {
@@ -269,6 +284,7 @@ async fn mount_root(
         .map_err(|_| Error::InvalidConfig)?;
     let channel = unsafe { MappedChannel::map(region, channel, layout, Side::B) }
         .map_err(|_| Error::InvalidConfig)?;
+    let failure = Rc::new(Cell::new(false));
     let disk = RootDisk {
         channel,
         buffer: vmo_read,
@@ -277,6 +293,7 @@ async fn mount_root(
         },
         sectors,
         failed: false,
+        failure: failure.clone(),
     };
     let mut fs = Ext4Fs::mount_cached(disk, 4).map_err(|_| Error::InvalidConfig)?;
     for name in [".", ".."] {
@@ -287,7 +304,7 @@ async fn mount_root(
             return Err(Error::InvalidConfig);
         }
     }
-    Ok(fs)
+    Ok((fs, failure))
 }
 
 fn root_error(error: Ext4Error) -> root::RootError {
@@ -302,6 +319,9 @@ fn root_error(error: Ext4Error) -> root::RootError {
 
 impl RootServer {
     fn read_path(&self, request: root::ReadRequest) -> root::ReadResponse {
+        if !self.healthy() {
+            return Err(root::RootError::Io);
+        }
         if request.len > 3072 || request.offset.checked_add(request.len.into()).is_none() {
             return Err(root::RootError::InvalidRange);
         }
@@ -316,6 +336,9 @@ impl RootServer {
     }
 
     fn list(&self, request: root::ReaddirRequest) -> root::ReaddirResponse {
+        if !self.healthy() {
+            return Err(root::RootError::Io);
+        }
         if !(1..=12).contains(&request.limit) {
             return Err(root::RootError::InvalidRange);
         }
@@ -364,6 +387,12 @@ impl root::RootResourceServer<OwnedHandle> for RootServer {
     }
 
     async fn open(&self, request: Owned<root::OpenRequest>) -> Owned<root::OpenResponse> {
+        if !self.healthy() {
+            return Packet {
+                body: Err(root::RootError::Io),
+                handles: Vec::new(),
+            };
+        }
         let mut handles = Vec::new();
         let body = self
             .fs
@@ -401,11 +430,12 @@ impl Plugin for Vfsd {
         if geometry.block_size != SECTOR_SIZE as u32 || !geometry.read_only {
             return Err(Error::InvalidConfig);
         }
-        let fs = mount_root(ctx, &client, geometry.block_count)
+        let (fs, failed) = mount_root(ctx, &client, geometry.block_count)
             .await
             .inspect_err(|error| axon_rt::println!("vfsd: root mount failed: {error:?}"))?;
         let server = Rc::new(RootServer {
             fs: Rc::new(RefCell::new(fs)),
+            failed,
             scope: ctx.scope()?,
             region: ctx.region()?,
             reactor: ctx.reactor()?,
