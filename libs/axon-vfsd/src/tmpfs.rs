@@ -383,4 +383,36 @@ mod tests {
         assert_eq!(fs.link_target(id).unwrap(), b"/target");
         assert_eq!(fs.symlink("alias", "/other"), Err(Error::AlreadyExists));
     }
+
+    #[test]
+    fn namespace_resolves_tmpfs_links_and_limits_cycles() {
+        use crate::{Mount, Namespace, PathSource};
+
+        let mut fs = Tmpfs::with_limits(4, 64);
+        let target = fs.insert("target", 0o600, b"x").unwrap();
+        fs.symlink("alias", "/target").unwrap();
+        let namespace = Namespace::with_root("tmp", false);
+        let sources: &mut [(&str, &mut dyn PathSource)] = &mut [("tmp", &mut fs)];
+        let resolved = namespace
+            .resolve_path("/alias", sources)
+            .expect("absolute tmpfs symlink");
+        assert_eq!(resolved.id, target);
+        assert_eq!(
+            resolved.mount,
+            Mount {
+                path: "/",
+                filesystem: "tmp",
+                read_only: false
+            }
+        );
+
+        let mut cycle = Tmpfs::with_limits(4, 64);
+        cycle.symlink("a", "/b").unwrap();
+        cycle.symlink("b", "/a").unwrap();
+        let sources: &mut [(&str, &mut dyn PathSource)] = &mut [("tmp", &mut cycle)];
+        assert_eq!(
+            namespace.resolve_path("/a", sources),
+            Err(crate::path::ResolveError::TooManySymlinks)
+        );
+    }
 }
