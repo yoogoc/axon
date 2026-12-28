@@ -1,4 +1,7 @@
-use crate::{BlockDevice, BlockDeviceWrite, NodeKind, PathSource, ReadOnlyFilesystem, ResolveError, SECTOR_SIZE};
+use crate::{
+    BlockDevice, BlockDeviceWrite, NodeKind, PathSource, ReadOnlyFilesystem, ResolveError,
+    SECTOR_SIZE,
+};
 use alloc::{string::String, vec, vec::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
