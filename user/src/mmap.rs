@@ -73,9 +73,18 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
         session.slot()?,
         &payload,
     )?;
-    let filesystem = Box::pin(fs.serve_resources(|req| session.filesystem_reply(req)));
-    let directory = Box::pin(dir.serve_resources(|req| session.directory_reply(req)));
-    let server = Box::pin(node.serve_resources(|req| session.node_reply(req)));
+    let replies = core::cell::Cell::new(0u64);
+    let completed = || replies.set(replies.get().saturating_add(1));
+    let filesystem = Box::pin(fs.serve_resources(|req| async {
+        session.filesystem_reply(req).await.inspect(|_| completed())
+    }));
+    let directory = Box::pin(dir.serve_resources(|req| async {
+        session.directory_reply(req).await.inspect(|_| completed())
+    }));
+    let server =
+        Box::pin(node.serve_resources(|req| async {
+            session.node_reply(req).await.inspect(|_| completed())
+        }));
     let mut faults = 0;
     let limit = if protocol == CLIENT {
         Instant(
@@ -88,16 +97,15 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
     };
     let service = Box::pin(async {
         let mut idle = deadline()?;
-        let mut progress = (0, 0);
+        let mut progress = (0, 0, 0);
         loop {
             if protocol == CLIENT {
-                if unsafe { axon_sys::clock_get()? }.0 >= idle.0 {
-                    return Err(Status::TIMED_OUT);
-                }
-                let current = (faults, session.streamed());
+                let current = (faults, session.streamed(), replies.get());
                 if current > progress {
                     progress = current;
                     idle = deadline()?;
+                } else if unsafe { axon_sys::clock_get()? }.0 >= idle.0 {
+                    return Err(Status::TIMED_OUT);
                 }
             }
             if let Some(page) = session.poll()?
