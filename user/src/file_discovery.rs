@@ -242,6 +242,14 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
+    pub fn shutdown_tmp(&self) -> Result<(), Status> {
+        let mut source = self.tmp_pager.borrow_mut();
+        if let Some(pager) = source.as_mut() {
+            pager.shutdown(&mut self.host.borrow_mut().files.tmp)?;
+            *source = None;
+        }
+        Ok(())
+    }
     pub fn poll(&self) -> Result<Option<u64>, Status> {
         let fault = self.poll_file()?;
         let now = crate::devices::now_ms()?;

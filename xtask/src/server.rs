@@ -846,6 +846,7 @@ fn mount_profiles(release: bool) -> Result<()> {
 }
 
 fn check_writeback(term: &mut Terminal) -> Result<()> {
+    let baseline = settled_scope(term)?;
     let mount = r#"call fs mount {"device":"tmpfs","read_only":false}"#;
     let file = format!(r#"{mount} | lookup {{"name":"dirty"}}"#);
     term.exact(
@@ -856,7 +857,6 @@ fn check_writeback(term: &mut Terminal) -> Result<()> {
         &format!(r#"{file} | mmap {{"offset":0,"length":8193,"writable":true}} | write {{"offset":4095,"data":[66,67]}} | write {{"offset":4096,"data":[68]}} | write {{"offset":8192,"data":[69]}}"#),
         r#"[{"Ok":2},{"Ok":1},{"Ok":1}]"#,
     )?;
-    term.exact("call fs sync {}", r#"{"Ok":null}"#)?;
     term.exact(
         &format!(r#"{file} | read {{"offset":4094,"len":4}}"#),
         r#"{"Ok":[0,66,68,0]}"#,
@@ -874,7 +874,10 @@ fn check_writeback(term: &mut Terminal) -> Result<()> {
         &format!(r#"{file} | read {{"offset":4096,"len":3}}"#),
         r#"{"Ok":[70,71,0]}"#,
     )?;
-    println!("WRITEBACK PASS: worker drain, requeue and partial EOF persistence");
+    if settled_scope(term)? != baseline {
+        return Err("tmpfs writeback left a session or pager charge after shutdown".into());
+    }
+    println!("WRITEBACK PASS: worker drain, requeue, partial EOF persistence and scope recovery");
     Ok(())
 }
 
