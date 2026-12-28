@@ -101,6 +101,9 @@ async fn serve_file(
                 .ring_buffer()?
                 .push_message(&root::Chunk { data }, &mut scratch)?;
             channel.notify()?;
+            if failed.get() {
+                return Ok(());
+            }
         }
         reactor.sleep(1).await?;
     }
