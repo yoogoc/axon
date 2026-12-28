@@ -202,7 +202,7 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
 fn scoped(host: &mut Services, image: &[u8], job: Job<'_>) -> Result<Outcome, Status> {
     // Drop the session's routes and source before waiting for disposal.
     let group =
-        unsafe { OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 6 << 20, 96, 48, 256)?) };
+        unsafe { OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 6 << 20, 80, 48, 256)?) };
     let result = run(host, group.as_handle(), image, job);
     unsafe { axon_sys::scope_dispose(group.as_handle(), Instant(0))? };
     result
