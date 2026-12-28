@@ -712,6 +712,7 @@ mod tests {
         };
         let root = "  /: {fs: ext4, dev: dev.blk.0}";
         assert!(compile(root).is_ok());
+        assert!(compile("  /: {fs: fat16, dev: dev.blk.0}").is_ok());
         assert_eq!(
             compile(&format!("  /tmp: {{fs: tmpfs, read_only: false}}\n{root}")).unwrap(),
             super::compile(Profile::Minimal).unwrap()
@@ -724,6 +725,8 @@ mod tests {
             "  /tmp: {fs: tmpfs}",
             "  /: {fs: ext4, dev: dev.blk.1}",
             "  /: {fs: ext4, dev: dev.blk.0, read_only: false}",
+            "  /: {fs: fat16, dev: dev.blk.0, read_only: false}",
+            "  /: {fs: fat16, dev: dev.blk.1}",
             "  /: {fs: tmpfs, dev: dev.blk.0}",
             "  /: {fs: ext4, dev: dev.blk.0, grants: all}",
             "  /: {fs: ext4, dev: dev.blk.0, read_only: false, read_only: true}",

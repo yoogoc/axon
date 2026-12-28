@@ -1,25 +1,29 @@
 //! ash's working directory in the server's mount namespace.
 use alloc::{string::String, vec::Vec};
 use axon_vfsd::{
-    BlockDevice, Ext4Error, Ext4Fs, FilesystemKind, Namespace, NodeKind, ResolveError,
+    BlockDevice, Ext4Error, FilesystemKind, FilesystemProvider, Namespace, NodeKind, ResolveError,
     ResolvedPath, Tmpfs, mounts::MountPlan,
 };
 use core::{fmt::Write, ops::ControlFlow};
 
 pub(crate) use axon_vfsd::mounts::{ROOT_DEVICE, TMP_DEVICE};
 
-pub fn filesystem_type(device: &str) -> &'static str {
+pub fn filesystem_type(device: &str, kind: FilesystemKind) -> &'static str {
     match device {
-        ROOT_DEVICE => FilesystemKind::Ext4.name(),
+        ROOT_DEVICE => kind.name(),
         TMP_DEVICE => "tmpfs",
         _ => "unknown",
     }
 }
 
-pub fn show_mounts(namespace: &Namespace, out: &mut impl Write) -> core::fmt::Result {
+pub fn show_mounts(
+    namespace: &Namespace,
+    root: FilesystemKind,
+    out: &mut impl Write,
+) -> core::fmt::Result {
     for mount in namespace.mounts() {
         let mode = if mount.read_only { "ro" } else { "rw" };
-        let kind = filesystem_type(mount.filesystem);
+        let kind = filesystem_type(mount.filesystem, root);
         write!(
             out,
             "{} on {} type {kind} ({mode})\r\n",
@@ -38,36 +42,39 @@ pub fn offset_path(arg: &str) -> Option<(u64, &str)> {
 }
 
 /// Five hot blocks plus scratch use at most 24 KiB of payload on the 256 KiB heap.
-pub fn mount_root<D: BlockDevice>(device: D) -> Result<Ext4Fs<D>, Ext4Error> {
-    Ext4Fs::mount_cached(device, 5)
+pub fn mount_root<D: BlockDevice>(
+    device: D,
+    kind: FilesystemKind,
+) -> Result<FilesystemProvider<D>, axon_vfsd::ProviderError> {
+    FilesystemProvider::mount_kind(device, kind, 5)
 }
 
 /// The reader only sees inodes resolved on this read-only root, never paths.
 pub trait FileReader<D: BlockDevice> {
     fn read(
         &mut self,
-        root: &mut Ext4Fs<D>,
+        root: &mut FilesystemProvider<D>,
         number: u32,
         offset: u64,
         out: &mut [u8],
-    ) -> Result<usize, Ext4Error>;
+    ) -> Result<usize, ResolveError>;
 }
 
 pub struct Direct;
 impl<D: BlockDevice> FileReader<D> for Direct {
     fn read(
         &mut self,
-        root: &mut Ext4Fs<D>,
+        root: &mut FilesystemProvider<D>,
         number: u32,
         offset: u64,
         out: &mut [u8],
-    ) -> Result<usize, Ext4Error> {
+    ) -> Result<usize, ResolveError> {
         root.read_at(number, offset, out)
     }
 }
 
 pub struct Files<D, R = Direct> {
-    pub root: Ext4Fs<D>,
+    pub root: FilesystemProvider<D>,
     pub tmp: Tmpfs,
     pub namespace: alloc::sync::Arc<Namespace>,
     pub reader: R,
@@ -104,9 +111,10 @@ impl EarlyRoot {
     /// Consume the old view only after a disk filesystem has mounted.
     pub fn switch<D: BlockDevice>(
         self,
-        root: Ext4Fs<D>,
+        root: FilesystemProvider<D>,
         mounts: MountPlan,
     ) -> Result<Files<D>, axon_vfsd::Error> {
+        mounts.validate_device_kind(root.kind())?;
         let namespace = mounts.switch(self.namespace)?;
         Ok(Files {
             root,
@@ -200,7 +208,7 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
         out: &mut [u8],
     ) -> Result<usize, ResolveError> {
         let number = Self::root_inode(path)?;
-        Ok(self.reader.read(&mut self.root, number, offset, out)?)
+        self.reader.read(&mut self.root, number, offset, out)
     }
 
     pub fn read_file(
@@ -240,7 +248,9 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
     pub fn command(&mut self, cmd: &str, arg: &str, out: &mut impl Write) -> core::fmt::Result {
         let result = match cmd {
             "pwd" if arg.is_empty() => return write!(out, "{}\r\n", self.cwd.escape_debug()),
-            "mount" if arg.is_empty() => return show_mounts(&self.namespace, out),
+            "mount" if arg.is_empty() => {
+                return show_mounts(&self.namespace, self.root.kind(), out);
+            }
             "cd" => self.cd(arg),
             "ls" => {
                 let mut output = Ok(());
@@ -258,16 +268,18 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
                         }
                         return Ok(());
                     }
-                    self.root.read_dir(Self::root_inode(&path)?, |entry| {
-                        if !matches!(entry.name, b"." | b"..") {
-                            let name = String::from_utf8_lossy(entry.name);
-                            output = write!(out, "{:>8}  {}\r\n", entry.inode, name.escape_debug());
-                            if output.is_err() {
-                                return ControlFlow::Break(());
+                    self.root
+                        .read_dir_from(Self::root_inode(&path)?, 0, |entry, _| {
+                            if !matches!(entry.name, b"." | b"..") {
+                                let name = String::from_utf8_lossy(entry.name);
+                                output =
+                                    write!(out, "{:>8}  {}\r\n", entry.inode, name.escape_debug());
+                                if output.is_err() {
+                                    return ControlFlow::Break(());
+                                }
                             }
-                        }
-                        ControlFlow::Continue(())
-                    })?;
+                            ControlFlow::Continue(())
+                        })?;
                     Ok(())
                 });
                 output?;

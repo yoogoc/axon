@@ -298,6 +298,8 @@ impl PluginProcess {
             };
             let (bytes, objects, handles) = if matches!(startup, Startup::Driver { .. }) {
                 (256 << 10, 12, 8)
+            } else if matches!(startup, Startup::Client { .. }) {
+                (4 << 20, 48, 32)
             } else if matches!(startup, Startup::Interceptor) {
                 (2 << 20, 32, 16)
             } else {

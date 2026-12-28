@@ -25,6 +25,7 @@ pub struct Options {
     pub cmdline: String,
     pub profile: Profile,
     pub journal: Option<String>,
+    pub fat_root: bool,
     pub echo_port: Option<std::num::NonZeroU16>,
 }
 
@@ -44,6 +45,7 @@ impl Options {
             cmdline: "log=debug".into(),
             profile: Profile::Boot,
             journal: None,
+            fat_root: false,
             echo_port: None,
         };
         let mut args = args.iter();
@@ -90,6 +92,7 @@ impl Options {
 fn add_devices(
     command: &mut Command,
     profile: Profile,
+    fat_root: bool,
     echo_port: Option<std::num::NonZeroU16>,
     peer: Option<u16>,
 ) {
@@ -103,7 +106,11 @@ fn add_devices(
     if profile != Profile::Boot {
         command.args([
             "-drive",
-            "if=none,id=root,format=raw,readonly=on,file=target/axon-root.ext4",
+            if fat_root {
+                "if=none,id=root,format=raw,readonly=on,file=target/axon-root.fat16"
+            } else {
+                "if=none,id=root,format=raw,readonly=on,file=target/axon-root.ext4"
+            },
             "-device",
             "virtio-blk-device,drive=root,serial=AXON-ROOT-01",
             // Keep firmware/PL011 output, but give the last mux frontend (ash) input.
@@ -218,7 +225,13 @@ pub fn command_with_peer(
             "virtio-blk-device,drive=journal",
         ]);
     }
-    add_devices(&mut command, options.profile, options.echo_port, peer);
+    add_devices(
+        &mut command,
+        options.profile,
+        options.fat_root,
+        options.echo_port,
+        peer,
+    );
     if options.gdb {
         command.args(["-s", "-S"]);
     }
@@ -250,7 +263,7 @@ mod tests {
     fn profile_network_selection() {
         for profile in [Profile::Boot, Profile::Minimal, Profile::Server] {
             let mut command = std::process::Command::new("qemu-system-aarch64");
-            super::add_devices(&mut command, profile, None, None);
+            super::add_devices(&mut command, profile, false, None, None);
             let has = |value: &str| command.get_args().any(|arg| arg == value);
             assert!(has("virtio-mmio.force-legacy=false"));
             assert!(has("virtio-rng-device"));
@@ -281,7 +294,7 @@ mod tests {
     fn forwards_echo_only_on_loopback() {
         let port = parse(&["--echo-port", "17007"]).unwrap().echo_port;
         let mut command = std::process::Command::new("qemu-system-aarch64");
-        super::add_devices(&mut command, Profile::Server, port, None);
+        super::add_devices(&mut command, Profile::Server, false, port, None);
         assert!(
             command
                 .get_args()

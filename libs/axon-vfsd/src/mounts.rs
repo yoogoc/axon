@@ -11,6 +11,7 @@ pub const TMP_DEVICE: &str = "tmpfs";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MountPlan {
     root: Mount,
+    kind: FilesystemKind,
     tmp: Option<Mount>,
 }
 
@@ -19,6 +20,7 @@ impl TryFrom<&MountConfig> for MountPlan {
 
     fn try_from(config: &MountConfig) -> Result<Self, Error> {
         let mut root = None;
+        let mut kind = FilesystemKind::Ext4;
         let mut tmp = None;
         for spec in &config.mounts {
             let (slot, path, filesystem) = match (
@@ -28,6 +30,10 @@ impl TryFrom<&MountConfig> for MountPlan {
                 spec.read_only,
             ) {
                 ("/", "ext4", Some(ROOT_DEVICE), true) => (&mut root, "/", ROOT_DEVICE),
+                ("/", "fat16", Some(ROOT_DEVICE), true) => {
+                    kind = FilesystemKind::Fat16;
+                    (&mut root, "/", ROOT_DEVICE)
+                }
                 ("/tmp", "tmpfs", None, _) => (&mut tmp, "/tmp", TMP_DEVICE),
                 _ => return Err(Error::InvalidPath),
             };
@@ -44,6 +50,7 @@ impl TryFrom<&MountConfig> for MountPlan {
         }
         Ok(Self {
             root: root.ok_or(Error::NotFound)?,
+            kind,
             tmp,
         })
     }
@@ -51,14 +58,14 @@ impl TryFrom<&MountConfig> for MountPlan {
 
 impl MountPlan {
     pub fn validate_device_kind(&self, kind: FilesystemKind) -> Result<(), Error> {
-        match kind {
-            FilesystemKind::Ext4 if self.root.filesystem == ROOT_DEVICE => Ok(()),
-            FilesystemKind::Fat16 => Err(Error::InvalidPath),
-            FilesystemKind::Ext4 => Err(Error::InvalidPath),
+        if kind == self.kind {
+            Ok(())
+        } else {
+            Err(Error::InvalidPath)
         }
     }
 
-    /// Consume the private bootstrap namespace only once ext4 is ready.
+    /// Consume the private bootstrap namespace only once the disk is ready.
     pub fn switch(self, mut early: Namespace) -> Result<Namespace, Error> {
         early.replace_mount(self.root)?;
         if let Some(tmp) = self.tmp {

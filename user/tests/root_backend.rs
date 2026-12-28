@@ -1,5 +1,9 @@
 extern crate alloc;
 
+#[allow(dead_code)]
+#[path = "../src/files.rs"]
+mod files;
+
 #[path = "../src/root_backend.rs"]
 mod root_backend;
 #[allow(dead_code)]
@@ -56,6 +60,54 @@ fn mount(reads: &RefCell<Vec<u64>>) -> FilesystemProvider<Image<'_>> {
     bytes[35 * 512 - 1] = b'A';
     bytes[36 * 512] = b'B';
     FilesystemProvider::mount_cached(Image { bytes, reads }, 4).unwrap()
+}
+
+#[test]
+fn fat_root_switches_namespace_and_serves_resolved_file_ids() {
+    use axon_vfsd::mounts::{MountConfig, MountPlan, MountSpec};
+    use axon_vfsd::{FilesystemKind, ReadOnlyFilesystem};
+    use core::ops::ControlFlow;
+    let reads = RefCell::default();
+    let plan = MountPlan::try_from(&MountConfig {
+        mounts: vec![MountSpec {
+            path: "/".into(),
+            fs: "fat16".into(),
+            dev: Some("dev.blk.0".into()),
+            read_only: true,
+        }],
+    })
+    .unwrap();
+    assert!(plan.validate_device_kind(FilesystemKind::Ext4).is_err());
+    let mut server = files::EarlyRoot::new(b"boot")
+        .unwrap()
+        .switch(mount(&reads), plan)
+        .unwrap();
+    let mut listing = String::new();
+    server.command("mount", "", &mut listing).unwrap();
+    assert_eq!(listing, "dev.blk.0 on / type fat16 (ro)\r\n");
+    let namespace = server.namespace.clone();
+    let file = server.open_regular(&namespace, "/etc/motd").unwrap();
+    assert_eq!((file.number, file.size), (35 * 16, 513));
+    assert!(file.is_file());
+    reads.borrow_mut().clear();
+    assert_eq!(server.open_regular(&namespace, "/ETC/MOTD"), Ok(file));
+    assert!(reads.borrow().is_empty());
+    let mut out = [0; 2];
+    assert_eq!(server.read_root_file("/etc/motd", 511, &mut out), Ok(2));
+    assert_eq!(&out, b"AB");
+    let mut slots = Vec::new();
+    server
+        .root
+        .read_dir_from(0, 33 * 16, |entry, next| {
+            slots.push((entry.inode, next));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(slots, [(33 * 16 + 2, 33 * 16 + 2)]);
+    reads.borrow_mut().clear();
+    let stats = server.root.statfs().unwrap();
+    assert_eq!((stats.blocks, stats.free_blocks), (4086, 4083));
+    assert_eq!(*reads.borrow(), (2..=16).collect::<Vec<_>>());
 }
 
 #[test]

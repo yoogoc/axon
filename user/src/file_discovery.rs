@@ -10,7 +10,7 @@ use axon_abi::{Handle, Rights, Status};
 use axon_axi::{message::HandleIndex, rpc::Packet};
 use axon_rt::executor::Request;
 use axon_sys::OwnedHandle;
-use axon_vfsd::{Inode, ProviderStats, ReadOnlyFilesystem, ResolveError};
+use axon_vfsd::{Inode, PathSource, ProviderStats, ReadOnlyFilesystem, ResolveError};
 use core::cell::{Cell, OnceCell, RefCell};
 
 #[allow(dead_code)]
@@ -169,7 +169,8 @@ impl<'a> Session<'a> {
         }
         let root = &mut host.files.root;
         let mut entries = Vec::with_capacity(limit);
-        root.read_dir_from(axon_vfsd::ROOT_INODE, request.cookie, |entry, next| {
+        let root_id = u32::try_from(root.root_id()).map_err(|_| io(Status::BAD_STATE))?;
+        root.read_dir_from(root_id, request.cookie, |entry, next| {
             if matches!(entry.name, b"." | b"..") {
                 return ControlFlow::Continue(());
             }
@@ -182,7 +183,7 @@ impl<'a> Session<'a> {
         })
         .map_err(|error| {
             io(match error {
-                axon_vfsd::Ext4Error::InvalidPath => Status::INVALID_ARGS,
+                ResolveError::InvalidPath => Status::INVALID_ARGS,
                 _ => Status::BAD_STATE,
             })
         })?;
@@ -388,11 +389,7 @@ impl fs::FilesystemResourceServer<OwnedHandle> for Session<'_> {
                 Some(View::Tmp { .. }) => host.files.tmp.statfs().map_err(|_| fs::FsError::Io {
                     code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
                 }),
-                Some(View::Root) => {
-                    ReadOnlyFilesystem::statfs(&mut host.files.root).map_err(|_| fs::FsError::Io {
-                        code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
-                    })
-                }
+                Some(View::Root) => Ok(host.root_stats),
                 None => Err(fs::FsError::Io {
                     code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
                 }),

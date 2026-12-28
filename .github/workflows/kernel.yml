@@ -106,7 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install QEMU and firmware
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm qemu-efi-aarch64
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 dosfstools mtools
       - name: Install pinned Rust toolchain
         run: |
           if ! command -v rustup >/dev/null; then
