@@ -68,11 +68,11 @@
 
 ### T2.9 vfsd 与文件系统
 
-1. **独立 vfsd 边界**：Server 的受监督 vfsd 进程通过 `dev.blk.0` Slot 和只读队列长期挂载 ext4，提供 `vfs.root` 文件读取、目录分页和文件流；`supervisor.status` 只报告启动时的设备信息。通用 `fs` 服务和 pager 仍在 init 内，尚需验证驱动重启和进程异常退出后的资源回收。
+1. **独立 vfsd 边界**：Server 的受监督 vfsd 进程通过 `dev.blk.0` Slot 和只读队列长期挂载 ext4，提供 `vfs.root` 文件读取、目录分页和文件流；`supervisor.status` 只报告启动时的设备信息。根设备失败时 vfsd 现在会停止 stream driver 并清空未完成 stream，立即回收 owner/channel；通用 `fs` 服务和 pager 仍在 init 内，驱动重启后的完整资源回收仍待验收。
 2. **长生命周期文件 owner**：Server 的 ash 可用 `file open /etc/motd`、`file read 1 0 16`、`file close 1` 跨命令使用只读根卷。`file create /tmp/note`、`file write 2 0 4142` 和 `file open /tmp/note` 通过当前挂载的 tmpfs Node 创建、按十六进制写入和重新打开。每个文件有独立子 Scope，本地会话最多同时打开两个，每次读写最多 448 字节。可写 Node 仍由 init 托管，尚需独立进程和多客户端支持。
 3. **多文件/多 stream 并发**：只读根卷可用 `file submit <id> <offset> <len>` 或 `file batch 1 0 3,2 4094 4` 提交读取，再用 `file next <id>` 按流领取 FIFO 结果。每个流最多两个未领取请求，满队列返回 `SHOULD_WAIT`，关闭只取消本流。尚需在可写文件和多个独立客户端间验证并发与异常回收；块设备读取仍同步执行。
-4. **独立 writeback thread**：tmpfs 的协作式 pager 对临时错误按页最多重试三次，`sync` 和命令结束时重新收集脏页并有界排空，持续写脏或永久失败返回错误。尚需独立后台线程、线程生命周期管理和关机排空。
-5. **FAT 文件系统**：`axon-vfsd` 现已提供后端无关的只读 provider 合约，且内存 FAT、FAT16、tmpfs、ext4 均实现文件读取、目录枚举、容量统计和有界 `read_file_at`；但尚未接入 `FilesystemResourceServer` 的设备识别、真实 `fs mount` 路径和 M2 级 Kernel/AXI 挂载验收。FAT16 的写入库能力已有单元/ESP 覆盖，系统 provider 仍保持只读边界。
+4. **独立 writeback thread**：tmpfs 的协作式 pager 对临时错误按页最多重试三次，`sync` 和命令结束时重新收集脏页并有界排空，持续写脏或永久失败返回错误。`WritebackWorker` 已提供明确的 pending/running 状态、单步调度契约，并由 `TmpPager` 的 tick/sync/shutdown 共用；尚需独立后台线程、线程生命周期管理和关机排空。
+5. **FAT 文件系统**：`axon-vfsd` 现已提供后端无关的只读 provider 合约，且内存 FAT、FAT16、tmpfs、ext4 均实现文件读取、目录枚举、容量统计和有界 `read_file_at`。系统启动挂载现在会探测真实 block device，并将 ext4/FAT16 结果与 `MountPlan` 校验；FAT16 会明确返回 `NOT_SUPPORTED`，尚未接入 `FilesystemResourceServer` 的真实 FAT provider、可用 `fs mount` 路径和 M2 级 Kernel/AXI FAT 挂载验收。FAT16 的写入库能力已有单元/ESP 覆盖，系统 provider 仍保持只读边界。
 6. **更完整的文件协议面**：tmpfs 的 `unlink`、`rename`、`link` 和 `symlink` 已有实现、单元测试及 Kernel/AXI 验收；通用跨挂载点权限、循环和并发语义仍未形成完整验收。现有实现集中在 mount、lookup、read/write、stream、mmap、目录枚举和 tmpfs 操作。
 7. **通用文件系统插件边界**：后端无关的 provider 数据类型和只读接口已落在 `axon-vfsd`，但 ext4/tmpfs/FAT 仍不是由独立 fs plugin process 通过 generic `axon.fs.Filesystem` provider 机制组合出来的通用路径；进程边界与服务接入仍未完成。
 
