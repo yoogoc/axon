@@ -78,7 +78,12 @@ impl Terminal {
         self.input.write_all(b"\r")?;
         // Keep entropy samples out of the serial trace, including on failure.
         let trace = !command.starts_with("call dev.rng.0 read ");
-        let response = self.receive_until("ash> ", TIMEOUT, trace)?;
+        let response_timeout = if command.starts_with("mmap ") {
+            Duration::from_secs(16) + TIMEOUT
+        } else {
+            TIMEOUT
+        };
+        let response = self.receive_until("ash> ", response_timeout, trace)?;
         if !trace {
             println!("\r\n[entropy response redacted]\r\nash> ");
         }
