@@ -20,6 +20,8 @@ pub struct Entry {
     pub cluster: u16,
 }
 
+pub struct OpenFile(Entry);
+
 pub struct Fat16<D> {
     device: D,
     sectors_per_cluster: u8,
@@ -156,28 +158,58 @@ impl<D: BlockDevice> Fat16<D> {
         self.read_entry(entry)
     }
 
-    fn resolve_file(&mut self, path: &str) -> Result<Entry, Error<crate::BlockError>> {
-        let mut components = path.split('/').filter(|part| !part.is_empty());
-        let first = components.next().ok_or(Error::NotFound)?;
-        let mut entry = self
-            .entries()?
-            .into_iter()
-            .find(|entry| entry.name == first)
-            .ok_or(Error::NotFound)?;
-        for component in components {
+    pub fn lookup_entry(&mut self, path: &str) -> Result<Entry, Error<crate::BlockError>> {
+        use core::ops::ControlFlow;
+        let mut parent = None;
+        let mut parts = path.split('/').filter(|part| !part.is_empty()).peekable();
+        while let Some(part) = parts.next() {
+            let mut found = None;
+            self.visit_directory(parent, |_, entry| {
+                if entry.name.eq_ignore_ascii_case(part) {
+                    found = Some(entry);
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })?;
+            let entry = found.ok_or(Error::NotFound)?;
+            if parts.peek().is_none() {
+                return Ok(entry);
+            }
             if entry.kind != NodeKind::Directory {
                 return Err(Error::NotFound);
             }
-            entry = self
-                .directory_entries(entry.cluster)?
-                .into_iter()
-                .find(|child| child.name == component)
-                .ok_or(Error::NotFound)?;
+            parent = Some(entry.cluster);
         }
+        Err(Error::NotFound)
+    }
+
+    fn resolve_file(&mut self, path: &str) -> Result<Entry, Error<crate::BlockError>> {
+        let entry = self.lookup_entry(path)?;
         if entry.kind != NodeKind::File {
             return Err(Error::NotFile);
         }
         Ok(entry)
+    }
+
+    pub fn open_file(&mut self, path: &str) -> Result<OpenFile, Error<crate::BlockError>> {
+        let entry = self.resolve_file(path)?;
+        if (entry.size != 0 || entry.cluster != 0)
+            && (!(2..0xfff0).contains(&entry.cluster)
+                || u32::from(entry.cluster) >= self.cluster_count + 2)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(OpenFile(entry))
+    }
+
+    pub fn read_open_at(
+        &mut self,
+        file: &OpenFile,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Error<crate::BlockError>> {
+        self.read_entry_at(&file.0, offset, out)
     }
 
     pub fn read_file(&mut self, name: &str) -> Result<Vec<u8>, Error<crate::BlockError>> {
@@ -381,23 +413,7 @@ impl<D: BlockDevice> ReadOnlyFilesystem for Fat16<D> {
                 })
                 .collect::<Vec<_>>());
         }
-        let mut components = path.split('/').filter(|part| !part.is_empty());
-        let first = components.next().ok_or(Error::NotFound)?;
-        let mut entry = self
-            .entries()?
-            .into_iter()
-            .find(|entry| entry.name == first)
-            .ok_or(Error::NotFound)?;
-        for component in components {
-            if entry.kind != NodeKind::Directory {
-                return Err(Error::NotFound);
-            }
-            entry = self
-                .directory_entries(entry.cluster)?
-                .into_iter()
-                .find(|child| child.name == component)
-                .ok_or(Error::NotFound)?;
-        }
+        let entry = self.lookup_entry(path)?;
         if entry.kind != NodeKind::Directory {
             return Err(Error::NotFile);
         }

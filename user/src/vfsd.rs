@@ -11,14 +11,10 @@ use axon_axi::{
 use axon_plugin::{Ctx, Error, Plugin};
 use axon_rt::channel::MappedChannel;
 use axon_sys::OwnedHandle;
-use axon_vfsd::{
-    BlockDevice, BlockError, Ext4Error, Ext4Fs, FilesystemProvider, ROOT_INODE, SECTOR_SIZE,
-};
-use core::{
-    cell::{Cell, RefCell},
-    ops::ControlFlow,
-};
+use axon_vfsd::{BlockDevice, BlockError, FilesystemProvider, ROOT_INODE, SECTOR_SIZE};
+use core::cell::{Cell, RefCell};
 
+mod root_backend;
 mod root_stream;
 use alloc::boxed::Box;
 use axon_abi::{Handle, Rights};
@@ -48,7 +44,7 @@ mod vfs {
 )]
 struct Vfsd;
 
-type Mount = Rc<RefCell<Ext4Fs<RootDisk>>>;
+type Mount = Rc<RefCell<FilesystemProvider<RootDisk>>>;
 type Stream = Pin<Box<dyn Future<Output = Result<(), Status>>>>;
 
 struct RootServer {
@@ -64,7 +60,7 @@ struct RootServer {
 async fn serve_file(
     fs: Mount,
     failed: Rc<Cell<bool>>,
-    inode: u32,
+    file: root_backend::File,
     mut channel: MappedChannel,
     reactor: Reactor,
     _owner: OwnedHandle,
@@ -91,13 +87,12 @@ async fn serve_file(
                     Err(root::RootError::InvalidRange)
                 } else {
                     let mut bytes = alloc::vec![0; range.len as usize];
-                    fs.borrow_mut()
-                        .read_at(inode, range.offset, &mut bytes)
-                        .map(|count| {
+                    root_backend::read(&mut fs.borrow_mut(), &file, range.offset, &mut bytes).map(
+                        |count| {
                             bytes.truncate(count);
                             Bytes(bytes)
-                        })
-                        .map_err(root_error)
+                        },
+                    )
                 };
             channel
                 .ring_buffer()?
@@ -131,7 +126,7 @@ impl RootServer {
         !self.failed.get()
     }
 
-    fn open_file(&self, inode: u32) -> Result<OwnedHandle, Status> {
+    fn open_file(&self, file: root_backend::File) -> Result<OwnedHandle, Status> {
         let mut streams = self.streams.borrow_mut();
         if streams.len() >= LIMIT {
             return Err(Status::NO_RESOURCES);
@@ -166,7 +161,7 @@ impl RootServer {
         streams.push(Box::pin(serve_file(
             self.fs.clone(),
             self.failed.clone(),
-            inode,
+            file,
             channel,
             self.reactor.clone(),
             owner,
@@ -265,7 +260,7 @@ async fn mount_root(
     ctx: &Ctx,
     client: &block::BlockClient<axon_rt::axi::Slot>,
     sectors: u64,
-) -> Result<(Ext4Fs<RootDisk>, Rc<Cell<bool>>), Error> {
+) -> Result<(FilesystemProvider<RootDisk>, Rc<Cell<bool>>), Error> {
     let scope = ctx.scope()?;
     let region = ctx.region()?;
     let vmo = unsafe {
@@ -304,30 +299,18 @@ async fn mount_root(
         failed: false,
         failure: failure.clone(),
     };
-    let FilesystemProvider::Ext4(mut fs) =
-        FilesystemProvider::mount_cached(disk, 4).map_err(|_| Error::InvalidConfig)?
-    else {
-        return Err(Error::InvalidConfig);
-    };
-    for name in [".", ".."] {
-        let inode = fs
-            .lookup(ROOT_INODE, name)
-            .map_err(|_| Error::InvalidConfig)?;
-        if inode.number != ROOT_INODE {
-            return Err(Error::InvalidConfig);
+    let mut fs = FilesystemProvider::mount_cached(disk, 4).map_err(|_| Error::InvalidConfig)?;
+    if let FilesystemProvider::Ext4(root) = &mut fs {
+        for name in [".", ".."] {
+            let inode = root
+                .lookup(ROOT_INODE, name)
+                .map_err(|_| Error::InvalidConfig)?;
+            if inode.number != ROOT_INODE {
+                return Err(Error::InvalidConfig);
+            }
         }
     }
     Ok((fs, failure))
-}
-
-fn root_error(error: Ext4Error) -> root::RootError {
-    match error {
-        Ext4Error::NotFound => root::RootError::NotFound,
-        Ext4Error::NotDirectory => root::RootError::NotDirectory,
-        Ext4Error::NotFile => root::RootError::NotFile,
-        Ext4Error::InvalidPath | Ext4Error::TooManySymlinks => root::RootError::InvalidPath,
-        _ => root::RootError::Io,
-    }
 }
 
 impl RootServer {
@@ -339,11 +322,12 @@ impl RootServer {
             return Err(root::RootError::InvalidRange);
         }
         let mut bytes = alloc::vec![0; request.len as usize];
-        let count = self
-            .fs
-            .borrow_mut()
-            .read_file(request.path, request.offset, &mut bytes)
-            .map_err(root_error)?;
+        let count = root_backend::read_path(
+            &mut self.fs.borrow_mut(),
+            &request.path,
+            request.offset,
+            &mut bytes,
+        )?;
         bytes.truncate(count);
         Ok(Bytes(bytes))
     }
@@ -352,33 +336,7 @@ impl RootServer {
         if !self.healthy() {
             return Err(root::RootError::Io);
         }
-        if !(1..=12).contains(&request.limit) {
-            return Err(root::RootError::InvalidRange);
-        }
-        let mut fs = self.fs.borrow_mut();
-        let directory = fs.resolve_path(request.path).map_err(root_error)?;
-        let mut entries = Vec::new();
-        let stop = fs
-            .read_dir_from(directory.number, request.cookie, |entry, next_cookie| {
-                let Ok(name) = core::str::from_utf8(entry.name) else {
-                    return ControlFlow::Break(Err(root::RootError::InvalidPath));
-                };
-                entries.push(root::Entry {
-                    name: name.into(),
-                    inode: entry.inode,
-                    next_cookie,
-                });
-                if entries.len() == request.limit as usize {
-                    ControlFlow::Break(Ok(()))
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })
-            .map_err(root_error)?;
-        if let Some(result) = stop {
-            result?;
-        }
-        Ok(entries)
+        root_backend::list(&mut self.fs.borrow_mut(), request)
     }
 }
 
@@ -407,19 +365,9 @@ impl root::RootResourceServer<OwnedHandle> for RootServer {
             };
         }
         let mut handles = Vec::new();
-        let body = self
-            .fs
-            .borrow_mut()
-            .resolve_path(request.body.path)
-            .map_err(root_error)
-            .and_then(|inode| {
-                if !inode.is_file() {
-                    return Err(root::RootError::NotFile);
-                }
-                handles.push(
-                    self.open_file(inode.number)
-                        .map_err(|_| root::RootError::Io)?,
-                );
+        let body =
+            root_backend::open(&mut self.fs.borrow_mut(), &request.body.path).and_then(|file| {
+                handles.push(self.open_file(file).map_err(|_| root::RootError::Io)?);
                 Ok(HandleIndex(0))
             });
         Packet { body, handles }
