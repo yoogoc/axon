@@ -158,7 +158,11 @@ impl<'a> Session<'a> {
                 .map(|f| DirectoryEntry {
                     name: f.name.clone(),
                     inode: f.id,
-                    kind: f.kind,
+                    kind: match f.kind {
+                        axon_vfsd::NodeKind::File => NodeKind::File,
+                        axon_vfsd::NodeKind::Directory => NodeKind::Directory,
+                        axon_vfsd::NodeKind::Symlink => NodeKind::Symlink,
+                    },
                     next_cookie: f.id,
                 })
                 .collect());
