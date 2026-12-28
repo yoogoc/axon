@@ -113,6 +113,10 @@ impl RootServer {
     async fn drive(&self) {
         poll_fn(|cx| {
             self.driver.replace(Some(cx.waker().clone()));
+            if self.failed.get() {
+                self.streams.borrow_mut().clear();
+                return Poll::Ready(());
+            }
             self.streams
                 .borrow_mut()
                 .retain_mut(|stream| stream.as_mut().poll(cx).is_pending());
