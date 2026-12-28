@@ -1,6 +1,8 @@
 //! Flat, bounded in-memory mount. Node capabilities bind to IDs, not names:
 //! unlink and recreation cannot redirect an old writer to a new file.
-use crate::{NodeKind, PathSource, ResolveError};
+use crate::{
+    NodeKind, PathSource, ProviderDirEntry, ProviderStats, ReadOnlyFilesystem, ResolveError,
+};
 use alloc::{rc::Rc, string::String, vec::Vec};
 use core::cell::RefCell;
 
@@ -288,6 +290,49 @@ impl Tmpfs {
     }
 }
 
+impl ReadOnlyFilesystem for Tmpfs {
+    type Error = Error;
+
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Self::Error> {
+        let name = path.trim_matches('/');
+        if name.is_empty() || name.contains('/') {
+            return Err(Error::InvalidName);
+        }
+        let file = self
+            .files
+            .iter()
+            .find(|file| file.name == name)
+            .ok_or(Error::NotFound)?;
+        if file.kind != NodeKind::File {
+            return Err(Error::InvalidName);
+        }
+        Ok(file.data.borrow().clone())
+    }
+
+    fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
+        if !path.trim_matches('/').is_empty() {
+            return Err(Error::InvalidName);
+        }
+        Ok(self
+            .files
+            .iter()
+            .map(|file| ProviderDirEntry {
+                name: file.name.clone(),
+                kind: file.kind,
+                size: file.data.borrow().len() as u64,
+            })
+            .collect())
+    }
+
+    fn statfs(&mut self) -> Result<ProviderStats, Self::Error> {
+        Ok(ProviderStats {
+            block_size: 1,
+            blocks: self.capacity as u64,
+            free_blocks: self.remaining as u64,
+        })
+    }
+}
+
 impl PathSource for Tmpfs {
     fn root_id(&mut self) -> u64 {
         ROOT
@@ -387,6 +432,18 @@ mod tests {
         fs.create("hello", b"world").unwrap();
         assert_eq!(fs.read("hello").unwrap(), b"world");
         assert_eq!(fs.create("again", b"x"), Err(Error::Full));
+    }
+
+    #[test]
+    fn generic_provider_exposes_files_links_and_quota() {
+        let mut fs = Tmpfs::with_limits(4, 32);
+        fs.create("note", b"hello").unwrap();
+        fs.symlink("alias", "/note").unwrap();
+        assert_eq!(fs.read_file("/note").unwrap(), b"hello");
+        let entries = fs.read_dir("/").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(fs.statfs().unwrap().blocks, 4);
+        assert_eq!(fs.read_file("/alias"), Err(Error::InvalidName));
     }
 
     #[test]
