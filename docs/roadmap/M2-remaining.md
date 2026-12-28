@@ -73,7 +73,7 @@
 3. **多文件/多 stream 并发**：只读根卷可用 `file submit <id> <offset> <len>` 或 `file batch 1 0 3,2 4094 4` 提交读取，再用 `file next <id>` 按流领取 FIFO 结果。每个流最多两个未领取请求，满队列返回 `SHOULD_WAIT`，关闭只取消本流。尚需在可写文件和多个独立客户端间验证并发与异常回收；块设备读取仍同步执行。
 4. **独立 writeback thread**：tmpfs 的协作式 pager 对临时错误按页最多重试三次，`sync` 和命令结束时重新收集脏页并有界排空，持续写脏或永久失败返回错误。尚需独立后台线程、线程生命周期管理和关机排空。
 5. **FAT 文件系统**：当前已验收的主要是 tmpfs 和只读 ext4；`fs-fat` 的通用挂载、读写、目录和 ESP 使用路径尚未完成 M2 级验收。
-6. **更完整的文件协议面**：tmpfs 的 `unlink`、`rename` 和 `symlink` 已有实现、单元测试及 AXI/QEMU 验收；通用 `link`、跨挂载点权限、循环和并发语义仍未形成完整验收。现有实现集中在 mount、lookup、read/write、stream、mmap、目录枚举和 tmpfs 操作。
+6. **更完整的文件协议面**：tmpfs 的 `unlink`、`rename`、`link` 和 `symlink` 已有实现、单元测试及 Kernel/AXI 验收；通用跨挂载点权限、循环和并发语义仍未形成完整验收。现有实现集中在 mount、lookup、read/write、stream、mmap、目录枚举和 tmpfs 操作。
 7. **通用文件系统插件边界**：ext4/tmpfs 的实现仍不是由独立 fs plugin process 通过 generic `axon.fs.Filesystem` provider 机制组合出来的通用路径。
 
 ### T2.10 netd
