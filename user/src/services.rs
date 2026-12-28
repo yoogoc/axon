@@ -11,7 +11,7 @@ use axon_realmd::{
     builtin::{CATALOG, Composition},
 };
 use axon_sys::OwnedHandle;
-use axon_vfsd::BlockDevice;
+use axon_vfsd::{BlockDevice, FilesystemKind, probe_filesystem};
 use core::cell::RefCell;
 use core::fmt::{self, Write};
 
@@ -44,6 +44,7 @@ pub struct Services {
     pub rng: crate::devices::Rng,
     pub sectors: u64,
     pub block_id: Result<alloc::string::String, Status>,
+    pub root_kind: FilesystemKind,
     block_worker: Option<Rc<RefCell<crate::devices::BlockWorker>>>,
     // Detach before tearing down the providers and their slots.
     pub counter: crate::counter::Counter,
@@ -356,6 +357,7 @@ impl Services {
         let mut seed = None;
         let mut sectors = 0;
         let mut block_id = Err(Status::NOT_FOUND);
+        let mut root_kind = None;
         let mut early = Some(early);
         for &key in plan.iter() {
             match key {
@@ -366,6 +368,7 @@ impl Services {
                 }
                 "dev.blk.0" => {
                     let mut dev = Disk::open(devices, bootfs)?;
+                    root_kind = Some(probe_filesystem(&mut dev).map_err(|_| Status::BAD_STATE)?);
                     sectors = dev.sector_count();
                     // Only reuse the queue after a completed request. In particular,
                     // never recycle a bounce buffer still owned by a timed-out device.
@@ -502,6 +505,7 @@ impl Services {
             socket: Default::default(),
             sectors,
             block_id,
+            root_kind: root_kind.ok_or(Status::BAD_STATE)?,
             block_worker,
             realm,
         })
