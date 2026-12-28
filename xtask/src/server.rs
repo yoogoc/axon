@@ -2425,6 +2425,10 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             format!(r#"{rw} | symlink {{"name":"bad","target":""}}"#),
             r#"{"Err":{"Io":10}}"#,
         ),
+        (
+            format!(r#"{rw} | link {{"name":"bad-link","target":0}}"#),
+            denied,
+        ),
         (format!("{rw} | {create}"), r#"{"Err":"AlreadyExists"}"#),
         ("cd /tmp".into(), ""),
         ("pwd".into(), "/tmp"),
