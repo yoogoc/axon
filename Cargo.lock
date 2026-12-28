@@ -251,6 +251,7 @@ dependencies = [
  "axon-sys",
  "axon-vfsd",
  "axon-virtio",
+ "spin",
 ]
 
 [[package]]
@@ -258,6 +259,7 @@ name = "axon-vfsd"
 version = "0.1.0"
 dependencies = [
  "axon-axi",
+ "spin",
 ]
 
 [[package]]
@@ -913,6 +915,12 @@ dependencies = [
  "heapless",
  "managed",
 ]
+
+[[package]]
+name = "spin"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
 name = "stable_deref_trait"

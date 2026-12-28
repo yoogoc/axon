@@ -9,6 +9,7 @@ path = "src/lib.rs"
 
 [dependencies]
 axon-axi = { path = "../axon-axi" }
+spin = { version = "0.10.1", default-features = false, features = ["spin_mutex"] }
 
 [build-dependencies]
 axon-axi = { path = "../axon-axi" }

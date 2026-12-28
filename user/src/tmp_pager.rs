@@ -1,16 +1,14 @@
 //! One bounded, shared file source per open. During the lease the VMO is
 //! authoritative. Only a PageDirty claim can copy resident data back to tmpfs.
-use crate::writeback::{DirtyPages, WritebackWorker, drain};
-use alloc::{vec, vec::Vec};
+use crate::writeback::{DirtyPages, drain};
+use crate::writeback_thread::{Batch, PAGE, PAGES, Queue};
+use alloc::{sync::Arc, vec, vec::Vec};
 use axon_abi::{Handle, Instant, PacketKind, Status};
 use axon_sys::OwnedHandle;
 use axon_vfsd::Tmpfs;
 
-const PAGE: u64 = 4096;
-const PAGES: usize = 4;
-
 pub struct TmpPager {
-    source: OwnedHandle,
+    source: Arc<OwnedHandle>,
     port: OwnedHandle,
     key: u64,
     koid: u64,
@@ -19,11 +17,13 @@ pub struct TmpPager {
     scratch: Vec<u8>,
     dirty: DirtyPages<PAGES>,
     resident: [bool; PAGES],
-    worker: WritebackWorker,
+    queue: Queue,
+    active: bool,
+    failure: Option<Status>,
 }
 
 impl TmpPager {
-    pub fn new(group: Handle, id: u64, len: u64) -> Result<Self, Status> {
+    pub fn new(group: Handle, id: u64, len: u64, queue: Queue) -> Result<Self, Status> {
         if len == 0 || len > PAGES as u64 * PAGE {
             return Err(Status::INVALID_ARGS);
         }
@@ -37,7 +37,7 @@ impl TmpPager {
                 OwnedHandle::from_raw(axon_sys::vmo_create_shared_paged(factory.as_handle(), len)?);
             let koid = axon_sys::obj_koid(source.as_handle())?;
             Ok(Self {
-                source,
+                source: Arc::new(source),
                 port,
                 key,
                 koid,
@@ -46,7 +46,9 @@ impl TmpPager {
                 scratch: vec![0; PAGE as usize],
                 dirty: DirtyPages::new(),
                 resident: [false; PAGES],
-                worker: WritebackWorker::new(),
+                queue,
+                active: false,
+                failure: None,
             })
         }
     }
@@ -102,69 +104,65 @@ impl TmpPager {
                 }
                 Some(PacketKind::PageDirty) if self.resident[i] => {
                     self.dirty.mark(i, token);
-                    self.worker.wake()?;
                 }
                 _ => return Err(Status::PROTOCOL_MISMATCH),
             }
         }
         Ok(())
     }
-    fn flush(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
-        let source = self.source.as_handle();
-        self.dirty.flush(|index, generation| {
-            let offset = index as u64 * PAGE;
-            let len = PAGE.min(self.len - offset);
-            // SAFETY: begin revokes writable translations. A later write has
-            // its own packet. Read only file bytes, never persist EOF padding.
-            let attempt = unsafe { axon_sys::vmo_writeback_begin(source, offset, generation)? };
-            let result = unsafe {
-                axon_sys::vmo_read(source, offset, self.scratch.as_mut_ptr() as u64, len)
+    fn advance(&mut self, tmp: &Tmpfs, wait: bool) -> Result<bool, Status> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        if self.active {
+            if !self
+                .queue
+                .finish(wait)
+                .inspect_err(|error| self.failure = Some(*error))?
+            {
+                return Ok(true);
             }
-            .and_then(|()| {
-                match tmp.write_at(self.id, offset, &self.scratch[..len as usize]) {
-                    Ok(written) if written == len as usize => Ok(()),
-                    _ => Err(Status::BAD_STATE),
-                }
-            });
-            unsafe {
-                axon_sys::vmo_writeback_end(source, offset, attempt, u64::from(result.is_ok()))
-                    .map_err(|error| {
-                        if error == Status::SHOULD_WAIT {
-                            Status::BAD_STATE
-                        } else {
-                            error
-                        }
-                    })?
-            };
-            result
-        })
-    }
-
-    fn run_writeback_once(&mut self, tmp: &mut Tmpfs) -> Result<bool, Status> {
-        if !self.worker.begin()? {
+            self.active = false;
+        }
+        self.collect(tmp)?;
+        if !self.dirty.pending() {
             return Ok(false);
         }
-        let result = self.flush(tmp).and_then(|_| self.collect(tmp));
-        let dirty = self.dirty.pending();
-        self.worker.finish(result.map(|_| dirty))?;
-        Ok(true)
+        let file = tmp
+            .file(self.id)
+            .map_err(|_| Status::NOT_FOUND)?
+            .data
+            .clone();
+        self.queue
+            .submit(Batch {
+                source: self.source.clone(),
+                file,
+                len: self.len,
+                dirty: core::mem::replace(&mut self.dirty, DirtyPages::new()),
+            })
+            .inspect_err(|error| self.failure = Some(*error))?;
+        self.active = true;
+        if wait {
+            self.queue
+                .finish(true)
+                .inspect_err(|error| self.failure = Some(*error))?;
+            self.active = false;
+            self.collect(tmp)?;
+        }
+        Ok(self.active || self.dirty.pending())
     }
     pub fn tick(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
-        self.collect(tmp)?;
-        self.run_writeback_once(tmp)?;
+        if self.active {
+            self.collect(tmp)?;
+        }
+        self.advance(tmp, false)?;
         Ok(())
     }
     pub fn sync(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
-        self.collect(tmp)?;
-        self.worker.wake()?;
-        drain(|| {
-            self.run_writeback_once(tmp)?;
-            Ok(self.worker.pending())
-        })
+        drain(|| self.advance(tmp, true))
     }
     pub fn shutdown(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
-        self.sync(tmp)?;
-        self.worker.shutdown()
+        self.sync(tmp)
     }
     pub fn read(&mut self, tmp: &Tmpfs, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
         self.collect(tmp)?;

@@ -37,6 +37,7 @@ mod runtime_test;
 mod services;
 mod tmp_pager;
 mod writeback;
+mod writeback_thread;
 #[global_allocator]
 static HEAP: axon_rt::heap::Heap<96> = axon_rt::heap::Heap::new();
 use axon_abi::{Handle, Instant, Status, ipc::RegisterMessage, syscall::number};
@@ -170,11 +171,13 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             .send(b"Axon ash v0. Type help for commands.\r\n")?;
         *stage = axon_abi::bootstrap::Bootstrap::SERVICE_READY;
         report(record.completion, *stage, Status::OK);
-        return ash::run(
-            host,
-            fs.get("demo-kvd").ok_or(Status::NOT_FOUND)?,
-            fs.get("mmap-client").ok_or(Status::NOT_FOUND)?,
-        );
+        let kvd = fs.get("demo-kvd").ok_or(Status::NOT_FOUND)?;
+        let mmap = fs.get("mmap-client").ok_or(Status::NOT_FOUND)?;
+        let worker = writeback_thread::Thread::start(record.process)?;
+        host.writeback = Some(worker.queue());
+        let result = ash::run(host, kvd, mmap);
+        worker.stop()?;
+        return result;
     }
     // The self-test profile has no persistent driver host.
     drop(kernel_log);

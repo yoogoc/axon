@@ -846,6 +846,14 @@ fn mount_profiles(release: bool) -> Result<()> {
 }
 
 fn check_writeback(term: &mut Terminal) -> Result<()> {
+    let batches = |term: &mut Terminal| -> Result<u32> {
+        Ok(term
+            .command("writeback")?
+            .strip_prefix("tmpfs batches=")
+            .ok_or("missing writeback counter")?
+            .parse()?)
+    };
+    let before = batches(term)?;
     let baseline = settled_scope(term)?;
     let mount = r#"call fs mount {"device":"tmpfs","read_only":false}"#;
     let file = format!(r#"{mount} | lookup {{"name":"dirty"}}"#);
@@ -874,6 +882,9 @@ fn check_writeback(term: &mut Terminal) -> Result<()> {
         &format!(r#"{file} | read {{"offset":4096,"len":3}}"#),
         r#"{"Ok":[70,71,0]}"#,
     )?;
+    if batches(term)? <= before {
+        return Err("no dirty batch completed on the writeback thread".into());
+    }
     if settled_scope(term)? != baseline {
         return Err("tmpfs writeback left a session or pager charge after shutdown".into());
     }
