@@ -2401,6 +2401,16 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             format!(r#"{rw} | {create} | write {{"offset":0,"data":[65,120,111,110]}}"#),
             r#"{"Ok":4}"#,
         ),
+        (
+            format!(
+                r#"{rw} | create {{"name":"gone","kind":"File","mode":384}} | unlink {{"name":"gone"}}"#
+            ),
+            r#"{"Ok":0}"#,
+        ),
+        (
+            format!(r#"{rw} | lookup {{"name":"gone"}}"#),
+            r#"{"Err":"NotFound"}"#,
+        ),
         (format!("{rw} | {create}"), r#"{"Err":"AlreadyExists"}"#),
         ("cd /tmp".into(), ""),
         ("pwd".into(), "/tmp"),
@@ -2467,7 +2477,7 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         ),
         (
             format!(r#"{rw} | unlink {{"name":"note"}}"#),
-            "call: Status(-3)",
+            r#"{"Err":"NotFound"}"#,
         ),
     ] {
         let actual = term.command(&line)?;
