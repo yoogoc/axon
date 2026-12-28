@@ -141,25 +141,26 @@ impl TmpPager {
     }
     pub fn tick(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
         self.collect(tmp)?;
-        if !self.worker.begin()? {
-            return Ok(());
-        }
-        let result = self.flush(tmp).and_then(|_| self.collect(tmp));
-        let dirty = self.dirty.pending();
-        self.worker.finish(result.map(|_| dirty))
+        self.worker.run_once(|| {
+            let result = self.flush(tmp).and_then(|_| self.collect(tmp));
+            let dirty = self.dirty.pending();
+            result.map(|_| dirty)
+        })?;
+        Ok(())
     }
     pub fn sync(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
         self.collect(tmp)?;
         self.worker.wake()?;
         let result = drain(|| {
             self.collect(tmp)?;
-            if !self.worker.begin()? {
+            if !self.worker.run_once(|| {
+                let result = self.flush(tmp).and_then(|_| self.collect(tmp));
+                let dirty = self.dirty.pending();
+                result.map(|_| dirty)
+            })? {
                 self.worker.wake()?;
                 return Ok(true);
             }
-            let result = self.flush(tmp).and_then(|_| self.collect(tmp));
-            let dirty = self.dirty.pending();
-            self.worker.finish(result.map(|_| dirty))?;
             Ok(self.dirty.pending())
         });
         result
@@ -169,13 +170,14 @@ impl TmpPager {
         self.worker.wake()?;
         let result = drain(|| {
             self.collect(tmp)?;
-            if !self.worker.begin()? {
+            if !self.worker.run_once(|| {
+                let result = self.flush(tmp).and_then(|_| self.collect(tmp));
+                let dirty = self.dirty.pending();
+                result.map(|_| dirty)
+            })? {
                 self.worker.wake()?;
                 return Ok(true);
             }
-            let result = self.flush(tmp).and_then(|_| self.collect(tmp));
-            let dirty = self.dirty.pending();
-            self.worker.finish(result.map(|_| dirty))?;
             Ok(self.dirty.pending())
         });
         result?;
