@@ -54,6 +54,12 @@ pub trait ReadOnlyFilesystem {
     type Error;
 
     fn read_file(&mut self, path: &str) -> Result<alloc::vec::Vec<u8>, Self::Error>;
+    fn read_file_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Self::Error>;
     fn read_dir(&mut self, path: &str) -> Result<alloc::vec::Vec<ProviderDirEntry>, Self::Error>;
     fn statfs(&mut self) -> Result<ProviderStats, Self::Error>;
 }
