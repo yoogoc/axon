@@ -480,8 +480,7 @@ impl Services {
         let net = self.network.as_ref();
         match (key, method) {
             ("fs", "statfs") => {
-                let stats = axon_vfsd::ReadOnlyFilesystem::statfs(&mut self.files.root)
-                    .map_err(|_| Status::BAD_STATE)?;
+                let stats = self.root_stats;
                 Ok(format!(
                     r#"{{"Ok":{{"block_size":{},"blocks":{},"free_blocks":{}}}}}"#,
                     stats.block_size, stats.blocks, stats.free_blocks

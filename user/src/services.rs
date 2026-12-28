@@ -45,6 +45,7 @@ pub struct Services {
     pub sectors: u64,
     pub block_id: Result<alloc::string::String, Status>,
     pub root_kind: FilesystemKind,
+    pub root_stats: axon_vfsd::ProviderStats,
     block_worker: Option<Rc<RefCell<crate::devices::BlockWorker>>>,
     // Detach before tearing down the providers and their slots.
     pub counter: crate::counter::Counter,
@@ -457,7 +458,9 @@ impl Services {
             .session(axon_realmd::RealmId::ROOT)
             .map_err(|_| Status::BAD_STATE)?;
         let observer = crate::notifications::Observer::new(scope, &mut runtime, listener)?;
-        let files = files.ok_or(Status::BAD_STATE)?;
+        let mut files = files.ok_or(Status::BAD_STATE)?;
+        let root_stats = axon_vfsd::ReadOnlyFilesystem::statfs(&mut files.root)
+            .map_err(|_| Status::BAD_STATE)?;
         realm
             .install_namespace(files.namespace.clone())
             .map_err(failure)?;
@@ -507,6 +510,7 @@ impl Services {
             sectors,
             block_id,
             root_kind: root_kind.ok_or(Status::BAD_STATE)?,
+            root_stats,
             block_worker,
             realm,
         })

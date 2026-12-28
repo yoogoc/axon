@@ -389,11 +389,7 @@ impl fs::FilesystemResourceServer<OwnedHandle> for Session<'_> {
                 Some(View::Tmp { .. }) => host.files.tmp.statfs().map_err(|_| fs::FsError::Io {
                     code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
                 }),
-                Some(View::Root) => {
-                    ReadOnlyFilesystem::statfs(&mut host.files.root).map_err(|_| fs::FsError::Io {
-                        code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
-                    })
-                }
+                Some(View::Root) => Ok(host.root_stats),
                 None => Err(fs::FsError::Io {
                     code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
                 }),
