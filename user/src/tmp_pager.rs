@@ -139,13 +139,19 @@ impl TmpPager {
             result
         })
     }
+
+    fn run_writeback_once(&mut self, tmp: &mut Tmpfs) -> Result<bool, Status> {
+        if !self.worker.begin()? {
+            return Ok(false);
+        }
+        let result = self.flush(tmp).and_then(|_| self.collect(tmp));
+        let dirty = self.dirty.pending();
+        self.worker.finish(result.map(|_| dirty))?;
+        Ok(true)
+    }
     pub fn tick(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
         self.collect(tmp)?;
-        self.worker.run_once(|| {
-            let result = self.flush(tmp).and_then(|_| self.collect(tmp));
-            let dirty = self.dirty.pending();
-            result.map(|_| dirty)
-        })?;
+        self.run_writeback_once(tmp)?;
         Ok(())
     }
     pub fn sync(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
@@ -153,11 +159,7 @@ impl TmpPager {
         self.worker.wake()?;
         let result = drain(|| {
             self.collect(tmp)?;
-            if !self.worker.run_once(|| {
-                let result = self.flush(tmp).and_then(|_| self.collect(tmp));
-                let dirty = self.dirty.pending();
-                result.map(|_| dirty)
-            })? {
+            if !self.run_writeback_once(tmp)? {
                 self.worker.wake()?;
                 return Ok(true);
             }
@@ -170,11 +172,7 @@ impl TmpPager {
         self.worker.wake()?;
         let result = drain(|| {
             self.collect(tmp)?;
-            if !self.worker.run_once(|| {
-                let result = self.flush(tmp).and_then(|_| self.collect(tmp));
-                let dirty = self.dirty.pending();
-                result.map(|_| dirty)
-            })? {
+            if !self.run_writeback_once(tmp)? {
                 self.worker.wake()?;
                 return Ok(true);
             }
