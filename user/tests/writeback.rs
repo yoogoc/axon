@@ -26,6 +26,27 @@ fn worker_shutdown_rejects_new_wakes() {
 }
 
 #[test]
+fn run_once_is_a_scheduler_safe_single_step() {
+    let mut worker = WritebackWorker::new();
+    assert!(!worker.run_once(|| Ok(false)).unwrap());
+    worker.wake().unwrap();
+    let mut calls = 0;
+    assert!(
+        worker
+            .run_once(|| {
+                calls += 1;
+                Ok(true)
+            })
+            .unwrap()
+    );
+    assert_eq!(calls, 1);
+    assert!(worker.pending());
+    assert!(worker.run_once(|| Ok(false)).unwrap());
+    assert!(!worker.pending());
+    assert!(!worker.running());
+}
+
+#[test]
 fn lifecycle_requires_explicit_drain_before_stop() {
     let mut lifecycle = LifecycleController::new();
     assert_eq!(lifecycle.state(), Lifecycle::Running);

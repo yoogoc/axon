@@ -34,6 +34,14 @@ impl WritebackWorker {
         self.lifecycle.state()
     }
 
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
     pub fn wake(&mut self) -> Result<(), Status> {
         self.lifecycle.ensure_running()?;
         self.pending = true;
@@ -64,6 +72,18 @@ impl WritebackWorker {
             }
             Err(error) => Err(self.lifecycle.fail(error)),
         }
+    }
+
+    pub fn run_once(
+        &mut self,
+        operation: impl FnOnce() -> Result<bool, Status>,
+    ) -> Result<bool, Status> {
+        if !self.begin()? {
+            return Ok(false);
+        }
+        let result = operation();
+        self.finish(result)?;
+        Ok(true)
     }
 
     pub fn shutdown(&mut self) -> Result<(), Status> {
