@@ -2413,6 +2413,18 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             format!(r#"{rw} | lookup {{"name":"gone"}}"#),
             r#"{"Err":"NotFound"}"#,
         ),
+        (
+            format!(r#"{rw} | symlink {{"name":"alias","target":"/tmp/note"}}"#),
+            r#"{"Ok":null}"#,
+        ),
+        (
+            format!(r#"{rw} | lookup {{"name":"alias"}}"#),
+            r#"{"Ok":0}"#,
+        ),
+        (
+            format!(r#"{rw} | symlink {{"name":"bad","target":""}}"#),
+            r#"{"Err":{"Io":10}}"#,
+        ),
         (format!("{rw} | {create}"), r#"{"Err":"AlreadyExists"}"#),
         ("cd /tmp".into(), ""),
         ("pwd".into(), "/tmp"),
@@ -2465,10 +2477,14 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         ),
         (
             format!(r#"{ro} | readdir {{"cookie":2,"limit":1}}"#),
-            r#"{"Ok":[{"name":"copy.ap1","inode":4,"kind":"File","next_cookie":4}]}"#,
+            r#"{"Ok":[{"name":"alias","inode":4,"kind":"Symlink","next_cookie":4}]}"#,
         ),
         (
             format!(r#"{ro} | readdir {{"cookie":4,"limit":1}}"#),
+            r#"{"Ok":[{"name":"copy.ap1","inode":5,"kind":"File","next_cookie":5}]}"#,
+        ),
+        (
+            format!(r#"{ro} | readdir {{"cookie":5,"limit":1}}"#),
             r#"{"Ok":[]}"#,
         ),
         (
