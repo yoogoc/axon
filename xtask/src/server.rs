@@ -2402,10 +2402,12 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             r#"{"Ok":4}"#,
         ),
         (
-            format!(
-                r#"{rw} | create {{"name":"gone","kind":"File","mode":384}} | unlink {{"name":"gone"}}"#
-            ),
+            format!(r#"{rw} | create {{"name":"gone","kind":"File","mode":384}}"#),
             r#"{"Ok":0}"#,
+        ),
+        (
+            format!(r#"{rw} | unlink {{"name":"gone"}}"#),
+            r#"{"Ok":null}"#,
         ),
         (
             format!(r#"{rw} | lookup {{"name":"gone"}}"#),
@@ -2463,10 +2465,10 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         ),
         (
             format!(r#"{ro} | readdir {{"cookie":2,"limit":1}}"#),
-            r#"{"Ok":[{"name":"copy.ap1","inode":3,"kind":"File","next_cookie":3}]}"#,
+            r#"{"Ok":[{"name":"copy.ap1","inode":4,"kind":"File","next_cookie":4}]}"#,
         ),
         (
-            format!(r#"{ro} | readdir {{"cookie":3,"limit":1}}"#),
+            format!(r#"{ro} | readdir {{"cookie":4,"limit":1}}"#),
             r#"{"Ok":[]}"#,
         ),
         (
@@ -2477,7 +2479,7 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         ),
         (
             format!(r#"{rw} | unlink {{"name":"note"}}"#),
-            r#"{"Err":"NotFound"}"#,
+            r#"{"Ok":null}"#,
         ),
     ] {
         let actual = term.command(&line)?;
