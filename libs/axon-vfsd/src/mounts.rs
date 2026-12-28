@@ -1,5 +1,5 @@
 //! Boot-time bindings for the statically linked filesystem backends.
-use crate::{Error, Mount, Namespace};
+use crate::{Error, FilesystemKind, Mount, Namespace};
 
 include!(concat!(env!("OUT_DIR"), "/mounts.rs"));
 
@@ -50,6 +50,14 @@ impl TryFrom<&MountConfig> for MountPlan {
 }
 
 impl MountPlan {
+    pub fn validate_device_kind(&self, kind: FilesystemKind) -> Result<(), Error> {
+        match kind {
+            FilesystemKind::Ext4 if self.root.filesystem == ROOT_DEVICE => Ok(()),
+            FilesystemKind::Fat16 => Err(Error::InvalidPath),
+            FilesystemKind::Ext4 => Err(Error::InvalidPath),
+        }
+    }
+
     /// Consume the private bootstrap namespace only once ext4 is ready.
     pub fn switch(self, mut early: Namespace) -> Result<Namespace, Error> {
         early.replace_mount(self.root)?;
@@ -65,6 +73,24 @@ mod tests {
     use super::*;
     use alloc::vec;
     use axon_axi::Message;
+
+    #[test]
+    fn validates_the_boot_device_format_before_switching_namespace() {
+        let plan = MountPlan::try_from(&MountConfig {
+            mounts: vec![MountSpec {
+                path: "/".into(),
+                fs: "ext4".into(),
+                dev: Some(ROOT_DEVICE.into()),
+                read_only: true,
+            }],
+        })
+        .unwrap();
+        assert_eq!(plan.validate_device_kind(FilesystemKind::Ext4), Ok(()));
+        assert_eq!(
+            plan.validate_device_kind(FilesystemKind::Fat16),
+            Err(Error::InvalidPath)
+        );
+    }
 
     #[test]
     fn checked_bindings_replace_the_bootstrap_root_and_only_export_declared_tmpfs() {
