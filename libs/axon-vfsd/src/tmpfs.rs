@@ -16,6 +16,7 @@ pub enum Error {
 pub struct File {
     pub id: u64,
     pub name: String,
+    pub kind: NodeKind,
     pub mode: u32,
     pub modified_ns: u64,
     pub data: Vec<u8>,
@@ -73,12 +74,49 @@ impl Tmpfs {
         self.files.push(File {
             id,
             name: owned,
+            kind: NodeKind::File,
             mode: mode & 0o777,
             modified_ns: 0,
             data: bytes,
         });
         self.next = next;
         self.remaining -= data.len();
+        Ok(id)
+    }
+
+    pub fn symlink(&mut self, name: &str, target: &str) -> Result<u64, Error> {
+        Self::validate_name(name)?;
+        if target.is_empty() || target.len() > 4096 || target.contains('\0') {
+            return Err(Error::InvalidName);
+        }
+        if self.files.iter().any(|f| f.name == name) {
+            return Err(Error::AlreadyExists);
+        }
+        if self.files.len() >= self.capacity || target.len() > self.remaining {
+            return Err(Error::Full);
+        }
+        let id = self.next;
+        let next = id.checked_add(1).ok_or(Error::Full)?;
+        let mut owned_name = String::new();
+        owned_name
+            .try_reserve_exact(name.len())
+            .map_err(|_| Error::Full)?;
+        owned_name.push_str(name);
+        let mut data = Vec::new();
+        data.try_reserve_exact(target.len())
+            .map_err(|_| Error::Full)?;
+        data.extend_from_slice(target.as_bytes());
+        self.files.try_reserve(1).map_err(|_| Error::Full)?;
+        self.files.push(File {
+            id,
+            name: owned_name,
+            kind: NodeKind::Symlink,
+            mode: 0o777,
+            modified_ns: 0,
+            data,
+        });
+        self.next = next;
+        self.remaining -= target.len();
         Ok(id)
     }
     pub fn entries(&self) -> &[File] {
@@ -222,10 +260,14 @@ impl PathSource for Tmpfs {
             .iter()
             .find(|f| f.name.as_bytes() == name)
             .ok_or(ResolveError::NotFound)?;
-        Ok((file.id, NodeKind::File))
+        Ok((file.id, file.kind))
     }
-    fn link_target(&mut self, _: u64) -> Result<Vec<u8>, ResolveError> {
-        Err(ResolveError::NotFound)
+    fn link_target(&mut self, id: u64) -> Result<Vec<u8>, ResolveError> {
+        let file = self.file(id).map_err(|_| ResolveError::NotFound)?;
+        if file.kind != NodeKind::Symlink {
+            return Err(ResolveError::NotFound);
+        }
+        Ok(file.data.clone())
     }
 }
 
@@ -330,5 +372,15 @@ mod tests {
         assert_eq!(fs.rename("old", "old"), Ok(()));
         assert_eq!(fs.file(old).unwrap().name, "old");
         assert_eq!(fs.file(other).unwrap().name, "other");
+    }
+
+    #[test]
+    fn symlink_preserves_target_and_resolves_as_a_link() {
+        let mut fs = Tmpfs::with_limits(2, 32);
+        let id = fs.symlink("alias", "/target").unwrap();
+        assert_eq!(fs.file(id).unwrap().kind, NodeKind::Symlink);
+        assert_eq!(fs.lookup_child(ROOT, b"alias"), Ok((id, NodeKind::Symlink)));
+        assert_eq!(fs.link_target(id).unwrap(), b"/target");
+        assert_eq!(fs.symlink("alias", "/other"), Err(Error::AlreadyExists));
     }
 }
