@@ -318,6 +318,23 @@ impl<D: BlockDevice> ReadOnlyFilesystem for Fat16<D> {
         self.read_file_path(path)
     }
 
+    fn read_file_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Self::Error> {
+        let mut data = self.read_file_path(path)?;
+        let start = usize::try_from(offset).map_err(|_| Error::Invalid)?;
+        if start >= data.len() {
+            return Ok(0);
+        }
+        let count = out.len().min(data.len() - start);
+        out[..count].copy_from_slice(&data[start..start + count]);
+        data.fill(0);
+        Ok(count)
+    }
+
     fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
         let path = path.trim_matches('/');
         if path.is_empty() {

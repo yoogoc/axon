@@ -528,6 +528,17 @@ fn generic_provider_reads_ext4_files_and_directory_stats() {
     let mut bytes = [0; 3];
     assert_eq!(fs.read_file("/file", 0, &mut bytes).unwrap(), 3);
     assert_eq!(bytes, *b"abc");
+    let mut bounded = [0; 2];
+    assert_eq!(
+        <Ext4Fs<&[u8]> as crate::ReadOnlyFilesystem>::read_file_at(
+            &mut fs,
+            "/file",
+            1,
+            &mut bounded
+        ),
+        Ok(2)
+    );
+    assert_eq!(bounded, *b"bc");
     let entries = <Ext4Fs<&[u8]> as crate::ReadOnlyFilesystem>::read_dir(&mut fs, "/").unwrap();
     assert!(entries.iter().any(|entry| entry.name == "file"));
     assert!(fs.statfs().blocks > 0);

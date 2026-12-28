@@ -170,6 +170,20 @@ impl ReadOnlyFilesystem for FatFs {
             .ok_or(Error::NotFound)
     }
 
+    fn read_file_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Self::Error> {
+        let id = self.file_id(path.trim_matches('/'))?;
+        self.read_at(
+            id,
+            usize::try_from(offset).map_err(|_| Error::OutOfRange)?,
+            out,
+        )
+    }
+
     fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
         if !path.trim_matches('/').is_empty() {
             return Err(Error::NotFile);
@@ -285,5 +299,8 @@ mod tests {
         assert_eq!(fs.read_dir("/").unwrap()[0].name, "boot.cfg");
         assert_eq!(fs.statfs().unwrap().blocks, 12);
         assert_eq!(fs.read_file("missing"), Err(Error::NotFound));
+        let mut out = [0; 4];
+        assert_eq!(fs.read_file_at("boot.cfg", 8, &mut out), Ok(4));
+        assert_eq!(&out, b"boot");
     }
 }

@@ -309,6 +309,31 @@ impl ReadOnlyFilesystem for Tmpfs {
         Ok(file.data.borrow().clone())
     }
 
+    fn read_file_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Self::Error> {
+        let name = path.trim_matches('/');
+        let file = self
+            .files
+            .iter()
+            .find(|file| file.name == name)
+            .ok_or(Error::NotFound)?;
+        if file.kind != NodeKind::File {
+            return Err(Error::InvalidName);
+        }
+        let bytes = file.data.borrow();
+        let start = usize::try_from(offset).map_err(|_| Error::InvalidName)?;
+        if start >= bytes.len() {
+            return Ok(0);
+        }
+        let count = out.len().min(bytes.len() - start);
+        out[..count].copy_from_slice(&bytes[start..start + count]);
+        Ok(count)
+    }
+
     fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
         if !path.trim_matches('/').is_empty() {
             return Err(Error::InvalidName);
@@ -444,6 +469,9 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(fs.statfs().unwrap().blocks, 4);
         assert_eq!(fs.read_file("/alias"), Err(Error::InvalidName));
+        let mut out = [0; 3];
+        assert_eq!(fs.read_file_at("/note", 1, &mut out), Ok(3));
+        assert_eq!(&out, b"ell");
     }
 
     #[test]

@@ -77,6 +77,19 @@ impl<D: BlockDevice> ReadOnlyFilesystem for Ext4Fs<D> {
         Ok(out)
     }
 
+    fn read_file_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Self::Error> {
+        let inode = self.resolve_path(path)?;
+        if !inode.is_file() {
+            return Err(Error::NotFile);
+        }
+        self.read_at(inode.number, offset, out)
+    }
+
     fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
         let inode = self.resolve_path(path)?;
         if !inode.is_dir() {
