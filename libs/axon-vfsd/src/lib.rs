@@ -118,11 +118,13 @@ mod block_bounds_tests {
 
 #[cfg(test)]
 mod probe_tests {
-    use super::{probe_filesystem, BlockDevice, BlockError, FilesystemKind, SECTOR_SIZE};
+    use super::{BlockDevice, BlockError, FilesystemKind, SECTOR_SIZE, probe_filesystem};
 
     struct Image([u8; 4096]);
     impl BlockDevice for Image {
-        fn sector_count(&self) -> u64 { 8 }
+        fn sector_count(&self) -> u64 {
+            8
+        }
         fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError> {
             let start = usize::try_from(sector).unwrap() * SECTOR_SIZE;
             out.copy_from_slice(&self.0[start..start + out.len()]);
