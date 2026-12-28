@@ -2405,7 +2405,10 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             format!(r#"{rw} | create {{"name":"gone","kind":"File","mode":384}}"#),
             r#"{"Ok":0}"#,
         ),
-        (format!(r#"{rw} | unlink {{"name":"gone"}}"#), r#"{"Ok":null}"#),
+        (
+            format!(r#"{rw} | unlink {{"name":"gone"}}"#),
+            r#"{"Ok":null}"#,
+        ),
         (
             format!(r#"{rw} | lookup {{"name":"gone"}}"#),
             r#"{"Err":"NotFound"}"#,
