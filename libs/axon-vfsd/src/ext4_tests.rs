@@ -411,6 +411,7 @@ fn server_walks_links_and_bind_mounts_before_applying_dotdot() {
     put16(&mut disk, FILE + 42, 1);
     extent(&mut disk, FILE + 52, 0, 1, 9);
     disk[9 * B..9 * B + 3].copy_from_slice(b"abc");
+    put32(&mut disk, 7 * B + 16, 0);
     let mut files = files::EarlyRoot::new(b"boot")
         .unwrap()
         .switch(Ext4Fs::mount(disk.as_slice()).unwrap(), mounts(false))
@@ -514,6 +515,22 @@ fn resolves_absolute_paths_and_limits_links_and_components() {
     disk[link + 40..link + 44].copy_from_slice(b"link");
     let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
     assert_eq!(fs.resolve_path("/link"), Err(Error::TooManySymlinks));
+}
+
+#[test]
+fn generic_provider_reads_ext4_files_and_directory_stats() {
+    let mut disk = directory();
+    put32(&mut disk, FILE + 4, 3);
+    put16(&mut disk, FILE + 42, 1);
+    extent(&mut disk, FILE + 52, 0, 1, 9);
+    disk[9 * B..9 * B + 3].copy_from_slice(b"abc");
+    let mut fs = Ext4Fs::mount(disk.as_slice()).unwrap();
+    let mut bytes = [0; 3];
+    assert_eq!(fs.read_file("/file", 0, &mut bytes).unwrap(), 3);
+    assert_eq!(bytes, *b"abc");
+    let entries = <Ext4Fs<&[u8]> as crate::ReadOnlyFilesystem>::read_dir(&mut fs, "/").unwrap();
+    assert!(entries.iter().any(|entry| entry.name == "file"));
+    assert!(fs.statfs().blocks > 0);
 }
 
 #[test]

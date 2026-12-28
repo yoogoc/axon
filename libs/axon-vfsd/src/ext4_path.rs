@@ -1,6 +1,9 @@
 use crate::path::MAX_PATH;
-use crate::{BlockDevice, Ext4Error as Error, Ext4Fs, Inode, Namespace, ResolveError};
-use alloc::{vec, vec::Vec};
+use crate::{
+    BlockDevice, Ext4Error as Error, Ext4Fs, Inode, Namespace, ProviderDirEntry, ProviderStats,
+    ReadOnlyFilesystem, ResolveError,
+};
+use alloc::{string::String, vec, vec::Vec};
 
 impl<D: BlockDevice> Ext4Fs<D> {
     /// Read a fast (in-inode) or extent-backed symlink without following it.
@@ -58,5 +61,64 @@ impl<D: BlockDevice> Ext4Fs<D> {
     ) -> Result<usize, Error> {
         let number = self.resolve_number(path)?;
         self.read_at(number, offset, out)
+    }
+}
+
+impl<D: BlockDevice> ReadOnlyFilesystem for Ext4Fs<D> {
+    type Error = Error;
+
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Self::Error> {
+        let inode = self.resolve_path(path)?;
+        if !inode.is_file() {
+            return Err(Error::NotFile);
+        }
+        let mut out = vec![0; usize::try_from(inode.size).map_err(|_| Error::InvalidInode)?];
+        self.read_at(inode.number, 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
+        let inode = self.resolve_path(path)?;
+        if !inode.is_dir() {
+            return Err(Error::NotDirectory);
+        }
+        let mut raw = Vec::new();
+        self.read_dir(inode.number, |entry| -> core::ops::ControlFlow<()> {
+            if !matches!(entry.name, b"." | b"..") {
+                raw.push((entry.inode, entry.name.to_vec()));
+            }
+            core::ops::ControlFlow::Continue(())
+        })?;
+        let mut out = Vec::with_capacity(raw.len());
+        for (number, bytes) in raw {
+            let child = self.inode(number)?;
+            let Ok(name) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let kind = if child.is_dir() {
+                crate::NodeKind::Directory
+            } else if child.is_symlink() {
+                crate::NodeKind::Symlink
+            } else if child.is_file() {
+                crate::NodeKind::File
+            } else {
+                return Err(Error::UnsupportedFeature);
+            };
+            out.push(ProviderDirEntry {
+                name,
+                kind,
+                size: child.size,
+            });
+        }
+        Ok(out)
+    }
+
+    fn statfs(&mut self) -> Result<ProviderStats, Self::Error> {
+        let stats = Ext4Fs::statfs(self);
+        Ok(ProviderStats {
+            block_size: stats.block_size,
+            blocks: stats.blocks,
+            free_blocks: stats.free_blocks,
+        })
     }
 }
