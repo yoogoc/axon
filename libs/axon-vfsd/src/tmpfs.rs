@@ -41,10 +41,16 @@ impl Tmpfs {
     pub fn create(&mut self, name: &str, data: &[u8]) -> Result<(), Error> {
         self.insert(name, 0o600, data).map(|_| ())
     }
-    pub fn insert(&mut self, name: &str, mode: u32, data: &[u8]) -> Result<u64, Error> {
+
+    fn validate_name(name: &str) -> Result<(), Error> {
         if matches!(name, "" | "." | "..") || name.len() > 255 || name.contains(['/', '\0']) {
             return Err(Error::InvalidName);
         }
+        Ok(())
+    }
+
+    pub fn insert(&mut self, name: &str, mode: u32, data: &[u8]) -> Result<u64, Error> {
+        Self::validate_name(name)?;
         if self.files.iter().any(|f| f.name == name) {
             return Err(Error::AlreadyExists);
         }
@@ -178,6 +184,29 @@ impl Tmpfs {
         self.remaining += self.files.remove(index).data.len();
         Ok(())
     }
+
+    pub fn rename(&mut self, name: &str, new_name: &str) -> Result<(), Error> {
+        Self::validate_name(name)?;
+        Self::validate_name(new_name)?;
+        let index = self
+            .files
+            .iter()
+            .position(|file| file.name == name)
+            .ok_or(Error::NotFound)?;
+        if name == new_name {
+            return Ok(());
+        }
+        if self.files.iter().any(|file| file.name == new_name) {
+            return Err(Error::AlreadyExists);
+        }
+        let mut replacement = String::new();
+        replacement
+            .try_reserve_exact(new_name.len())
+            .map_err(|_| Error::Full)?;
+        replacement.push_str(new_name);
+        self.files[index].name = replacement;
+        Ok(())
+    }
 }
 
 impl PathSource for Tmpfs {
@@ -272,5 +301,34 @@ mod tests {
         fs.create("hello", b"world").unwrap();
         assert_eq!(fs.read("hello").unwrap(), b"world");
         assert_eq!(fs.create("again", b"x"), Err(Error::Full));
+    }
+
+    #[test]
+    fn rename_preserves_inode_contents_metadata_and_quota() {
+        let mut fs = Tmpfs::with_limits(2, 8);
+        let id = fs.insert("old", 0o740, b"data").unwrap();
+        fs.setattr(id, None, Some(0o640), Some(99)).unwrap();
+        let before = fs.remaining;
+        fs.rename("old", "new").unwrap();
+        let file = fs.file(id).unwrap();
+        assert_eq!(file.name, "new");
+        assert_eq!(file.data, b"data");
+        assert_eq!((file.mode, file.modified_ns), (0o640, 99));
+        assert_eq!(fs.remaining, before);
+        assert_eq!(fs.read("old"), Err(Error::NotFound));
+        assert_eq!(fs.read("new"), Ok(&b"data"[..]));
+    }
+
+    #[test]
+    fn rename_failures_are_atomic_and_same_name_is_a_noop() {
+        let mut fs = Tmpfs::with_limits(3, 8);
+        let old = fs.insert("old", 0o600, b"abc").unwrap();
+        let other = fs.insert("other", 0o644, b"z").unwrap();
+        assert_eq!(fs.rename("missing", "new"), Err(Error::NotFound));
+        assert_eq!(fs.rename("old", "other"), Err(Error::AlreadyExists));
+        assert_eq!(fs.rename("old", ""), Err(Error::InvalidName));
+        assert_eq!(fs.rename("old", "old"), Ok(()));
+        assert_eq!(fs.file(old).unwrap().name, "old");
+        assert_eq!(fs.file(other).unwrap().name, "other");
     }
 }
