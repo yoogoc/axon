@@ -1,6 +1,6 @@
 use crate::{
-    BlockDevice, BlockDeviceWrite, NodeKind, PathSource, ReadOnlyFilesystem, ResolveError,
-    SECTOR_SIZE,
+    BlockDevice, BlockDeviceWrite, NodeKind, PathSource, ProviderDirEntry, ProviderStats,
+    ReadOnlyFilesystem, ResolveError, SECTOR_SIZE,
 };
 use alloc::{string::String, vec, vec::Vec};
 
@@ -295,6 +295,20 @@ impl<D: BlockDevice> Fat16<D> {
         }
         Ok(next)
     }
+
+    fn fat_value(&mut self, cluster: u16) -> Result<u16, Error<crate::BlockError>> {
+        let offset = u64::from(cluster) * 2;
+        let sector = self.fat_start + offset / 512;
+        if sector >= self.fat_start + u64::from(self.sectors_per_fat) {
+            return Err(Error::Invalid);
+        }
+        let within = (offset % 512) as usize;
+        let mut buf = [0; 512];
+        self.device
+            .read_sectors(sector, &mut buf)
+            .map_err(Error::Io)?;
+        Ok(u16::from_le_bytes([buf[within], buf[within + 1]]))
+    }
 }
 
 impl<D: BlockDevice> ReadOnlyFilesystem for Fat16<D> {
@@ -304,10 +318,18 @@ impl<D: BlockDevice> ReadOnlyFilesystem for Fat16<D> {
         self.read_file_path(path)
     }
 
-    fn read_dir(&mut self, path: &str) -> Result<Vec<Entry>, Self::Error> {
+    fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
         let path = path.trim_matches('/');
         if path.is_empty() {
-            return self.entries();
+            return Ok(self
+                .entries()?
+                .into_iter()
+                .map(|entry| ProviderDirEntry {
+                    name: entry.name,
+                    kind: entry.kind,
+                    size: u64::from(entry.size),
+                })
+                .collect::<Vec<_>>());
         }
         let mut components = path.split('/').filter(|part| !part.is_empty());
         let first = components.next().ok_or(Error::NotFound)?;
@@ -329,7 +351,29 @@ impl<D: BlockDevice> ReadOnlyFilesystem for Fat16<D> {
         if entry.kind != NodeKind::Directory {
             return Err(Error::NotFile);
         }
-        self.directory_entries(entry.cluster)
+        Ok(self
+            .directory_entries(entry.cluster)?
+            .into_iter()
+            .map(|entry| ProviderDirEntry {
+                name: entry.name,
+                kind: entry.kind,
+                size: u64::from(entry.size),
+            })
+            .collect::<Vec<_>>())
+    }
+
+    fn statfs(&mut self) -> Result<ProviderStats, Self::Error> {
+        let mut free_blocks = 0;
+        for cluster in 2..(self.cluster_count as u16 + 2) {
+            if self.fat_value(cluster)? == 0 {
+                free_blocks += 1;
+            }
+        }
+        Ok(ProviderStats {
+            block_size: (u32::from(self.sectors_per_cluster) * SECTOR_SIZE as u32),
+            blocks: u64::from(self.cluster_count),
+            free_blocks,
+        })
     }
 }
 
