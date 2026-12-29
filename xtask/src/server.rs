@@ -380,6 +380,25 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     term.exact("file submit 2 4096 2", "queued pending=1")?;
     term.exact("file next 2", "[82, 83]")?;
     term.exact("file next 2", "file: Status(-6)")?;
+    let survivor = settled_scope(&mut term)?;
+    term.exact("file attach 1", "attached 1")?;
+    term.exact("file mmap 1", "mapped")?;
+    term.exact("file submit-write 1 4095 6162", "queued pending=1")?;
+    term.exact("file submit 1 4095 3", "queued pending=2")?;
+    term.exact("file submit 2 4095 3", "queued pending=1")?;
+    term.check("file fault-read 1 0 1", "file: Status(-14)")?;
+    term.exact("file next 2", "[97, 98, 83]")?;
+    term.exact("file submit-write 2 4097 63", "queued pending=1")?;
+    term.exact("file next 2", "wrote 1")?;
+    if settled_scope(&mut term)? != survivor {
+        return Err("faulted stream or mapping retained Scope charges".into());
+    }
+    term.exact("file attach 1", "attached 1")?;
+    term.exact("file next 1", "file: Status(-6)")?;
+    term.exact("file submit 1 4095 3", "queued pending=1")?;
+    term.exact("file next 1", "[97, 98, 99]")?;
+    term.exact("file detach 1", "detached 1")?;
+    println!("STREAM FAULT PASS: pending results retired, peer preserved, clean reattach");
     term.exact("file detach 2", "detached 2")?;
     if settled_scope(&mut term)? != idle {
         return Err("resident streams retained Scope charges after detach".into());

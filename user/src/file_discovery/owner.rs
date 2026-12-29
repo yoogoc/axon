@@ -752,7 +752,7 @@ impl TmpOwner {
             let result = resident.request(&mut self.runtime, &server, operation);
             let progress = server.poll_stream();
             if resident.ready.is_none() || progress.is_err() {
-                let _ = self.detach(host);
+                self.detach(host)?;
                 progress?;
             } else if result.is_ok() {
                 if mapping {
