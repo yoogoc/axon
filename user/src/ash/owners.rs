@@ -146,7 +146,7 @@ impl Files {
         if let Some(index) = self.tmp.iter().position(|(key, _)| *key == id) {
             let operation = match (method, words.next(), words.next(), words.next()) {
                 (
-                    "fault-storage-write" | "fault-writeback",
+                    "fault-storage-write" | "fault-stream-storage" | "fault-writeback",
                     Some(phase),
                     Some(offset),
                     Some(value),
@@ -160,9 +160,10 @@ impl Files {
                             .1
                             .fault_writeback(host, image, phase, offset, data);
                     }
+                    let stream = (method == "fault-stream-storage").then_some(image);
                     return self.tmp[index]
                         .1
-                        .fault_storage_write(host, phase, offset, &data.0);
+                        .fault_storage_write(host, stream, phase, offset, data);
                 }
                 ("attach", None, None, None) => {
                     self.tmp[index].1.attach(host, image)?;

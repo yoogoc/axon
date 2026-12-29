@@ -348,23 +348,30 @@ impl VmoFactory {
         )
     }
 
-    pub fn fault_write(
+    pub fn fault_write<T>(
         &self,
         phase: &str,
-        write: impl FnOnce() -> Result<usize, Error>,
-    ) -> Result<(), Status> {
+        write: impl FnOnce() -> Result<T, Status>,
+    ) -> Result<T, Status> {
         let method = Self::fault_method(phase)?;
-        self.state.lock().write_fault = Some(method);
+        {
+            let mut state = self.state.lock();
+            if state.worker.is_none() || state.write_fault.is_some() {
+                return Err(Status::BAD_STATE);
+            }
+            state.write_fault = Some(method);
+        }
         let result = write();
         let mut state = self.state.lock();
-        if state.write_fault.take().is_some() || result != Err(Error::WriteUncertain) {
-            return Err(Status::BAD_STATE);
+        if state.write_fault.take().is_some() {
+            return Err(result.err().unwrap_or(Status::BAD_STATE));
         }
         let worker = state.worker.as_ref().ok_or(Status::BAD_STATE)?;
         if !worker.faulted(deadline()?)? {
             return Err(Status::BAD_STATE);
         }
-        self.restart(&mut state, 0)
+        self.restart(&mut state, 0)?;
+        result
     }
 }
 
