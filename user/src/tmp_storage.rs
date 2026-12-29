@@ -288,9 +288,12 @@ impl VmoFactory {
         self.restart(&mut state, 0)
     }
 
-    pub fn recovery_counts(&self) -> (usize, usize) {
-        let state = self.state.lock();
-        (state.verified, state.repaired)
+    pub fn take_recovery_counts(&self) -> (usize, usize) {
+        let mut state = self.state.lock();
+        (
+            core::mem::take(&mut state.verified),
+            core::mem::take(&mut state.repaired),
+        )
     }
 
     pub fn fault_write(

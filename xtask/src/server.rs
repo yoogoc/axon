@@ -79,6 +79,7 @@ impl Terminal {
         // Keep entropy samples out of the serial trace, including on failure.
         let trace = !command.starts_with("call dev.rng.0 read ");
         let response_timeout = if command.starts_with("mmap ")
+            || command.starts_with("file fault-writeback ")
             || command.starts_with("realm driver crash-mapped ")
             || command.starts_with("realm vfsd crash-mapped ")
             || command.starts_with("call fs mount ")
@@ -670,17 +671,27 @@ fn check_storage(term: &mut Terminal, first: u64, second: u64) -> Result<()> {
         "writeback recovered verified=0 repaired=1",
     )?;
     term.exact(&format!("file munmap {first}"), "unmapped")?;
+    term.exact(&boundary, "[81, 101]")?;
+    term.exact(&format!("file mmap {first}"), "mapped")?;
+    term.exact(&format!("file map-read {first} 4095 2"), "[81, 101]")?;
+    term.check(
+        &format!("file fault-writeback {first} retry 4095 6667"),
+        "retry interrupted verified=1 repaired=0; writeback recovered verified=2 repaired=0",
+    )?;
+    term.exact(&format!("file map-read {first} 4095 2"), "[102, 103]")?;
+    term.exact(&format!("file munmap {first}"), "unmapped")?;
     term.exact(
         &format!("file detach {first}"),
         &format!("detached {first}"),
     )?;
     term.exact(&format!("file read {first} 4087 2"), "[99, 100]")?;
-    term.exact(&boundary, "[81, 101]")?;
+    term.exact(&boundary, "[102, 103]")?;
     term.exact(&peer, "[80, 67]")?;
     if settled_scope(term)? != distinct {
         return Err("writeback recovery changed multi-file Scope charges".into());
     }
     println!("TMP WRITEBACK RECONCILE PASS: interrupted page, lost reply and partial EOF");
+    println!("TMP BATCH RETRY PASS: interrupted repair, repeated recovery and cross-page drain");
     for id in [first, second] {
         term.exact(&format!("file unlink {id} --approve"), "unlinked")?;
         term.exact(&format!("file close {id}"), &format!("closed {id}"))?;
