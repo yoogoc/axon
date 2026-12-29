@@ -120,7 +120,7 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
             }
             match client.exception(Instant(0)) {
                 Ok(None) | Err(Status::BAD_HANDLE | Status::PEER_CLOSED) => (),
-                Ok(Some(_)) => return Err(Status::BAD_STATE),
+                Ok(Some(_)) => return Err(Status::CANCELED),
                 Err(error) => return Err(error),
             }
             session.wait_io(&reactor).await?;
@@ -136,11 +136,19 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
             result = service => result,
         }
     };
-    let result = runtime.block_on(reactor.timeout(wait, limit));
+    let result = runtime
+        .block_on(reactor.timeout(wait, limit))
+        .flatten()
+        .flatten();
+    if let Err(error) = result {
+        let stopped = unsafe { axon_sys::scope_dispose(client.scope_handle(), Instant(0)) };
+        session.shutdown_tmp()?;
+        stopped?;
+        return Err(error);
+    }
     // The command may finish between ticks, including immediately after a
     // store. Consume outstanding dirty packets before releasing the source.
     session.shutdown_tmp()?;
-    result???;
     let mut frame = vec![0; MAX_FRAME];
     let report = ipc::reply_recv(client.endpoint.as_handle(), None, &mut frame, Instant(0))?;
     let header = MsgHeader {

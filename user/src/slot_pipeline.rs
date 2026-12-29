@@ -32,6 +32,7 @@ struct Plan<'a, 'b> {
     calls: Vec<(MethodCodec<'a>, &'b str)>,
     batch: Vec<(MethodCodec<'a>, crate::stream_client::Operation)>,
     mapping: Option<crate::node::MmapRequest>,
+    fault_after_batch: bool,
 }
 
 // Validate every stage before allowing a create or write. This is not a
@@ -41,11 +42,16 @@ fn plan<'a, 'b>(doc: &'a axon_axi::Document, mut line: &'b str) -> Result<Plan<'
         calls: Vec::new(),
         batch: Vec::new(),
         mapping: None,
+        fault_after_batch: false,
     };
     let mut data_plane = false;
     let mut read_bytes = 0;
     let mut target = String::from("Filesystem");
     loop {
+        if line == "fault {}" && !plan.batch.is_empty() && plan.mapping.is_none() {
+            plan.fault_after_batch = true;
+            return Ok(plan);
+        }
         let (name, input) = line.split_once(' ').ok_or(Status::INVALID_ARGS)?;
         let (json, rest) = split_json(input).map_err(|_| Status::INVALID_ARGS)?;
         let next = if rest.is_empty() {
@@ -161,6 +167,7 @@ fn invoke(
         calls,
         batch,
         mapping,
+        fault_after_batch,
     } = plan(&doc, line)?;
     let mut steps = calls.into_iter();
     let mut runtime = Runtime::new(scope)?;
@@ -202,6 +209,7 @@ fn invoke(
                     region,
                     end,
                     &batch,
+                    fault_after_batch,
                 ))?;
             }
             return if reply.handles.is_empty() {
