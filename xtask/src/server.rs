@@ -384,6 +384,7 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
     }
     term.exact("file open /tmp/shared", "opened 13")?;
     term.exact("file open /pages.txt", "opened 14")?;
+    term.exact("file close 14", "closed 14")?;
     term.exact("file open /tmp/shared", "opened 15")?;
     term.exact(
         "file exchange 13 15",
