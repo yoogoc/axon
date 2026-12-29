@@ -14,7 +14,7 @@ use axon_abi::{
 use axon_axi::Message;
 use axon_boot::elf::Elf;
 use axon_rt::{
-    executor::{Endpoint, Runtime},
+    executor::{DeferredReply, Endpoint, Runtime},
     ipc,
 };
 use axon_sys::OwnedHandle;
@@ -26,15 +26,28 @@ const PAGE: u64 = 4096;
 const SESSION_LIMIT_NS: u64 = 16_000_000_000;
 
 enum Job<'a> {
-    Map { path: &'a str, offset: u64 },
+    Map {
+        path: &'a str,
+        offset: u64,
+        hold: bool,
+    },
     Call(axon_realmd::RealmId, &'a str),
 }
 
 enum Outcome {
+    Recovered {
+        driver: u64,
+        provider: u64,
+        last: u8,
+    },
     Json(String),
     Lookup(ResolveError),
     InvalidRange,
-    Mapped { bytes: u64, faults: u64, hash: u64 },
+    Mapped {
+        bytes: u64,
+        faults: u64,
+        hash: u64,
+    },
 }
 
 fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result<Outcome, Status> {
@@ -46,7 +59,7 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
             line.as_bytes().to_vec(),
             0,
         ),
-        Job::Map { path, offset } => {
+        Job::Map { path, offset, hold } => {
             // Anchor relative input at ash's cwd; only Directory.lookup resolves it.
             let absolute = host.files.path(path);
             let name = absolute.trim_start_matches('/');
@@ -56,7 +69,12 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
             }
             let mut payload = offset.to_le_bytes().to_vec();
             payload.extend_from_slice(name.as_bytes());
-            (axon_realmd::RealmId::ROOT, CLIENT, payload, offset)
+            let protocol = if hold {
+                crate::file_call::HOLD_MAPPING
+            } else {
+                CLIENT
+            };
+            (axon_realmd::RealmId::ROOT, protocol, payload, offset)
         }
     };
     let session = Session::new(host, group, realm)?;
@@ -103,7 +121,7 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
                 return Err(Status::TIMED_OUT);
             }
             if let Some(page) = session.poll()?
-                && protocol == CLIENT
+                && matches!(protocol, CLIENT | crate::file_call::HOLD_MAPPING)
             {
                 // Touch EOF first, then scan in file order. The last page is
                 // resident when revisited and must not fault twice.
@@ -151,6 +169,97 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
     session.shutdown_tmp()?;
     let mut frame = vec![0; MAX_FRAME];
     let report = ipc::reply_recv(client.endpoint.as_handle(), None, &mut frame, Instant(0))?;
+    if protocol == crate::file_call::HOLD_MAPPING {
+        let held_reply = if report.header.flags & MsgHeader::ONEWAY == 0 {
+            Some(DeferredReply::take()?)
+        } else {
+            None
+        };
+        let expected = MsgHeader {
+            protocol,
+            method: 3,
+            len: 1,
+            ..Default::default()
+        };
+        if report.header != expected {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let last = report.payload[0];
+        let size = session.file().ok_or(Status::BAD_STATE)?.size;
+        let previous = runtime
+            .block_on(reactor.timeout(
+                async {
+                    loop {
+                        if let Some((_instance, generation)) = session.root_generation() {
+                            break Ok(generation);
+                        }
+                        session.supervise()?;
+                        reactor.sleep(1_000_000).await?;
+                    }
+                },
+                limit,
+            ))
+            .flatten()
+            .flatten()?;
+        let recovered = runtime
+            .block_on(reactor.timeout(
+                async {
+                    while faults == 0 {
+                        if let Some(page) = session.poll()? {
+                            if page != (size - 1) / PAGE * PAGE {
+                                return Err(Status::PROTOCOL_MISMATCH);
+                            }
+                            break;
+                        }
+                        reactor.sleep(500_000).await?;
+                    }
+                    if faults == 0 || session.supplied() < faults {
+                        return Err(Status::BAD_STATE);
+                    }
+                    let driver = match session.crash_root_driver() {
+                        Ok(driver) => driver,
+                        Err(error) => {
+                            return Err(error);
+                        }
+                    };
+                    loop {
+                        match session.supervise() {
+                            Ok(()) => {}
+                            Err(Status::BAD_STATE) => {
+                                reactor.sleep(1_000_000).await?;
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        if let Some((_current, provider)) = session.root_generation() {
+                            if provider <= previous {
+                                reactor.sleep(1_000_000).await?;
+                                continue;
+                            }
+                            let stale = session.poll();
+                            if stale != Err(Status::PEER_CLOSED) {
+                                return Err(Status::BAD_STATE);
+                            }
+                            return Ok(Outcome::Recovered {
+                                driver,
+                                provider,
+                                last,
+                            });
+                        }
+                        reactor.sleep(1_000_000).await?;
+                    }
+                },
+                limit,
+            ))
+            .flatten()
+            .flatten();
+        drop(held_reply);
+        match client.dispose_unbound() {
+            Ok(()) | Err(Status::BAD_STATE) | Err(Status::TIMED_OUT) => {}
+            Err(error) => return Err(error),
+        }
+        return recovered;
+    }
     let header = MsgHeader {
         protocol,
         method: 2,
@@ -220,7 +329,25 @@ fn scoped(host: &mut Services, image: &[u8], job: Job<'_>) -> Result<Outcome, St
     let group =
         unsafe { OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 6 << 20, 80, 48, 256)?) };
     let result = run(host, group.as_handle(), image, job);
-    unsafe { axon_sys::scope_dispose(group.as_handle(), Instant(0))? };
+    let mut disposed = false;
+    for _ in 0..16 {
+        match unsafe { axon_sys::scope_dispose(group.as_handle(), Instant(0)) } {
+            Ok(()) => {
+                disposed = true;
+                break;
+            }
+            Err(Status::BAD_STATE) => {
+                let _ = crate::ash::poll_services(host);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !disposed {
+        return Err(Status::BAD_STATE);
+    }
+    for _ in 0..16 {
+        let _ = crate::ash::poll_services(host);
+    }
     result
 }
 
@@ -240,7 +367,16 @@ pub fn command(host: &mut Services, image: &[u8], arg: &str) -> fmt::Result {
     let Some((offset, path)) = crate::files::offset_path(arg) else {
         return host.console.write_str("mmap: invalid arguments\r\n");
     };
-    match scoped(host, image, Job::Map { path, offset }) {
+    match scoped(
+        host,
+        image,
+        Job::Map {
+            path,
+            offset,
+            hold: false,
+        },
+    ) {
+        Ok(Outcome::Recovered { .. }) => Err(fmt::Error),
         Ok(Outcome::Json(_)) => Err(fmt::Error),
         Ok(Outcome::Mapped {
             bytes,
@@ -255,5 +391,28 @@ pub fn command(host: &mut Services, image: &[u8], arg: &str) -> fmt::Result {
             .write_str("mmap: invalid range (aligned offset, file size 1..65536)\r\n"),
         Ok(Outcome::Lookup(error)) => write!(host.console, "mmap: {error:?}\r\n"),
         Err(error) => write!(host.console, "mmap failed: {error:?}\r\n"),
+    }
+}
+
+pub fn crash_mapped(host: &mut Services, image: &[u8], path: &str) -> fmt::Result {
+    match scoped(
+        host,
+        image,
+        Job::Map {
+            path,
+            offset: 0,
+            hold: true,
+        },
+    ) {
+        Ok(Outcome::Recovered {
+            driver,
+            provider,
+            last,
+        }) => write!(
+            host.console,
+            "mapped crash: last={last} driver={driver} vfsd={provider} stale=closed\r\n"
+        ),
+        Err(error) => write!(host.console, "mapped crash failed: {error:?}\r\n"),
+        _ => Err(fmt::Error),
     }
 }

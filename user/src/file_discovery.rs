@@ -238,6 +238,29 @@ impl<'a> Session<'a> {
         self.disk()
             .map_or(0, |open| open.mapped.borrow().supplied())
     }
+    pub fn crash_root_driver(&self) -> Result<u64, Status> {
+        let mut host = self.host.borrow_mut();
+        let driver = host
+            .drivers
+            .get("dev.blk.0")
+            .and_then(alloc::rc::Weak::upgrade)
+            .ok_or(Status::NOT_FOUND)?;
+        let generation = driver.borrow_mut().crash()?;
+        Ok(generation)
+    }
+
+    pub fn root_generation(&self) -> Option<(u64, u64)> {
+        self.host.borrow().processes.active_generation("vfs.root")
+    }
+
+    pub fn supervise(&self) -> Result<(), Status> {
+        let mut host = self.host.borrow_mut();
+        match host.poll_drivers() {
+            Ok(()) | Err(Status::BAD_STATE) => {}
+            Err(error) => return Err(error),
+        }
+        host.poll_processes()
+    }
     pub fn sync_tmp(&self) -> Result<(), Status> {
         if let Some(pager) = self.tmp_pager.borrow_mut().as_mut() {
             pager.sync(&mut self.host.borrow_mut().files.tmp)?;

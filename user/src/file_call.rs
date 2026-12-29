@@ -1,6 +1,7 @@
 //! Private bootstrap/report contract shared by the ash host and file client.
 //! No capability escapes a command: only its last JSON body crosses back.
 pub const PROTOCOL: u32 = 0x4643_414c;
+pub const HOLD_MAPPING: u32 = 0x4d48_4f4c;
 pub const NODE_READ: u32 = 0x4e52_4541;
 pub const NODE_WRITE: u32 = 0x4e57_5249;
 pub const NODE_FAULT_READ: u32 = 0x4e46_5244;

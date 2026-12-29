@@ -79,6 +79,7 @@ impl Terminal {
         // Keep entropy samples out of the serial trace, including on failure.
         let trace = !command.starts_with("call dev.rng.0 read ");
         let response_timeout = if command.starts_with("mmap ")
+            || command.starts_with("realm driver crash-mapped ")
             || command.starts_with("call fs mount ")
             || (command.starts_with("call --realm ") && command.contains(" fs mount "))
         {
@@ -263,6 +264,24 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
     term.exact("file open /pages.txt", "opened 2")?;
     term.exact("file read 2 4094 4", "[65, 65, 66, 66]")?;
     term.exact("file close 2", "closed 2")?;
+    // Warm the post-restart pager/capability path before taking the recovery
+    // baseline. The first mmap on a fresh vfsd generation may allocate a
+    // one-time kernel registry entry; including it in the baseline keeps the
+    // leak check focused on allocations that accumulate across recoveries.
+    term.exact(
+        "mmap /pages.txt",
+        "mmap offset=0 bytes=16389 faults=5 fnv1a=245069af06b47aab readonly=ok eof=ok stream=ok",
+    )?;
+    let baseline = settled_scope(&mut term)?;
+    term.check(
+        "realm driver crash-mapped dev.blk.0 /pages.txt",
+        "mapped crash: last=10 driver=3 vfsd=3 stale=closed",
+    )?;
+    let after = settled_scope(&mut term)?;
+    if baseline != after {
+        return Err(format!("live pager recovery leaked Scope: {baseline} -> {after}").into());
+    }
+    println!("LIVE PAGER PASS: mapped reader retired, stale lease rejected and scope recovered");
     term.exact(
         "mmap /pages.txt",
         "mmap offset=0 bytes=16389 faults=5 fnv1a=245069af06b47aab readonly=ok eof=ok stream=ok",
