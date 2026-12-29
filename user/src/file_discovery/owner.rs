@@ -5,7 +5,7 @@ use crate::{
     plugin_process::deadline,
     services::Services,
 };
-use alloc::{boxed::Box, format, string::String};
+use alloc::{boxed::Box, format, string::String, vec};
 use axon_abi::Status;
 use axon_axi::{
     message::{Bytes, HandleIndex},
@@ -57,6 +57,74 @@ pub enum Operation {
 }
 
 impl TmpOwner {
+    pub fn perform_pair(
+        left: &mut Self,
+        right: &mut Self,
+        host: &mut Services,
+    ) -> Result<(String, String), Status> {
+        let reactor = left.runtime.reactor();
+        let left_endpoint = Endpoint::new(&reactor, &left.endpoint, 1)?;
+        let right_endpoint = Endpoint::new(&reactor, &right.endpoint, 1)?;
+        let host_cell = RefCell::new(host);
+        let left_server = TmpNode {
+            host: &host_cell,
+            pager: &RefCell::default(),
+            stream: &RefCell::default(),
+            group: left.scope.as_handle(),
+            id: left.id,
+            read_only: left.read_only,
+        };
+        let right_server = TmpNode {
+            host: &host_cell,
+            pager: &RefCell::default(),
+            stream: &RefCell::default(),
+            group: right.scope.as_handle(),
+            id: right.id,
+            read_only: right.read_only,
+        };
+        let left_call = left.client.write(node::WriteRequest {
+            offset: 0,
+            data: Bytes(vec![b'L', b'L']),
+        });
+        let right_call = right.client.write(node::WriteRequest {
+            offset: 2,
+            data: Bytes(vec![b'R', b'R']),
+        });
+        let left_work = async {
+            axon_rt::select! {
+                result = left_call => result.map_err(transport).map(|reply| reply.map(|n| format!("wrote {n}"))),
+                result = left_endpoint.serve_resources(|request| reply(&left_server, request)) => result.and(Err(Status::BAD_STATE)),
+            }
+        };
+        let right_work = async {
+            axon_rt::select! {
+                result = right_call => result.map_err(transport).map(|reply| reply.map(|n| format!("wrote {n}"))),
+                result = right_endpoint.serve_resources(|request| reply(&right_server, request)) => result.and(Err(Status::BAD_STATE)),
+            }
+        };
+        let result = left.runtime.block_on(Box::pin(
+            reactor.timeout(axon_rt::executor::join2(left_work, right_work), deadline()?),
+        ))??;
+        Ok((
+            result
+                .0
+                .unwrap_or_else(|error| {
+                    Err(crate::file_node::node::FsError::Io {
+                        code: error.as_raw().unsigned_abs() as u32,
+                    })
+                })
+                .unwrap_or_else(|error| format!("file: {error:?}")),
+            result
+                .1
+                .unwrap_or_else(|error| {
+                    Err(crate::file_node::node::FsError::Io {
+                        code: error.as_raw().unsigned_abs() as u32,
+                    })
+                })
+                .unwrap_or_else(|error| format!("file: {error:?}")),
+        ))
+    }
+
     pub fn open(
         host: &mut Services,
         name: &str,

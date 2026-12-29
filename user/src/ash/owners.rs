@@ -3,7 +3,7 @@ use crate::{
     root_stream::{ENTRY, LIMIT, MAX_READ, layout, root},
     services::Services,
 };
-use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use axon_abi::{Rights, Status, channel::Side, signals};
 use axon_axi::{
     message::{Bytes, HandleIndex},
@@ -201,29 +201,15 @@ impl Files {
             .iter()
             .position(|(id, _)| *id == right)
             .ok_or(Status::NOT_FOUND)?;
-        let first = self.tmp[left_index].1.perform(
-            host,
-            Operation::Write {
-                offset: 0,
-                data: Bytes(vec![b'A', b'A']),
-            },
-        )?;
-        let second = self.tmp[right_index]
-            .1
-            .perform(host, Operation::Read { offset: 0, len: 2 })?;
-        let third = self.tmp[right_index].1.perform(
-            host,
-            Operation::Write {
-                offset: 2,
-                data: Bytes(vec![b'B', b'B']),
-            },
-        )?;
-        let fourth = self.tmp[left_index]
-            .1
-            .perform(host, Operation::Read { offset: 0, len: 4 })?;
-        Ok(format!(
-            "exchange {left}/{right}: {first}; {second}; {third}; {fourth}"
-        ))
+        let (left_owner, right_owner) = if left_index < right_index {
+            let (before, after) = self.tmp.split_at_mut(right_index);
+            (&mut before[left_index].1, &mut after[0].1)
+        } else {
+            let (before, after) = self.tmp.split_at_mut(left_index);
+            (&mut after[0].1, &mut before[right_index].1)
+        };
+        let (first, second) = TmpOwner::perform_pair(left_owner, right_owner, host)?;
+        Ok(format!("parallel {left}/{right}: {first}; {second}"))
     }
 
     fn reserve_id(&self) -> Result<u64, Status> {

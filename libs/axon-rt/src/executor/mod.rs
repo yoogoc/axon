@@ -24,6 +24,35 @@ pub use reactor::{PendingCall, Reactor, Runtime};
 pub use select::{Either, select};
 pub use server::{DeferredReply, Endpoint, Request};
 
+pub async fn join2<A, B>(left: impl Future<Output = A>, right: impl Future<Output = B>) -> (A, B) {
+    use core::task::Poll;
+    let mut left = pin!(left);
+    let mut right = pin!(right);
+    let mut left_result = None;
+    let mut right_result = None;
+    core::future::poll_fn(|cx| {
+        if left_result.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(cx)
+        {
+            left_result = Some(value);
+        }
+        if right_result.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(cx)
+        {
+            right_result = Some(value);
+        }
+        match (left_result.take(), right_result.take()) {
+            (Some(left), Some(right)) => Poll::Ready((left, right)),
+            (left, right) => {
+                left_result = left;
+                right_result = right;
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
 const MAX_TASKS: usize = 64;
 
 struct Ready {
