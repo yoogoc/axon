@@ -164,7 +164,7 @@ pub async fn reply(
 const READ_LIMIT: usize = axon_abi::ipc::IPC_BUFFER_BYTES - ReadResponse::WIDTH.next_multiple_of(8);
 
 pub struct TmpNode<'a, 'b> {
-    pub stream_group: Handle,
+    pub remote_stream: Option<&'a RefCell<Option<OwnedHandle>>>,
     pub host: &'a RefCell<&'b mut crate::services::Services>,
     pub pager: &'a RefCell<Option<crate::tmp_pager::TmpPager>>,
     pub group: Handle,
@@ -357,9 +357,21 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
         if !self.permitted(file, &request.body.mode) {
             return plain(Err(FsError::PermissionDenied));
         }
+        if let Some(remote) = self.remote_stream {
+            if request.body.mode != StreamMode::ReadWrite {
+                return plain(Err(FsError::PermissionDenied));
+            }
+            return match remote.take() {
+                Some(end) => Packet {
+                    body: Ok(HandleIndex(0)),
+                    handles: vec![end],
+                },
+                None => plain(Err(FsError::NoSpace)),
+            };
+        }
         self.stream
             .borrow_mut()
-            .grant(self.stream_group, host.region, request.body.mode)
+            .grant(self.group, host.region, request.body.mode)
     }
     async fn setattr(&self, request: Owned<SetattrRequest>) -> Owned<SetattrResponse> {
         let update = request.body.update;

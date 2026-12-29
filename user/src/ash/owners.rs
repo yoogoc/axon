@@ -142,6 +142,7 @@ impl Files {
                     Operation::SubmitWrite { offset, data }
                 }
                 ("next", None, None, None) => Operation::Next,
+                ("fault-stream", None, None, None) => Operation::FaultStream,
                 ("mmap", None, None, None) => Operation::Map,
                 ("munmap", None, None, None) => Operation::Unmap,
                 ("map-write", Some(offset), Some(value), None) => mapped_write(offset, value)?,
@@ -162,7 +163,7 @@ impl Files {
                 (method, Some(offset), Some(value), None) => operation(method, offset, value)?,
                 _ => return Err(Status::INVALID_ARGS),
             };
-            return self.tmp[index].1.perform(host, operation);
+            return self.tmp[index].1.perform(host, image, operation);
         }
         let index = self
             .active

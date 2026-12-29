@@ -397,6 +397,17 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     term.exact("file next 1", "file: Status(-6)")?;
     term.exact("file submit 1 4095 3", "queued pending=1")?;
     term.exact("file next 1", "[97, 98, 99]")?;
+    term.exact("file submit-write 1 4095 64", "queued pending=1")?;
+    term.exact("file submit 2 4095 3", "queued pending=1")?;
+    term.check("file fault-stream 1", "file: Status(-14)")?;
+    term.exact("file next 2", "[100, 98, 99]")?;
+    if settled_scope(&mut term)? != survivor {
+        return Err("stream server fault retained Scope charges".into());
+    }
+    term.exact("file attach 1", "attached 1")?;
+    term.exact("file submit 1 4095 3", "queued pending=1")?;
+    term.exact("file next 1", "[100, 98, 99]")?;
+    println!("STREAM SERVER PASS: isolated EL0 fault, peer preserved, new server online");
     term.exact("file detach 1", "detached 1")?;
     println!("STREAM FAULT PASS: pending results retired, peer preserved, clean reattach");
     term.exact("file detach 2", "detached 2")?;

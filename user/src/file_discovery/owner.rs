@@ -23,7 +23,7 @@ use axon_sys::OwnedHandle;
 use core::cell::RefCell;
 
 pub struct TmpOwner {
-    stream: RefCell<crate::file_node::FileStream>,
+    stream_end: RefCell<Option<OwnedHandle>>,
     resident: Option<Resident>,
     client: node::NodeClient<Slot>,
     endpoint: OwnedHandle,
@@ -58,6 +58,7 @@ fn grant<Error: core::fmt::Debug>(
 }
 
 pub enum Operation {
+    FaultStream,
     SubmitRead { offset: u64, len: u32 },
     SubmitWrite { offset: u64, data: Bytes },
     Next,
@@ -73,7 +74,7 @@ pub enum Operation {
 impl Operation {
     async fn call(self, client: &mut node::NodeClient<Slot>) -> Result<String, Status> {
         let result = match self {
-            Self::SubmitRead { .. } | Self::SubmitWrite { .. } | Self::Next => {
+            Self::FaultStream | Self::SubmitRead { .. } | Self::SubmitWrite { .. } | Self::Next => {
                 return Err(Status::BAD_STATE);
             }
             Self::FaultRead { .. } => return Err(Status::INVALID_ARGS),
@@ -106,6 +107,7 @@ type Barrier = RefCell<Option<(DeferredReply, alloc::vec::Vec<u8>)>>;
 impl Operation {
     fn encode(self) -> Result<(u32, alloc::vec::Vec<u8>), Status> {
         let (protocol, payload) = match self {
+            Operation::FaultStream => return Err(Status::BAD_STATE),
             Operation::Next => return Ok((file_call::NODE_NEXT, vec![])),
             Operation::SubmitRead { offset, len } => (
                 file_call::NODE_SUBMIT_READ,
@@ -157,7 +159,12 @@ impl NodeProcess {
         let route = Publication::new(group, node::PROTOCOL_ID)?;
         let slot = client_slot(&route.slot)?;
         drop(route.slot);
-        let child = PluginProcess::client(group, image, "tmp-node", protocol, slot, payload)?;
+        let name = if protocol == file_call::NODE_STREAM_SERVER {
+            "tmp-stream"
+        } else {
+            "tmp-node"
+        };
+        let child = PluginProcess::client(group, image, name, protocol, slot, payload)?;
         Ok(Self {
             endpoint: route.endpoint,
             child,
@@ -262,7 +269,98 @@ impl NodeProcess {
     }
 }
 
+struct StreamServer {
+    process: NodeProcess,
+    ready: Option<DeferredReply>,
+}
+
+impl StreamServer {
+    fn header() -> MsgHeader {
+        MsgHeader {
+            protocol: file_call::NODE_STREAM_SERVER,
+            method: 4,
+            ..Default::default()
+        }
+    }
+
+    async fn receive(
+        &self,
+        reactor: &Reactor,
+        first: bool,
+    ) -> Result<(DeferredReply, Option<OwnedHandle>), Status> {
+        let endpoint = &self.process.child.endpoint;
+        reactor.wait_signals(endpoint, signals::READABLE).await?;
+        let mut frame = vec![0; MAX_FRAME];
+        let mut packet = ipc::reply_recv(endpoint.as_handle(), None, &mut frame, Instant(0))?;
+        let reply = DeferredReply::take()?;
+        if packet.header
+            == (MsgHeader {
+                len: 8,
+                ..Self::header()
+            })
+        {
+            let raw = i64::from_le_bytes(
+                packet
+                    .payload
+                    .try_into()
+                    .map_err(|_| Status::PROTOCOL_MISMATCH)?,
+            );
+            return Err(Status::from_raw(raw)
+                .filter(|status| *status != Status::OK)
+                .unwrap_or(Status::PROTOCOL_MISMATCH));
+        }
+        let expected = MsgHeader {
+            flags: if first { MsgHeader::HAS_HANDLES } else { 0 },
+            handles: u8::from(first),
+            ..Self::header()
+        };
+        if packet.header != expected {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        Ok((reply, packet.take_handle()))
+    }
+
+    fn step(
+        &mut self,
+        runtime: &mut Runtime,
+        server: &TmpNode<'_, '_>,
+        fault: bool,
+    ) -> Result<(), Status> {
+        self.ready
+            .take()
+            .ok_or(Status::BAD_STATE)?
+            .send(Self::header(), plain(vec![if fault { 2 } else { 1 }]))?;
+        let reactor = runtime.reactor();
+        let endpoint = Endpoint::new(&reactor, &self.process.endpoint, 1)?;
+        let work = async {
+            axon_rt::select! {
+                result = self.receive(&reactor, false) => result,
+                result = self.process.monitor(&reactor, server) => {
+                    axon_rt::println!("tmp-stream: {}", result?);
+                    Err(Status::CANCELED)
+                },
+                result = endpoint.serve_resources(|request| async {
+                    if !matches!(request.header.method, 0 | 1) { return Err(Status::ACCESS_DENIED); }
+                    reply(server, request).await
+                }) => result.and(Err(Status::BAD_STATE)),
+            }
+        };
+        let (ready, _) = runtime.block_on(Box::pin(reactor.timeout(work, deadline()?)))???;
+        self.ready = Some(ready);
+        Ok(())
+    }
+
+    fn close(mut self) -> Result<(), Status> {
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(Self::header(), plain(vec![]));
+        }
+        drop(self.process.endpoint);
+        self.process.child.dispose_unbound()
+    }
+}
+
 struct Resident {
+    worker: Option<StreamServer>,
     mapping: Option<alloc::rc::Rc<crate::tmp_pager::Lease>>,
     ready: Option<DeferredReply>,
     process: NodeProcess,
@@ -279,6 +377,55 @@ fn session_header() -> MsgHeader {
 }
 
 impl Resident {
+    fn execute(
+        &mut self,
+        runtime: &mut Runtime,
+        server: &TmpNode<'_, '_>,
+        image: &[u8],
+        operation: Operation,
+    ) -> Result<String, Status> {
+        if matches!(operation, Operation::FaultStream) {
+            self.worker
+                .as_mut()
+                .ok_or(Status::BAD_STATE)?
+                .step(runtime, server, true)?;
+            return Err(Status::BAD_STATE);
+        }
+        let submit = matches!(
+            operation,
+            Operation::SubmitRead { .. } | Operation::SubmitWrite { .. }
+        );
+        if submit && self.worker.is_none() {
+            let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
+            let process = NodeProcess::launch(
+                self.scope.as_handle(),
+                &image,
+                file_call::NODE_STREAM_SERVER,
+                &[],
+            )?;
+            let worker = self.worker.insert(StreamServer {
+                process,
+                ready: None,
+            });
+            let reactor = runtime.reactor();
+            let (ready, end) = runtime
+                .block_on(reactor.timeout(worker.receive(&reactor, true), deadline()?))
+                .flatten()
+                .flatten()
+                .inspect_err(|error| axon_rt::println!("tmp-stream: bootstrap: {error:?}"))?;
+            server.remote_stream.ok_or(Status::BAD_STATE)?.replace(end);
+            worker.ready = Some(ready);
+        }
+        let result = self.request(runtime, server, operation)?;
+        if submit {
+            self.worker
+                .as_mut()
+                .ok_or(Status::BAD_STATE)?
+                .step(runtime, server, false)?;
+        }
+        Ok(result)
+    }
+
     async fn receive(
         endpoint: &OwnedHandle,
         reactor: &Reactor,
@@ -344,14 +491,16 @@ impl Resident {
         }
         drop(self.process.endpoint);
         let child = self.process.child.dispose_unbound();
+        let worker = self.worker.take().map(StreamServer::close).transpose();
         unsafe { axon_sys::scope_dispose(self.scope.as_handle(), deadline()?)? };
+        worker?;
         child
     }
 }
 
 impl Drop for TmpOwner {
     fn drop(&mut self) {
-        self.stream.take();
+        self.stream_end.take();
         if let Some(resident) = self.resident.take() {
             let _ = resident.close();
         }
@@ -367,7 +516,7 @@ impl TmpOwner {
         let reactor = self.runtime.reactor();
         let scope = unsafe {
             OwnedHandle::from_raw(
-                axon_sys::scope_create(host.scope, 2432 << 10, 41, 28, 161)
+                axon_sys::scope_create(host.scope, 4608 << 10, 72, 56, 320)
                     .inspect_err(|error| axon_rt::println!("tmpfs: resident scope: {error:?}"))?,
             )
         };
@@ -381,6 +530,7 @@ impl TmpOwner {
                 }
             };
         let mut resident = Resident {
+            worker: None,
             mapping: None,
             ready: None,
             process,
@@ -410,7 +560,7 @@ impl TmpOwner {
 
     pub fn detach(&mut self, host: &mut Services) -> Result<(), Status> {
         let mut resident = self.resident.take().ok_or(Status::BAD_STATE)?;
-        self.stream.take();
+        self.stream_end.take();
         let mapping = resident.mapping.take();
         let result = resident.close();
         if let Some(lease) = mapping
@@ -510,7 +660,7 @@ impl TmpOwner {
         let pager = RefCell::default();
         let barrier = RefCell::default();
         let left_server = TmpNode {
-            stream_group: group,
+            remote_stream: None,
             host: &host_cell,
             pager: &pager,
             stream: &RefCell::default(),
@@ -519,7 +669,7 @@ impl TmpOwner {
             read_only: left.read_only,
         };
         let right_server = TmpNode {
-            stream_group: group,
+            remote_stream: None,
             host: &host_cell,
             pager: if left.id == right.id {
                 &pager
@@ -629,7 +779,7 @@ impl TmpOwner {
             return Err(Status::BAD_STATE);
         };
         Ok(Ok(Self {
-            stream: RefCell::default(),
+            stream_end: RefCell::default(),
             resident: None,
             client: node::NodeClient {
                 slot: Slot::new(reactor, slot),
@@ -714,7 +864,12 @@ impl TmpOwner {
         Ok(result.unwrap_or_else(|error| error))
     }
 
-    pub fn perform(&mut self, host: &mut Services, operation: Operation) -> Result<String, Status> {
+    pub fn perform(
+        &mut self,
+        host: &mut Services,
+        image: &[u8],
+        operation: Operation,
+    ) -> Result<String, Status> {
         let mapping = matches!(operation, Operation::Map);
         let unmapping = matches!(operation, Operation::Unmap);
         let lease = if mapping && self.resident.is_some() {
@@ -737,11 +892,8 @@ impl TmpOwner {
         let server = TmpNode {
             host: &RefCell::new(&mut *host),
             pager: lease.as_ref().map_or(&local, |lease| &lease.pager),
-            stream: &self.stream,
-            stream_group: self
-                .resident
-                .as_ref()
-                .map_or(self.scope.as_handle(), |client| client.scope.as_handle()),
+            stream: &RefCell::default(),
+            remote_stream: self.resident.as_ref().map(|_| &self.stream_end),
             group: lease
                 .as_ref()
                 .map_or(self.scope.as_handle(), |lease| lease.scope.as_handle()),
@@ -749,11 +901,14 @@ impl TmpOwner {
             read_only: self.read_only,
         };
         let result = if let Some(resident) = self.resident.as_mut() {
-            let result = resident.request(&mut self.runtime, &server, operation);
-            let progress = server.poll_stream();
-            if resident.ready.is_none() || progress.is_err() {
+            let result = resident.execute(&mut self.runtime, &server, image, operation);
+            if resident.ready.is_none()
+                || resident
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.ready.is_none())
+            {
                 self.detach(host)?;
-                progress?;
             } else if result.is_ok() {
                 if mapping {
                     resident.mapping = lease.clone();
