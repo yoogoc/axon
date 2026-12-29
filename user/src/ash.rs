@@ -182,6 +182,9 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                 "cat" => {
                     crate::file_pager::cat(&mut host, arg.trim()).map_err(|_| Status::BAD_STATE)?
                 }
+                "ls" if host.processes.supervision("vfs.root").is_some() => {
+                    crate::file_pager::ls(&mut host, arg.trim()).map_err(|_| Status::BAD_STATE)?
+                }
                 "ls" | "cd" | "pwd" | "mount" => host
                     .files
                     .command(cmd, arg.trim(), &mut host.console)
