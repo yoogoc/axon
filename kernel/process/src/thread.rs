@@ -6,6 +6,8 @@ use axon_hal::{frame::FrameSource, paging::PageTable, sync::SpinLock};
 use axon_kmem::accounted::BlockAllocator;
 use axon_object::{
     KernelObject, ObjectBase, ObjectHeader,
+    notification::Subscriptions,
+    port::Port,
     scope::{Scope, ScopeBudget, ScopedArc},
 };
 
@@ -93,6 +95,7 @@ struct Shared<
     name: [u8; 64],
     name_len: u8,
     header: ObjectHeader<A>,
+    termination: Subscriptions<A>,
 }
 impl<
     A: BlockAllocator + Send + Sync + 'static,
@@ -107,8 +110,13 @@ impl<
         state.registers = None;
         state.exception = None;
         state.phase = ThreadState::Terminated;
-        // SignalState is atomic-only; publication is serialized with state.
-        self.header.signals().update(0, signals::TERMINATED);
+        self.termination
+            .mark(signals::TERMINATED, || {
+                self.header.signals().update(0, signals::TERMINATED);
+            })
+            .expect("thread termination subscriptions remain open");
+        drop(state);
+        self.termination.flush();
         code
     }
 }
@@ -203,6 +211,7 @@ impl<
                     budget: owner.budget(),
                     name: stored_name,
                     name_len: name.len() as u8,
+                    termination: Subscriptions::new(owner, header.base().info().koid),
                     header,
                 })?;
                 let runner = ThreadRunner {
@@ -220,6 +229,18 @@ impl<
             },
             publish,
         )
+    }
+    pub fn bind_termination(&self, port: &ScopedArc<Port<A>, A>, key: u64) -> Result<(), Status> {
+        self.shared.termination.bind(
+            port,
+            signals::TERMINATED,
+            key,
+            true,
+            self.shared.header.signals(),
+        )
+    }
+    pub fn unbind_termination(&self, port: &ScopedArc<Port<A>, A>, key: u64) -> Result<(), Status> {
+        self.shared.termination.unbind(port, key)
     }
     pub fn name(&self) -> &str {
         core::str::from_utf8(&self.shared.name[..usize::from(self.shared.name_len)]).unwrap()

@@ -211,11 +211,15 @@ impl TmpOwner {
     }
 
     pub fn unlink(&mut self, host: &mut Services) -> Result<String, Status> {
+        if self.read_only {
+            return Err(Status::ACCESS_DENIED);
+        }
         let scope = unsafe {
             OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 256 << 10, 8, 0, 0)?)
         };
         let reactor = self.runtime.reactor();
-        let session = Session::new(host, scope.as_handle(), axon_realmd::RealmId::ROOT)?;
+        let mut session = Session::new(host, scope.as_handle(), axon_realmd::RealmId::ROOT)?;
+        session.unlink_target = Some(self.id);
         let filesystem = Endpoint::new(&reactor, &session.filesystem, 1)?;
         let directory = Endpoint::new(&reactor, &session.directory.endpoint, 1)?;
         let client = fs::FilesystemClient {

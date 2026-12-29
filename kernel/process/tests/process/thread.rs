@@ -122,6 +122,35 @@ fn failed_thread_publication_cancels_runtime_and_refunds_attachment() {
 }
 
 #[test]
+fn termination_port_supports_cancellation_and_late_binding() {
+    let backend = backend();
+    let parent = parent(&backend);
+    let created = create(&parent).unwrap();
+    let (thread, sink) = make(&created, false);
+    let port = axon_object::port::Port::new(&parent, 2).unwrap();
+    thread.bind_termination(&port, 1).unwrap();
+    thread.unbind_termination(&port, 1).unwrap();
+    thread.bind_termination(&port, 2).unwrap();
+    thread.start(123).unwrap();
+    let mut runner = sink.lock().unwrap().take().unwrap();
+    assert_eq!(runner.resume(), Ok(123));
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    backend.fail(true);
+    runner.finish(0);
+    backend.fail(false);
+    thread.bind_termination(&port, 3).unwrap();
+    for key in [2, 3] {
+        let packet = port.try_recv().unwrap();
+        assert_eq!(packet.key, key);
+        assert_eq!(packet.signals, signals::TERMINATED);
+        assert_eq!(packet.data[0], thread.koid().as_raw());
+    }
+    assert_eq!(port.try_recv(), Err(Status::SHOULD_WAIT));
+    drop((thread, sink, created, port));
+    recovered(parent, backend);
+}
+
+#[test]
 fn thread_start_park_edit_kick_and_last_exit_close_the_process() {
     let backend = backend();
     let parent = parent(&backend);

@@ -101,7 +101,8 @@ impl Files {
                     self.tmp.swap_remove(index);
                     return Ok(format!("closed {id}"));
                 }
-                ("unlink", None, None, None) => return self.tmp[index].1.unlink(host),
+                ("unlink", None, None, None) => return Ok("file: unlink requires --approve".into()),
+                ("unlink", Some("--approve"), None, None) => return self.tmp[index].1.unlink(host),
                 (method, Some(offset), Some(value), None) => operation(method, offset, value)?,
                 _ => return Err(Status::INVALID_ARGS),
             };
