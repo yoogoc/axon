@@ -72,6 +72,17 @@ pub fn read<D: BlockDevice>(
     }
 }
 
+pub fn size<D: BlockDevice>(fs: &mut FilesystemProvider<D>, file: &File) -> Result<u64, RootError> {
+    match (fs, file) {
+        (FilesystemProvider::Ext4(fs), File::Ext4(number)) => fs
+            .inode(*number)
+            .map(|inode| inode.size)
+            .map_err(ext4_error),
+        (FilesystemProvider::Fat16(_), File::Fat16(file)) => Ok(file.size()),
+        _ => Err(RootError::Io),
+    }
+}
+
 pub fn read_path<D: BlockDevice>(
     fs: &mut FilesystemProvider<D>,
     path: &str,
