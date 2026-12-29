@@ -1,6 +1,7 @@
 use crate::writeback::{DirtyPages, WritebackWorker, drain};
 use alloc::sync::Arc;
 use axon_abi::{Handle, Instant, Status};
+use axon_rt::executor::Runtime;
 use axon_sys::OwnedHandle;
 use axon_vfsd::tmpfs::FileData;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -125,7 +126,6 @@ extern "C" fn entry(pointer: u64, _: u64) -> ! {
         *shared.result.lock() = Err(error);
     }
     let _ = shared.publish(EXITED);
-    STARTED.store(false, Ordering::Release);
     drop(shared);
     unsafe {
         let _ = axon_sys::thread_exit();
@@ -167,7 +167,7 @@ impl Queue {
 
 pub struct Thread {
     queue: Queue,
-    _thread: OwnedHandle,
+    thread: OwnedHandle,
 }
 
 impl Thread {
@@ -175,6 +175,14 @@ impl Thread {
         if STARTED.swap(true, Ordering::AcqRel) {
             return Err(Status::BAD_STATE);
         }
+        let result = Self::launch(process);
+        if result.is_err() {
+            STARTED.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    fn launch(process: Handle) -> Result<Self, Status> {
         let shared = Arc::new(Shared {
             state: AtomicU32::new(IDLE),
             batch: Mutex::new(None),
@@ -198,12 +206,11 @@ impl Thread {
                 0,
             ) {
                 drop(Arc::from_raw(pointer));
-                STARTED.store(false, Ordering::Release);
                 return Err(error);
             }
             Ok(Self {
                 queue: Queue(shared),
-                _thread: thread,
+                thread,
             })
         }
     }
@@ -212,14 +219,18 @@ impl Thread {
         self.queue.clone()
     }
 
-    pub fn stop(self) -> Result<(), Status> {
+    pub fn stop(self, runtime: &mut Runtime) -> Result<(), Status> {
         let shared = &self.queue.0;
         let deadline = crate::plugin_process::deadline()?;
         shared.wait(READY, deadline)?;
         if shared.state.load(Ordering::Acquire) != EXITED {
             shared.publish(STOP)?;
-            shared.wait(STOP, deadline)?;
         }
+        let reactor = runtime.reactor();
+        runtime.block_on(reactor.timeout(
+            reactor.wait_signals(&self.thread, axon_abi::signals::TERMINATED),
+            deadline,
+        ))???;
         let result = *shared.result.lock();
         STARTED.store(false, Ordering::Release);
         result
