@@ -560,7 +560,7 @@ pub fn ls(host: &mut crate::services::Services, arg: &str) -> core::fmt::Result 
     let call = remote.client.readdir(root::ReaddirRequest {
         path,
         cookie: 0,
-        limit: 128,
+        limit: 12,
     });
     let result = host
         .runtime
