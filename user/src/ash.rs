@@ -30,6 +30,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                 "" => {}
                 "help" => {
                     host.console.send(b"file create /tmp/name | file write <id> <offset> <hex-bytes> | file exchange <id-a> <id-b> (tmpfs only)\r\n")?;
+                    host.console.send(b"file exchange <id-a> <id-b> map-write <offset> <hex> map-write <offset> <hex> (same inode, disjoint ranges)\r\n")?;
                     host.console
                         .send(b"file unlink <id> --approve (tmpfs only)\r\n")?;
                     host.console

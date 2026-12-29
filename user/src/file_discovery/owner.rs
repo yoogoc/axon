@@ -16,7 +16,7 @@ use axon_axi::{
 use axon_boot::elf::Elf;
 use axon_rt::{
     axi::Slot,
-    executor::{Endpoint, Reactor, Runtime, join2},
+    executor::{DeferredReply, Endpoint, Reactor, Runtime, join2},
     ipc,
 };
 use axon_sys::OwnedHandle;
@@ -59,12 +59,13 @@ pub enum Operation {
     Read { offset: u64, len: u32 },
     FaultRead { offset: u64, len: u32 },
     Write { offset: u64, data: Bytes },
+    MapWrite { offset: u64, data: Bytes },
 }
 
 impl Operation {
     async fn call(self, client: &mut node::NodeClient<Slot>) -> Result<String, Status> {
         let result = match self {
-            Self::FaultRead { .. } => return Err(Status::INVALID_ARGS),
+            Self::FaultRead { .. } | Self::MapWrite { .. } => return Err(Status::INVALID_ARGS),
             Self::Read { offset, len } => client
                 .read(node::ReadRequest { offset, len })
                 .await
@@ -86,6 +87,8 @@ struct NodeProcess {
     protocol: u32,
 }
 
+type Barrier = RefCell<Option<(DeferredReply, alloc::vec::Vec<u8>)>>;
+
 impl NodeProcess {
     fn start(group: Handle, image: &Elf<'_>, operation: Operation) -> Result<Self, Status> {
         let (protocol, payload) = match operation {
@@ -99,6 +102,10 @@ impl NodeProcess {
             ),
             Operation::Write { offset, data } => (
                 file_call::NODE_WRITE,
+                node::WriteRequest { offset, data }.encode_with_handles(0),
+            ),
+            Operation::MapWrite { offset, data } => (
+                file_call::NODE_MAP_WRITE,
                 node::WriteRequest { offset, data }.encode_with_handles(0),
             ),
         };
@@ -118,10 +125,14 @@ impl NodeProcess {
         &self,
         reactor: &Reactor,
         server: &TmpNode<'_, '_>,
+        barrier: &Barrier,
     ) -> Result<String, Status> {
         let endpoint = Endpoint::new(reactor, &self.endpoint, 1)?;
         let exceptions = async {
             loop {
+                if let Some(pager) = server.pager.borrow_mut().as_mut() {
+                    pager.tick(&mut server.host.borrow_mut().files.tmp)?;
+                }
                 match self.child.exception(Instant(0)) {
                     Ok(Some(report)) => return Ok(format!("file: client fault {:?}", report.kind)),
                     Ok(None) | Err(Status::BAD_HANDLE | Status::PEER_CLOSED) => {
@@ -133,7 +144,7 @@ impl NodeProcess {
         };
         let work = async {
             axon_rt::select! {
-                result = self.report(reactor) => result,
+                result = self.report(reactor, barrier) => result,
                 result = exceptions => result,
                 result = endpoint.serve_resources(|request| reply(server, request)) => result.and(Err(Status::BAD_STATE)),
             }
@@ -141,7 +152,36 @@ impl NodeProcess {
         reactor.timeout(work, deadline()?).await?
     }
 
-    async fn report(&self, reactor: &Reactor) -> Result<String, Status> {
+    async fn report(&self, reactor: &Reactor, barrier: &Barrier) -> Result<String, Status> {
+        if self.protocol == file_call::NODE_MAP_WRITE {
+            reactor
+                .wait_signals(&self.child.endpoint, signals::READABLE)
+                .await?;
+            let mut frame = vec![0; MAX_FRAME];
+            let packet = ipc::reply_recv(
+                self.child.endpoint.as_handle(),
+                None,
+                &mut frame,
+                Instant(0),
+            )?;
+            let header = MsgHeader {
+                protocol: self.protocol,
+                method: 3,
+                len: 12,
+                ..Default::default()
+            };
+            if packet.header != header {
+                return Err(Status::PROTOCOL_MISMATCH);
+            }
+            let reply = DeferredReply::take()?;
+            let mut waiting = barrier.borrow_mut();
+            if let Some((peer, range)) = waiting.take() {
+                peer.send(header, plain(packet.payload.to_vec()))?;
+                reply.send(header, plain(range))?;
+            } else {
+                *waiting = Some((reply, packet.payload.to_vec()));
+            }
+        }
         reactor
             .wait_signals(&self.child.endpoint, signals::READABLE)
             .await?;
@@ -180,9 +220,50 @@ impl TmpOwner {
         image: &[u8],
         operations: [Operation; 2],
     ) -> Result<(String, String), Status> {
+        let mapped = operations
+            .iter()
+            .any(|op| matches!(op, Operation::MapWrite { .. }));
+        let mut pages = 320;
+        if mapped {
+            let mut ranges = [0..0, 0..0];
+            if left.id != right.id || left.read_only || right.read_only {
+                return Err(Status::INVALID_ARGS);
+            }
+            let file = host
+                .files
+                .tmp
+                .file(left.id)
+                .map_err(|_| Status::NOT_FOUND)?;
+            let size = file.data.borrow().len() as u64;
+            pages += size.div_ceil(crate::writeback_thread::PAGE);
+            if *file.mode.borrow() & 0o600 != 0o600 {
+                return Err(Status::ACCESS_DENIED);
+            }
+            for (op, range) in operations.iter().zip(&mut ranges) {
+                let Operation::MapWrite { offset, data } = op else {
+                    return Err(Status::INVALID_ARGS);
+                };
+                let end = offset
+                    .checked_add(data.0.len() as u64)
+                    .ok_or(Status::INVALID_ARGS)?;
+                if end > size || data.0.is_empty() {
+                    return Err(Status::INVALID_ARGS);
+                }
+                *range = *offset..end;
+            }
+            if ranges[0].start < ranges[1].end && ranges[1].start < ranges[0].end {
+                return Err(Status::INVALID_ARGS);
+            }
+        }
         let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
         let scope = unsafe {
-            OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 4608 << 10, 64, 56, 320)?)
+            OwnedHandle::from_raw(axon_sys::scope_create(
+                host.scope,
+                4608 << 10,
+                64,
+                56,
+                pages,
+            )?)
         };
         let result = Self::run_pair(left, right, host, scope.as_handle(), &image, operations);
         unsafe { axon_sys::scope_dispose(scope.as_handle(), Instant(0))? };
@@ -202,9 +283,11 @@ impl TmpOwner {
         let second = NodeProcess::start(group, image, second)?;
         let reactor = left.runtime.reactor();
         let host_cell = RefCell::new(host);
+        let pager = RefCell::default();
+        let barrier = RefCell::default();
         let left_server = TmpNode {
             host: &host_cell,
-            pager: &RefCell::default(),
+            pager: &pager,
             stream: &RefCell::default(),
             group,
             id: left.id,
@@ -212,16 +295,24 @@ impl TmpOwner {
         };
         let right_server = TmpNode {
             host: &host_cell,
-            pager: &RefCell::default(),
+            pager: if left.id == right.id {
+                &pager
+            } else {
+                &RefCell::default()
+            },
             stream: &RefCell::default(),
             group,
             id: right.id,
             read_only: right.read_only,
         };
-        let (first, second) = left.runtime.block_on(Box::pin(join2(
-            first.supervise(&reactor, &left_server),
-            second.supervise(&reactor, &right_server),
-        )))?;
+        let result = left.runtime.block_on(Box::pin(join2(
+            first.supervise(&reactor, &left_server, &barrier),
+            second.supervise(&reactor, &right_server, &barrier),
+        )));
+        if let Some(mut source) = pager.into_inner() {
+            source.shutdown(&mut host_cell.borrow_mut().files.tmp)?;
+        }
+        let (first, second) = result?;
         let failure = |error| format!("file: {error:?}");
         Ok((
             first.unwrap_or_else(failure),
