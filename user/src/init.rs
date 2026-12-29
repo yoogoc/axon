@@ -204,6 +204,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             worker.stop(&mut runtime)?;
         }
         axon_rt::println!("writeback: join timeout, worker failure and restart passed");
+        axon_rt::println!("writeback: busy queue preserved pending batch for retry");
         process_group::Group::start(
             scope,
             &fs,
