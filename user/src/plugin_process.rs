@@ -276,10 +276,7 @@ impl PluginProcess {
     ) -> Result<Self, Status> {
         let needs_bootstrap = matches!(startup, Startup::Instance(..) | Startup::Client { .. });
         let node_client = matches!(startup, Startup::Client { .. })
-            && matches!(
-                protocol as u32,
-                crate::file_call::NODE_READ | crate::file_call::NODE_WRITE
-            );
+            && crate::file_call::node_protocol(protocol as u32);
         let len = name.len() as u64;
         let name = name.as_ptr() as u64;
         // SAFETY: the child has a fresh address space. Adopt every new handle

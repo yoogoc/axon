@@ -207,6 +207,17 @@ impl Files {
         if left == right {
             return Err(Status::INVALID_ARGS);
         }
+        let paired_operation = |method: &str, offset: &str, value: &str| {
+            if method == "fault-read" {
+                let range = parse_range(offset, value)?;
+                Ok(Operation::FaultRead {
+                    offset: range.offset,
+                    len: range.len,
+                })
+            } else {
+                operation(method, offset, value)
+            }
+        };
         let operations = match words.next() {
             None => [
                 operation("write", "0", "4c4c")?,
@@ -214,8 +225,8 @@ impl Files {
             ],
             Some(method) => {
                 let mut next = || words.next().ok_or(Status::INVALID_ARGS);
-                let first = operation(method, next()?, next()?)?;
-                let second = operation(next()?, next()?, next()?)?;
+                let first = paired_operation(method, next()?, next()?)?;
+                let second = paired_operation(next()?, next()?, next()?)?;
                 if words.next().is_some() {
                     return Err(Status::INVALID_ARGS);
                 }

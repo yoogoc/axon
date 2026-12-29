@@ -395,6 +395,14 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
     term.exact("file close 14", "closed 14")?;
     term.exact("file open /tmp/shared", "opened 15")?;
     let paired = settled_scope(term)?;
+    term.exact(
+        "file exchange 13 15 fault-read 0 2 write 0 4344",
+        "[WARN ] supervised EL0 exception: Breakpoint\r\nparallel 13/15: file: client fault Breakpoint; wrote 2",
+    )?;
+    term.exact("file read 13 0 2", "[67, 68]")?;
+    if settled_scope(term)? != paired {
+        return Err("faulted Node client retained scope charges".into());
+    }
     term.exact("file exchange 13 15", "parallel 13/15: wrote 2; wrote 2")?;
     term.exact(
         "file exchange 15 13 read 2 2 read 0 2",
