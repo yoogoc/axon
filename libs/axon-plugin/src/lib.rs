@@ -250,6 +250,7 @@ impl<P: ?Sized + 'static> Client<P> {
 /// Realmd grants separate import and export lists; sharing a local host
 /// registry is not permission to resolve every installed service.
 pub struct Ctx {
+    failure: FailureSignal,
     imports: Vec<process::Import>,
     resources: Vec<axon_sys::OwnedHandle>,
     providers: Vec<process::Provider>,
@@ -264,6 +265,20 @@ pub struct Ctx {
     disposed: Cell<bool>,
     effects: Effects,
 }
+
+#[derive(Clone, Default)]
+pub struct FailureSignal(Rc<Cell<bool>>);
+
+impl FailureSignal {
+    pub fn fail(&self) {
+        self.0.set(true);
+    }
+
+    pub fn failed(&self) -> bool {
+        self.0.get()
+    }
+}
+
 impl Drop for Ctx {
     fn drop(&mut self) {
         self.dispose();
@@ -291,6 +306,7 @@ impl Ctx {
             reactor: None,
             config: None,
             disposed: Cell::new(false),
+            failure: FailureSignal::default(),
             effects: Effects::default(),
         }
     }
@@ -316,6 +332,9 @@ impl Ctx {
     }
     pub fn is_disposed(&self) -> bool {
         self.disposed.get()
+    }
+    pub fn failure_signal(&self) -> FailureSignal {
+        self.failure.clone()
     }
 
     pub fn region(&self) -> Result<axon_abi::Handle, Error> {

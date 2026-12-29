@@ -33,6 +33,41 @@ pub trait State {
 }
 impl State for () {}
 
+fn active_health(ctx: &Ctx) -> Health {
+    if ctx.is_disposed() {
+        Health::Failed {
+            reason: "inactive".into(),
+        }
+    } else if ctx.failure.failed() {
+        Health::Failed {
+            reason: "worker failed".into(),
+        }
+    } else {
+        Health::Healthy
+    }
+}
+
+#[test]
+fn worker_failure_is_latched_per_generation_until_supervised_cleanup() {
+    let ctx = Ctx::new(&[]);
+    let worker = ctx.failure_signal();
+    let cleanup = Rc::new(core::cell::Cell::new(0));
+    let count = cleanup.clone();
+    ctx.effect(move || count.set(count.get() + 1)).unwrap();
+    assert!(matches!(active_health(&ctx), Health::Healthy));
+    worker.fail();
+    worker.fail();
+    assert!(matches!(active_health(&ctx), Health::Failed { reason } if reason == "worker failed"));
+    assert_eq!(cleanup.get(), 0);
+    ctx.dispose();
+    ctx.dispose();
+    assert_eq!(cleanup.get(), 1);
+    assert!(matches!(active_health(&ctx), Health::Failed { reason } if reason == "inactive"));
+    let replacement = Ctx::new(&[]);
+    worker.fail();
+    assert!(matches!(active_health(&replacement), Health::Healthy));
+}
+
 enum Phase<P: Plugin> {
     Pending(Box<Ctx>),
     Loading,
@@ -183,7 +218,7 @@ impl<P: Plugin, S: State> InstanceResourceServer<OwnedHandle> for Instance<P, S>
     async fn health(&self, _: Owned<HealthRequest>) -> Owned<HealthResponse> {
         plain(match &*self.phase.borrow() {
             Phase::Pending(_) | Phase::Loading => Health::Starting,
-            Phase::Active(host) if !host.ctx.is_disposed() => Health::Healthy,
+            Phase::Active(host) => active_health(&host.ctx),
             _ => Health::Failed {
                 reason: "inactive".into(),
             },
