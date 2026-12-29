@@ -181,13 +181,15 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
         &mut self,
         namespace: &Namespace,
         arg: &str,
-    ) -> Result<axon_vfsd::Inode, ResolveError> {
-        let number = Self::root_inode(&self.resolve_in(namespace, arg)?)?;
+    ) -> Result<(axon_vfsd::Inode, String), ResolveError> {
+        let resolved = self.resolve_in(namespace, arg)?;
+        let number = Self::root_inode(&resolved)?;
         let file = self.root.inode(number)?;
         if !file.is_file() {
             return Err(Ext4Error::NotFile.into());
         }
-        Ok(file)
+        let path = String::from_utf8(resolved.local_path).map_err(|_| ResolveError::InvalidPath)?;
+        Ok((file, path))
     }
 
     /// Boot verification and file-approved patches trust only the immutable disk.

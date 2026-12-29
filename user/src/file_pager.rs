@@ -2,10 +2,13 @@
 //! nonblocking VMO read; mapped files use a separate source per open and
 //! service faults from another process. The host never faults on itself.
 use crate::files::FileReader;
-use alloc::vec::Vec;
+use crate::root_stream::{MAX_RPC_READ, root};
+use alloc::{rc::Rc, string::String, vec::Vec};
 use axon_abi::{Handle, Instant, PacketKind, Status};
+use axon_rt::axi::Slot;
 use axon_sys::OwnedHandle;
 use axon_vfsd::{BlockDevice, BlockError, Ext4Error, FilesystemProvider, Inode, ResolveError};
+use core::cell::Cell;
 
 const PAGE: u64 = 4096;
 const WINDOW: u64 = PAGE * 4;
@@ -17,6 +20,74 @@ struct Window {
     start: u64,
     vmo: OwnedHandle,
     koid: u64,
+}
+
+struct RemoteRoot {
+    pages: Rc<Cell<u64>>,
+    client: root::RootClient<Slot>,
+    path: String,
+}
+
+trait PageSource {
+    fn fill(&mut self, number: u32, offset: u64, out: &mut [u8]) -> Result<(), ResolveError>;
+}
+
+impl<D: BlockDevice> PageSource for FilesystemProvider<D> {
+    fn fill(&mut self, number: u32, offset: u64, out: &mut [u8]) -> Result<(), ResolveError> {
+        if self.read_at(number, offset, out)? != out.len() {
+            return Err(IO);
+        }
+        Ok(())
+    }
+}
+
+struct OpenSource<'a> {
+    host: &'a mut crate::services::Services,
+    remote: Option<&'a RemoteRoot>,
+}
+
+impl PageSource for OpenSource<'_> {
+    fn fill(&mut self, number: u32, offset: u64, out: &mut [u8]) -> Result<(), ResolveError> {
+        let Some(remote) = self.remote else {
+            return self.host.files.root.fill(number, offset, out);
+        };
+        remote
+            .load(&mut self.host.runtime, offset, out)
+            .map_err(|_| IO)
+    }
+}
+
+impl RemoteRoot {
+    fn load(
+        &self,
+        runtime: &mut axon_rt::executor::Runtime,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(), Status> {
+        let reactor = runtime.reactor();
+        let deadline = crate::plugin_process::deadline()?;
+        for (index, chunk) in out.chunks_mut(MAX_RPC_READ as usize).enumerate() {
+            let call = self.client.read(root::ReadRequest {
+                path: self.path.clone(),
+                offset: offset + index as u64 * u64::from(MAX_RPC_READ),
+                len: chunk.len() as u32,
+            });
+            let bytes = runtime
+                .block_on(reactor.timeout(call, deadline))
+                .flatten()?
+                .map_err(|error| match error {
+                    axon_axi::rpc::CallError::Transport(status) => status,
+                    _ => Status::PROTOCOL_MISMATCH,
+                })?
+                .map_err(|_| Status::BAD_STATE)?;
+            if bytes.0.len() != chunk.len() {
+                return Err(Status::PROTOCOL_MISMATCH);
+            }
+            chunk.copy_from_slice(&bytes.0);
+        }
+        self.pages.set(self.pages.get().saturating_add(1));
+        Ok(())
+    }
 }
 
 pub struct FilePager {
@@ -82,23 +153,20 @@ impl FilePager {
         })
     }
 
-    fn load<D: BlockDevice>(
+    fn load(
         &mut self,
-        root: &mut FilesystemProvider<D>,
+        root: &mut impl PageSource,
         file: Inode,
         offset: u64,
     ) -> Result<(), ResolveError> {
         self.scratch.fill(0);
         let expected = (file.size - offset).min(PAGE) as usize;
-        if root.read_at(file.number, offset, &mut self.scratch)? != expected {
-            return Err(IO);
-        }
-        Ok(())
+        root.fill(file.number, offset, &mut self.scratch[..expected])
     }
 
-    fn serve<D: BlockDevice>(
+    fn serve(
         &mut self,
-        root: &mut FilesystemProvider<D>,
+        root: &mut impl PageSource,
         file: Inode,
         window: &Window,
         expected: Option<u64>,
@@ -136,9 +204,9 @@ impl FilePager {
         Ok(Some(disk_offset))
     }
 
-    fn read_page<D: BlockDevice>(
+    fn read_page(
         &mut self,
-        root: &mut FilesystemProvider<D>,
+        root: &mut impl PageSource,
         file: Inode,
         window: &Window,
         offset: u64,
@@ -180,16 +248,42 @@ impl FilePager {
 
 /// The open file owns a sparse source independently of the read cache's MRU.
 pub struct MappedFile {
+    remote: Option<RemoteRoot>,
     window: Window,
     file: Inode,
     pager: FilePager,
 }
 
 impl MappedFile {
-    pub fn open(scope: Handle, file: Inode) -> Result<Self, Status> {
+    pub fn open(
+        scope: Handle,
+        file: Inode,
+        path: String,
+        host: &crate::services::Services,
+    ) -> Result<Self, Status> {
         let pager = FilePager::new(scope)?;
+        let remote = if let Some(slot) = host.processes.slot("vfs.root") {
+            use axon_abi::Rights;
+            if axon_rt::axi::protocol_id(slot)? != root::PROTOCOL_ID {
+                return Err(Status::PROTOCOL_MISMATCH);
+            }
+            let client = root::RootClient {
+                slot: Slot::new(
+                    host.runtime.reactor(),
+                    slot.restrict(Rights::WRITE | Rights::INSPECT)?,
+                ),
+            };
+            Some(RemoteRoot {
+                pages: host.remote_pages.clone(),
+                client,
+                path,
+            })
+        } else {
+            None
+        };
         let window = pager.source(file.number, 0, file.size)?;
         Ok(Self {
+            remote,
             window,
             file,
             pager,
@@ -202,9 +296,9 @@ impl MappedFile {
 
     /// Node.read and mmap share this open's resident pages. A miss is
     /// serviced synchronously, never by blocking on our own mapping.
-    pub fn read<D: BlockDevice>(
+    pub fn read(
         &mut self,
-        root: &mut FilesystemProvider<D>,
+        host: &mut crate::services::Services,
         offset: u64,
         out: &mut [u8],
     ) -> Result<(), ResolveError> {
@@ -216,7 +310,10 @@ impl MappedFile {
             let pos = offset + done as u64;
             let count = (out.len() - done).min((PAGE - pos % PAGE) as usize);
             self.pager.read_page(
-                root,
+                &mut OpenSource {
+                    host,
+                    remote: self.remote.as_ref(),
+                },
                 self.file,
                 &self.window,
                 pos,
@@ -231,11 +328,18 @@ impl MappedFile {
         self.pager.supplied
     }
 
-    pub fn poll<D: BlockDevice>(
-        &mut self,
-        root: &mut FilesystemProvider<D>,
-    ) -> Result<Option<u64>, ResolveError> {
-        self.pager.serve(root, self.file, &self.window, None)
+    pub fn poll(&mut self, host: &mut crate::services::Services) -> Result<Option<u64>, Status> {
+        self.pager
+            .serve(
+                &mut OpenSource {
+                    host,
+                    remote: self.remote.as_ref(),
+                },
+                self.file,
+                &self.window,
+                None,
+            )
+            .map_err(|_| Status::BAD_STATE)
     }
 }
 

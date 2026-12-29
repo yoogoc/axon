@@ -86,11 +86,15 @@ fn fat_root_switches_namespace_and_serves_resolved_file_ids() {
     server.command("mount", "", &mut listing).unwrap();
     assert_eq!(listing, "dev.blk.0 on / type fat16 (ro)\r\n");
     let namespace = server.namespace.clone();
-    let file = server.open_regular(&namespace, "/etc/motd").unwrap();
+    let (file, path) = server.open_regular(&namespace, "/etc/motd").unwrap();
+    assert_eq!(path, "/etc/motd");
     assert_eq!((file.number, file.size), (35 * 16, 513));
     assert!(file.is_file());
     reads.borrow_mut().clear();
-    assert_eq!(server.open_regular(&namespace, "/ETC/MOTD"), Ok(file));
+    assert_eq!(
+        server.open_regular(&namespace, "/ETC/MOTD"),
+        Ok((file, "/ETC/MOTD".into()))
+    );
     assert!(reads.borrow().is_empty());
     let mut out = [0; 2];
     assert_eq!(server.read_root_file("/etc/motd", 511, &mut out), Ok(2));
