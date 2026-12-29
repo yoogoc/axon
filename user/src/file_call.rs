@@ -9,6 +9,9 @@ pub const NODE_MAP: u32 = 0x4e4d_4150;
 pub const NODE_MAP_READ: u32 = 0x4e4d_5244;
 pub const NODE_UNMAP: u32 = 0x4e55_4d50;
 pub const NODE_MAP_WRITE: u32 = 0x4e4d_5752;
+pub const NODE_SUBMIT_READ: u32 = 0x4e53_5244;
+pub const NODE_SUBMIT_WRITE: u32 = 0x4e53_5752;
+pub const NODE_NEXT: u32 = 0x4e4e_5854;
 pub const NODE_FAULT_READ: u32 = 0x4e46_5244;
 pub fn node_protocol(protocol: u32) -> bool {
     matches!(

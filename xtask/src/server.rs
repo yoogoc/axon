@@ -358,6 +358,35 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
         return Err("detached clients retained scope charges".into());
     }
     println!("RESIDENT NODE PASS: cross-command writes, independent detach and Scope recovery");
+    term.exact("file attach 1", "attached 1")?;
+    term.exact("file attach 2", "attached 2")?;
+    term.exact("file next 1", "file: Status(-6)")?;
+    term.exact("file mmap 1", "mapped")?;
+    term.exact("file submit-write 1 4095 5152", "queued pending=1")?;
+    term.exact("file map-read 1 4095 2", "[81, 82]")?;
+    term.exact("file munmap 1", "unmapped")?;
+    term.exact("file submit 1 4095 2", "queued pending=2")?;
+    term.exact("file submit 1 4096 1", "queued pending=3")?;
+    term.exact("file submit 1 4095 1", "queued pending=4")?;
+    term.exact("file submit 1 4095 1", "file: Status(-8)")?;
+    term.exact("file submit-write 2 4097 53", "queued pending=1")?;
+    term.exact("file next 1", "wrote 2")?;
+    term.exact("file submit 2 4095 3", "queued pending=2")?;
+    term.exact("file next 1", "[81, 82]")?;
+    term.exact("file next 2", "wrote 1")?;
+    term.exact("file next 1", "[82]")?;
+    term.exact("file detach 1", "detached 1")?;
+    term.exact("file next 2", "[81, 82, 83]")?;
+    term.exact("file submit 2 4096 2", "queued pending=1")?;
+    term.exact("file next 2", "[82, 83]")?;
+    term.exact("file next 2", "file: Status(-6)")?;
+    term.exact("file detach 2", "detached 2")?;
+    if settled_scope(&mut term)? != idle {
+        return Err("resident streams retained Scope charges after detach".into());
+    }
+    println!(
+        "RESIDENT STREAM PASS: independent FIFO, backpressure, pending detach and Scope recovery"
+    );
     let resident_batches = batches(&mut term)?;
     term.exact("file attach 1", "attached 1")?;
     term.exact("file attach 2", "attached 2")?;

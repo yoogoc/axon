@@ -186,7 +186,20 @@ file read 1 0 4
 
 `fault-read` 在对应的隔离客户端成功读取后触发断点。另一端应返回 `wrote 2`，原句柄应读到 `[65, 65, 67, 68]`。这两次写入不是原子事务。
 
-`file attach 1` 和 `file attach 2` 分别为两个 tmpfs 句柄启动常驻 EL0 客户端。之后的 `file read`、`file write` 在各自的进程中复用 Node Slot，每次只允许一条同步请求。`file detach 1` 释放第一个进程及其路由 Scope，保留句柄并恢复原来的读写路径；`file close 2` 连同第二个客户端一起关闭。每个客户端预留 160 页，资源不足时先 detach 再执行另需创建进程的 `file exchange`。
+`file attach 1` 和 `file attach 2` 分别为两个 tmpfs 句柄启动常驻 EL0 客户端，每个客户端预留 161 页。`file read`、`file write` 复用各自的 Node Slot，同步返回结果。要异步提交读写，可在挂接后运行：
+
+```text
+file submit-write 1 0 5152
+file submit 1 0 2
+file submit 2 2 2
+file next 2
+file next 1
+file next 1
+```
+
+`file submit-write <id> <offset> <hex>` 和 `file submit <id> <offset> <len>` 只确认入队，返回 `queued pending=N`。`file next <id>` 按该客户端的 FIFO 顺序领取结果。上例两个队列互不阻塞，三次领取依次得到 `[67, 68]`、`wrote 2`、`[81, 82]`。每个客户端读写合计最多 4 条未领取请求，满队列再提交返回 `SHOULD_WAIT`（`Status(-8)`），空队列领取返回 `BAD_STATE`（`Status(-6)`）。
+
+`file detach 1` 丢弃该客户端的未领取结果，释放进程及路由 Scope，保留句柄并恢复原来的读写路径；另一端仍可继续领取和提交。`file close 2` 连同第二个客户端一起关闭。资源不足时先 detach 再执行另需创建进程的 `file exchange`。
 
 对同一非空可读写文件执行 `file mmap 1`、`file mmap 2`，再用 `file map-write 1 0 4142` 和 `file map-read 2 0 2` 验证 `[65, 66]`。视图跨命令保留，与普通 Node 读写共享数据。`file munmap 1` 仅解除第一份映射，detach、close 和客户端故障也释放对应视图。最后一个视图释放前不能扩展文件、改变权限、unlink 或对同一文件执行 `file exchange`。
 

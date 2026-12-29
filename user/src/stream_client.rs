@@ -3,10 +3,14 @@ use crate::{
     file_stream::{self, DATA, ENTRIES, Entry, HEADER, decode, encode},
     node::{FsError, IoDone, IoOp, NodeClient, OpenStreamRequest, StreamMode},
 };
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use axon_abi::{Handle, Status, channel::Side, signals};
 use axon_axi::{message::HandleIndex, rpc::Packet};
-use axon_rt::{axi::Slot, channel::MappedChannel, executor::Reactor};
+use axon_rt::{
+    axi::Slot,
+    channel::MappedChannel,
+    executor::{Reactor, Runtime},
+};
 
 async fn open(
     client: &NodeClient<Slot>,
@@ -106,8 +110,7 @@ impl Operation {
         channel.ring_buffer()?.push(&entry)
     }
 
-    fn completion(&self, entry: &Entry) -> Result<Vec<u8>, Status> {
-        use axon_axi::{Message, message::Bytes};
+    fn checked<'a>(&self, entry: &'a Entry) -> Result<(IoDone, &'a [u8]), Status> {
         let done = decode::<IoDone>(entry)?;
         let n = done.transferred as usize;
         let start = HEADER + self.start();
@@ -125,10 +128,16 @@ impl Operation {
         {
             return Err(Status::PROTOCOL_MISMATCH);
         }
+        Ok((done, &entry[start..end]))
+    }
+
+    fn completion(&self, entry: &Entry) -> Result<Vec<u8>, Status> {
+        use axon_axi::{Message, message::Bytes};
+        let (done, bytes) = self.checked(entry)?;
         match self {
             Self::Read(_) => done
                 .error
-                .map_or_else(|| Ok(Bytes(entry[start..end].to_vec())), Err)
+                .map_or_else(|| Ok(Bytes(bytes.to_vec())), Err)
                 .encode_with_handles(0),
             Self::Write(_) => done
                 .error
@@ -136,6 +145,66 @@ impl Operation {
                 .encode_with_handles(0),
         }
         .map_err(|_| Status::PROTOCOL_MISMATCH)
+    }
+}
+
+#[derive(Default)]
+pub struct ResidentStream {
+    channel: Option<MappedChannel>,
+    pending: VecDeque<Operation>,
+}
+
+impl ResidentStream {
+    pub fn submit(
+        &mut self,
+        runtime: &mut Runtime,
+        client: &NodeClient<Slot>,
+        region: Handle,
+        operation: Operation,
+    ) -> Result<usize, Status> {
+        if self.pending.len() >= ENTRIES {
+            return Err(Status::SHOULD_WAIT);
+        }
+        if self.channel.is_none() {
+            self.channel =
+                runtime.block_on(open(client, region, StreamMode::ReadWrite, None))??;
+        }
+        let channel = self.channel.as_mut().ok_or(Status::BAD_STATE)?;
+        operation.submit(channel)?;
+        self.pending.push_back(operation);
+        channel.notify()?;
+        Ok(self.pending.len())
+    }
+
+    pub async fn next(&mut self, reactor: &Reactor) -> Result<String, Status> {
+        let operation = self.pending.front().ok_or(Status::BAD_STATE)?;
+        let channel = self.channel.as_mut().ok_or(Status::BAD_STATE)?;
+        let mut entry = [0; size_of::<Entry>()];
+        receive(reactor, channel, &mut entry).await?;
+        let (done, bytes) = operation.checked(&entry)?;
+        let result = match done.error {
+            Some(error) => format!("file: {error:?}"),
+            None => match operation {
+                Operation::Read(_) => format!("{bytes:?}"),
+                Operation::Write(_) => format!("wrote {}", done.transferred),
+            },
+        };
+        self.pending.pop_front();
+        channel.notify()?;
+        Ok(result)
+    }
+}
+
+async fn receive(
+    reactor: &Reactor,
+    channel: &mut MappedChannel,
+    entry: &mut Entry,
+) -> Result<(), Status> {
+    loop {
+        match channel.ring_buffer()?.pop(entry) {
+            Err(Status::SHOULD_WAIT) => wait(reactor, channel).await?,
+            result => return result,
+        }
     }
 }
 
@@ -154,13 +223,7 @@ pub async fn batch(
     let mut output = alloc::string::String::from("[");
     let mut entry = [0; size_of::<Entry>()];
     for (i, (codec, op)) in ops.iter().enumerate() {
-        loop {
-            match channel.ring_buffer()?.pop(&mut entry) {
-                Ok(()) => break,
-                Err(Status::SHOULD_WAIT) => wait(&reactor, &channel).await?,
-                Err(e) => return Err(e),
-            }
-        }
+        receive(&reactor, &mut channel, &mut entry).await?;
         let body = codec
             .result()
             .decode_with_handles(&op.completion(&entry)?, 0)

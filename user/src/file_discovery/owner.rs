@@ -23,6 +23,7 @@ use axon_sys::OwnedHandle;
 use core::cell::RefCell;
 
 pub struct TmpOwner {
+    stream: RefCell<crate::file_node::FileStream>,
     resident: Option<Resident>,
     client: node::NodeClient<Slot>,
     endpoint: OwnedHandle,
@@ -57,6 +58,9 @@ fn grant<Error: core::fmt::Debug>(
 }
 
 pub enum Operation {
+    SubmitRead { offset: u64, len: u32 },
+    SubmitWrite { offset: u64, data: Bytes },
+    Next,
     Map,
     Unmap,
     MapRead { offset: u64, len: u32 },
@@ -69,6 +73,9 @@ pub enum Operation {
 impl Operation {
     async fn call(self, client: &mut node::NodeClient<Slot>) -> Result<String, Status> {
         let result = match self {
+            Self::SubmitRead { .. } | Self::SubmitWrite { .. } | Self::Next => {
+                return Err(Status::BAD_STATE);
+            }
             Self::FaultRead { .. } => return Err(Status::INVALID_ARGS),
             Self::Map | Self::Unmap | Self::MapRead { .. } | Self::MapWrite { .. } => {
                 return Err(Status::BAD_STATE);
@@ -99,6 +106,15 @@ type Barrier = RefCell<Option<(DeferredReply, alloc::vec::Vec<u8>)>>;
 impl Operation {
     fn encode(self) -> Result<(u32, alloc::vec::Vec<u8>), Status> {
         let (protocol, payload) = match self {
+            Operation::Next => return Ok((file_call::NODE_NEXT, vec![])),
+            Operation::SubmitRead { offset, len } => (
+                file_call::NODE_SUBMIT_READ,
+                node::ReadRequest { offset, len }.encode_with_handles(0),
+            ),
+            Operation::SubmitWrite { offset, data } => (
+                file_call::NODE_SUBMIT_WRITE,
+                node::WriteRequest { offset, data }.encode_with_handles(0),
+            ),
             Operation::Map => return Ok((file_call::NODE_MAP, vec![])),
             Operation::Unmap => return Ok((file_call::NODE_UNMAP, vec![])),
             Operation::MapRead { offset, len } => (
@@ -155,6 +171,7 @@ impl NodeProcess {
         server: &TmpNode<'_, '_>,
     ) -> Result<alloc::string::String, Status> {
         loop {
+            server.poll_stream()?;
             if let Some(pager) = server.pager.borrow_mut().as_mut() {
                 pager.tick(&mut server.host.borrow_mut().files.tmp)?;
             }
@@ -334,6 +351,7 @@ impl Resident {
 
 impl Drop for TmpOwner {
     fn drop(&mut self) {
+        self.stream.take();
         if let Some(resident) = self.resident.take() {
             let _ = resident.close();
         }
@@ -349,7 +367,7 @@ impl TmpOwner {
         let reactor = self.runtime.reactor();
         let scope = unsafe {
             OwnedHandle::from_raw(
-                axon_sys::scope_create(host.scope, 2304 << 10, 32, 28, 160)
+                axon_sys::scope_create(host.scope, 2432 << 10, 41, 28, 161)
                     .inspect_err(|error| axon_rt::println!("tmpfs: resident scope: {error:?}"))?,
             )
         };
@@ -392,6 +410,7 @@ impl TmpOwner {
 
     pub fn detach(&mut self, host: &mut Services) -> Result<(), Status> {
         let mut resident = self.resident.take().ok_or(Status::BAD_STATE)?;
+        self.stream.take();
         let mapping = resident.mapping.take();
         let result = resident.close();
         if let Some(lease) = mapping
@@ -491,6 +510,7 @@ impl TmpOwner {
         let pager = RefCell::default();
         let barrier = RefCell::default();
         let left_server = TmpNode {
+            stream_group: group,
             host: &host_cell,
             pager: &pager,
             stream: &RefCell::default(),
@@ -499,6 +519,7 @@ impl TmpOwner {
             read_only: left.read_only,
         };
         let right_server = TmpNode {
+            stream_group: group,
             host: &host_cell,
             pager: if left.id == right.id {
                 &pager
@@ -608,6 +629,7 @@ impl TmpOwner {
             return Err(Status::BAD_STATE);
         };
         Ok(Ok(Self {
+            stream: RefCell::default(),
             resident: None,
             client: node::NodeClient {
                 slot: Slot::new(reactor, slot),
@@ -715,7 +737,11 @@ impl TmpOwner {
         let server = TmpNode {
             host: &RefCell::new(&mut *host),
             pager: lease.as_ref().map_or(&local, |lease| &lease.pager),
-            stream: &RefCell::default(),
+            stream: &self.stream,
+            stream_group: self
+                .resident
+                .as_ref()
+                .map_or(self.scope.as_handle(), |client| client.scope.as_handle()),
             group: lease
                 .as_ref()
                 .map_or(self.scope.as_handle(), |lease| lease.scope.as_handle()),
@@ -724,8 +750,10 @@ impl TmpOwner {
         };
         let result = if let Some(resident) = self.resident.as_mut() {
             let result = resident.request(&mut self.runtime, &server, operation);
-            if resident.ready.is_none() {
+            let progress = server.poll_stream();
+            if resident.ready.is_none() || progress.is_err() {
                 let _ = self.detach(host);
+                progress?;
             } else if result.is_ok() {
                 if mapping {
                     resident.mapping = lease.clone();

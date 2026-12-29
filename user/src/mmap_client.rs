@@ -156,6 +156,7 @@ fn resident(
         slot: Slot::new(runtime.reactor(), slot),
     };
     let mut mapping = None;
+    let mut stream = stream_client::ResidentStream::default();
     let mut response = Vec::new();
     for sequence in 0..=u64::MAX {
         let header = MsgHeader {
@@ -186,6 +187,7 @@ fn resident(
             region,
             &client,
             &mut mapping,
+            &mut stream,
             protocol,
             payload,
         )
@@ -206,10 +208,28 @@ fn resident_io(
     region: Handle,
     client: &NodeClient<Slot>,
     mapping: &mut Option<mapped_batch::Mapping>,
+    stream: &mut stream_client::ResidentStream,
     protocol: u32,
     payload: &[u8],
 ) -> Result<alloc::string::String, Status> {
     match protocol {
+        file_call::NODE_SUBMIT_READ | file_call::NODE_SUBMIT_WRITE => {
+            let name = if protocol == file_call::NODE_SUBMIT_READ {
+                "read"
+            } else {
+                "write"
+            };
+            let operation = stream_client::Operation::parse(name, payload)?;
+            let pending = stream.submit(runtime, client, region, operation)?;
+            Ok(format!("queued pending={pending}"))
+        }
+        file_call::NODE_NEXT => {
+            if !payload.is_empty() {
+                return Err(Status::INVALID_ARGS);
+            }
+            let reactor = runtime.reactor();
+            runtime.block_on(stream.next(&reactor))?
+        }
         file_call::NODE_MAP | file_call::NODE_UNMAP if !payload.is_empty() => {
             Err(Status::INVALID_ARGS)
         }

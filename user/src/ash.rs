@@ -32,6 +32,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                     host.console.send(
                         b"file attach <id> | file detach <id> (resident tmpfs Node client)\r\n",
                     )?;
+                    host.console.send(b"file submit <id> <offset> <len> | file submit-write <id> <offset> <hex> | file next <id> (attached tmpfs, 4 pending per file, max 448 bytes)\r\n")?;
                     host.console.send(b"file mmap <id> | file map-read <id> <offset> <len> | file map-write <id> <offset> <hex> | file munmap <id> (attached tmpfs)\r\n")?;
                     host.console.send(b"file create /tmp/name | file write <id> <offset> <hex-bytes> | file exchange <id-a> <id-b> (tmpfs only)\r\n")?;
                     host.console.send(b"file exchange <id-a> <id-b> map-write <offset> <hex> map-write <offset> <hex> (same inode, disjoint ranges)\r\n")?;
@@ -40,7 +41,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                     host.console
                         .send(b"file batch <id> <offset> <len>, <id> <offset> <len> ...\r\n")?;
                     host.console.send(
-                        b"file open /path | file read <id> <offset> <len> | file close <id>\r\nfile submit <id> <offset> <len> | file next <id> (2 pending per file, max 448 bytes)\r\n",
+                        b"file open /path | file read <id> <offset> <len> | file close <id>\r\nfile submit <id> <offset> <len> | file next <id> (root volume, 2 pending per file, max 448 bytes)\r\n",
                     )?;
                     host.console.send(
                         b"realm driver replace --approve <key> <generation> original|next\r\n",

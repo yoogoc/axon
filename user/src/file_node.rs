@@ -164,6 +164,7 @@ pub async fn reply(
 const READ_LIMIT: usize = axon_abi::ipc::IPC_BUFFER_BYTES - ReadResponse::WIDTH.next_multiple_of(8);
 
 pub struct TmpNode<'a, 'b> {
+    pub stream_group: Handle,
     pub host: &'a RefCell<&'b mut crate::services::Services>,
     pub pager: &'a RefCell<Option<crate::tmp_pager::TmpPager>>,
     pub group: Handle,
@@ -358,7 +359,7 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
         }
         self.stream
             .borrow_mut()
-            .grant(self.group, host.region, request.body.mode)
+            .grant(self.stream_group, host.region, request.body.mode)
     }
     async fn setattr(&self, request: Owned<SetattrRequest>) -> Owned<SetattrResponse> {
         let update = request.body.update;
