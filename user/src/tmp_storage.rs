@@ -51,6 +51,13 @@ impl Drop for GenerationScope {
 }
 
 impl Worker {
+    fn handles(&self) -> Result<u64, Status> {
+        let child = self.child.as_ref().ok_or(Status::BAD_STATE)?;
+        Ok(crate::services::scope_info(child.scope_handle())?
+            .used
+            .handles)
+    }
+
     fn launch(parent: Handle, image: &[u8]) -> Result<Self, Status> {
         let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
         let scope = unsafe {
@@ -87,6 +94,68 @@ impl Worker {
 }
 
 impl VmoFactory {
+    pub fn registration_pressure(&self) -> Result<usize, Status> {
+        use crate::tmp_storage_wire::LIMIT;
+        let (count, baseline) = {
+            let state = self.state.lock();
+            let worker = state.worker.as_ref().ok_or(Status::PEER_CLOSED)?;
+            (state.entries.len(), worker.handles()?)
+        };
+        if count >= LIMIT {
+            return Err(Status::NO_RESOURCES);
+        }
+        let check = |extra: usize| {
+            let state = self.state.lock();
+            let worker = state.worker.as_ref().ok_or(Status::PEER_CLOSED)?;
+            if state.entries.len() != count + extra || worker.handles()? != baseline + extra as u64
+            {
+                return Err(Status::BAD_STATE);
+            }
+            Ok(())
+        };
+        let mut grants = Vec::with_capacity(LIMIT - count);
+        for index in 0..LIMIT - count {
+            grants.push(
+                self.create(&[index as u8])
+                    .map_err(|_| Status::NO_RESOURCES)?,
+            );
+        }
+        check(grants.len())?;
+        {
+            let state = self.state.lock();
+            let worker = state.worker.as_ref().ok_or(Status::PEER_CLOSED)?;
+            let entry = state.entries.last().ok_or(Status::BAD_STATE)?;
+            match worker.register(&entry.vmo, entry.len) {
+                Err(Status::NO_RESOURCES) => (),
+                Err(error) => return Err(error),
+                Ok(id) => {
+                    worker.request(RELEASE, &id.to_le_bytes(), None, &mut [])?;
+                    return Err(Status::BAD_STATE);
+                }
+            }
+        }
+        check(grants.len())?;
+        drop(grants.pop());
+        check(grants.len())?;
+        let replacement = self.create(&[0xff]).map_err(|_| Status::NO_RESOURCES)?;
+        check(grants.len() + 1)?;
+        let mut value = [0];
+        for (index, grant) in grants.iter().chain([&replacement]).enumerate() {
+            grant.read(0, &mut value).map_err(|_| Status::BAD_STATE)?;
+            let expected = if index == grants.len() {
+                0xff
+            } else {
+                index as u8
+            };
+            if value != [expected] {
+                return Err(Status::BAD_STATE);
+            }
+        }
+        drop((grants, replacement));
+        check(0)?;
+        Ok(LIMIT)
+    }
+
     pub fn start(parent: Handle, image: &'static [u8]) -> Result<Self, Status> {
         let worker = Worker::launch(parent, image)?;
         axon_rt::println!(

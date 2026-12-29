@@ -564,6 +564,16 @@ fn check_storage(term: &mut Terminal, first: u64, second: u64) -> Result<()> {
     term.exact(&format!("file write {second} 0 4243"), "wrote 2")?;
     term.exact(&format!("file write {first} 4096 44"), "wrote 1")?;
     let distinct = settled_scope(term)?;
+    term.exact(
+        "file storage-pressure",
+        "storage slots=17 rejected=1 regranted=1",
+    )?;
+    term.exact(&format!("file read {first} 4095 2"), "[0, 68]")?;
+    term.exact(&format!("file read {second} 0 2"), "[66, 67]")?;
+    if settled_scope(term)? != distinct {
+        return Err("storage registration pressure leaked Scope charges".into());
+    }
+    println!("TMP REGISTRATION PASS: rejected excess grant, reused slot and restored handles");
     term.check("file fault-storage", "storage recovered files=2")?;
     let prefix = format!("file read {first} 0 2");
     let boundary = format!("file read {first} 4095 2");

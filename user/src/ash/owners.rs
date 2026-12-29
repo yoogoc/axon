@@ -77,6 +77,11 @@ impl Files {
     }
 
     fn execute(&mut self, host: &mut Services, image: &[u8], args: &str) -> Result<String, Status> {
+        if args == "storage-pressure" {
+            let storage = host.storage.as_ref().ok_or(Status::NOT_FOUND)?;
+            let slots = storage.registration_pressure()?;
+            return Ok(format!("storage slots={slots} rejected=1 regranted=1"));
+        }
         if args == "fault-storage" {
             let storage = host.storage.as_ref().ok_or(Status::NOT_FOUND)?;
             let files = storage.fault(0)?;

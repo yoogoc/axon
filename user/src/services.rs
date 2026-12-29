@@ -261,7 +261,7 @@ impl axon_realmd::sysgraph::InspectBackend for Host {
     }
 }
 
-fn scope_info(scope: Handle) -> Result<axon_abi::scope_info::ScopeInfo, Status> {
+pub(crate) fn scope_info(scope: Handle) -> Result<axon_abi::scope_info::ScopeInfo, Status> {
     use axon_abi::scope_info::ScopeInfo;
     let mut bytes = [0; ScopeInfo::BYTE_LEN];
     // SAFETY: scope is the boot controller; the output is a complete record.
