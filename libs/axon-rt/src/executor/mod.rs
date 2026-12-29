@@ -25,7 +25,6 @@ pub use select::{Either, select};
 pub use server::{DeferredReply, Endpoint, Request};
 
 pub async fn join2<A, B>(left: impl Future<Output = A>, right: impl Future<Output = B>) -> (A, B) {
-    use core::task::Poll;
     let mut left = pin!(left);
     let mut right = pin!(right);
     let mut left_result = None;
@@ -223,6 +222,30 @@ mod tests {
         cell::Cell,
         future::{pending, poll_fn},
     };
+
+    #[test]
+    fn join_retains_ready_output_and_drops_it_on_cancel() {
+        let value = Rc::new(42);
+        let mut context = Context::from_waker(Waker::noop());
+        {
+            let mut joined = pin!(join2(async { value.clone() }, pending::<()>()));
+            assert!(joined.as_mut().poll(&mut context).is_pending());
+            assert!(joined.as_mut().poll(&mut context).is_pending());
+            assert_eq!(Rc::strong_count(&value), 2);
+        }
+        assert_eq!(Rc::strong_count(&value), 1);
+        let mut ready = false;
+        let delayed = poll_fn(|_| {
+            if core::mem::replace(&mut ready, true) {
+                Poll::Ready(7)
+            } else {
+                Poll::Pending
+            }
+        });
+        let mut joined = pin!(join2(delayed, async { 9 }));
+        assert!(joined.as_mut().poll(&mut context).is_pending());
+        assert_eq!(joined.as_mut().poll(&mut context), Poll::Ready((7, 9)));
+    }
 
     #[test]
     fn wakes_coalesce_and_a_sleeping_task_is_not_polled() {
