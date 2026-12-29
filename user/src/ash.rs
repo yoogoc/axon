@@ -65,6 +65,11 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                     write!(host.console, "tmpfs batches={completed}\r\n")
                         .map_err(|_| Status::BAD_STATE)?;
                 }
+                "pager" if arg == "remote" => {
+                    use core::fmt::Write;
+                    write!(host.console, "vfsd pages={}\r\n", host.remote_pages.get())
+                        .map_err(|_| Status::BAD_STATE)?;
+                }
                 "pager" if arg.is_empty() => {
                     use core::fmt::Write;
                     let pager = &host.files.reader;

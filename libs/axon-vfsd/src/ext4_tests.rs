@@ -205,12 +205,10 @@ fn early_profile_is_private_and_does_not_follow_the_root_switch() {
             Err(crate::ResolveError::NotFound)
         );
     }
-    assert_eq!(
-        fs.open_regular(&fs.namespace.clone(), "/tmp/../file")
-            .unwrap()
-            .number,
-        12
-    );
+    let (inode, path) = fs
+        .open_regular(&fs.namespace.clone(), "/tmp/../file")
+        .unwrap();
+    assert_eq!((inode.number, path.as_str()), (12, "/file"));
 }
 
 #[test]
@@ -392,13 +390,10 @@ fn server_reader_only_receives_resolved_root_inodes() {
             .open_regular(&server.namespace.clone(), "file/../file")
             .is_err()
     );
-    assert_eq!(
-        server
-            .open_regular(&server.namespace.clone(), "/./file")
-            .unwrap()
-            .number,
-        12
-    );
+    let (inode, path) = server
+        .open_regular(&server.namespace.clone(), "/./file")
+        .unwrap();
+    assert_eq!((inode.number, path.as_str()), (12, "/file"));
     assert!(server.reader.0.is_empty());
     assert_eq!(server.read_file("/./file", u64::MAX, &mut buf), Ok(0));
     assert_eq!(server.reader.0, [(12, u64::MAX, 8)]);

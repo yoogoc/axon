@@ -288,11 +288,7 @@ impl<'a> Session<'a> {
             }
             return Ok(None);
         };
-        let fault = open
-            .mapped
-            .borrow_mut()
-            .poll(&mut host.files.root)
-            .map_err(|_| Status::BAD_STATE)?;
+        let fault = open.mapped.borrow_mut().poll(&mut host)?;
         drop(host);
         self.file_node(open).poll_stream()?;
         Ok(fault)
@@ -357,7 +353,7 @@ impl<'a> Session<'a> {
                 let mut host = self.host.borrow_mut();
                 open.mapped
                     .borrow_mut()
-                    .read(&mut host.files.root, offset, bytes)
+                    .read(&mut host, offset, bytes)
                     .map_err(|_| Status::BAD_STATE)
             },
             source,
@@ -449,7 +445,7 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             return export(&self.node.slot, FsError::NoSpace);
         }
         let path = alloc::format!("/{name}");
-        let file = match self
+        let (file, local_path) = match self
             .host
             .borrow_mut()
             .files
@@ -473,7 +469,8 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
                 return plain(Err(FsError::NoSpace));
             }
         } else {
-            let Ok(mapped) = MappedFile::open(self.group, file) else {
+            let Ok(mapped) = MappedFile::open(self.group, file, local_path, &self.host.borrow())
+            else {
                 return plain(Err(FsError::NoSpace));
             };
             self.open.get_or_init(|| {

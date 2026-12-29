@@ -45,6 +45,7 @@ pub struct Services {
     pub sectors: u64,
     pub block_id: Result<alloc::string::String, Status>,
     pub root_kind: FilesystemKind,
+    pub remote_pages: Rc<core::cell::Cell<u64>>,
     pub writeback: Option<crate::writeback_thread::Queue>,
     block_worker: Option<Rc<RefCell<crate::devices::BlockWorker>>>,
     // Detach before tearing down the providers and their slots.
@@ -508,6 +509,7 @@ impl Services {
             sectors,
             block_id,
             root_kind: root_kind.ok_or(Status::BAD_STATE)?,
+            remote_pages: Rc::default(),
             writeback: None,
             block_worker,
             realm,

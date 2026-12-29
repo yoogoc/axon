@@ -242,8 +242,16 @@ pub fn test_file_owners(release: bool) -> Result<()> {
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
     let (mut term, child, _) = launch(&options)?;
-    check_file_owners(&mut term)?;
     check_root_stats(&mut term, 4096)?;
+    let before = remote_pages(&mut term)?;
+    term.exact(
+        "mmap /pages.txt",
+        "mmap offset=0 bytes=16389 faults=5 fnv1a=245069af06b47aab readonly=ok eof=ok stream=ok",
+    )?;
+    if remote_pages(&mut term)? != before + 5 {
+        return Err("expected five vfsd-backed pages for ext4 mapping".into());
+    }
+    check_file_owners(&mut term)?;
     for (command, expected) in [
         (
             r#"call vfs.root read {"path":"/etc/motd","offset":0,"len":3}"#,
@@ -280,6 +288,14 @@ pub fn test_file_owners(release: bool) -> Result<()> {
     Ok(())
 }
 
+fn remote_pages(term: &mut Terminal) -> Result<u64> {
+    Ok(term
+        .command("pager remote")?
+        .strip_prefix("vfsd pages=")
+        .ok_or("missing remote page counter")?
+        .parse()?)
+}
+
 fn check_root_stats(term: &mut Terminal, block_size: u32) -> Result<()> {
     let stats = term.command("call fs statfs {}")?;
     if !stats.starts_with(&format!(r#"{{"Ok":{{"block_size":{block_size},"blocks":"#)) {
@@ -310,6 +326,7 @@ fn fat_mount(release: bool) -> Result<()> {
     term.check("mount", "dev.blk.0 on / type fat16 (ro)")?;
     term.check("pager", "fat16 supplied=")?;
     check_root_stats(&mut term, 2048)?;
+    let before = remote_pages(&mut term)?;
     term.check(
         &format!(r#"{ROOT_CALL} | readdir {{"cookie":0,"limit":1}}"#),
         r#""name":"ETC""#,
@@ -326,6 +343,9 @@ fn fat_mount(release: bool) -> Result<()> {
         &format!(r#"{ROOT_CALL} | lookup {{"name":"pages.txt"}} | read {{"offset":4094,"len":4}}"#),
         r#"{"Ok":[65,65,66,66]}"#,
     )?;
+    if remote_pages(&mut term)? != before + 3 {
+        return Err("expected one mapped and two cold FAT16 pages from vfsd".into());
+    }
     term.check(
         r#"call vfs.root readdir {"path":"/etc","cookie":0,"limit":1}"#,
         r#""name":"MOTD""#,

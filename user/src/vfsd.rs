@@ -319,7 +319,9 @@ impl RootServer {
         if !self.healthy() {
             return Err(root::RootError::Io);
         }
-        if request.len > 3072 || request.offset.checked_add(request.len.into()).is_none() {
+        if request.len > root_stream::MAX_RPC_READ
+            || request.offset.checked_add(request.len.into()).is_none()
+        {
             return Err(root::RootError::InvalidRange);
         }
         let mut bytes = alloc::vec![0; request.len as usize];
