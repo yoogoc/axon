@@ -25,6 +25,7 @@ pub struct TmpOwner {
     id: u64,
     read_only: bool,
     scope: OwnedHandle,
+    name: String,
 }
 
 fn transport(error: CallError<Status>) -> Status {
@@ -147,7 +148,75 @@ impl TmpOwner {
             id,
             read_only,
             scope,
+            name: name.into(),
         }))
+    }
+
+    pub fn unlink(&mut self, host: &mut Services) -> Result<String, Status> {
+        let scope = unsafe {
+            OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 256 << 10, 8, 0, 0)?)
+        };
+        let reactor = self.runtime.reactor();
+        let session = Session::new(host, scope.as_handle(), axon_realmd::RealmId::ROOT)?;
+        let filesystem = Endpoint::new(&reactor, &session.filesystem, 1)?;
+        let directory = Endpoint::new(&reactor, &session.directory.endpoint, 1)?;
+        let client = fs::FilesystemClient {
+            slot: Slot::new(reactor.clone(), session.slot()?),
+        };
+        let name = self.name.clone();
+        let work = async {
+            let mount = client
+                .mount_resources(plain(fs::MountRequest {
+                    device: Some(TMP_DEVICE.into()),
+                    read_only: false,
+                }))
+                .await
+                .map_err(transport)?;
+            let slot = match grant(mount)? {
+                Ok(slot) => slot,
+                Err(error) => return Ok(Err(error)),
+            };
+            let dir = dir::DirectoryClient {
+                slot: Slot::new(reactor.clone(), slot),
+            };
+            let packet = dir
+                .unlink_resources(plain(dir::UnlinkRequest { name }))
+                .await
+                .map_err(transport)?;
+            match packet.body {
+                Ok(()) if packet.handles.is_empty() => Ok(Ok("unlinked".into())),
+                Err(error) if packet.handles.is_empty() => Ok(Err(format!("file: {error:?}"))),
+                _ => Err(Status::PROTOCOL_MISMATCH),
+            }
+        };
+        let server = async {
+            axon_rt::select! {
+                result = filesystem.serve_resources(|req| session.filesystem_reply(req)) => result.and(Err(Status::BAD_STATE)),
+                result = directory.serve_resources(|req| session.directory_reply(req)) => result.and(Err(Status::BAD_STATE)),
+            }
+        };
+        let timed = self.runtime.block_on(Box::pin(reactor.timeout(
+            async {
+                axon_rt::select! {
+                    result = work => result,
+                    result = server => result,
+                }
+            },
+            deadline()?,
+        )));
+        let selected = match timed {
+            Ok(result) => result,
+            Err(error) => return Err(error),
+        };
+        let result = match selected {
+            Ok(result) => result,
+            Err(error) => return Err(error),
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => return Err(error),
+        };
+        Ok(result.unwrap_or_else(|error| error))
     }
 
     pub fn perform(&mut self, host: &mut Services, operation: Operation) -> Result<String, Status> {
