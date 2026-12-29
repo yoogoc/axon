@@ -122,9 +122,17 @@ pub fn run(endpoint: Handle, frame: &mut [u8]) -> Result<(), Status> {
     };
     let mut output = [0; MAX_DATA];
     let mut reply: Option<MsgHeader> = None;
+    let mut receive_failures = 0;
     loop {
         let response = reply.take().map(|msg| (msg, &output[..msg.len as usize]));
-        let packet = ipc::reply_recv(endpoint, response, frame, Instant(u64::MAX))?;
+        let packet = match ipc::reply_recv(endpoint, response, frame, Instant(u64::MAX)) {
+            Err(Status::NO_MEMORY) if receive_failures < LIMIT => {
+                receive_failures += 1;
+                continue;
+            }
+            result => result?,
+        };
+        receive_failures = 0;
         if packet.header.flags & MsgHeader::ONEWAY != 0 {
             continue;
         }

@@ -565,6 +565,14 @@ fn check_storage(term: &mut Terminal, first: u64, second: u64) -> Result<()> {
     term.exact(&format!("file write {second} 0 4243"), "wrote 2")?;
     term.exact(&format!("file write {first} 4096 44"), "wrote 1")?;
     let distinct = settled_scope(term)?;
+    term.check(
+        "file storage-handle-pressure",
+        "storage handle quota recovered",
+    )?;
+    if settled_scope(term)? != distinct {
+        return Err("storage handle pressure leaked Scope charges".into());
+    }
+    println!("TMP HANDLE QUOTA PASS: canceled grant, same worker regrant and scope recovery");
     term.exact(
         "file storage-pressure",
         "storage slots=17 rejected=1 regranted=1",
