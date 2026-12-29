@@ -173,6 +173,18 @@ call --approve realm apply_patch {"realm":0,"patch":{"layer":"runtime","operatio
 `{package: hello-audit, intercept_positions: {hello: 0, telemetry.stats: 0}}` 分别设置位置，不能同时使用 `intercept_position`。
 打包器将排序结果写入启动清单的配置字节，每个目标一字节；这些字节由 realmd 校验，不传给拦截进程。
 `cargo xtask test-plugins --release` 用同一日志盘启动八次，验证交互、跨包替换、配置和成员重放、批量撤销、拦截器混合事务及正常退出。
+
+`cargo xtask test-file-owners --release` 在 Server 中验证跨命令文件句柄、独立 EL0 客户端和故障回收。完整的 `cargo xtask test-mounts --release` 还会验证 FAT16 根卷和挂载配置。手动复现时，在新启动的 ash 中依次运行：
+
+```text
+file create /tmp/note
+file open /tmp/note
+file exchange 1 2 write 0 4141 write 2 4242
+file exchange 1 2 fault-read 0 2 write 2 4344
+file read 1 0 4
+```
+
+`fault-read` 在对应的隔离客户端成功读取后触发断点。另一端应返回 `wrote 2`，原句柄应读到 `[65, 65, 67, 68]`。这两次写入不是原子事务。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
 `user/Cargo.toml` 中注册二进制，使用 `#[axon_plugin::plugin]`、`axon_plugin::main!` 和
