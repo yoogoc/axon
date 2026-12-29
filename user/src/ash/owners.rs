@@ -3,7 +3,7 @@ use crate::{
     root_stream::{ENTRY, LIMIT, MAX_READ, layout, root},
     services::Services,
 };
-use alloc::{collections::VecDeque, format, string::String, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use axon_abi::{Rights, Status, channel::Side, signals};
 use axon_axi::{
     message::{Bytes, HandleIndex},
@@ -55,6 +55,9 @@ impl Files {
         }
         if let Some(batch) = args.strip_prefix("batch ") {
             return self.batch(batch);
+        }
+        if let Some(exchange) = args.strip_prefix("exchange ") {
+            return self.exchange(host, exchange);
         }
         let mut words = args.split_ascii_whitespace();
         let method = words.next().ok_or(Status::INVALID_ARGS)?;
@@ -172,6 +175,54 @@ impl Files {
             }
         }
         Ok(format!("queued {total}"))
+    }
+
+    fn exchange(&mut self, host: &mut Services, args: &str) -> Result<String, Status> {
+        let mut words = args.split_ascii_whitespace();
+        let left: u64 = words
+            .next()
+            .and_then(|word| word.parse().ok())
+            .ok_or(Status::INVALID_ARGS)?;
+        let right: u64 = words
+            .next()
+            .and_then(|word| word.parse().ok())
+            .ok_or(Status::INVALID_ARGS)?;
+        if words.next().is_some() || left == right {
+            return Err(Status::INVALID_ARGS);
+        }
+        let left_index = self
+            .tmp
+            .iter()
+            .position(|(id, _)| *id == left)
+            .ok_or(Status::NOT_FOUND)?;
+        let right_index = self
+            .tmp
+            .iter()
+            .position(|(id, _)| *id == right)
+            .ok_or(Status::NOT_FOUND)?;
+        let first = self.tmp[left_index].1.perform(
+            host,
+            Operation::Write {
+                offset: 0,
+                data: Bytes(vec![b'A', b'A']),
+            },
+        )?;
+        let second = self.tmp[right_index]
+            .1
+            .perform(host, Operation::Read { offset: 0, len: 2 })?;
+        let third = self.tmp[right_index].1.perform(
+            host,
+            Operation::Write {
+                offset: 2,
+                data: Bytes(vec![b'B', b'B']),
+            },
+        )?;
+        let fourth = self.tmp[left_index]
+            .1
+            .perform(host, Operation::Read { offset: 0, len: 4 })?;
+        Ok(format!(
+            "exchange {left}/{right}: {first}; {second}; {third}; {fourth}"
+        ))
     }
 
     fn reserve_id(&self) -> Result<u64, Status> {

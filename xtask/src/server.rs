@@ -384,6 +384,16 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
     }
     term.exact("file open /tmp/shared", "opened 13")?;
     term.exact("file open /pages.txt", "opened 14")?;
+    term.exact("file close 14", "closed 14")?;
+    term.exact("file open /tmp/shared", "opened 15")?;
+    term.exact(
+        "file exchange 13 15",
+        "exchange 13/15: wrote 2; [65, 65]; wrote 2; [65, 65, 66, 66]",
+    )?;
+    term.exact("file close 13", "closed 13")?;
+    term.exact("file read 15 0 4", "[65, 65, 66, 66]")?;
+    term.exact("file close 15", "closed 15")?;
+    println!("TMP MULTI OWNER PASS: independent Node sessions exchange shared writes and reads");
     println!("TMP OWNER PASS: shared writes, sparse reads, quota and Scope recovery");
     println!("FILE OWNER PASS: interleaved reads, peer close, reuse and stable Scope");
     Ok(())
