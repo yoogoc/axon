@@ -68,6 +68,33 @@ impl PageSource for OpenSource<'_> {
 }
 
 impl RemoteRoot {
+    fn connect(
+        processes: &crate::process_group::Group<'_>,
+        runtime: &axon_rt::executor::Runtime,
+        pages: Rc<Cell<u64>>,
+        path: String,
+    ) -> Result<Self, Status> {
+        use axon_abi::Rights;
+        let slot = processes.slot("vfs.root").ok_or(Status::PEER_CLOSED)?;
+        if axon_rt::axi::protocol_id(slot)? != root::PROTOCOL_ID {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        Ok(Self {
+            provider: processes
+                .active_generation("vfs.root")
+                .ok_or(Status::PEER_CLOSED)?,
+            leases: Vec::new(),
+            pages,
+            client: root::RootClient {
+                slot: Slot::new(
+                    runtime.reactor(),
+                    slot.restrict(Rights::WRITE | Rights::INSPECT)?,
+                ),
+            },
+            path,
+        })
+    }
+
     fn validate(&self, host: &crate::services::Services) -> Result<(), Status> {
         if host.processes.active_generation("vfs.root") != Some(self.provider) {
             return Err(Status::PEER_CLOSED);
@@ -111,6 +138,7 @@ pub struct FilePager {
     // MRU last. Each mount has its own cache, so bind aliases share pages
     // but an inode number from another device can never select this VMO.
     windows: Vec<Window>,
+    generation: Option<(u64, u64)>,
     scratch: Vec<u8>,
     factory: OwnedHandle,
     key: u64,
@@ -132,6 +160,7 @@ impl FilePager {
         };
         Ok(Self {
             windows: Vec::with_capacity(WINDOWS),
+            generation: None,
             scratch: alloc::vec![0; PAGE as usize],
             factory,
             key,
@@ -279,27 +308,13 @@ impl MappedFile {
         host: &crate::services::Services,
     ) -> Result<Self, Status> {
         let pager = FilePager::new(scope)?;
-        let remote = if let Some(slot) = host.processes.slot("vfs.root") {
-            use axon_abi::Rights;
-            if axon_rt::axi::protocol_id(slot)? != root::PROTOCOL_ID {
-                return Err(Status::PROTOCOL_MISMATCH);
-            }
-            let client = root::RootClient {
-                slot: Slot::new(
-                    host.runtime.reactor(),
-                    slot.restrict(Rights::WRITE | Rights::INSPECT)?,
-                ),
-            };
-            Some(RemoteRoot {
-                provider: host
-                    .processes
-                    .active_generation("vfs.root")
-                    .ok_or(Status::PEER_CLOSED)?,
-                leases: Vec::new(),
-                pages: host.remote_pages.clone(),
-                client,
+        let remote = if host.processes.supervision("vfs.root").is_some() {
+            Some(RemoteRoot::connect(
+                &host.processes,
+                &host.runtime,
+                host.remote_pages.clone(),
                 path,
-            })
+            )?)
         } else {
             None
         };
@@ -478,6 +493,47 @@ impl MappedFile {
     }
 }
 
+struct ShellSource<'a> {
+    runtime: &'a mut axon_rt::executor::Runtime,
+    remote: RemoteRoot,
+}
+
+impl PageSource for ShellSource<'_> {
+    fn fill(&mut self, _: u32, offset: u64, out: &mut [u8]) -> Result<(), ResolveError> {
+        self.remote.load(self.runtime, offset, out).map_err(|_| IO)
+    }
+}
+
+pub fn cat(host: &mut crate::services::Services, arg: &str) -> core::fmt::Result {
+    if host.processes.supervision("vfs.root").is_none() {
+        return host.files.command("cat", arg, &mut host.console);
+    }
+    host.files.command_with(
+        "cat",
+        arg,
+        &mut host.console,
+        |files, number, path, offset, out| {
+            let file = files.root.inode(number)?;
+            let path = String::from_utf8(path).map_err(|_| ResolveError::InvalidPath)?;
+            let remote = RemoteRoot::connect(
+                &host.processes,
+                &host.runtime,
+                host.remote_pages.clone(),
+                path,
+            )
+            .map_err(|_| IO)?;
+            let generation = remote.provider;
+            let mut source = ShellSource {
+                runtime: &mut host.runtime,
+                remote,
+            };
+            files
+                .reader
+                .read_cached(&mut source, file, Some(generation), offset, out)
+        },
+    )
+}
+
 impl<D: BlockDevice> FileReader<D> for FilePager {
     fn read(
         &mut self,
@@ -487,8 +543,25 @@ impl<D: BlockDevice> FileReader<D> for FilePager {
         out: &mut [u8],
     ) -> Result<usize, ResolveError> {
         let file = root.inode(number)?;
+        self.read_cached(root, file, None, offset, out)
+    }
+}
+
+impl FilePager {
+    fn read_cached(
+        &mut self,
+        root: &mut impl PageSource,
+        file: Inode,
+        generation: Option<(u64, u64)>,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ResolveError> {
         if !file.is_file() {
             return Err(Ext4Error::NotFile.into());
+        }
+        if self.generation != generation {
+            self.windows.clear();
+            self.generation = generation;
         }
         let len = file.size.saturating_sub(offset).min(out.len() as u64) as usize;
         let mut done = 0;

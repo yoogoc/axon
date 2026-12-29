@@ -238,6 +238,19 @@ pub fn test_mounts(release: bool) -> Result<()> {
 }
 
 pub fn test_vfsd_recovery(release: bool) -> Result<()> {
+    fn check_shell_pages(term: &mut Terminal) -> Result<()> {
+        let before = remote_pages(term)?;
+        term.exact("cat -o 16381 /pages.txt", "DDDtail")?;
+        if remote_pages(term)? != before + 2 {
+            return Err("cold shell read did not fetch both pages from current vfsd".into());
+        }
+        term.exact("cat -o 16381 /./pages.txt", "DDDtail")?;
+        if remote_pages(term)? != before + 2 {
+            return Err("shell alias missed cached vfsd pages".into());
+        }
+        Ok(())
+    }
+
     crate::build(release)?;
     let mut options = minimal_options(release)?;
     options.profile = qemu::Profile::Server;
@@ -247,6 +260,7 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
     options.journal = Some(path.clone());
     let (mut term, child, _) = launch(&options)?;
     check_vfsd(&mut term)?;
+    check_shell_pages(&mut term)?;
     term.exact("file open /pages.txt", "opened 1")?;
     term.exact("file read 1 4094 4", "[65, 65, 66, 66]")?;
     term.check(
@@ -264,6 +278,7 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
     term.exact("file read 1 0 1", "file: Status(-10)")?;
     term.exact("file close 1", "file: Status(-10)")?;
     check_root_stats(&mut term, 4096)?;
+    check_shell_pages(&mut term)?;
     term.exact("file open /pages.txt", "opened 2")?;
     term.exact("file read 2 4094 4", "[65, 65, 66, 66]")?;
     term.exact("file close 2", "closed 2")?;
@@ -280,6 +295,7 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
         "realm driver crash-mapped dev.blk.0 /pages.txt",
         "mapped crash: last=10 driver=3 vfsd=3 stale=closed",
     )?;
+    check_shell_pages(&mut term)?;
     let after = settled_scope(&mut term)?;
     if baseline != after {
         return Err(format!("live pager recovery leaked Scope: {baseline} -> {after}").into());
@@ -294,6 +310,7 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
     term.exact("file read 3 0 1", "file: Status(-10)")?;
     term.exact("file close 3", "file: Status(-10)")?;
     check_root_stats(&mut term, 4096)?;
+    check_shell_pages(&mut term)?;
     term.exact("file open /pages.txt", "opened 4")?;
     term.exact("file read 4 4094 4", "[65, 65, 66, 66]")?;
     term.exact("file close 4", "closed 4")?;
