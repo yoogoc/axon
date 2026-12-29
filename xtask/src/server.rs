@@ -233,6 +233,12 @@ pub fn test_mounts(release: bool) -> Result<()> {
     mount_profiles(release)
 }
 
+pub fn test_mount_profiles(release: bool) -> Result<()> {
+    crate::build(release)?;
+    fat_mount(release)?;
+    mount_profiles(release)
+}
+
 pub fn test_file_owners(release: bool) -> Result<()> {
     crate::build(release)?;
     let mut options = minimal_options(release)?;
