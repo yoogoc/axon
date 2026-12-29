@@ -217,6 +217,11 @@ impl Files {
                     offset: range.offset,
                     len: range.len,
                 })
+            } else if method == "map-write" {
+                let Operation::Write { offset, data } = operation("write", offset, value)? else {
+                    return Err(Status::INVALID_ARGS);
+                };
+                Ok(Operation::MapWrite { offset, data })
             } else {
                 operation(method, offset, value)
             }

@@ -120,7 +120,8 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
         return Err(Status::BAD_STATE);
     }
     if node_job {
-        let result = node_request(scope, slot, protocol, &payload).map_err(Status::as_raw);
+        let result = node_request(scope, region, slot, report.as_handle(), protocol, &payload)
+            .map_err(Status::as_raw);
         let body = result
             .encode_with_handles(0)
             .map_err(|_| Status::BAD_STATE)?;
@@ -142,7 +143,9 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
 
 fn node_request(
     scope: Handle,
+    region: Handle,
     slot: OwnedHandle,
+    report: Handle,
     protocol: u32,
     payload: &[u8],
 ) -> Result<alloc::string::String, Status> {
@@ -151,6 +154,11 @@ fn node_request(
         slot: Slot::new(runtime.reactor(), slot),
     };
     let result = match protocol {
+        file_call::NODE_MAP_WRITE => {
+            let request = node::WriteRequest::decode_with_handles(payload, 0)
+                .map_err(|_| Status::INVALID_ARGS)?;
+            return mapped_batch::exchange(&mut runtime, region, client, report, request);
+        }
         file_call::NODE_READ | file_call::NODE_FAULT_READ => {
             let request = node::ReadRequest::decode_with_handles(payload, 0)
                 .map_err(|_| Status::INVALID_ARGS)?;

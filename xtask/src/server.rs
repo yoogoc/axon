@@ -229,6 +229,7 @@ fn minimal_options(release: bool) -> Result<qemu::Options> {
 }
 
 pub fn test_mounts(release: bool) -> Result<()> {
+    test_shared_writers(release)?;
     test_file_owners(release)?;
     fat_mount(release)?;
     mount_profiles(release)
@@ -296,6 +297,58 @@ pub fn test_mount_profiles(release: bool) -> Result<()> {
     crate::build(release)?;
     fat_mount(release)?;
     mount_profiles(release)
+}
+
+pub fn test_shared_writers(release: bool) -> Result<()> {
+    crate::build(release)?;
+    let mut options = minimal_options(release)?;
+    options.profile = qemu::Profile::Server;
+    crate::image::prepare(release, &options.cmdline, options.profile)?;
+    let path = format!("target/test-writers-{}.journal", std::process::id());
+    crate::journal::provision(&path, true)?;
+    options.journal = Some(path.clone());
+    let (mut term, child, _) = launch(&options)?;
+    term.exact("file create /tmp/paired", "opened 1")?;
+    term.exact("file write 1 4097 00", "wrote 1")?;
+    term.exact("file open /tmp/paired", "opened 2")?;
+    term.exact(
+        "file exchange 1 2 write 0 4142 write 2 4344",
+        "parallel 1/2: wrote 2; wrote 2",
+    )?;
+    let baseline = settled_scope(&mut term)?;
+    let before = batches(&mut term)?;
+    term.exact(
+        "file exchange 1 2 map-write 4095 4142 map-write 4097 43",
+        "parallel 1/2: mapped 2 peer [67]; mapped 1 peer [65, 66]",
+    )?;
+    term.exact("file read 2 4094 4", "[0, 65, 66, 67]")?;
+    term.exact(
+        "file exchange 2 1 map-write 4096 5859 map-write 4095 5a",
+        "parallel 2/1: mapped 2 peer [90]; mapped 1 peer [88, 89]",
+    )?;
+    for command in [
+        "file exchange 1 2 map-write 4095 4142 map-write 4096 43",
+        "file exchange 1 2 map-write 0 41 map-write 4098 42",
+        "file exchange 1 2 map-write 0 41 write 1 42",
+    ] {
+        term.exact(command, "file: Status(-1)")?;
+    }
+    if batches(&mut term)? < before + 2 || settled_scope(&mut term)? != baseline {
+        return Err("shared writers lost writeback or retained Scope charges".into());
+    }
+    term.exact("file close 1", "closed 1")?;
+    term.exact("file read 2 4094 4", "[0, 90, 88, 89]")?;
+    term.exact("file read 2 0 4", "[65, 66, 67, 68]")?;
+    term.exact("file close 2", "closed 2")?;
+    term.exact("file open /tmp/paired", "opened 3")?;
+    term.exact("file read 3 4094 4", "[0, 90, 88, 89]")?;
+    term.exact("file close 3", "closed 3")?;
+    shutdown(term, child)?;
+    std::fs::remove_file(path)?;
+    println!(
+        "SHARED WRITERS PASS: two EL0 mappings, peer visibility, remap, writeback and Scope recovery"
+    );
+    Ok(())
 }
 
 pub fn test_file_owners(release: bool) -> Result<()> {

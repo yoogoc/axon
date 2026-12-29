@@ -73,6 +73,77 @@ impl Drop for Mapping {
     }
 }
 
+pub fn exchange(
+    runtime: &mut Runtime,
+    region: Handle,
+    client: NodeClient<Slot>,
+    report: Handle,
+    request: WriteRequest,
+) -> Result<String, Status> {
+    let length = runtime
+        .block_on(client.getattr(GetattrRequest {}))?
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?
+        .map_err(|_| Status::BAD_STATE)?
+        .size;
+    let reply = runtime
+        .block_on(client.mmap_resources(Packet {
+            body: MmapRequest {
+                offset: 0,
+                length,
+                writable: true,
+            },
+            handles: Vec::new(),
+        }))?
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    if reply.body != Ok(HandleIndex(0)) {
+        return Err(Status::BAD_STATE);
+    }
+    let [view] = reply
+        .handles
+        .try_into()
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+    let map = Mapping::new(region, view, length, true)?;
+    let count = request.data.0.len();
+    for (byte, value) in map.bytes(request.offset, count)?.iter().zip(request.data.0) {
+        byte.store(value, Ordering::Release);
+    }
+    let mut range = [0; 12];
+    range[..8].copy_from_slice(&request.offset.to_le_bytes());
+    range[8..].copy_from_slice(&(count as u32).to_le_bytes());
+    let header = axon_abi::MsgHeader {
+        protocol: crate::file_call::NODE_MAP_WRITE,
+        method: 3,
+        len: 12,
+        ..Default::default()
+    };
+    let mut frame = vec![0; axon_abi::ipc::MAX_FRAME];
+    let peer = axon_rt::ipc::call(
+        report,
+        header,
+        &range,
+        &mut frame,
+        axon_abi::Instant(u64::MAX),
+    )?;
+    if peer.header != header {
+        return Err(Status::PROTOCOL_MISMATCH);
+    }
+    let offset = u64::from_le_bytes(peer.payload[..8].try_into().unwrap());
+    let len = u32::from_le_bytes(peer.payload[8..].try_into().unwrap());
+    let data: Vec<_> = map
+        .bytes(offset, len as usize)?
+        .iter()
+        .map(|byte| byte.load(Ordering::Acquire))
+        .collect();
+    let read = runtime
+        .block_on(client.read(ReadRequest { offset, len }))?
+        .map_err(|_| Status::PROTOCOL_MISMATCH)?
+        .map_err(|_| Status::BAD_STATE)?;
+    if data != read.0 {
+        return Err(Status::BAD_STATE);
+    }
+    Ok(alloc::format!("mapped {count} peer {data:?}"))
+}
+
 pub fn run(
     runtime: &mut Runtime,
     region: Handle,

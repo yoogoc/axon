@@ -90,6 +90,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("test-mounts") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_mounts(args.len() == 2)?,
         Some("test-mount-profiles") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_mount_profiles(args.len() == 2)?,
         Some("test-file-owners") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_file_owners(args.len() == 2)?,
+        Some("test-shared-writers") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_shared_writers(args.len() == 2)?,
         Some("test-vfsd-recovery") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_vfsd_recovery(args.len() == 2)?,
         Some("test-rollover") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_rollover(args.len() == 2)?,
         Some("test-network") if args.len() == 1 || (args.len() == 2 && args[1] == "--release") => server::test_network(args.len() == 2)?,
