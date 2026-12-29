@@ -206,7 +206,13 @@ impl TmpNode<'_, '_> {
         let span = view_span(request.offset, request.length, size)?;
         let mut source = self.pager.borrow_mut();
         if source.is_none() {
-            *source = Some(crate::tmp_pager::TmpPager::new(self.group, self.id, size).map_err(io)?);
+            let queue = host
+                .writeback
+                .clone()
+                .ok_or_else(|| io(Status::BAD_STATE))?;
+            *source = Some(
+                crate::tmp_pager::TmpPager::new(self.group, self.id, size, queue).map_err(io)?,
+            );
         }
         source
             .as_ref()

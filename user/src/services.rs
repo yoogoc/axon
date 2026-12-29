@@ -46,6 +46,7 @@ pub struct Services {
     pub block_id: Result<alloc::string::String, Status>,
     pub root_kind: FilesystemKind,
     pub root_stats: axon_vfsd::ProviderStats,
+    pub writeback: Option<crate::writeback_thread::Queue>,
     block_worker: Option<Rc<RefCell<crate::devices::BlockWorker>>>,
     // Detach before tearing down the providers and their slots.
     pub counter: crate::counter::Counter,
@@ -511,6 +512,7 @@ impl Services {
             block_id,
             root_kind: root_kind.ok_or(Status::BAD_STATE)?,
             root_stats,
+            writeback: None,
             block_worker,
             realm,
         })

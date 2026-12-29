@@ -3,7 +3,7 @@
 use crate::{
     NodeKind, PathSource, ProviderDirEntry, ProviderStats, ReadOnlyFilesystem, ResolveError,
 };
-use alloc::{rc::Rc, string::String, vec::Vec};
+use alloc::{rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
 const ROOT: u64 = 1;
@@ -15,14 +15,36 @@ pub enum Error {
     AlreadyExists,
     InvalidName,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+pub struct FileData(Arc<spin::Mutex<Vec<u8>>>);
+
+impl FileData {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(spin::Mutex::new(bytes)))
+    }
+
+    pub fn borrow(&self) -> impl core::ops::Deref<Target = Vec<u8>> + '_ {
+        self.0.lock()
+    }
+
+    pub fn overwrite(&self, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        let end = offset.checked_add(bytes.len()).ok_or(Error::Full)?;
+        let mut data = self.0.lock();
+        data.get_mut(offset..end)
+            .ok_or(Error::Full)?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 pub struct File {
     pub id: u64,
     pub name: String,
     pub kind: NodeKind,
     pub mode: Rc<RefCell<u32>>,
     pub modified_ns: Rc<RefCell<u64>>,
-    pub data: Rc<RefCell<Vec<u8>>>,
+    pub data: FileData,
 }
 pub struct Tmpfs {
     capacity: usize,
@@ -80,7 +102,7 @@ impl Tmpfs {
             kind: NodeKind::File,
             mode: Rc::new(RefCell::new(mode & 0o777)),
             modified_ns: Rc::new(RefCell::new(0)),
-            data: Rc::new(RefCell::new(bytes)),
+            data: FileData::new(bytes),
         });
         self.next = next;
         self.remaining -= data.len();
@@ -116,7 +138,7 @@ impl Tmpfs {
             kind: NodeKind::Symlink,
             mode: Rc::new(RefCell::new(0o777)),
             modified_ns: Rc::new(RefCell::new(0)),
-            data: Rc::new(RefCell::new(data)),
+            data: FileData::new(data),
         });
         self.next = next;
         self.remaining -= target.len();
@@ -154,7 +176,8 @@ impl Tmpfs {
             .find(|f| f.id == id)
             .ok_or(Error::NotFound)?
             .data
-            .borrow_mut();
+            .0
+            .lock();
         if data.is_empty() {
             return Ok(0);
         }
@@ -192,7 +215,7 @@ impl Tmpfs {
             .ok_or(Error::NotFound)?;
         if let Some(size) = size {
             let new = usize::try_from(size).map_err(|_| Error::Full)?;
-            let mut data = file.data.borrow_mut();
+            let mut data = file.data.0.lock();
             let old = data.len();
             if new < old {
                 let mut prefix = Vec::new();
@@ -225,7 +248,11 @@ impl Tmpfs {
             .position(|file| file.name == name)
             .ok_or(Error::NotFound)?;
         let file = self.files.remove(index);
-        if Rc::strong_count(&file.data) == 1 {
+        if !self
+            .files
+            .iter()
+            .any(|other| Arc::ptr_eq(&other.data.0, &file.data.0))
+        {
             self.remaining += file.data.borrow().len();
         }
         Ok(())
@@ -386,6 +413,27 @@ impl PathSource for Tmpfs {
 mod tests {
     use super::*;
     #[test]
+    fn writeback_lease_is_bounded_and_does_not_redirect_after_unlink() {
+        extern crate std;
+        let mut fs = Tmpfs::with_limits(2, 4);
+        let id = fs.insert("one", 0o600, b"abcd").unwrap();
+        let lease = fs.file(id).unwrap().data.clone();
+        let alias = fs.link("two", id).unwrap();
+        fs.unlink("one").unwrap();
+        let lease = std::thread::spawn(move || {
+            lease.overwrite(2, b"XY").unwrap();
+            assert_eq!(lease.overwrite(3, b"bad"), Err(Error::Full));
+            lease
+        })
+        .join()
+        .unwrap();
+        assert_eq!(&*fs.file(alias).unwrap().data.borrow(), b"abXY");
+        fs.unlink("two").unwrap();
+        fs.create("one", b"1234").unwrap();
+        lease.overwrite(0, b"!").unwrap();
+        assert_eq!(fs.read("one").unwrap(), b"1234");
+    }
+    #[test]
     fn holes_overwrites_and_failed_growth_share_a_byte_budget() {
         let mut fs = Tmpfs::with_limits(3, 8);
         let a = fs.insert("a", 0o7777, b"ab").unwrap();
@@ -500,8 +548,8 @@ mod tests {
         let alias = fs.link("alias", source).unwrap();
         assert_ne!(source, alias);
         assert_eq!(
-            Rc::as_ptr(&fs.file(alias).unwrap().data),
-            Rc::as_ptr(&fs.file(source).unwrap().data)
+            Arc::as_ptr(&fs.file(alias).unwrap().data.0),
+            Arc::as_ptr(&fs.file(source).unwrap().data.0)
         );
         fs.write_at(alias, 0, b"Z").unwrap();
         assert_eq!(fs.read("source"), Ok(b"Zbc".to_vec()));
