@@ -73,6 +73,7 @@ pub struct TmpPager {
     resident: [bool; PAGES],
     queue: Queue,
     active: bool,
+    offline: bool,
     failure: Option<Status>,
 }
 
@@ -102,9 +103,16 @@ impl TmpPager {
                 resident: [false; PAGES],
                 queue,
                 active: false,
+                offline: false,
                 failure: None,
             })
         }
+    }
+    pub fn resident_range(&self, offset: u64, len: usize) -> bool {
+        len > 0
+            && len as u64 <= self.len.saturating_sub(offset)
+            && (offset / PAGE..=(offset + len as u64 - 1) / PAGE)
+                .all(|index| self.resident[index as usize])
     }
     pub fn view(&self, offset: u64, span: u64, writable: bool) -> Result<OwnedHandle, Status> {
         // SAFETY: only the new bounded view leaves the host.
@@ -164,21 +172,38 @@ impl TmpPager {
         }
         Ok(())
     }
+    fn finish(&mut self, wait: bool) -> Result<(), Status> {
+        match self.queue.finish(wait, &mut self.dirty) {
+            Ok(done) => self.active = !done,
+            Err(Status::PEER_CLOSED) if self.dirty.pending() => {
+                self.active = false;
+                self.offline = true;
+                if wait {
+                    return Err(Status::PEER_CLOSED);
+                }
+            }
+            Err(error) => {
+                self.failure = Some(error);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
     fn advance(&mut self, tmp: &Tmpfs, wait: bool) -> Result<bool, Status> {
         if let Some(error) = self.failure {
             return Err(error);
         }
         if self.active {
-            if !self
-                .queue
-                .finish(wait)
-                .inspect_err(|error| self.failure = Some(*error))?
-            {
+            self.finish(wait)?;
+            if self.active {
                 return Ok(true);
             }
-            self.active = false;
         }
         self.collect(tmp)?;
+        if self.offline && !wait {
+            return Ok(true);
+        }
+        self.offline = false;
         if !self.dirty.pending() {
             return Ok(false);
         }
@@ -201,10 +226,7 @@ impl TmpPager {
         }
         self.active = true;
         if wait {
-            self.queue
-                .finish(true)
-                .inspect_err(|error| self.failure = Some(*error))?;
-            self.active = false;
+            self.finish(true)?;
             self.collect(tmp)?;
         }
         Ok(self.active || self.dirty.pending())

@@ -162,6 +162,15 @@ impl<const COUNT: usize> DirtyPages<COUNT> {
         self.generations[index] = generation;
     }
 
+    pub fn restore(&mut self, failed: Self) {
+        for (index, generation) in failed.generations.into_iter().enumerate() {
+            if self.generations[index] == 0 {
+                self.generations[index] = generation;
+                self.failures[index] = failed.failures[index];
+            }
+        }
+    }
+
     pub fn flush(
         &mut self,
         mut attempt: impl FnMut(usize, u64) -> Result<(), Status>,
