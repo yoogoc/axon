@@ -80,6 +80,7 @@ pub fn run(
     view: OwnedHandle,
     request: MmapRequest,
     ops: &[(MethodCodec<'_>, Operation)],
+    fault_after_batch: bool,
 ) -> Result<String, Status> {
     let client = NodeClient { slot };
     let MmapRequest {
@@ -150,6 +151,9 @@ pub fn run(
                 .decode_with_handles(&result, 0)
                 .map_err(|_| Status::PROTOCOL_MISMATCH)?,
         );
+    }
+    if fault_after_batch {
+        unsafe { core::arch::asm!("brk #7", options(noreturn)) }
     }
     output.push(']');
     Ok(output)
