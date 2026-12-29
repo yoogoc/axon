@@ -8,6 +8,7 @@ restart = { policy = "on-failure" }
 [provide]
 supervisor = "axon.vfs.Supervisor@1"
 "vfs.root" = "axon.vfs.Root@1"
+"vfs.volume" = "axon.fs.Filesystem@1"
 
 [inject]
 "dev.blk.0" = "axon.dev.Block@1"

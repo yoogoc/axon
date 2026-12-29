@@ -36,11 +36,16 @@ mod vfs {
     include!(concat!(env!("OUT_DIR"), "/axon_vfs_supervisor.rs"));
 }
 
+#[allow(dead_code)]
+mod volume {
+    include!(concat!(env!("OUT_DIR"), "/axon_fs_filesystem.rs"));
+}
+
 #[axon_plugin::plugin(
     name = "vfsd",
     manifest = "vfsd/plugin.toml",
     inject = ["dev.blk.0"],
-    provide = ["supervisor", "vfs.root"]
+    provide = ["supervisor", "vfs.root", "vfs.volume"]
 )]
 struct Vfsd;
 
@@ -526,27 +531,67 @@ impl RootServer {
 
 type Owned<T> = Packet<T, OwnedHandle>;
 
-impl root::RootResourceServer<OwnedHandle> for RootServer {
-    async fn statfs(&self, _: Owned<root::StatfsRequest>) -> Owned<root::StatfsResponse> {
+impl RootServer {
+    fn volume_stats(&self) -> Result<axon_vfsd::ProviderStats, root::RootError> {
         use axon_vfsd::ReadOnlyFilesystem;
-        let body = if !self.healthy() {
-            Err(root::RootError::Io)
-        } else {
-            let stats = match self.stats.get() {
-                Some(stats) => Ok(stats),
-                None => self
-                    .fs
-                    .borrow_mut()
-                    .statfs()
-                    .inspect(|stats| self.stats.set(Some(*stats)))
-                    .map_err(|_| root::RootError::Io),
-            };
-            stats.map(|stats| root::RootStats {
+        if !self.healthy() {
+            return Err(root::RootError::Io);
+        }
+        if let Some(stats) = self.stats.get() {
+            return Ok(stats);
+        }
+        self.fs
+            .borrow_mut()
+            .statfs()
+            .inspect(|stats| self.stats.set(Some(*stats)))
+            .map_err(|_| root::RootError::Io)
+    }
+}
+
+fn volume_error() -> volume::FsError {
+    volume::FsError::Io {
+        code: Status::BAD_STATE.as_raw().unsigned_abs() as u32,
+    }
+}
+
+impl volume::FilesystemResourceServer<OwnedHandle> for RootServer {
+    async fn mount(&self, _: Owned<volume::MountRequest>) -> Owned<volume::MountResponse> {
+        Packet {
+            body: Err(volume::FsError::PermissionDenied),
+            handles: Vec::new(),
+        }
+    }
+
+    async fn statfs(&self, _: Owned<volume::StatfsRequest>) -> Owned<volume::StatfsResponse> {
+        let body = self
+            .volume_stats()
+            .map(|stats| volume::FsStats {
                 block_size: stats.block_size,
                 blocks: stats.blocks,
                 free_blocks: stats.free_blocks,
             })
-        };
+            .map_err(|_| volume_error());
+        Packet {
+            body,
+            handles: Vec::new(),
+        }
+    }
+
+    async fn sync(&self, _: Owned<volume::SyncRequest>) -> Owned<volume::SyncResponse> {
+        Packet {
+            body: self.healthy().then_some(()).ok_or_else(volume_error),
+            handles: Vec::new(),
+        }
+    }
+}
+
+impl root::RootResourceServer<OwnedHandle> for RootServer {
+    async fn statfs(&self, _: Owned<root::StatfsRequest>) -> Owned<root::StatfsResponse> {
+        let body = self.volume_stats().map(|stats| root::RootStats {
+            block_size: stats.block_size,
+            blocks: stats.blocks,
+            free_blocks: stats.free_blocks,
+        });
         Packet {
             body,
             handles: Vec::new(),
@@ -658,6 +703,22 @@ impl Plugin for Vfsd {
                 if let Some(driver) = ticker.driver.take() {
                     driver.wake();
                 }
+            }
+        })?;
+        let volume = server.clone();
+        ctx.provide_remote_resources("vfs.volume", move |request| {
+            let server = volume.clone();
+            async move {
+                volume::dispatch_resources(
+                    server.as_ref(),
+                    request.header.protocol,
+                    request.header.method,
+                    Packet {
+                        body: request.payload,
+                        handles: request.handles,
+                    },
+                )
+                .await
             }
         })?;
         ctx.provide_remote_resources("vfs.root", move |request| {
