@@ -1,5 +1,5 @@
 use crate::{
-    file_call::NODE_STREAM_SERVER,
+    file_call::{FAULT_AFTER_WRITE, FAULT_BEFORE_WRITE, FAULT_IDLE, NODE_STREAM_SERVER, SERVE},
     file_stream::{self, Entry, HEADER},
     node::{FsError, IoDone, IoOp, NodeClient, ReadRequest, StreamMode, WriteRequest},
 };
@@ -53,8 +53,10 @@ pub fn run(
         }
         match packet.payload {
             [] => return Ok(()),
-            [1] => serve(&mut channel, &mut runtime, &client)?,
-            [2] => unsafe { core::arch::asm!("brk #8", options(noreturn)) },
+            [step @ (SERVE | FAULT_BEFORE_WRITE | FAULT_AFTER_WRITE)] => {
+                serve(&mut channel, &mut runtime, &client, *step)?
+            }
+            [FAULT_IDLE] => unsafe { core::arch::asm!("brk #8", options(noreturn)) },
             _ => return Err(Status::PROTOCOL_MISMATCH),
         }
     }
@@ -64,6 +66,7 @@ fn serve(
     channel: &mut MappedChannel,
     runtime: &mut Runtime,
     client: &NodeClient<Slot>,
+    step: u8,
 ) -> Result<(), Status> {
     let mut ring = channel.ring_buffer()?;
     if ring.writable()? == 0 {
@@ -71,6 +74,9 @@ fn serve(
     }
     let mut request = [0; size_of::<Entry>()];
     ring.pop(&mut request)?;
+    if step == FAULT_BEFORE_WRITE {
+        unsafe { core::arch::asm!("brk #9", options(noreturn)) }
+    }
     let mut reply = [0; size_of::<Entry>()];
     let done = match transfer(runtime, client, &request, &mut reply) {
         Ok(transferred) => IoDone {
@@ -82,6 +88,9 @@ fn serve(
             error: Some(error),
         },
     };
+    if step == FAULT_AFTER_WRITE && done.error.is_none() {
+        unsafe { core::arch::asm!("brk #10", options(noreturn)) }
+    }
     file_stream::encode(&mut reply, &done)?;
     ring.push(&reply)?;
     channel.notify()
