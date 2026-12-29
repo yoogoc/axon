@@ -62,7 +62,7 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     let mut frame = [0; MAX_FRAME];
     let mut request = ipc::reply_recv(bootstrap, None, &mut frame, Instant(u64::MAX))?;
     let protocol = request.header.protocol;
-    let node_job = matches!(protocol, file_call::NODE_READ | file_call::NODE_WRITE);
+    let node_job = file_call::node_protocol(protocol);
     if !(node_job || matches!(protocol, PROTOCOL | file_call::PROTOCOL))
         || request.header.method != 1
         || request.header.flags != MsgHeader::HAS_HANDLES
@@ -146,7 +146,7 @@ fn node_request(
         slot: Slot::new(runtime.reactor(), slot),
     };
     let result = match protocol {
-        file_call::NODE_READ => {
+        file_call::NODE_READ | file_call::NODE_FAULT_READ => {
             let request = node::ReadRequest::decode_with_handles(payload, 0)
                 .map_err(|_| Status::INVALID_ARGS)?;
             runtime
@@ -164,6 +164,9 @@ fn node_request(
         }
         _ => return Err(Status::PROTOCOL_MISMATCH),
     };
+    if protocol == file_call::NODE_FAULT_READ && result.is_ok() {
+        unsafe { core::arch::asm!("brk #5", options(noreturn)) }
+    }
     Ok(result.unwrap_or_else(|error| format!("file: {error:?}")))
 }
 

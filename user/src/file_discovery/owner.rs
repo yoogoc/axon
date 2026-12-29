@@ -57,12 +57,14 @@ fn grant<Error: core::fmt::Debug>(
 
 pub enum Operation {
     Read { offset: u64, len: u32 },
+    FaultRead { offset: u64, len: u32 },
     Write { offset: u64, data: Bytes },
 }
 
 impl Operation {
     async fn call(self, client: &mut node::NodeClient<Slot>) -> Result<String, Status> {
         let result = match self {
+            Self::FaultRead { .. } => return Err(Status::INVALID_ARGS),
             Self::Read { offset, len } => client
                 .read(node::ReadRequest { offset, len })
                 .await
@@ -87,6 +89,10 @@ struct NodeProcess {
 impl NodeProcess {
     fn start(group: Handle, image: &Elf<'_>, operation: Operation) -> Result<Self, Status> {
         let (protocol, payload) = match operation {
+            Operation::FaultRead { offset, len } => (
+                file_call::NODE_FAULT_READ,
+                node::ReadRequest { offset, len }.encode_with_handles(0),
+            ),
             Operation::Read { offset, len } => (
                 file_call::NODE_READ,
                 node::ReadRequest { offset, len }.encode_with_handles(0),
@@ -106,6 +112,33 @@ impl NodeProcess {
             child,
             protocol,
         })
+    }
+
+    async fn supervise(
+        &self,
+        reactor: &Reactor,
+        server: &TmpNode<'_, '_>,
+    ) -> Result<String, Status> {
+        let endpoint = Endpoint::new(reactor, &self.endpoint, 1)?;
+        let exceptions = async {
+            loop {
+                match self.child.exception(Instant(0)) {
+                    Ok(Some(report)) => return Ok(format!("file: client fault {:?}", report.kind)),
+                    Ok(None) | Err(Status::BAD_HANDLE | Status::PEER_CLOSED) => {
+                        reactor.sleep(1_000_000).await?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        let work = async {
+            axon_rt::select! {
+                result = self.report(reactor) => result,
+                result = exceptions => result,
+                result = endpoint.serve_resources(|request| reply(server, request)) => result.and(Err(Status::BAD_STATE)),
+            }
+        };
+        reactor.timeout(work, deadline()?).await?
     }
 
     async fn report(&self, reactor: &Reactor) -> Result<String, Status> {
@@ -168,8 +201,6 @@ impl TmpOwner {
         let first = NodeProcess::start(group, image, first)?;
         let second = NodeProcess::start(group, image, second)?;
         let reactor = left.runtime.reactor();
-        let left_endpoint = Endpoint::new(&reactor, &first.endpoint, 1)?;
-        let right_endpoint = Endpoint::new(&reactor, &second.endpoint, 1)?;
         let host_cell = RefCell::new(host);
         let left_server = TmpNode {
             host: &host_cell,
@@ -187,16 +218,15 @@ impl TmpOwner {
             id: right.id,
             read_only: right.read_only,
         };
-        let calls = join2(first.report(&reactor), second.report(&reactor));
-        let work = async {
-            axon_rt::select! {
-                (first, second) = calls => Ok((first?, second?)),
-                result = left_endpoint.serve_resources(|request| reply(&left_server, request)) => result.and(Err(Status::BAD_STATE)),
-                result = right_endpoint.serve_resources(|request| reply(&right_server, request)) => result.and(Err(Status::BAD_STATE)),
-            }
-        };
-        left.runtime
-            .block_on(Box::pin(reactor.timeout(work, deadline()?)))??
+        let (first, second) = left.runtime.block_on(Box::pin(join2(
+            first.supervise(&reactor, &left_server),
+            second.supervise(&reactor, &right_server),
+        )))?;
+        let failure = |error| format!("file: {error:?}");
+        Ok((
+            first.unwrap_or_else(failure),
+            second.unwrap_or_else(failure),
+        ))
     }
 
     pub fn open(
