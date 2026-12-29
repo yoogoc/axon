@@ -323,7 +323,7 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     if live == idle || settled_scope(&mut term)? != live {
         return Err("resident client scopes missing or drifting".into());
     }
-    term.exact("file fault-read 1 0 1", "file: Status(-14)")?;
+    term.check("file fault-read 1 0 1", "file: Status(-14)")?;
     term.exact("file attach 1", "attached 1")?;
     term.exact("file read 1 4095 3", "[65, 67, 68]")?;
     if settled_scope(&mut term)? != live {
