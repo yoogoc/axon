@@ -236,7 +236,14 @@ pub fn prepare_fat_root() -> Result<(), Box<dyn std::error::Error>> {
             ),
             ("fsck.fat", vec!["-n", &staging]),
         ] {
-            if !Command::new(tool).args(args).status()?.success() {
+            let mut command = if cfg!(windows) {
+                let mut wsl = Command::new("wsl.exe");
+                wsl.args(["--exec", tool]);
+                wsl
+            } else {
+                Command::new(tool)
+            };
+            if !command.args(args).status()?.success() {
                 return Err(format!("{tool} failed preparing the FAT16 test volume").into());
             }
         }
