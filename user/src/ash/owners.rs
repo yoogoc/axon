@@ -24,6 +24,36 @@ struct File {
     pending: VecDeque<u32>,
 }
 
+fn operation(method: &str, offset: &str, value: &str) -> Result<Operation, Status> {
+    match method {
+        "read" => {
+            let range = parse_range(offset, value)?;
+            Ok(Operation::Read {
+                offset: range.offset,
+                len: range.len,
+            })
+        }
+        "write"
+            if value.len().is_multiple_of(2)
+                && value.len() <= MAX_READ as usize * 2
+                && value.is_ascii() =>
+        {
+            let data = (0..value.len())
+                .step_by(2)
+                .map(|start| {
+                    u8::from_str_radix(&value[start..start + 2], 16)
+                        .map_err(|_| Status::INVALID_ARGS)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Operation::Write {
+                offset: offset.parse().map_err(|_| Status::INVALID_ARGS)?,
+                data: Bytes(data),
+            })
+        }
+        _ => Err(Status::INVALID_ARGS),
+    }
+}
+
 impl Files {
     pub(super) fn command(&mut self, host: &mut Services, args: &str) -> Result<(), Status> {
         let result = self
@@ -72,32 +102,7 @@ impl Files {
                     return Ok(format!("closed {id}"));
                 }
                 ("unlink", None, None, None) => return self.tmp[index].1.unlink(host),
-                ("read", Some(offset), Some(len), None) => {
-                    let range = parse_range(offset, len)?;
-                    Operation::Read {
-                        offset: range.offset,
-                        len: range.len,
-                    }
-                }
-                ("write", Some(offset), Some(hex), None) => {
-                    if !hex.len().is_multiple_of(2)
-                        || hex.len() > MAX_READ as usize * 2
-                        || !hex.is_ascii()
-                    {
-                        return Err(Status::INVALID_ARGS);
-                    }
-                    let data = (0..hex.len())
-                        .step_by(2)
-                        .map(|start| {
-                            u8::from_str_radix(&hex[start..start + 2], 16)
-                                .map_err(|_| Status::INVALID_ARGS)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Operation::Write {
-                        offset: offset.parse().map_err(|_| Status::INVALID_ARGS)?,
-                        data: Bytes(data),
-                    }
-                }
+                (method, Some(offset), Some(value), None) => operation(method, offset, value)?,
                 _ => return Err(Status::INVALID_ARGS),
             };
             return self.tmp[index].1.perform(host, operation);
@@ -188,9 +193,24 @@ impl Files {
             .next()
             .and_then(|word| word.parse().ok())
             .ok_or(Status::INVALID_ARGS)?;
-        if words.next().is_some() || left == right {
+        if left == right {
             return Err(Status::INVALID_ARGS);
         }
+        let operations = match words.next() {
+            None => [
+                operation("write", "0", "4c4c")?,
+                operation("write", "2", "5252")?,
+            ],
+            Some(method) => {
+                let mut next = || words.next().ok_or(Status::INVALID_ARGS);
+                let first = operation(method, next()?, next()?)?;
+                let second = operation(next()?, next()?, next()?)?;
+                if words.next().is_some() {
+                    return Err(Status::INVALID_ARGS);
+                }
+                [first, second]
+            }
+        };
         let left_index = self
             .tmp
             .iter()
@@ -208,7 +228,7 @@ impl Files {
             let (before, after) = self.tmp.split_at_mut(left_index);
             (&mut after[0].1, &mut before[right_index].1)
         };
-        let (first, second) = TmpOwner::perform_pair(left_owner, right_owner, host)?;
+        let (first, second) = TmpOwner::perform_pair(left_owner, right_owner, host, operations)?;
         Ok(format!("parallel {left}/{right}: {first}; {second}"))
     }
 

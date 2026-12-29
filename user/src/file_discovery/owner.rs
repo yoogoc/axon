@@ -5,7 +5,7 @@ use crate::{
     plugin_process::deadline,
     services::Services,
 };
-use alloc::{boxed::Box, format, string::String, vec};
+use alloc::{boxed::Box, format, string::String};
 use axon_abi::Status;
 use axon_axi::{
     message::{Bytes, HandleIndex},
@@ -56,11 +56,30 @@ pub enum Operation {
     Write { offset: u64, data: Bytes },
 }
 
+impl Operation {
+    async fn call(self, client: &mut node::NodeClient<Slot>) -> Result<String, Status> {
+        let result = match self {
+            Self::Read { offset, len } => client
+                .read(node::ReadRequest { offset, len })
+                .await
+                .map_err(transport)?
+                .map(|bytes| format!("{:?}", bytes.0)),
+            Self::Write { offset, data } => client
+                .write(node::WriteRequest { offset, data })
+                .await
+                .map_err(transport)?
+                .map(|len| format!("wrote {len}")),
+        };
+        Ok(result.unwrap_or_else(|error| format!("file: {error:?}")))
+    }
+}
+
 impl TmpOwner {
     pub fn perform_pair(
         left: &mut Self,
         right: &mut Self,
         host: &mut Services,
+        operations: [Operation; 2],
     ) -> Result<(String, String), Status> {
         let reactor = left.runtime.reactor();
         let left_endpoint = Endpoint::new(&reactor, &left.endpoint, 1)?;
@@ -82,47 +101,18 @@ impl TmpOwner {
             id: right.id,
             read_only: right.read_only,
         };
-        let left_call = left.client.write(node::WriteRequest {
-            offset: 0,
-            data: Bytes(vec![b'L', b'L']),
-        });
-        let right_call = right.client.write(node::WriteRequest {
-            offset: 2,
-            data: Bytes(vec![b'R', b'R']),
-        });
-        let left_work = async {
+        let [first, second] = operations;
+        let calls =
+            axon_rt::executor::join2(first.call(&mut left.client), second.call(&mut right.client));
+        let work = async {
             axon_rt::select! {
-                result = left_call => result.map_err(transport).map(|reply| reply.map(|n| format!("wrote {n}"))),
+                (first, second) = calls => Ok((first?, second?)),
                 result = left_endpoint.serve_resources(|request| reply(&left_server, request)) => result.and(Err(Status::BAD_STATE)),
-            }
-        };
-        let right_work = async {
-            axon_rt::select! {
-                result = right_call => result.map_err(transport).map(|reply| reply.map(|n| format!("wrote {n}"))),
                 result = right_endpoint.serve_resources(|request| reply(&right_server, request)) => result.and(Err(Status::BAD_STATE)),
             }
         };
-        let result = left.runtime.block_on(Box::pin(
-            reactor.timeout(axon_rt::executor::join2(left_work, right_work), deadline()?),
-        ))??;
-        Ok((
-            result
-                .0
-                .unwrap_or_else(|error| {
-                    Err(crate::file_node::node::FsError::Io {
-                        code: error.as_raw().unsigned_abs() as u32,
-                    })
-                })
-                .unwrap_or_else(|error| format!("file: {error:?}")),
-            result
-                .1
-                .unwrap_or_else(|error| {
-                    Err(crate::file_node::node::FsError::Io {
-                        code: error.as_raw().unsigned_abs() as u32,
-                    })
-                })
-                .unwrap_or_else(|error| format!("file: {error:?}")),
-        ))
+        left.runtime
+            .block_on(Box::pin(reactor.timeout(work, deadline()?)))??
     }
 
     pub fn open(
@@ -298,23 +288,7 @@ impl TmpOwner {
             id: self.id,
             read_only: self.read_only,
         };
-        let call = async {
-            let result = match operation {
-                Operation::Read { offset, len } => self
-                    .client
-                    .read(node::ReadRequest { offset, len })
-                    .await
-                    .map_err(transport)?
-                    .map(|bytes| format!("{:?}", bytes.0)),
-                Operation::Write { offset, data } => self
-                    .client
-                    .write(node::WriteRequest { offset, data })
-                    .await
-                    .map_err(transport)?
-                    .map(|len| format!("wrote {len}")),
-            };
-            Ok(result.unwrap_or_else(|error| format!("file: {error:?}")))
-        };
+        let call = operation.call(&mut self.client);
         let work = async {
             axon_rt::select! {
                 result = call => result,
