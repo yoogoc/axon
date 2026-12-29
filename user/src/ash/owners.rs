@@ -127,6 +127,21 @@ impl Files {
                 }
                 ("unlink", None, None, None) => return Ok("file: unlink requires --approve".into()),
                 ("unlink", Some("--approve"), None, None) => return self.tmp[index].1.unlink(host),
+                ("submit", Some(offset), Some(len), None) => {
+                    let range = parse_range(offset, len)?;
+                    Operation::SubmitRead {
+                        offset: range.offset,
+                        len: range.len,
+                    }
+                }
+                ("submit-write", Some(offset), Some(value), None) => {
+                    let Operation::Write { offset, data } = operation("write", offset, value)?
+                    else {
+                        return Err(Status::INVALID_ARGS);
+                    };
+                    Operation::SubmitWrite { offset, data }
+                }
+                ("next", None, None, None) => Operation::Next,
                 ("mmap", None, None, None) => Operation::Map,
                 ("munmap", None, None, None) => Operation::Unmap,
                 ("map-write", Some(offset), Some(value), None) => mapped_write(offset, value)?,
@@ -156,7 +171,7 @@ impl Files {
             .ok_or(Status::NOT_FOUND)?;
         let file = &mut self.active[index];
         let result = match (method, words.next(), words.next(), words.next()) {
-            ("write", _, _, _) => return Err(Status::ACCESS_DENIED),
+            ("write" | "submit-write", _, _, _) => return Err(Status::ACCESS_DENIED),
             ("close", None, None, None) => {
                 self.active.swap_remove(index);
                 return Ok(format!("closed {id}"));
