@@ -869,7 +869,7 @@ fn fat_mount(release: bool) -> Result<()> {
 }
 
 fn check_file_owners(term: &mut Terminal) -> Result<()> {
-    term.check("ls /etc", "MOTD")?;
+    term.check("ls /etc", "motd")?;
     term.exact("file open /etc", "file: NotFile")?;
     term.exact("file open /etc/motd", "opened 1")?;
     term.exact("file open /pages.txt", "opened 2")?;
