@@ -186,7 +186,9 @@ file read 1 0 4
 
 `fault-read` 在对应的隔离客户端成功读取后触发断点。另一端应返回 `wrote 2`，原句柄应读到 `[65, 65, 67, 68]`。这两次写入不是原子事务。
 
-可写 `/tmp` 挂载时，init 用 `mmap-client` 镜像启动独立的 `tmpfsd`，启动日志为 `tmpfsd: storage process online slots=17`。init 管理命名空间、配额和每个非空普通文件的子 Scope，只向服务进程传递具有 READ、WRITE 和 TRANSFER 权限的匿名 VMO。`tmpfsd` 持有数据句柄，通过私有 Endpoint 按文件代号执行读写和释放。普通 I/O、pager 填页和写回线程都使用该接口，单次最多传输 4088 字节。服务进程退出后暂不支持恢复。
+可写 `/tmp` 挂载时，init 用 `mmap-client` 镜像启动独立的 `tmpfsd`，启动日志为 `tmpfsd: storage process online slots=17`。init 管理命名空间、配额和每个非空普通文件的子 Scope，只向服务进程传递具有 READ、WRITE 和 TRANSFER 权限的匿名 VMO。`tmpfsd` 持有数据句柄，通过私有 Endpoint 按文件代号执行读写和释放。普通 I/O、pager 填页和写回线程都使用该接口，单次最多传输 4088 字节。
+
+`file fault-storage` 在存储进程中触发断点。init 保留每个存活 VMO 的恢复句柄，收到异常后销毁旧进程及端点所在的 Scope，启动新进程，重新授权全部存活文件并更新远端代号。成功时显示 `storage recovered files=N`，其中 N 是登记的存储数量，不是打开的句柄数。恢复不复制文件数据，也不自动重放未确认的写入。`cargo xtask test-shared-writers --release` 的 `TMP STORAGE RECOVERY PASS` 覆盖双客户端、共享映射和两个不同文件在扩容后的恢复。
 
 公开 `/tmp` 最多有 16 个目录项，共享 16 KiB 逻辑容量。硬链接共享存储；扩缩容时第 17 个槽位允许新旧 VMO 短暂共存，失败时保留原数据和配额。空文件、符号链接和启动时的私有根不申请文件 VMO。`cargo xtask test-shared-writers --release` 的 `TMP STORAGE PASS` 检查稀疏扩容、重新打开、删除并关闭后的 Scope 回收。
 

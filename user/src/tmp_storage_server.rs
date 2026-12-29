@@ -118,6 +118,9 @@ pub fn run(endpoint: Handle, frame: &mut [u8]) -> Result<(), Status> {
             continue;
         }
         let method = packet.header.method;
+        if packet.header == header(crate::tmp_storage_wire::FAULT, 0) {
+            unsafe { core::arch::asm!("brk #11", options(noreturn)) }
+        }
         let result = if packet.header.protocol == PROTOCOL {
             store.dispatch(packet, &mut output)
         } else {

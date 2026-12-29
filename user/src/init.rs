@@ -160,10 +160,9 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             .any(|mount| mount.filesystem == files::TMP_DEVICE && !mount.read_only)
         {
             let image = fs.get("mmap-client").ok_or(Status::NOT_FOUND)?;
-            host.files.tmp = host
-                .files
-                .tmp
-                .with_storage(tmp_storage::VmoFactory::start(scope, image)?);
+            let storage = tmp_storage::VmoFactory::start(scope, image)?;
+            host.files.tmp = host.files.tmp.with_storage(storage.clone());
+            host.storage = Some(storage);
         }
         host.serve_block_control()?;
         host.replay_patches(startup)?;

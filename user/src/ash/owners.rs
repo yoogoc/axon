@@ -77,6 +77,11 @@ impl Files {
     }
 
     fn execute(&mut self, host: &mut Services, image: &[u8], args: &str) -> Result<String, Status> {
+        if args == "fault-storage" {
+            let storage = host.storage.as_ref().ok_or(Status::NOT_FOUND)?;
+            let files = storage.fault()?;
+            return Ok(format!("storage recovered files={files}"));
+        }
         let provider = host.processes.active_generation("vfs.root");
         self.active.retain(|file| Some(file.provider) == provider);
         if let Some(name) = args
