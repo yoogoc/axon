@@ -518,10 +518,22 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
         "file exchange 15 13 read 2 2 read 0 2",
         "parallel 15/13: [82, 82]; [76, 76]",
     )?;
+    // Keep both independent owners live while writing disjoint ranges on the
+    // same inode, then read the shared result from both and retire one owner.
+    term.exact(
+        "file exchange 13 15 write 4 4142 write 6 4344",
+        "parallel 13/15: wrote 2; wrote 2",
+    )?;
+    term.exact(
+        "file exchange 13 15 read 0 8 read 0 8",
+        "parallel 13/15: [76, 76, 82, 82, 65, 66, 67, 68]; [76, 76, 82, 82, 65, 66, 67, 68]",
+    )?;
     if settled_scope(term)? != paired {
         return Err("EL0 Node clients retained scope charges".into());
     }
     term.exact("file close 13", "closed 13")?;
+    term.exact("file read 15 0 8", "[76, 76, 82, 82, 65, 66, 67, 68]")?;
+    println!("TMP MULTI OWNER PASS: concurrent bidirectional visibility and close isolation");
     term.exact("file read 15 0 4", "[76, 76, 82, 82]")?;
     term.exact("file unlink 15", "file: unlink requires --approve")?;
     term.exact("file unlink 15 --approve", "unlinked")?;
