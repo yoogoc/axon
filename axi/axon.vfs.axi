@@ -10,9 +10,11 @@ enum RootError { NotFound, NotDirectory, NotFile, InvalidPath, InvalidRange, Io 
 struct Entry { name: string, inode: u32, next_cookie: u64 }
 struct Range { offset: u64, len: u32 }
 struct Chunk { data: Result<bytes, RootError> }
+struct RootStats { block_size: u32, blocks: u64, free_blocks: u64 }
 
 protocol Root {
     @effect(read) @idempotent read(path: string, offset: u64, len: u32) -> Result<bytes, RootError>;
     @effect(read) @idempotent readdir(path: string, cookie: u64, limit: u32) -> Result<vec<Entry>, RootError>;
     @effect(read) open(path: string) -> Result<channel<Range, Chunk>, RootError>;
+    @effect(read) @idempotent statfs() -> Result<RootStats, RootError>;
 }

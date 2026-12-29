@@ -45,7 +45,6 @@ pub struct Services {
     pub sectors: u64,
     pub block_id: Result<alloc::string::String, Status>,
     pub root_kind: FilesystemKind,
-    pub root_stats: axon_vfsd::ProviderStats,
     pub writeback: Option<crate::writeback_thread::Queue>,
     block_worker: Option<Rc<RefCell<crate::devices::BlockWorker>>>,
     // Detach before tearing down the providers and their slots.
@@ -459,9 +458,7 @@ impl Services {
             .session(axon_realmd::RealmId::ROOT)
             .map_err(|_| Status::BAD_STATE)?;
         let observer = crate::notifications::Observer::new(scope, &mut runtime, listener)?;
-        let mut files = files.ok_or(Status::BAD_STATE)?;
-        let root_stats = axon_vfsd::ReadOnlyFilesystem::statfs(&mut files.root)
-            .map_err(|_| Status::BAD_STATE)?;
+        let files = files.ok_or(Status::BAD_STATE)?;
         realm
             .install_namespace(files.namespace.clone())
             .map_err(failure)?;
@@ -511,7 +508,6 @@ impl Services {
             sectors,
             block_id,
             root_kind: root_kind.ok_or(Status::BAD_STATE)?,
-            root_stats,
             writeback: None,
             block_worker,
             realm,
@@ -535,6 +531,42 @@ impl Services {
             })?;
         net.commit_replacement(replacement);
         Ok(self.realm.get("net").unwrap().generation)
+    }
+
+    pub fn root_stats(&mut self) -> Result<axon_vfsd::ProviderStats, Status> {
+        use crate::root_stream::root;
+        use axon_abi::Rights;
+        let Some(slot) = self.processes.slot("vfs.root") else {
+            return axon_vfsd::ReadOnlyFilesystem::statfs(&mut self.files.root)
+                .map_err(|_| Status::BAD_STATE);
+        };
+        if axon_rt::axi::protocol_id(slot)? != root::PROTOCOL_ID {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        let reactor = self.runtime.reactor();
+        let client = root::RootClient {
+            slot: axon_rt::axi::Slot::new(
+                reactor.clone(),
+                slot.restrict(Rights::WRITE | Rights::INSPECT)?,
+            ),
+        };
+        let call = client.statfs(root::StatfsRequest {});
+        let stats = self
+            .runtime
+            .block_on(reactor.timeout(call, crate::plugin_process::deadline()?))??
+            .map_err(|error| match error {
+                axon_axi::rpc::CallError::Transport(status) => status,
+                _ => Status::PROTOCOL_MISMATCH,
+            })?
+            .map_err(|_| Status::BAD_STATE)?;
+        if stats.block_size == 0 || stats.free_blocks > stats.blocks {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        Ok(axon_vfsd::ProviderStats {
+            block_size: stats.block_size,
+            blocks: stats.blocks,
+            free_blocks: stats.free_blocks,
+        })
     }
 
     pub fn scope_info(&self) -> Result<axon_abi::scope_info::ScopeInfo, Status> {

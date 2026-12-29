@@ -243,6 +243,7 @@ pub fn test_file_owners(release: bool) -> Result<()> {
     options.journal = Some(path.clone());
     let (mut term, child, _) = launch(&options)?;
     check_file_owners(&mut term)?;
+    check_root_stats(&mut term, 4096)?;
     for (command, expected) in [
         (
             r#"call vfs.root read {"path":"/etc/motd","offset":0,"len":3}"#,
@@ -279,6 +280,16 @@ pub fn test_file_owners(release: bool) -> Result<()> {
     Ok(())
 }
 
+fn check_root_stats(term: &mut Terminal, block_size: u32) -> Result<()> {
+    let stats = term.command("call fs statfs {}")?;
+    if !stats.starts_with(&format!(r#"{{"Ok":{{"block_size":{block_size},"blocks":"#)) {
+        return Err(format!("unexpected root statistics: {stats}").into());
+    }
+    term.exact("call vfs.root statfs {}", &stats)?;
+    println!("VFSD STATFS PASS: filesystem and process agree on {block_size}-byte blocks");
+    Ok(())
+}
+
 fn fat_mount(release: bool) -> Result<()> {
     let mut options = minimal_options(release)?;
     options.profile = qemu::Profile::Server;
@@ -298,7 +309,7 @@ fn fat_mount(release: bool) -> Result<()> {
     check_vfsd(&mut term)?;
     term.check("mount", "dev.blk.0 on / type fat16 (ro)")?;
     term.check("pager", "fat16 supplied=")?;
-    term.check("call fs statfs {}", r#""block_size":2048"#)?;
+    check_root_stats(&mut term, 2048)?;
     term.check(
         &format!(r#"{ROOT_CALL} | readdir {{"cookie":0,"limit":1}}"#),
         r#""name":"ETC""#,
