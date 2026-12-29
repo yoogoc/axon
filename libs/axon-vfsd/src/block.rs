@@ -149,6 +149,10 @@ impl<D: BlockDevice> BlockLru<D> {
         self.device
     }
 
+    pub(crate) fn read_uncached(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError> {
+        self.device.read_sectors(sector, out)
+    }
+
     pub fn read(&mut self, number: u64) -> Result<&[u8], BlockError> {
         let (scratch, live) = self.slots.split_first_mut().unwrap();
         let sectors = (scratch.data.len() / SECTOR_SIZE) as u64;

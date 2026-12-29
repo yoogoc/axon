@@ -118,14 +118,13 @@ impl FileStream {
     }
 }
 
-pub struct FileNode<'a, R> {
+pub struct FileNode<'a, 'b> {
     pub group: Handle,
     pub region: Handle,
     pub stream: &'a RefCell<FileStream>,
     pub file: Inode,
-    pub read_at: R,
-    /// The host retains ownership of the file's pager VMO.
-    pub source: Handle,
+    pub host: &'a RefCell<&'b mut crate::services::Services>,
+    pub mapped: &'a RefCell<crate::file_pager::MappedFile>,
 }
 
 type Owned<T> = Packet<T, OwnedHandle>;
@@ -458,14 +457,21 @@ impl FileStream {
     }
 }
 
-impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
+impl FileNode<'_, '_> {
+    fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<(), Status> {
+        self.mapped
+            .borrow_mut()
+            .read(&mut self.host.borrow_mut(), offset, bytes)
+            .map_err(|_| Status::BAD_STATE)
+    }
+
     pub fn poll_stream(&self) -> Result<(), Status> {
         self.stream.borrow_mut().poll(|op, offset, dst| {
             if op != StreamMode::Read {
                 return Err(FsError::PermissionDenied);
             }
             let count = self.file.size.saturating_sub(offset).min(dst.len() as u64) as usize;
-            (self.read_at)(offset, &mut dst[..count]).map_err(io)?;
+            self.read_at(offset, &mut dst[..count]).map_err(io)?;
             Ok(count)
         })
     }
@@ -480,17 +486,15 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> FileNode<'_, R> {
             return Err(FsError::PermissionDenied);
         }
         let rounded = view_span(offset, length, self.file.size)?;
-        // SAFETY: no pointers; only the fresh view entry is transferred to the client.
-        unsafe {
-            let view = axon_sys::vmo_pager_view(self.source, offset, rounded).map_err(io)?;
-            Ok(OwnedHandle::from_raw(view))
-        }
+        self.mapped
+            .borrow_mut()
+            .view(&mut self.host.borrow_mut(), offset, rounded)
+            .inspect_err(|error| axon_rt::println!("file view: {error:?}"))
+            .map_err(io)
     }
 }
 
-impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> NodeResourceServer<OwnedHandle>
-    for FileNode<'_, R>
-{
+impl NodeResourceServer<OwnedHandle> for FileNode<'_, '_> {
     async fn getattr(&self, _: Owned<GetattrRequest>) -> Owned<GetattrResponse> {
         plain(Ok(Attributes {
             inode: u64::from(self.file.number),
@@ -521,7 +525,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<(), Status>> NodeResourceServer<OwnedHandle
             .min(READ_LIMIT as u64);
         let mut bytes = vec![0; count as usize];
         plain(
-            (self.read_at)(offset, &mut bytes)
+            self.read_at(offset, &mut bytes)
                 .map(|()| Bytes(bytes))
                 .map_err(io),
         )

@@ -464,14 +464,19 @@ impl<D: BlockDevice> ReadOnlyFilesystem for Fat16<D> {
 
     fn statfs(&mut self) -> Result<ProviderStats, Self::Error> {
         let mut free_blocks = 0;
-        let end = (self.cluster_count + 2).min(0xfff0);
-        for base in (0..end).step_by(SECTOR_SIZE / 2) {
-            let mut sector = [0; SECTOR_SIZE];
+        let end = (self.cluster_count + 2).min(0xfff0) as usize;
+        let mut batch = [0; 4096];
+        for base in (0..end).step_by(batch.len() / 2) {
+            let entries = (end - base).min(batch.len() / 2);
+            let bytes = (entries * 2).next_multiple_of(SECTOR_SIZE);
             self.device
-                .read_sectors(self.fat_start + u64::from(base) / 256, &mut sector)
+                .read_sectors(
+                    self.fat_start + (base * 2 / SECTOR_SIZE) as u64,
+                    &mut batch[..bytes],
+                )
                 .map_err(Error::Io)?;
-            for (index, value) in sector.as_chunks::<2>().0.iter().enumerate() {
-                if (2..end).contains(&(base + index as u32)) && *value == [0, 0] {
+            for (index, value) in batch[..entries * 2].as_chunks::<2>().0.iter().enumerate() {
+                if base + index >= 2 && *value == [0, 0] {
                     free_blocks += 1;
                 }
             }
@@ -1595,6 +1600,34 @@ mod tests {
         bytes[512 + 10..512 + 12].copy_from_slice(&0xffffu16.to_le_bytes());
         bytes[37 * 512..37 * 512 + 3].copy_from_slice(b"sub");
         Disk(bytes)
+    }
+
+    #[test]
+    fn statfs_batches_fat_sectors_and_excludes_reserved_and_padding_entries() {
+        struct RecordingDisk(Disk, Vec<(u64, usize)>);
+        impl BlockDevice for RecordingDisk {
+            fn sector_count(&self) -> u64 {
+                self.0.sector_count()
+            }
+            fn read_sectors(
+                &mut self,
+                sector: u64,
+                out: &mut [u8],
+            ) -> Result<(), crate::BlockError> {
+                self.1.push((sector, out.len()));
+                self.0.read_sectors(sector, out)
+            }
+        }
+        let mut disk = image();
+        disk.0[512..516].fill(0);
+        disk.0[19..21].copy_from_slice(&4130u16.to_le_bytes());
+        disk.0.resize(4130 * SECTOR_SIZE, 0);
+        let mut disk = RecordingDisk(disk, Vec::new());
+        let mut fs = crate::FilesystemProvider::mount_cached(&mut disk, 4).unwrap();
+        let stats = fs.statfs().unwrap();
+        assert_eq!((stats.blocks, stats.free_blocks), (4096, 4092));
+        drop(fs);
+        assert!(disk.1.ends_with(&[(1, 4096), (9, 4096), (17, 512)]));
     }
 
     #[test]

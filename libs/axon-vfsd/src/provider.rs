@@ -25,6 +25,9 @@ impl<D: BlockDevice> BlockDevice for SectorCache<D> {
         if sector > self.sectors || count > self.sectors - sector {
             return Err(BlockError::OutOfBounds);
         }
+        if count > 1 {
+            return self.cache.read_uncached(sector, out);
+        }
         for (index, chunk) in out.as_chunks_mut::<SECTOR_SIZE>().0.iter_mut().enumerate() {
             chunk.copy_from_slice(self.cache.read(sector + index as u64)?);
         }

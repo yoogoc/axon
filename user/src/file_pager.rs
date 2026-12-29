@@ -5,7 +5,9 @@ use crate::files::FileReader;
 use crate::root_stream::{MAX_RPC_READ, root};
 use alloc::{rc::Rc, string::String, vec::Vec};
 use axon_abi::{Handle, Instant, PacketKind, Status};
+use axon_axi::{message::HandleIndex, rpc::Packet};
 use axon_rt::axi::Slot;
+use axon_rt::channel::MappedChannel;
 use axon_sys::OwnedHandle;
 use axon_vfsd::{BlockDevice, BlockError, Ext4Error, FilesystemProvider, Inode, ResolveError};
 use core::cell::Cell;
@@ -23,9 +25,16 @@ struct Window {
 }
 
 struct RemoteRoot {
+    leases: Vec<RemoteLease>,
     pages: Rc<Cell<u64>>,
     client: root::RootClient<Slot>,
     path: String,
+}
+
+struct RemoteLease {
+    cache: OwnedHandle,
+    events: MappedChannel,
+    range: core::ops::Range<u64>,
 }
 
 trait PageSource {
@@ -274,6 +283,7 @@ impl MappedFile {
                 ),
             };
             Some(RemoteRoot {
+                leases: Vec::new(),
                 pages: host.remote_pages.clone(),
                 client,
                 path,
@@ -290,8 +300,65 @@ impl MappedFile {
         })
     }
 
-    pub fn source(&self) -> Handle {
-        self.window.vmo.as_handle()
+    pub fn view(
+        &mut self,
+        host: &mut crate::services::Services,
+        offset: u64,
+        length: u64,
+    ) -> Result<OwnedHandle, Status> {
+        let Some(remote) = &mut self.remote else {
+            return unsafe {
+                Ok(OwnedHandle::from_raw(axon_sys::vmo_pager_view(
+                    self.window.vmo.as_handle(),
+                    offset,
+                    length,
+                )?))
+            };
+        };
+        let call = remote.client.open_pager_resources(Packet {
+            body: root::OpenPagerRequest {
+                path: remote.path.clone(),
+                offset,
+                length,
+            },
+            handles: Vec::new(),
+        });
+        let reactor = host.runtime.reactor();
+        let reply = host
+            .runtime
+            .block_on(reactor.timeout(call, crate::plugin_process::deadline()?))??
+            .map_err(|error| match error {
+                axon_axi::rpc::CallError::Transport(status) => status,
+                _ => Status::PROTOCOL_MISMATCH,
+            })?;
+        match reply.body {
+            Ok(root::PagerGrant {
+                view: HandleIndex(0),
+                cache: HandleIndex(1),
+                events: HandleIndex(2),
+            }) => (),
+            Err(root::RootError::InvalidRange) => return Err(Status::INVALID_ARGS),
+            Err(_) => return Err(Status::BAD_STATE),
+            _ => return Err(Status::PROTOCOL_MISMATCH),
+        }
+        let [view, cache, end] = reply
+            .handles
+            .try_into()
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        let events = unsafe {
+            MappedChannel::map(
+                host.region,
+                end,
+                crate::root_stream::event_layout()?,
+                axon_abi::channel::Side::B,
+            )?
+        };
+        remote.leases.push(RemoteLease {
+            cache,
+            events,
+            range: offset..offset + length,
+        });
+        Ok(view)
     }
 
     /// Node.read and mmap share this open's resident pages. A miss is
@@ -309,6 +376,29 @@ impl MappedFile {
         while done < out.len() {
             let pos = offset + done as u64;
             let count = (out.len() - done).min((PAGE - pos % PAGE) as usize);
+            if let Some(lease) = self.remote.as_ref().and_then(|remote| {
+                remote
+                    .leases
+                    .iter()
+                    .find(|lease| lease.range.contains(&pos))
+            }) {
+                let result = unsafe {
+                    axon_sys::vmo_read(
+                        lease.cache.as_handle(),
+                        pos - lease.range.start,
+                        out[done..].as_mut_ptr() as u64,
+                        count as u64,
+                    )
+                };
+                match result {
+                    Ok(()) => {
+                        done += count;
+                        continue;
+                    }
+                    Err(Status::SHOULD_WAIT) => (),
+                    Err(_) => return Err(IO),
+                }
+            }
             self.pager.read_page(
                 &mut OpenSource {
                     host,
@@ -329,6 +419,27 @@ impl MappedFile {
     }
 
     pub fn poll(&mut self, host: &mut crate::services::Services) -> Result<Option<u64>, Status> {
+        if let Some(remote) = &mut self.remote {
+            for lease in &mut remote.leases {
+                match lease
+                    .events
+                    .ring_buffer()?
+                    .pop_message::<root::PageEvent>(&mut [0; crate::root_stream::EVENT_BYTES])
+                {
+                    Ok(event)
+                        if lease.range.contains(&event.offset)
+                            && event.offset.is_multiple_of(PAGE) =>
+                    {
+                        remote.pages.set(remote.pages.get().saturating_add(1));
+                        self.pager.supplied += 1;
+                        return Ok(Some(event.offset));
+                    }
+                    Ok(_) => return Err(Status::PROTOCOL_MISMATCH),
+                    Err(Status::SHOULD_WAIT) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         self.pager
             .serve(
                 &mut OpenSource {

@@ -339,24 +339,14 @@ impl<'a> Session<'a> {
     pub fn streamed(&self) -> u64 {
         self.stream.borrow().transferred
     }
-    fn file_node<'b>(
-        &'b self,
-        open: &'b DiskFile,
-    ) -> FileNode<'b, impl Fn(u64, &mut [u8]) -> Result<(), Status> + 'b> {
-        let source = open.mapped.borrow().source();
+    fn file_node<'b>(&'b self, open: &'b DiskFile) -> FileNode<'b, 'a> {
         FileNode {
             group: self.group,
             region: self.host.borrow().region,
             stream: &self.stream,
             file: open.file,
-            read_at: move |offset, bytes: &mut [u8]| {
-                let mut host = self.host.borrow_mut();
-                open.mapped
-                    .borrow_mut()
-                    .read(&mut host, offset, bytes)
-                    .map_err(|_| Status::BAD_STATE)
-            },
-            source,
+            host: &self.host,
+            mapped: &open.mapped,
         }
     }
 }
