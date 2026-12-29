@@ -55,15 +55,20 @@ fn operation(method: &str, offset: &str, value: &str) -> Result<Operation, Statu
 }
 
 impl Files {
-    pub(super) fn command(&mut self, host: &mut Services, args: &str) -> Result<(), Status> {
+    pub(super) fn command(
+        &mut self,
+        host: &mut Services,
+        image: &[u8],
+        args: &str,
+    ) -> Result<(), Status> {
         let result = self
-            .execute(host, args)
+            .execute(host, image, args)
             .unwrap_or_else(|error| format!("file: {error:?}"));
         host.console.send(result.as_bytes())?;
         host.console.send(b"\r\n")
     }
 
-    fn execute(&mut self, host: &mut Services, args: &str) -> Result<String, Status> {
+    fn execute(&mut self, host: &mut Services, image: &[u8], args: &str) -> Result<String, Status> {
         if let Some(name) = args
             .strip_prefix("create /tmp/")
             .or_else(|| args.strip_prefix("open /tmp/"))
@@ -87,7 +92,7 @@ impl Files {
             return self.batch(batch);
         }
         if let Some(exchange) = args.strip_prefix("exchange ") {
-            return self.exchange(host, exchange);
+            return self.exchange(host, image, exchange);
         }
         let mut words = args.split_ascii_whitespace();
         let method = words.next().ok_or(Status::INVALID_ARGS)?;
@@ -184,7 +189,12 @@ impl Files {
         Ok(format!("queued {total}"))
     }
 
-    fn exchange(&mut self, host: &mut Services, args: &str) -> Result<String, Status> {
+    fn exchange(
+        &mut self,
+        host: &mut Services,
+        image: &[u8],
+        args: &str,
+    ) -> Result<String, Status> {
         let mut words = args.split_ascii_whitespace();
         let left: u64 = words
             .next()
@@ -229,7 +239,8 @@ impl Files {
             let (before, after) = self.tmp.split_at_mut(left_index);
             (&mut after[0].1, &mut before[right_index].1)
         };
-        let (first, second) = TmpOwner::perform_pair(left_owner, right_owner, host, operations)?;
+        let (first, second) =
+            TmpOwner::perform_pair(left_owner, right_owner, host, image, operations)?;
         Ok(format!("parallel {left}/{right}: {first}; {second}"))
     }
 

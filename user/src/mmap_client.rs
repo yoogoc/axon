@@ -8,8 +8,9 @@ mod mapped_batch;
 mod slot_pipeline;
 mod stream_client;
 
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME};
+use axon_axi::Message;
 use axon_axi::{message::HandleIndex, rpc::Packet};
 use axon_rt::{axi::Slot, executor::Runtime, ipc};
 use axon_sys::OwnedHandle;
@@ -61,7 +62,8 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     let mut frame = [0; MAX_FRAME];
     let mut request = ipc::reply_recv(bootstrap, None, &mut frame, Instant(u64::MAX))?;
     let protocol = request.header.protocol;
-    if !matches!(protocol, PROTOCOL | file_call::PROTOCOL)
+    let node_job = matches!(protocol, file_call::NODE_READ | file_call::NODE_WRITE);
+    if !(node_job || matches!(protocol, PROTOCOL | file_call::PROTOCOL))
         || request.header.method != 1
         || request.header.flags != MsgHeader::HAS_HANDLES
         || request.header.handles != 4
@@ -77,19 +79,25 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     } else {
         (0, request.payload)
     };
-    let path = core::str::from_utf8(path).map_err(|_| Status::INVALID_ARGS)?;
     let mut take = || request.take_handle().ok_or(Status::BAD_STATE);
     let scope = take()?;
     let region = take()?;
     let slot = take()?;
     let report = take()?;
     drop(request);
-    check_slot(&slot, fs::PROTOCOL_ID)?;
+    check_slot(
+        &slot,
+        if node_job {
+            node::PROTOCOL_ID
+        } else {
+            fs::PROTOCOL_ID
+        },
+    )?;
     // SAFETY: retain the private budget and root VMAR until process exit.
     let scope = scope.into_raw();
     let region = region.into_raw();
     unsafe { HEAP.init(scope, region)? };
-    let path = alloc::string::String::from(path);
+    let payload = path.to_vec();
     if report.try_clone().err() != Some(Status::ACCESS_DENIED)
         || unsafe { axon_sys::obj_koid(report.as_handle()) } != Err(Status::ACCESS_DENIED)
     {
@@ -107,6 +115,14 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     if status != Some(Status::TIMED_OUT) {
         return Err(Status::BAD_STATE);
     }
+    if node_job {
+        let result = node_request(scope, slot, protocol, &payload).map_err(Status::as_raw);
+        let body = result
+            .encode_with_handles(0)
+            .map_err(|_| Status::BAD_STATE)?;
+        return send(report, protocol, &body);
+    }
+    let path = alloc::string::String::from_utf8(payload).map_err(|_| Status::INVALID_ARGS)?;
     if protocol == file_call::PROTOCOL {
         let body = slot_pipeline::run(scope, region, slot, &path)?;
         return send(report, protocol, &body);
@@ -117,6 +133,38 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     body[..8].copy_from_slice(&count.to_le_bytes());
     body[8..].copy_from_slice(&checksum.to_le_bytes());
     send(report, protocol, &body)
+}
+
+fn node_request(
+    scope: Handle,
+    slot: OwnedHandle,
+    protocol: u32,
+    payload: &[u8],
+) -> Result<alloc::string::String, Status> {
+    let mut runtime = Runtime::new(scope)?;
+    let client = NodeClient {
+        slot: Slot::new(runtime.reactor(), slot),
+    };
+    let result = match protocol {
+        file_call::NODE_READ => {
+            let request = node::ReadRequest::decode_with_handles(payload, 0)
+                .map_err(|_| Status::INVALID_ARGS)?;
+            runtime
+                .block_on(client.read(request))?
+                .map_err(|_| Status::PROTOCOL_MISMATCH)?
+                .map(|bytes| format!("{:?}", bytes.0))
+        }
+        file_call::NODE_WRITE => {
+            let request = node::WriteRequest::decode_with_handles(payload, 0)
+                .map_err(|_| Status::INVALID_ARGS)?;
+            runtime
+                .block_on(client.write(request))?
+                .map_err(|_| Status::PROTOCOL_MISMATCH)?
+                .map(|len| format!("wrote {len}"))
+        }
+        _ => return Err(Status::PROTOCOL_MISMATCH),
+    };
+    Ok(result.unwrap_or_else(|error| format!("file: {error:?}")))
 }
 
 fn send(report: OwnedHandle, protocol: u32, body: &[u8]) -> Result<(), Status> {

@@ -275,6 +275,11 @@ impl PluginProcess {
         startup: Startup<'_>,
     ) -> Result<Self, Status> {
         let needs_bootstrap = matches!(startup, Startup::Instance(..) | Startup::Client { .. });
+        let node_client = matches!(startup, Startup::Client { .. })
+            && matches!(
+                protocol as u32,
+                crate::file_call::NODE_READ | crate::file_call::NODE_WRITE
+            );
         let len = name.len() as u64;
         let name = name.as_ptr() as u64;
         // SAFETY: the child has a fresh address space. Adopt every new handle
@@ -292,12 +297,15 @@ impl PluginProcess {
                 Startup::Driver { .. } => 20,
                 Startup::Provider | Startup::Interceptor => 128,
                 Startup::Instance(..) => 256,
+                Startup::Client { .. } if node_client => 160,
                 // Keep one page of the command's 256 in the Channel owner's
                 // Scope. The backing is charged there on first access by either end.
                 Startup::Client { .. } => 255,
             };
             let (bytes, objects, handles) = if matches!(startup, Startup::Driver { .. }) {
                 (256 << 10, 12, 8)
+            } else if node_client {
+                (2 << 20, 26, 24)
             } else if matches!(startup, Startup::Client { .. }) {
                 (4 << 20, 48, 32)
             } else if matches!(startup, Startup::Interceptor) {
@@ -366,6 +374,7 @@ impl PluginProcess {
                 send.as_handle(),
             )?;
             let _ = send.into_raw();
+            drop((thread, process));
             if let Some((address, physical, irq, port)) = driver {
                 let mut payload = [0; 16];
                 payload[..8].copy_from_slice(&address.to_le_bytes());
@@ -412,8 +421,11 @@ impl PluginProcess {
                     }
                     _ => 0,
                 };
-                let (budget_bytes, budget_objects, budget_handles, budget_pages) =
-                    (1 << 20, 16 + stream_objects, 12, 80);
+                let (budget_bytes, budget_objects, budget_handles, budget_pages) = if node_client {
+                    (512 << 10, 12, 8, 32)
+                } else {
+                    (1 << 20, 16 + stream_objects, 12, 80)
+                };
                 let budget = OwnedHandle::from_raw(axon_sys::scope_create(
                     scope.as_handle(),
                     budget_bytes,
