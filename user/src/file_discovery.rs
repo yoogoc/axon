@@ -373,7 +373,7 @@ impl<'a> Session<'a> {
     }
     fn tmp_node(&self, id: u64, read_only: bool) -> crate::file_node::TmpNode<'_, 'a> {
         crate::file_node::TmpNode {
-            stream_group: self.group,
+            remote_stream: None,
             group: self.group,
             stream: &self.stream,
             host: &self.host,

@@ -7,6 +7,7 @@ mod file_stream;
 mod mapped_batch;
 mod slot_pipeline;
 mod stream_client;
+mod tmp_stream_server;
 
 use alloc::{format, vec::Vec};
 use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME};
@@ -120,6 +121,27 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
         return Err(Status::BAD_STATE);
     }
     if node_job {
+        if protocol == file_call::NODE_STREAM_SERVER {
+            let result =
+                tmp_stream_server::run(scope, region, slot, report.as_handle(), &mut frame);
+            if let Err(error) = result {
+                let body = error.as_raw().to_le_bytes();
+                let header = MsgHeader {
+                    protocol,
+                    method: 4,
+                    len: body.len() as u32,
+                    ..Default::default()
+                };
+                let _ = ipc::call(
+                    report.as_handle(),
+                    header,
+                    &body,
+                    &mut frame,
+                    Instant(u64::MAX),
+                );
+            }
+            return result;
+        }
         if protocol == file_call::NODE_SESSION {
             return resident(scope, region, slot, report.as_handle(), &mut frame);
         }

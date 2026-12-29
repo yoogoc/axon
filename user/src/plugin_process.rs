@@ -325,6 +325,8 @@ impl PluginProcess {
             };
             let (bytes, objects, handles) = if matches!(startup, Startup::Driver { .. }) {
                 (256 << 10, 12, 8)
+            } else if node_client && protocol as u32 == crate::file_call::NODE_STREAM_SERVER {
+                (2 << 20, 34, 24)
             } else if node_client {
                 (2 << 20, 26, 24)
             } else if matches!(startup, Startup::Client { .. }) {
@@ -442,11 +444,14 @@ impl PluginProcess {
                 } else {
                     0
                 };
-                let (budget_bytes, budget_objects, budget_handles, budget_pages) = if node_client {
-                    (512 << 10, 12, 8, 32)
-                } else {
-                    (1 << 20, 16 + stream_objects, 12, 80)
-                };
+                let (budget_bytes, budget_objects, budget_handles, budget_pages) =
+                    if node_client && protocol as u32 == crate::file_call::NODE_STREAM_SERVER {
+                        (640 << 10, 20, 8, 32)
+                    } else if node_client {
+                        (512 << 10, 12, 8, 32)
+                    } else {
+                        (1 << 20, 16 + stream_objects, 12, 80)
+                    };
                 let budget = OwnedHandle::from_raw(axon_sys::scope_create(
                     scope.as_handle(),
                     budget_bytes,
