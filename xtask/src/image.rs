@@ -12,6 +12,21 @@ pub fn prepare(
     prepare_with_patch(release, cmdline, profile, None)
 }
 
+pub fn prepare_recovery(
+    release: bool,
+    cmdline: &str,
+    profile: super::qemu::Profile,
+) -> Result<(), Box<dyn std::error::Error>> {
+    build_image(
+        release,
+        cmdline,
+        profile,
+        crate::bundles::profile_source(profile),
+        None,
+        ImageMode::Recovery,
+    )
+}
+
 pub fn prepare_with_patch(
     release: bool,
     cmdline: &str,
@@ -34,7 +49,14 @@ pub fn prepare_composition(
     source: &str,
     patch: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    build_image(release, cmdline, profile, source, patch, false)
+    build_image(
+        release,
+        cmdline,
+        profile,
+        source,
+        patch,
+        ImageMode::Standard,
+    )
 }
 
 pub fn prepare_devices(
@@ -48,8 +70,15 @@ pub fn prepare_devices(
         profile,
         crate::bundles::profile_source(profile),
         None,
-        true,
+        ImageMode::Driver,
     )
+}
+
+#[derive(Clone, Copy)]
+enum ImageMode {
+    Standard,
+    Driver,
+    Recovery,
 }
 
 fn build_image(
@@ -58,8 +87,9 @@ fn build_image(
     profile: super::qemu::Profile,
     source: &str,
     patch: Option<&Path>,
-    test_driver: bool,
+    mode: ImageMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let test_driver = matches!(mode, ImageMode::Driver);
     let composition = crate::bundles::compose(profile, source)?;
     let realm_patch = &composition.realm;
     let startup = patch
@@ -123,7 +153,7 @@ fn build_image(
             .map_err(|e| format!("invalid {name}: {e:?}"))?;
     }
     if profile != super::qemu::Profile::Boot {
-        prepare_root()?;
+        prepare_root(matches!(mode, ImageMode::Recovery))?;
     }
     let profile_manifest = profile.manifest();
     let mut entries: Vec<(&str, &[u8])> = vec![
@@ -262,8 +292,13 @@ pub fn prepare_fat_root() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
-fn prepare_root() -> Result<(), Box<dyn std::error::Error>> {
-    let root = Path::new("target/axon-root");
+fn prepare_root(recovery_fixture: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let source = if recovery_fixture {
+        "target/axon-recovery-root"
+    } else {
+        "target/axon-root"
+    };
+    let root = Path::new(source);
     fs::create_dir_all(root.join("etc"))?;
     fs::create_dir_all(root.join("tmp"))?;
     use axon_realmd::patch::{Action::*, encode_patch};
@@ -285,6 +320,13 @@ fn prepare_root() -> Result<(), Box<dyn std::error::Error>> {
     }
     pages.extend_from_slice(b"tail\n");
     fs::write(root.join("pages.txt"), pages)?;
+    if recovery_fixture {
+        let recovery = root.join("recovery-dir");
+        fs::create_dir_all(&recovery)?;
+        for index in 0..20 {
+            fs::write(recovery.join(format!("entry-{index:02}")), [index as u8])?;
+        }
+    }
     fs::write(
         root.join("SHA256SUMS"),
         format!("{:x}  etc/motd\n", Sha256::digest(greeting)),
@@ -305,15 +347,7 @@ fn prepare_root() -> Result<(), Box<dyn std::error::Error>> {
     fs::File::create_new(&staging)?.set_len(32 << 20)?;
     let status = mkfs
         .args([
-            "-q",
-            "-F",
-            "-t",
-            "ext4",
-            "-b",
-            "4096",
-            "-d",
-            "target/axon-root",
-            &staging,
+            "-q", "-F", "-t", "ext4", "-b", "4096", "-d", source, &staging,
         ])
         .status();
     if !status.as_ref().is_ok_and(|s| s.success()) {

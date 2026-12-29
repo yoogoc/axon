@@ -251,16 +251,34 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
         Ok(())
     }
 
+    fn check_recovery_directory(term: &mut Terminal) -> Result<()> {
+        let output = term.command("ls /recovery-dir")?;
+        let mut names = output
+            .lines()
+            .filter_map(|line| line.split_whitespace().last())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        let expected = [".".to_owned(), "..".to_owned()]
+            .into_iter()
+            .chain((0..20).map(|index| format!("entry-{index:02}")))
+            .collect::<Vec<_>>();
+        if names != expected {
+            return Err(format!("recovery directory listing mismatch: {output}").into());
+        }
+        Ok(())
+    }
+
     crate::build(release)?;
     let mut options = minimal_options(release)?;
     options.profile = qemu::Profile::Server;
-    crate::image::prepare(release, &options.cmdline, options.profile)?;
+    crate::image::prepare_recovery(release, &options.cmdline, options.profile)?;
     let path = format!("target/test-vfsd-recovery-{}.journal", std::process::id());
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
     let (mut term, child, _) = launch(&options)?;
     check_vfsd(&mut term)?;
     check_shell_pages(&mut term)?;
+    check_recovery_directory(&mut term)?;
     term.exact("file open /pages.txt", "opened 1")?;
     term.exact("file read 1 4094 4", "[65, 65, 66, 66]")?;
     term.check(
@@ -279,6 +297,7 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
     term.exact("file close 1", "file: Status(-10)")?;
     check_root_stats(&mut term, 4096)?;
     check_shell_pages(&mut term)?;
+    check_recovery_directory(&mut term)?;
     term.exact("file open /pages.txt", "opened 2")?;
     term.exact("file read 2 4094 4", "[65, 65, 66, 66]")?;
     term.exact("file close 2", "closed 2")?;
@@ -296,6 +315,7 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
         "mapped crash: last=10 driver=3 vfsd=3 stale=closed",
     )?;
     check_shell_pages(&mut term)?;
+    check_recovery_directory(&mut term)?;
     let after = settled_scope(&mut term)?;
     if baseline != after {
         return Err(format!("live pager recovery leaked Scope: {baseline} -> {after}").into());
@@ -311,6 +331,7 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
     term.exact("file close 3", "file: Status(-10)")?;
     check_root_stats(&mut term, 4096)?;
     check_shell_pages(&mut term)?;
+    check_recovery_directory(&mut term)?;
     term.exact("file open /pages.txt", "opened 4")?;
     term.exact("file read 4 4094 4", "[65, 65, 66, 66]")?;
     term.exact("file close 4", "closed 4")?;

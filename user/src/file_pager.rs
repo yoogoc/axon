@@ -1,6 +1,7 @@
 //! Each pager has a private Port. The read cache requests pages with a
 //! nonblocking VMO read; mapped files use a separate source per open and
 //! service faults from another process. The host never faults on itself.
+use crate::directory_cursor::{DirectoryCursor, PAGE_LIMIT};
 use crate::files::FileReader;
 use crate::root_stream::{MAX_RPC_READ, root};
 use alloc::{rc::Rc, string::String, vec::Vec};
@@ -101,6 +102,38 @@ impl RemoteRoot {
             return Err(Status::PEER_CLOSED);
         }
         Ok(())
+    }
+
+    fn directory_page(
+        &self,
+        host: &mut crate::services::Services,
+        cursor: &mut DirectoryCursor,
+        deadline: Instant,
+    ) -> Result<Vec<root::Entry>, ResolveError> {
+        self.validate(host).map_err(|_| IO)?;
+        if unsafe { axon_sys::clock_get() }.map_err(|_| IO)?.0 >= deadline.0 {
+            return Err(IO);
+        }
+        let call = self.client.readdir(root::ReaddirRequest {
+            path: self.path.clone(),
+            cookie: cursor.cookie(),
+            limit: PAGE_LIMIT,
+        });
+        let response = host
+            .runtime
+            .block_on(host.runtime.reactor().timeout(call, deadline))
+            .flatten()
+            .map_err(|_| IO)?
+            .map_err(|_| IO)?;
+        self.validate(host).map_err(|_| IO)?;
+        let entries = response.map_err(|error| match error {
+            root::RootError::NotFound => ResolveError::NotFound,
+            root::RootError::NotDirectory => ResolveError::NotDirectory,
+            root::RootError::InvalidPath => ResolveError::InvalidPath,
+            _ => IO,
+        })?;
+        cursor.advance(&entries).map_err(|_| IO)?;
+        Ok(entries)
     }
 
     fn load(
@@ -552,54 +585,27 @@ pub fn ls(host: &mut crate::services::Services, arg: &str) -> core::fmt::Result 
         &host.processes,
         &host.runtime,
         host.remote_pages.clone(),
-        path.clone(),
+        path,
     ) {
         Ok(remote) => remote,
-        Err(_) => return host.files.command("ls", arg, &mut host.console),
+        Err(_) => return write_error(&mut host.console, "ls", arg, IO),
     };
-    let mut cookie = 0;
+    let Ok(deadline) = crate::plugin_process::deadline() else {
+        return write_error(&mut host.console, "ls", arg, IO);
+    };
+    let mut cursor = DirectoryCursor::default();
     loop {
-        let call = remote.client.readdir(root::ReaddirRequest {
-            path: path.clone(),
-            cookie,
-            limit: 12,
-        });
-        let result = host
-            .runtime
-            .block_on(host.runtime.reactor().timeout(
-                call,
-                crate::plugin_process::deadline().unwrap_or(Instant(0)),
-            ))
-            .flatten()
-            .map_err(|_| ResolveError::Io(BlockError::Io))
-            .and_then(|result| result.map_err(|_| ResolveError::Io(BlockError::Io)));
-        let entries = match result {
-            Ok(Ok(entries)) => entries,
-            Ok(Err(_)) => {
-                return write_error(
-                    &mut host.console,
-                    "ls",
-                    arg,
-                    ResolveError::Io(BlockError::Io),
-                );
-            }
+        let entries = match remote.directory_page(host, &mut cursor, deadline) {
+            Ok(entries) => entries,
             Err(error) => return write_error(&mut host.console, "ls", arg, error),
         };
         if entries.is_empty() {
             break;
         }
-        let next = entries
-            .last()
-            .map(|entry| entry.next_cookie)
-            .unwrap_or(cookie);
         for entry in entries {
             writeln!(host.console, "{:>8}  {}\r", entry.inode, entry.name)
                 .map_err(|_| core::fmt::Error)?;
         }
-        if next == cookie {
-            break;
-        }
-        cookie = next;
     }
     Ok(())
 }
