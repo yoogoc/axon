@@ -94,6 +94,58 @@ impl Worker {
 }
 
 impl VmoFactory {
+    pub fn handle_pressure(&self) -> Result<(), Status> {
+        let state = self.state.lock();
+        let worker = state.worker.as_ref().ok_or(Status::PEER_CLOSED)?;
+        let entry = state.entries.first().ok_or(Status::BAD_STATE)?;
+        if state.entries.len() >= crate::tmp_storage_wire::LIMIT {
+            return Err(Status::NO_RESOURCES);
+        }
+        let scope = worker
+            .child
+            .as_ref()
+            .ok_or(Status::BAD_STATE)?
+            .scope_handle();
+        let before = crate::services::scope_info(scope)?;
+        if before.available.handles == 0 {
+            return Err(Status::NO_RESOURCES);
+        }
+        let reservation = GenerationScope(unsafe {
+            OwnedHandle::from_raw(axon_sys::scope_create(
+                scope,
+                0,
+                0,
+                before.available.handles,
+                0,
+            )?)
+        });
+        if crate::services::scope_info(scope)?.available.handles != 0 {
+            return Err(Status::BAD_STATE);
+        }
+        let rejected = worker.register(&entry.vmo, entry.len);
+        drop(reservation);
+        match rejected {
+            Err(Status::CANCELED) => (),
+            Err(error) => return Err(error),
+            Ok(id) => {
+                worker.request(RELEASE, &id.to_le_bytes(), None, &mut [])?;
+                return Err(Status::BAD_STATE);
+            }
+        }
+        let id = worker.register(&entry.vmo, entry.len)?;
+        worker.request(RELEASE, &id.to_le_bytes(), None, &mut [])?;
+        let after = crate::services::scope_info(scope)?;
+        if after.koid != before.koid
+            || after.used.handles != before.used.handles
+            || after.delegated != before.delegated
+            || after.children != before.children
+            || after.quota_children != before.quota_children
+        {
+            return Err(Status::BAD_STATE);
+        }
+        Ok(())
+    }
+
     pub fn registration_pressure(&self) -> Result<usize, Status> {
         use crate::tmp_storage_wire::LIMIT;
         let (count, baseline) = {

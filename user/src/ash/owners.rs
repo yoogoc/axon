@@ -77,6 +77,11 @@ impl Files {
     }
 
     fn execute(&mut self, host: &mut Services, image: &[u8], args: &str) -> Result<String, Status> {
+        if args == "storage-handle-pressure" {
+            let storage = host.storage.as_ref().ok_or(Status::NOT_FOUND)?;
+            storage.handle_pressure()?;
+            return Ok("storage handle quota recovered".into());
+        }
         if args == "storage-pressure" {
             let storage = host.storage.as_ref().ok_or(Status::NOT_FOUND)?;
             let slots = storage.registration_pressure()?;
