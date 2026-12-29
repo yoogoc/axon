@@ -299,6 +299,8 @@ impl PluginProcess {
             0
         };
         let pager_objects = (crate::root_stream::PAGER_OBJECTS + 1) * pager_slots;
+        let directory_objects = 2 * u64::from(root_provider);
+        let directory_handles = 4 * u64::from(root_provider);
         let node_client = matches!(startup, Startup::Client { .. })
             && crate::file_call::node_protocol(protocol as u32);
         let storage_worker = matches!(startup, Startup::Client { .. })
@@ -340,8 +342,8 @@ impl PluginProcess {
             } else {
                 (
                     4 << 20,
-                    64 + pager_objects + 6 * pager_slots,
-                    32 + 4 * pager_slots,
+                    64 + pager_objects + 6 * pager_slots + directory_objects,
+                    32 + 4 * pager_slots + directory_handles,
                 )
             };
             let (process, region, scope) =
@@ -445,6 +447,7 @@ impl PluginProcess {
                 let stream_objects = if root_provider {
                     (crate::root_stream::OBJECTS + 1) * crate::root_stream::LIMIT as u64
                         + pager_objects
+                        + directory_objects
                 } else {
                     0
                 };

@@ -37,7 +37,7 @@ enum Job<'a> {
         offset: u64,
         crash: Option<CrashTarget>,
     },
-    Call(axon_realmd::RealmId, &'a str),
+    Call(axon_realmd::RealmId, &'a str, Option<OwnedHandle>),
 }
 
 enum Outcome {
@@ -58,13 +58,14 @@ enum Outcome {
 
 fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result<Outcome, Status> {
     let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
-    let (realm, protocol, payload, offset, crash) = match job {
-        Job::Call(realm, line) => (
+    let (realm, protocol, payload, offset, crash, volume) = match job {
+        Job::Call(realm, line, volume) => (
             realm,
             crate::file_call::PROTOCOL,
             line.as_bytes().to_vec(),
             0,
             None,
+            volume,
         ),
         Job::Map {
             path,
@@ -85,7 +86,14 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
             } else {
                 CLIENT
             };
-            (axon_realmd::RealmId::ROOT, protocol, payload, offset, crash)
+            (
+                axon_realmd::RealmId::ROOT,
+                protocol,
+                payload,
+                offset,
+                crash,
+                None,
+            )
         }
     };
     let session = Session::new(host, group, realm)?;
@@ -94,12 +102,16 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
     let fs = Endpoint::new(&reactor, &session.filesystem, 1)?;
     let dir = Endpoint::new(&reactor, &session.directory.endpoint, 1)?;
     let node = Endpoint::new(&reactor, &session.node.endpoint, 1)?;
+    let launch_slot = match volume {
+        Some(slot) => slot,
+        None => session.slot()?,
+    };
     let client = PluginProcess::client(
         group,
         &image,
         "mmap-client",
         protocol,
-        session.slot()?,
+        launch_slot,
         &payload,
     )?;
     let replies = core::cell::Cell::new(0u64);
@@ -368,9 +380,11 @@ pub fn call(
     host: &mut Services,
     image: &[u8],
     realm: axon_realmd::RealmId,
+    direct_volume: bool,
     line: &str,
 ) -> Result<String, Status> {
-    match scoped(host, image, Job::Call(realm, line))? {
+    let volume = direct_volume.then(|| host.volume_slot()).transpose()?;
+    match scoped(host, image, Job::Call(realm, line, volume))? {
         Outcome::Json(text) => Ok(text),
         _ => Err(Status::PROTOCOL_MISMATCH),
     }

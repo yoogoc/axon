@@ -83,6 +83,7 @@ impl Terminal {
             || command.starts_with("realm driver crash-mapped ")
             || command.starts_with("realm vfsd crash-mapped ")
             || command.starts_with("call fs mount ")
+            || command.starts_with("call vfs.volume mount ")
             || (command.starts_with("call --realm ") && command.contains(" fs mount "))
         {
             Duration::from_secs(16) + TIMEOUT
@@ -833,6 +834,30 @@ fn check_root_stats(term: &mut Terminal, block_size: u32) -> Result<()> {
     term.exact("call vfs.root statfs {}", &stats)?;
     term.exact("call vfs.volume statfs {}", &stats)?;
     term.exact("call vfs.volume sync {}", r#"{"Ok":null}"#)?;
+    let mount = r#"call vfs.volume mount {"device":"dev.blk.0","read_only":true}"#;
+    let list = r#"readdir {"cookie":0,"limit":12}"#;
+    let entries = term.command(&format!("{mount} | {list}"))?;
+    if !entries.starts_with(r#"{"Ok":[{"name":"#)
+        || !entries
+            .to_ascii_lowercase()
+            .contains(r#""name":"pages.txt""#)
+    {
+        return Err(format!("missing root directory entries: {entries}").into());
+    }
+    term.exact(&format!("{ROOT_CALL} | {list}"), &entries)?;
+    term.exact(
+        r#"call vfs.volume mount {"device":null,"read_only":false}"#,
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
+    term.exact(
+        r#"call vfs.volume mount {"device":"tmpfs","read_only":true}"#,
+        r#"{"Err":"NotFound"}"#,
+    )?;
+    term.exact(
+        &format!(r#"{mount} | create {{"name":"blocked","kind":"File","mode":384}}"#),
+        r#"{"Err":"PermissionDenied"}"#,
+    )?;
+    println!("VFSD DIRECTORY PASS: direct and proxied root entries agree; writes denied");
     println!(
         "VFSD STATFS PASS: fs, vfs.root and vfs.volume agree on {block_size}-byte blocks; read-only sync succeeded"
     );

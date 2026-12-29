@@ -1,25 +1,22 @@
 //! Each session exports one fixed mount view and at most one file identity.
 use crate::files::{ROOT_DEVICE, TMP_DEVICE};
+use crate::fs_directory::{self, Publication, client_slot, dir, io};
 use crate::{
     file_node::{FileNode, FileStream, PROTOCOL},
     file_pager::MappedFile,
     services::Services,
 };
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use axon_abi::{Handle, Rights, Status};
 use axon_axi::{message::HandleIndex, rpc::Packet};
 use axon_rt::executor::Request;
 use axon_sys::OwnedHandle;
-use axon_vfsd::{Inode, PathSource, ProviderStats, ReadOnlyFilesystem, ResolveError};
+use axon_vfsd::{Inode, ProviderStats, ReadOnlyFilesystem, ResolveError};
 use core::cell::{Cell, OnceCell, RefCell};
 
 #[allow(dead_code)]
 pub(crate) mod fs {
     include!(concat!(env!("OUT_DIR"), "/axon_fs_filesystem.rs"));
-}
-#[allow(dead_code)]
-mod dir {
-    include!(concat!(env!("OUT_DIR"), "/axon_fs_directory.rs"));
 }
 
 type Owned<T> = Packet<T, OwnedHandle>;
@@ -29,35 +26,6 @@ fn plain<T>(body: T) -> Owned<T> {
     Packet {
         body,
         handles: Vec::new(),
-    }
-}
-fn export<E>(slot: &OwnedHandle, error: E) -> Owned<Result<HandleIndex, E>> {
-    match client_slot(slot) {
-        Ok(slot) => Packet {
-            body: Ok(HandleIndex(0)),
-            handles: vec![slot],
-        },
-        Err(_) => plain(Err(error)),
-    }
-}
-fn client_slot(slot: &OwnedHandle) -> Result<OwnedHandle, Status> {
-    slot.restrict(Rights::WRITE | Rights::INSPECT | Rights::TRANSFER)
-}
-
-pub struct Publication {
-    pub endpoint: OwnedHandle,
-    slot: OwnedHandle,
-}
-impl Publication {
-    fn new(group: Handle, protocol: u64) -> Result<Self, Status> {
-        // SAFETY: the command owns this group. Keep the management entries local.
-        unsafe {
-            let endpoint =
-                OwnedHandle::from_raw(axon_sys::endpoint_create(group, protocol as u32 as u64)?);
-            let slot = OwnedHandle::from_raw(axon_sys::slot_create(group, protocol, protocol)?);
-            axon_sys::slot_rebind(slot.as_handle(), endpoint.as_handle())?;
-            Ok(Self { endpoint, slot })
-        }
     }
 }
 
@@ -87,6 +55,7 @@ pub struct Session<'a> {
     namespace: alloc::sync::Arc<axon_vfsd::Namespace>,
     pub filesystem: OwnedHandle,
     pub directory: Publication,
+    remote_directory: OnceCell<dir::DirectoryClient<axon_rt::axi::Slot>>,
     pub node: Publication,
     view: OnceCell<View>,
     open: OnceCell<Open>,
@@ -127,6 +96,7 @@ impl<'a> Session<'a> {
             host: RefCell::new(host),
             filesystem,
             directory: Publication::new(group, dir::PROTOCOL_ID)?,
+            remote_directory: OnceCell::new(),
             node: Publication::new(group, PROTOCOL)?,
             view: OnceCell::new(),
             open: OnceCell::new(),
@@ -135,21 +105,9 @@ impl<'a> Session<'a> {
         })
     }
     fn entries(&self, request: ReaddirRequest) -> ReaddirResponse {
-        use axon_axi::Message;
-        use core::ops::ControlFlow;
-        // Bound both disk work and encoded bytes, even for 255-byte names.
-        const MAX: usize = (axon_abi::ipc::IPC_BUFFER_BYTES
-            - ReaddirResponse::WIDTH.next_multiple_of(8))
-            / (DirectoryEntry::WIDTH.next_multiple_of(8) + 256);
-        let limit = MAX.min(request.limit as usize);
-        let io = |status: Status| FsError::Io {
-            code: status.as_raw().unsigned_abs() as u32,
-        };
-        if limit == 0 {
-            return Err(io(Status::INVALID_ARGS));
-        }
         let mut host = self.host.borrow_mut();
         if matches!(self.view.get(), Some(View::Tmp { .. })) {
+            let limit = fs_directory::page_limit(request.limit)?;
             // IDs increase in insertion order, so deletion never shifts a cursor.
             let files = host.files.tmp.entries();
             if request.cookie != 0 && !files.iter().any(|f| f.id == request.cookie) {
@@ -171,51 +129,47 @@ impl<'a> Session<'a> {
                 })
                 .collect());
         }
-        let root = &mut host.files.root;
-        let mut entries = Vec::with_capacity(limit);
-        let root_id = u32::try_from(root.root_id()).map_err(|_| io(Status::BAD_STATE))?;
-        root.read_dir_from(root_id, request.cookie, |entry, next| {
-            if matches!(entry.name, b"." | b"..") {
-                return ControlFlow::Continue(());
+        if host.processes.supervision("vfs.root").is_none() {
+            return fs_directory::entries(&mut host.files.root, request);
+        }
+        let reactor = host.runtime.reactor();
+        let deadline = crate::plugin_process::deadline().map_err(io)?;
+        if self.remote_directory.get().is_none() {
+            let client = fs::FilesystemClient {
+                slot: axon_rt::axi::Slot::new(reactor.clone(), host.volume_slot().map_err(io)?),
+            };
+            let call = client.mount_resources(plain(fs::MountRequest {
+                device: None,
+                read_only: true,
+            }));
+            let grant = host
+                .runtime
+                .block_on(reactor.timeout(call, deadline))
+                .flatten()
+                .map_err(io)?
+                .map_err(|_| io(Status::PEER_CLOSED))?;
+            let [slot] = grant
+                .handles
+                .try_into()
+                .map_err(|_| io(Status::PROTOCOL_MISMATCH))?;
+            if grant.body != Ok(HandleIndex(0))
+                || axon_rt::axi::protocol_id(&slot).map_err(io)? != dir::PROTOCOL_ID
+            {
+                return Err(io(Status::PROTOCOL_MISMATCH));
             }
-            entries.push((entry.name.to_vec(), entry.inode, next));
-            if entries.len() == limit {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-        .map_err(|error| {
-            io(match error {
-                ResolveError::InvalidPath => Status::INVALID_ARGS,
-                _ => Status::BAD_STATE,
-            })
-        })?;
-        // The file type in an ext4 directory record is only advisory. Load
-        // each actual inode after releasing the borrowed directory block.
-        entries
-            .into_iter()
-            .map(|(name, number, next_cookie)| {
-                let name = alloc::string::String::from_utf8(name)
-                    .map_err(|_| io(Status::NOT_SUPPORTED))?;
-                let inode = root.inode(number).map_err(|_| io(Status::BAD_STATE))?;
-                let kind = if inode.is_file() {
-                    NodeKind::File
-                } else if inode.is_dir() {
-                    NodeKind::Directory
-                } else if inode.is_symlink() {
-                    NodeKind::Symlink
-                } else {
-                    return Err(io(Status::NOT_SUPPORTED));
-                };
-                Ok(DirectoryEntry {
-                    name,
-                    inode: u64::from(number),
-                    kind,
-                    next_cookie,
-                })
-            })
-            .collect()
+            self.remote_directory.get_or_init(|| dir::DirectoryClient {
+                slot: axon_rt::axi::Slot::new(reactor.clone(), slot),
+            });
+        }
+        let directory = self
+            .remote_directory
+            .get()
+            .ok_or_else(|| io(Status::BAD_STATE))?;
+        host.runtime
+            .block_on(reactor.timeout(directory.readdir(request), deadline))
+            .flatten()
+            .map_err(io)?
+            .map_err(|_| io(Status::PEER_CLOSED))?
     }
     pub fn slot(&self) -> Result<OwnedHandle, Status> {
         client_slot(
@@ -422,7 +376,7 @@ impl fs::FilesystemResourceServer<OwnedHandle> for Session<'_> {
         if *self.view.get_or_init(|| view) != view {
             return plain(Err(fs::FsError::PermissionDenied));
         }
-        export(&self.directory.slot, fs::FsError::NoSpace)
+        self.directory.export(fs::FsError::NoSpace)
     }
     async fn statfs(&self, _: Owned<fs::StatfsRequest>) -> Owned<fs::StatfsResponse> {
         let stats: Result<ProviderStats, fs::FsError> = {
@@ -499,7 +453,7 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             if let Some(lease) = host.mappings.find(file) {
                 self.shared.get_or_init(|| lease);
             }
-            return export(&self.node.slot, FsError::NoSpace);
+            return self.node.export(FsError::NoSpace);
         }
         let path = alloc::format!("/{name}");
         let (file, local_path) = match self
@@ -537,7 +491,7 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
                 }))
             });
         }
-        export(&self.node.slot, FsError::NoSpace)
+        self.node.export(FsError::NoSpace)
     }
     async fn readdir(&self, request: Owned<ReaddirRequest>) -> Owned<ReaddirResponse> {
         plain(self.entries(request.body))
@@ -552,7 +506,7 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             return plain(Err(FsError::NoSpace));
         }
         // Reserve the outgoing grant before modifying the directory.
-        let grant = export(&self.node.slot, FsError::NoSpace);
+        let grant = self.node.export(FsError::NoSpace);
         if grant.body.is_err() {
             return grant;
         }

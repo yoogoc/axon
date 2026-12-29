@@ -112,11 +112,17 @@ impl Services {
                 .console
                 .write_str("call: --approve requires a realm patch or disposal\r\n");
         }
-        let result = if key == "fs" && method == "mount" {
+        let result = if (key == "fs" || key == "vfs.volume") && method == "mount" {
+            if key == "vfs.volume" && realm.is_some() {
+                return self
+                    .console
+                    .write_str("call: vfs.volume mount does not accept --realm\r\n");
+            }
             crate::mmap::call(
                 self,
                 file_client,
                 realm.unwrap_or(axon_realmd::RealmId::ROOT),
+                key == "vfs.volume",
                 args.trim_start(),
             )
         } else if realm.is_some() {
