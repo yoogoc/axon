@@ -285,8 +285,11 @@ impl Resident {
                 result = endpoint.serve_resources(|request| reply(server, request)) => result.and(Err(Status::BAD_STATE)),
             }
         };
-        let (ready, bytes) =
-            runtime.block_on(Box::pin(reactor.timeout(work, deadline()?)))???;
+        let result = runtime.block_on(Box::pin(reactor.timeout(work, deadline()?)));
+        let (ready, bytes) = result?.map_err(|error| match error {
+            Status::TIMED_OUT | Status::PEER_CLOSED | Status::BAD_STATE => Status::CANCELED,
+            error => error,
+        })??;
         self.ready = Some(ready);
         let (sequence, body) = bytes.split_at_checked(8).ok_or(Status::PROTOCOL_MISMATCH)?;
         if sequence != self.sequence.to_le_bytes() {
@@ -657,7 +660,7 @@ impl TmpOwner {
         if let Some(resident) = self.resident.as_mut() {
             let result = resident.request(&mut self.runtime, &server, operation);
             if result.is_err() {
-                self.detach()?;
+                let _ = self.detach();
             }
             return result;
         }
