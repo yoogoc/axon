@@ -228,6 +228,12 @@ fn minimal_options(release: bool) -> Result<qemu::Options> {
 }
 
 pub fn test_mounts(release: bool) -> Result<()> {
+    test_file_owners(release)?;
+    fat_mount(release)?;
+    mount_profiles(release)
+}
+
+pub fn test_file_owners(release: bool) -> Result<()> {
     crate::build(release)?;
     let mut options = minimal_options(release)?;
     options.profile = qemu::Profile::Server;
@@ -270,8 +276,7 @@ pub fn test_mounts(release: bool) -> Result<()> {
     println!(
         "VFSD PASS: Server root reads, directory cookies and recovery after rejected requests"
     );
-    fat_mount(release)?;
-    mount_profiles(release)
+    Ok(())
 }
 
 fn fat_mount(release: bool) -> Result<()> {
@@ -389,11 +394,15 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
     term.exact("file open /pages.txt", "opened 14")?;
     term.exact("file close 14", "closed 14")?;
     term.exact("file open /tmp/shared", "opened 15")?;
+    let paired = settled_scope(term)?;
     term.exact("file exchange 13 15", "parallel 13/15: wrote 2; wrote 2")?;
     term.exact(
         "file exchange 15 13 read 2 2 read 0 2",
         "parallel 15/13: [82, 82]; [76, 76]",
     )?;
+    if settled_scope(term)? != paired {
+        return Err("EL0 Node clients retained scope charges".into());
+    }
     term.exact("file close 13", "closed 13")?;
     term.exact("file read 15 0 4", "[76, 76, 82, 82]")?;
     term.exact("file unlink 15", "file: unlink requires --approve")?;
@@ -409,7 +418,9 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
     term.exact("file read 16 0 2", "[78, 69]")?;
     term.exact("file close 15", "closed 15")?;
     term.exact("file close 16", "closed 16")?;
-    println!("TMP MULTI OWNER PASS: independent Node sessions exchange shared writes and reads");
+    println!(
+        "TMP MULTI OWNER PASS: isolated EL0 Node clients exchange writes and reads and recover Scope"
+    );
     println!("TMP OWNER PASS: shared writes, sparse reads, quota and Scope recovery");
     println!("FILE OWNER PASS: interleaved reads, peer close, reuse and stable Scope");
     Ok(())

@@ -1,19 +1,23 @@
-use super::{Open, Session, dir, fs, plain};
+use super::{Open, Publication, Session, client_slot, dir, fs, plain};
 use crate::{
+    file_call,
     file_node::{TmpNode, node, reply},
     files::TMP_DEVICE,
-    plugin_process::deadline,
+    plugin_process::{PluginProcess, deadline},
     services::Services,
 };
-use alloc::{boxed::Box, format, string::String};
-use axon_abi::Status;
+use alloc::{boxed::Box, format, string::String, vec};
+use axon_abi::{Handle, Instant, MsgHeader, Status, ipc::MAX_FRAME, signals};
 use axon_axi::{
+    Message,
     message::{Bytes, HandleIndex},
     rpc::{CallError, Packet},
 };
+use axon_boot::elf::Elf;
 use axon_rt::{
     axi::Slot,
-    executor::{Endpoint, Runtime},
+    executor::{Endpoint, Reactor, Runtime, join2},
+    ipc,
 };
 use axon_sys::OwnedHandle;
 use core::cell::RefCell;
@@ -74,22 +78,104 @@ impl Operation {
     }
 }
 
+struct NodeProcess {
+    endpoint: OwnedHandle,
+    child: PluginProcess,
+    protocol: u32,
+}
+
+impl NodeProcess {
+    fn start(group: Handle, image: &Elf<'_>, operation: Operation) -> Result<Self, Status> {
+        let (protocol, payload) = match operation {
+            Operation::Read { offset, len } => (
+                file_call::NODE_READ,
+                node::ReadRequest { offset, len }.encode_with_handles(0),
+            ),
+            Operation::Write { offset, data } => (
+                file_call::NODE_WRITE,
+                node::WriteRequest { offset, data }.encode_with_handles(0),
+            ),
+        };
+        let payload = payload.map_err(|_| Status::INVALID_ARGS)?;
+        let route = Publication::new(group, node::PROTOCOL_ID)?;
+        let slot = client_slot(&route.slot)?;
+        drop(route.slot);
+        let child = PluginProcess::client(group, image, "tmp-node", protocol, slot, &payload)?;
+        Ok(Self {
+            endpoint: route.endpoint,
+            child,
+            protocol,
+        })
+    }
+
+    async fn report(&self, reactor: &Reactor) -> Result<String, Status> {
+        reactor
+            .wait_signals(&self.child.endpoint, signals::READABLE)
+            .await?;
+        let mut frame = vec![0; MAX_FRAME];
+        let packet = ipc::reply_recv(
+            self.child.endpoint.as_handle(),
+            None,
+            &mut frame,
+            Instant(0),
+        )?;
+        let expected = MsgHeader {
+            protocol: self.protocol,
+            method: 2,
+            flags: MsgHeader::ONEWAY,
+            len: packet.payload.len() as u32,
+            ..Default::default()
+        };
+        if packet.header != expected {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        file_call::Report::decode_with_handles(packet.payload, 0)
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?
+            .map_err(|raw| {
+                Status::from_raw(raw)
+                    .filter(|status| *status != Status::OK)
+                    .unwrap_or(Status::PROTOCOL_MISMATCH)
+            })
+    }
+}
+
 impl TmpOwner {
     pub fn perform_pair(
         left: &mut Self,
         right: &mut Self,
         host: &mut Services,
+        image: &[u8],
         operations: [Operation; 2],
     ) -> Result<(String, String), Status> {
+        let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
+        let scope = unsafe {
+            OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 4608 << 10, 64, 56, 320)?)
+        };
+        let result = Self::run_pair(left, right, host, scope.as_handle(), &image, operations);
+        unsafe { axon_sys::scope_dispose(scope.as_handle(), Instant(0))? };
+        result
+    }
+
+    fn run_pair(
+        left: &mut Self,
+        right: &Self,
+        host: &mut Services,
+        group: Handle,
+        image: &Elf<'_>,
+        operations: [Operation; 2],
+    ) -> Result<(String, String), Status> {
+        let [first, second] = operations;
+        let first = NodeProcess::start(group, image, first)?;
+        let second = NodeProcess::start(group, image, second)?;
         let reactor = left.runtime.reactor();
-        let left_endpoint = Endpoint::new(&reactor, &left.endpoint, 1)?;
-        let right_endpoint = Endpoint::new(&reactor, &right.endpoint, 1)?;
+        let left_endpoint = Endpoint::new(&reactor, &first.endpoint, 1)?;
+        let right_endpoint = Endpoint::new(&reactor, &second.endpoint, 1)?;
         let host_cell = RefCell::new(host);
         let left_server = TmpNode {
             host: &host_cell,
             pager: &RefCell::default(),
             stream: &RefCell::default(),
-            group: left.scope.as_handle(),
+            group,
             id: left.id,
             read_only: left.read_only,
         };
@@ -97,13 +183,11 @@ impl TmpOwner {
             host: &host_cell,
             pager: &RefCell::default(),
             stream: &RefCell::default(),
-            group: right.scope.as_handle(),
+            group,
             id: right.id,
             read_only: right.read_only,
         };
-        let [first, second] = operations;
-        let calls =
-            axon_rt::executor::join2(first.call(&mut left.client), second.call(&mut right.client));
+        let calls = join2(first.report(&reactor), second.report(&reactor));
         let work = async {
             axon_rt::select! {
                 (first, second) = calls => Ok((first?, second?)),
