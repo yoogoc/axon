@@ -1545,8 +1545,11 @@ fn check_writeback(term: &mut Terminal) -> Result<()> {
     }
     term.exact(
         &format!(r#"{mount} | unlink {{"name":"dirty"}}"#),
-        r#"{"Ok":null}"#,
+        "call: Status(-3)",
     )?;
+    term.exact("file open /tmp/dirty", "opened 1")?;
+    term.exact("file unlink 1 --approve", "unlinked")?;
+    term.exact("file close 1", "closed 1")?;
     let released = settled_scope(term)?;
     if released != empty {
         return Err(format!("writeback backing leaked Scope: {empty} -> {released}").into());
