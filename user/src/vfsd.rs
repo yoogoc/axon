@@ -49,6 +49,7 @@ type Stream = Pin<Box<dyn Future<Output = Result<(), Status>>>>;
 
 struct RootServer {
     fs: Mount,
+    stats: Cell<Option<axon_vfsd::ProviderStats>>,
     failed: Rc<Cell<bool>>,
     scope: Handle,
     region: Handle,
@@ -343,6 +344,32 @@ impl RootServer {
 type Owned<T> = Packet<T, OwnedHandle>;
 
 impl root::RootResourceServer<OwnedHandle> for RootServer {
+    async fn statfs(&self, _: Owned<root::StatfsRequest>) -> Owned<root::StatfsResponse> {
+        use axon_vfsd::ReadOnlyFilesystem;
+        let body = if !self.healthy() {
+            Err(root::RootError::Io)
+        } else {
+            let stats = match self.stats.get() {
+                Some(stats) => Ok(stats),
+                None => self
+                    .fs
+                    .borrow_mut()
+                    .statfs()
+                    .inspect(|stats| self.stats.set(Some(*stats)))
+                    .map_err(|_| root::RootError::Io),
+            };
+            stats.map(|stats| root::RootStats {
+                block_size: stats.block_size,
+                blocks: stats.blocks,
+                free_blocks: stats.free_blocks,
+            })
+        };
+        Packet {
+            body,
+            handles: Vec::new(),
+        }
+    }
+
     async fn read(&self, request: Owned<root::ReadRequest>) -> Owned<root::ReadResponse> {
         Packet {
             body: self.read_path(request.body),
@@ -396,6 +423,7 @@ impl Plugin for Vfsd {
             .inspect_err(|error| axon_rt::println!("vfsd: root mount failed: {error:?}"))?;
         let server = Rc::new(RootServer {
             fs: Rc::new(RefCell::new(fs)),
+            stats: Cell::new(None),
             failed,
             scope: ctx.scope()?,
             region: ctx.region()?,
