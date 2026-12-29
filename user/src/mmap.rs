@@ -200,6 +200,12 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
         || session.supplied() != expected_supplies
         || session.streamed() != bytes
     {
+        axon_rt::println!(
+            "mmap report bytes={bytes} result={} faults={faults} supplies={} streamed={}",
+            hash as i64,
+            session.supplied(),
+            session.streamed()
+        );
         return Err(Status::BAD_STATE);
     }
     Ok(Outcome::Mapped {
