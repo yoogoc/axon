@@ -37,6 +37,7 @@ mod runtime_test;
 mod services;
 mod tmp_pager;
 mod tmp_storage;
+mod tmp_storage_wire;
 mod writeback;
 mod writeback_thread;
 #[global_allocator]
@@ -152,6 +153,18 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             &fs,
             kernel_log,
         )?;
+        if host
+            .files
+            .namespace
+            .mounts()
+            .any(|mount| mount.filesystem == files::TMP_DEVICE && !mount.read_only)
+        {
+            let image = fs.get("mmap-client").ok_or(Status::NOT_FOUND)?;
+            host.files.tmp = host
+                .files
+                .tmp
+                .with_storage(tmp_storage::VmoFactory::start(scope, image)?);
+        }
         host.serve_block_control()?;
         host.replay_patches(startup)?;
         host.processes = process_group::Group::start(

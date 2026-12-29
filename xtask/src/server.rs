@@ -327,7 +327,10 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     let path = format!("target/test-writers-{}.journal", std::process::id());
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
-    let (mut term, child, _) = launch(&options)?;
+    let (mut term, child, boot) = launch(&options)?;
+    if !boot.contains("tmpfsd: storage process online slots=17") {
+        return Err("missing independent tmpfs storage worker".into());
+    }
     term.exact(ROOT_CALL, r#"{"result":{"Ok":0},"closed":1}"#)?;
     let empty = settled_scope(&mut term)?;
     term.exact("file create /tmp/paired", "opened 1")?;

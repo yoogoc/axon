@@ -7,6 +7,8 @@ mod file_stream;
 mod mapped_batch;
 mod slot_pipeline;
 mod stream_client;
+mod tmp_storage_server;
+mod tmp_storage_wire;
 mod tmp_stream_server;
 
 use alloc::{format, vec::Vec};
@@ -64,11 +66,14 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     let mut request = ipc::reply_recv(bootstrap, None, &mut frame, Instant(u64::MAX))?;
     let protocol = request.header.protocol;
     let node_job = file_call::node_protocol(protocol);
+    let storage_job = protocol == tmp_storage_wire::PROTOCOL;
     if !(node_job
+        || storage_job
         || matches!(
             protocol,
             PROTOCOL | file_call::PROTOCOL | file_call::HOLD_MAPPING
         ))
+        || (storage_job && !request.payload.is_empty())
         || request.header.method != 1
         || request.header.flags != MsgHeader::HAS_HANDLES
         || request.header.handles != 4
@@ -90,14 +95,16 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     let slot = take()?;
     let report = take()?;
     drop(request);
-    check_slot(
-        &slot,
-        if node_job {
-            node::PROTOCOL_ID
-        } else {
-            fs::PROTOCOL_ID
-        },
-    )?;
+    if !storage_job {
+        check_slot(
+            &slot,
+            if node_job {
+                node::PROTOCOL_ID
+            } else {
+                fs::PROTOCOL_ID
+            },
+        )?;
+    }
     // SAFETY: retain the private budget and root VMAR until process exit.
     let scope = scope.into_raw();
     let region = region.into_raw();
@@ -119,6 +126,9 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     let status = ipc::reply_recv(bootstrap, Some((ack, &[])), &mut frame, Instant(0)).err();
     if status != Some(Status::TIMED_OUT) {
         return Err(Status::BAD_STATE);
+    }
+    if storage_job {
+        return tmp_storage_server::run(slot.as_handle(), &mut frame);
     }
     if node_job {
         if protocol == file_call::NODE_STREAM_SERVER {

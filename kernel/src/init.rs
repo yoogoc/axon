@@ -189,15 +189,16 @@ pub fn run(
     const TMP_STORAGE_HANDLES: u64 = TMP_STORAGE_SLOTS * 2;
     const TMP_STORAGE_PAGES: u64 = 16 + 3 + 4;
     let quota = Quota {
-        kernel_bytes: (36 << 20) + 2 * (2304 << 10) + TMP_STORAGE_SLOTS * (64 << 10),
+        kernel_bytes: (36 << 20) + 3 * (2304 << 10) + TMP_STORAGE_SLOTS * (64 << 10),
         objects: 672
             + DRIVER_QUEUE_OBJECTS
             + TMP_MAPPING_OBJECTS
             + TMP_SOURCE_OBJECTS
             + TMP_STREAM_OBJECTS
-            + TMP_STORAGE_SLOTS * 2,
-        handles: 608 + TMP_SOURCE_HANDLES + TMP_STREAM_HANDLES + 2 * 28 + TMP_STORAGE_HANDLES,
-        phys_pages: 2304 + archive_pages + 2 * 160 + TMP_STORAGE_PAGES,
+            + TMP_STORAGE_SLOTS * 2
+            + 30,
+        handles: 608 + TMP_SOURCE_HANDLES + TMP_STREAM_HANDLES + 2 * 28 + TMP_STORAGE_HANDLES + 56,
+        phys_pages: 2304 + archive_pages + 3 * 160 + TMP_STORAGE_PAGES,
     };
     let root = Scope::root(quota, SlabAllocator)?;
     let child = Proc::create(
@@ -205,7 +206,7 @@ pub fn run(
         Quota {
             kernel_bytes: 12 << 20,
             objects: 128 + TMP_SOURCE_OBJECTS,
-            handles: 192 + TMP_SOURCE_HANDLES + TMP_STREAM_HANDLES + TMP_STORAGE_HANDLES,
+            handles: 192 + TMP_SOURCE_HANDLES + TMP_STREAM_HANDLES + TMP_STORAGE_HANDLES + 8,
             phys_pages: 512 + archive_pages,
         },
         "init",

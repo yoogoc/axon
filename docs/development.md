@@ -186,7 +186,9 @@ file read 1 0 4
 
 `fault-read` 在对应的隔离客户端成功读取后触发断点。另一端应返回 `wrote 2`，原句柄应读到 `[65, 65, 67, 68]`。这两次写入不是原子事务。
 
-公开 `/tmp` 最多有 16 个目录项，共享 16 KiB 逻辑容量。每个非空普通文件由 init 持有一个匿名 VMO 和一个子 Scope，硬链接共享存储。扩缩容时新旧 VMO 短暂共存，失败时保留原数据和配额。空文件、符号链接和启动时的私有根不申请文件 VMO。`cargo xtask test-shared-writers --release` 的 `TMP STORAGE PASS` 检查稀疏扩容、重新打开、删除并关闭后的 Scope 回收。
+可写 `/tmp` 挂载时，init 用 `mmap-client` 镜像启动独立的 `tmpfsd`，启动日志为 `tmpfsd: storage process online slots=17`。init 管理命名空间、配额和每个非空普通文件的子 Scope，只向服务进程传递具有 READ、WRITE 和 TRANSFER 权限的匿名 VMO。`tmpfsd` 持有数据句柄，通过私有 Endpoint 按文件代号执行读写和释放。普通 I/O、pager 填页和写回线程都使用该接口，单次最多传输 4088 字节。服务进程退出后暂不支持恢复。
+
+公开 `/tmp` 最多有 16 个目录项，共享 16 KiB 逻辑容量。硬链接共享存储；扩缩容时第 17 个槽位允许新旧 VMO 短暂共存，失败时保留原数据和配额。空文件、符号链接和启动时的私有根不申请文件 VMO。`cargo xtask test-shared-writers --release` 的 `TMP STORAGE PASS` 检查稀疏扩容、重新打开、删除并关闭后的 Scope 回收。
 
 `file attach 1` 和 `file attach 2` 分别为两个 tmpfs 句柄启动常驻 EL0 客户端，每个句柄预留 320 页（客户端和独立流服务进程各 160 页）。`file read`、`file write` 复用各自的 Node Slot，同步返回结果。首次提交时启动 `tmp-stream`，由它创建 Channel、解析请求、通过仅允许读写的 Node 路由访问文件并发送完成结果。`file fault-stream 1` 在流服务进程内触发断点，回收该句柄的客户端和服务进程；用 `file attach 1` 重新挂接。
 
