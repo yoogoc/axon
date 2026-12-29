@@ -3,7 +3,7 @@ use crate::{
     root_stream::{ENTRY, LIMIT, MAX_READ, layout, root},
     services::Services,
 };
-use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use axon_abi::{Rights, Status, channel::Side, signals};
 use axon_axi::{
     message::{Bytes, HandleIndex},
@@ -22,6 +22,36 @@ struct File {
     id: u64,
     channel: MappedChannel,
     pending: VecDeque<u32>,
+}
+
+fn operation(method: &str, offset: &str, value: &str) -> Result<Operation, Status> {
+    match method {
+        "read" => {
+            let range = parse_range(offset, value)?;
+            Ok(Operation::Read {
+                offset: range.offset,
+                len: range.len,
+            })
+        }
+        "write"
+            if value.len().is_multiple_of(2)
+                && value.len() <= MAX_READ as usize * 2
+                && value.is_ascii() =>
+        {
+            let data = (0..value.len())
+                .step_by(2)
+                .map(|start| {
+                    u8::from_str_radix(&value[start..start + 2], 16)
+                        .map_err(|_| Status::INVALID_ARGS)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Operation::Write {
+                offset: offset.parse().map_err(|_| Status::INVALID_ARGS)?,
+                data: Bytes(data),
+            })
+        }
+        _ => Err(Status::INVALID_ARGS),
+    }
 }
 
 impl Files {
@@ -73,32 +103,7 @@ impl Files {
                 }
                 ("unlink", None, None, None) => return Ok("file: unlink requires --approve".into()),
                 ("unlink", Some("--approve"), None, None) => return self.tmp[index].1.unlink(host),
-                ("read", Some(offset), Some(len), None) => {
-                    let range = parse_range(offset, len)?;
-                    Operation::Read {
-                        offset: range.offset,
-                        len: range.len,
-                    }
-                }
-                ("write", Some(offset), Some(hex), None) => {
-                    if !hex.len().is_multiple_of(2)
-                        || hex.len() > MAX_READ as usize * 2
-                        || !hex.is_ascii()
-                    {
-                        return Err(Status::INVALID_ARGS);
-                    }
-                    let data = (0..hex.len())
-                        .step_by(2)
-                        .map(|start| {
-                            u8::from_str_radix(&hex[start..start + 2], 16)
-                                .map_err(|_| Status::INVALID_ARGS)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Operation::Write {
-                        offset: offset.parse().map_err(|_| Status::INVALID_ARGS)?,
-                        data: Bytes(data),
-                    }
-                }
+                (method, Some(offset), Some(value), None) => operation(method, offset, value)?,
                 _ => return Err(Status::INVALID_ARGS),
             };
             return self.tmp[index].1.perform(host, operation);
@@ -189,9 +194,24 @@ impl Files {
             .next()
             .and_then(|word| word.parse().ok())
             .ok_or(Status::INVALID_ARGS)?;
-        if words.next().is_some() || left == right {
+        if left == right {
             return Err(Status::INVALID_ARGS);
         }
+        let operations = match words.next() {
+            None => [
+                operation("write", "0", "4c4c")?,
+                operation("write", "2", "5252")?,
+            ],
+            Some(method) => {
+                let mut next = || words.next().ok_or(Status::INVALID_ARGS);
+                let first = operation(method, next()?, next()?)?;
+                let second = operation(next()?, next()?, next()?)?;
+                if words.next().is_some() {
+                    return Err(Status::INVALID_ARGS);
+                }
+                [first, second]
+            }
+        };
         let left_index = self
             .tmp
             .iter()
@@ -202,29 +222,15 @@ impl Files {
             .iter()
             .position(|(id, _)| *id == right)
             .ok_or(Status::NOT_FOUND)?;
-        let first = self.tmp[left_index].1.perform(
-            host,
-            Operation::Write {
-                offset: 0,
-                data: Bytes(vec![b'A', b'A']),
-            },
-        )?;
-        let second = self.tmp[right_index]
-            .1
-            .perform(host, Operation::Read { offset: 0, len: 2 })?;
-        let third = self.tmp[right_index].1.perform(
-            host,
-            Operation::Write {
-                offset: 2,
-                data: Bytes(vec![b'B', b'B']),
-            },
-        )?;
-        let fourth = self.tmp[left_index]
-            .1
-            .perform(host, Operation::Read { offset: 0, len: 4 })?;
-        Ok(format!(
-            "exchange {left}/{right}: {first}; {second}; {third}; {fourth}"
-        ))
+        let (left_owner, right_owner) = if left_index < right_index {
+            let (before, after) = self.tmp.split_at_mut(right_index);
+            (&mut before[left_index].1, &mut after[0].1)
+        } else {
+            let (before, after) = self.tmp.split_at_mut(left_index);
+            (&mut after[0].1, &mut before[right_index].1)
+        };
+        let (first, second) = TmpOwner::perform_pair(left_owner, right_owner, host, operations)?;
+        Ok(format!("parallel {left}/{right}: {first}; {second}"))
     }
 
     fn reserve_id(&self) -> Result<u64, Status> {

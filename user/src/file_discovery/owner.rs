@@ -56,7 +56,65 @@ pub enum Operation {
     Write { offset: u64, data: Bytes },
 }
 
+impl Operation {
+    async fn call(self, client: &mut node::NodeClient<Slot>) -> Result<String, Status> {
+        let result = match self {
+            Self::Read { offset, len } => client
+                .read(node::ReadRequest { offset, len })
+                .await
+                .map_err(transport)?
+                .map(|bytes| format!("{:?}", bytes.0)),
+            Self::Write { offset, data } => client
+                .write(node::WriteRequest { offset, data })
+                .await
+                .map_err(transport)?
+                .map(|len| format!("wrote {len}")),
+        };
+        Ok(result.unwrap_or_else(|error| format!("file: {error:?}")))
+    }
+}
+
 impl TmpOwner {
+    pub fn perform_pair(
+        left: &mut Self,
+        right: &mut Self,
+        host: &mut Services,
+        operations: [Operation; 2],
+    ) -> Result<(String, String), Status> {
+        let reactor = left.runtime.reactor();
+        let left_endpoint = Endpoint::new(&reactor, &left.endpoint, 1)?;
+        let right_endpoint = Endpoint::new(&reactor, &right.endpoint, 1)?;
+        let host_cell = RefCell::new(host);
+        let left_server = TmpNode {
+            host: &host_cell,
+            pager: &RefCell::default(),
+            stream: &RefCell::default(),
+            group: left.scope.as_handle(),
+            id: left.id,
+            read_only: left.read_only,
+        };
+        let right_server = TmpNode {
+            host: &host_cell,
+            pager: &RefCell::default(),
+            stream: &RefCell::default(),
+            group: right.scope.as_handle(),
+            id: right.id,
+            read_only: right.read_only,
+        };
+        let [first, second] = operations;
+        let calls =
+            axon_rt::executor::join2(first.call(&mut left.client), second.call(&mut right.client));
+        let work = async {
+            axon_rt::select! {
+                (first, second) = calls => Ok((first?, second?)),
+                result = left_endpoint.serve_resources(|request| reply(&left_server, request)) => result.and(Err(Status::BAD_STATE)),
+                result = right_endpoint.serve_resources(|request| reply(&right_server, request)) => result.and(Err(Status::BAD_STATE)),
+            }
+        };
+        left.runtime
+            .block_on(Box::pin(reactor.timeout(work, deadline()?)))??
+    }
+
     pub fn open(
         host: &mut Services,
         name: &str,
@@ -234,23 +292,7 @@ impl TmpOwner {
             id: self.id,
             read_only: self.read_only,
         };
-        let call = async {
-            let result = match operation {
-                Operation::Read { offset, len } => self
-                    .client
-                    .read(node::ReadRequest { offset, len })
-                    .await
-                    .map_err(transport)?
-                    .map(|bytes| format!("{:?}", bytes.0)),
-                Operation::Write { offset, data } => self
-                    .client
-                    .write(node::WriteRequest { offset, data })
-                    .await
-                    .map_err(transport)?
-                    .map(|len| format!("wrote {len}")),
-            };
-            Ok(result.unwrap_or_else(|error| format!("file: {error:?}")))
-        };
+        let call = operation.call(&mut self.client);
         let work = async {
             axon_rt::select! {
                 result = call => result,

@@ -389,19 +389,23 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
     term.exact("file open /pages.txt", "opened 14")?;
     term.exact("file close 14", "closed 14")?;
     term.exact("file open /tmp/shared", "opened 15")?;
+    term.exact("file exchange 13 15", "parallel 13/15: wrote 2; wrote 2")?;
     term.exact(
-        "file exchange 13 15",
-        "exchange 13/15: wrote 2; [65, 65]; wrote 2; [65, 65, 66, 66]",
+        "file exchange 15 13 read 2 2 read 0 2",
+        "parallel 15/13: [82, 82]; [76, 76]",
     )?;
     term.exact("file close 13", "closed 13")?;
-    term.exact("file read 15 0 4", "[65, 65, 66, 66]")?;
+    term.exact("file read 15 0 4", "[76, 76, 82, 82]")?;
     term.exact("file unlink 15", "file: unlink requires --approve")?;
     term.exact("file unlink 15 --approve", "unlinked")?;
     term.exact("file read 15 0 4", "file: NotFound")?;
     term.exact("file create /tmp/shared", "opened 16")?;
     term.exact("file unlink 15 --approve", "file: NotFound")?;
     term.exact("file read 15 0 4", "file: NotFound")?;
-    term.exact("file write 16 0 4e45", "wrote 2")?;
+    term.exact(
+        "file exchange 15 16 write 0 4141 write 0 4e45",
+        "parallel 15/16: file: NotFound; wrote 2",
+    )?;
     term.exact("file read 16 0 2", "[78, 69]")?;
     term.exact("file close 15", "closed 15")?;
     term.exact("file close 16", "closed 16")?;
