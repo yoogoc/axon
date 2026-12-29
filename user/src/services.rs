@@ -544,23 +544,27 @@ impl Services {
     }
 
     pub fn root_stats(&mut self) -> Result<axon_vfsd::ProviderStats, Status> {
-        use crate::root_stream::root;
+        use crate::file_discovery::fs;
         use axon_abi::Rights;
-        let Some(slot) = self.processes.slot("vfs.root") else {
+        if self.processes.supervision("vfs.root").is_none() {
             return axon_vfsd::ReadOnlyFilesystem::statfs(&mut self.files.root)
                 .map_err(|_| Status::BAD_STATE);
-        };
-        if axon_rt::axi::protocol_id(slot)? != root::PROTOCOL_ID {
+        }
+        let slot = self
+            .processes
+            .slot("vfs.volume")
+            .ok_or(Status::PEER_CLOSED)?;
+        if axon_rt::axi::protocol_id(slot)? != fs::PROTOCOL_ID {
             return Err(Status::PROTOCOL_MISMATCH);
         }
         let reactor = self.runtime.reactor();
-        let client = root::RootClient {
+        let client = fs::FilesystemClient {
             slot: axon_rt::axi::Slot::new(
                 reactor.clone(),
                 slot.restrict(Rights::WRITE | Rights::INSPECT)?,
             ),
         };
-        let call = client.statfs(root::StatfsRequest {});
+        let call = client.statfs(fs::StatfsRequest {});
         let stats = self
             .runtime
             .block_on(reactor.timeout(call, crate::plugin_process::deadline()?))??

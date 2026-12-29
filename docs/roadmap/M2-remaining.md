@@ -68,6 +68,8 @@
 
 ### T2.9 vfsd 与文件系统
 
+Server 的 vfsd 还通过 `vfs.volume` 导出 `axon.fs.Filesystem@1` 的只读 `statfs` 和 `sync`。根卷 `fs statfs` 经此 Slot 查询；仅无 `vfs.root` 监督时使用本地卷。`vfs.volume mount` 仍拒绝授权，`fs mount` 的 Directory 和 Node 继续由 init 导出。`test-mounts`、`test-file-owners` 和 `test-vfsd-recovery` 对比 `fs`、`vfs.root` 和 `vfs.volume` 的统计结果。
+
 可写 `/tmp` 的非空普通文件由独立 `tmpfsd` 进程读写匿名 VMO。扩缩容先注册并填充新后端，成功后再替换同一 inode 的存储。init 管理元数据、Scope、Node 和 pager，写回线程通过 IPC 写入 `tmpfsd`。`file fault-storage` 验证请求间崩溃恢复；`file fault-storage-write` 验证单次覆写前崩溃与写后回复丢失。`file fault-storage-restart` 覆盖部分登记失败后的三次重试上限、离线隔离和手动恢复。`TMP OFFLINE WRITEBACK PASS` 验证离线后驻留跨页写入、关闭时保留脏页及恢复后排空。`TMP WRITEBACK RECONCILE PASS` 验证单页分段写入中断后的读回核对和补写。`TMP BATCH RETRY PASS` 验证跨页写入在首次写回和补写批次连续中断后的排空。
 
 `cargo xtask test-tmp-storage --release` 区分两种资源限制。`file storage-pressure` 填满 17 个登记槽，检查额外 VMO 授权被拒、槽位复用、子进程句柄计费和原文件数据。`file storage-handle-pressure` 要求已有非空文件且登记槽尚有余量；临时子 Scope 占用 tmpfsd 的全部剩余句柄配额，内核取消无法投递的授权。释放配额后，原进程重新登记并释放 VMO，检查 Scope 标识、句柄用量、委派额度和子账户数。接收端最多容忍连续 17 次 `NO_MEMORY`，成功接收后重置计数。

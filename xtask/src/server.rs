@@ -810,7 +810,11 @@ fn check_root_stats(term: &mut Terminal, block_size: u32) -> Result<()> {
         return Err(format!("unexpected root statistics: {stats}").into());
     }
     term.exact("call vfs.root statfs {}", &stats)?;
-    println!("VFSD STATFS PASS: filesystem and process agree on {block_size}-byte blocks");
+    term.exact("call vfs.volume statfs {}", &stats)?;
+    term.exact("call vfs.volume sync {}", r#"{"Ok":null}"#)?;
+    println!(
+        "VFSD STATFS PASS: fs, vfs.root and vfs.volume agree on {block_size}-byte blocks; read-only sync succeeded"
+    );
     Ok(())
 }
 
@@ -2058,11 +2062,13 @@ fn check_startup(
         if lines.get(first + 1).copied()
             != Some(format!("service/added vfs.root {identity}").as_str())
             || lines.get(first + 2).copied()
+                != Some(format!("service/added vfs.volume {identity}").as_str())
+            || lines.get(first + 3).copied()
                 != Some(format!("instance/state vfsd {identity} Active").as_str())
         {
             return Err(format!("inconsistent vfsd activation: {events}").into());
         }
-        lines.drain(first..first + 3);
+        lines.drain(first..first + 4);
     }
     if lines.len() != expected * 2 + announcements.len() || lines[expected * 2..] != announcements {
         return Err(format!("missing or replayed startup notifications: {events}").into());

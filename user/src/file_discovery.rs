@@ -14,7 +14,7 @@ use axon_vfsd::{Inode, PathSource, ProviderStats, ReadOnlyFilesystem, ResolveErr
 use core::cell::{Cell, OnceCell, RefCell};
 
 #[allow(dead_code)]
-mod fs {
+pub(crate) mod fs {
     include!(concat!(env!("OUT_DIR"), "/axon_fs_filesystem.rs"));
 }
 #[allow(dead_code)]
