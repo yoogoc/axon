@@ -70,7 +70,7 @@
 
 Server 的 `ls` 在根卷按每页 12 项读取，整次枚举共用一个期限，每页请求前后检查 vfsd 代次，连接失败不转到本地卷。游标是非零、不重复的续读标记；FAT16 使用物理槽号，不能假定数值递增。`test-vfsd-recovery` 在首次启动及每次恢复后从头检查 22 项目录；这不等同于在 `readdir` 等待回复时注入崩溃。
 
-Server 的 vfsd 还通过 `vfs.volume` 导出 `axon.fs.Filesystem@1` 的只读 `statfs` 和 `sync`。根卷 `fs statfs` 经此 Slot 查询；仅无 `vfs.root` 监督时使用本地卷。`vfs.volume mount` 仍拒绝授权，`fs mount` 的 Directory 和 Node 继续由 init 导出。`test-mounts`、`test-file-owners` 和 `test-vfsd-recovery` 对比 `fs`、`vfs.root` 和 `vfs.volume` 的统计结果。
+Server 的 vfsd 通过 `vfs.volume` 导出 `axon.fs.Filesystem@1` 的只读 `mount`、`statfs` 和 `sync`。`call vfs.volume mount {"device":null,"read_only":true} | readdir {"cookie":0,"limit":12}` 让 EL0 客户端直接获取该代的只读根目录 Slot。`fs mount` 的根目录枚举由 init 按会话取得并复用此 Slot；无 `vfs.root` 监督时才使用本地根卷。直连目录拒绝修改和 `lookup`；Realm 命名空间解析、Node 导出和 tmpfs 目录仍在 init。`test-mounts`、`test-file-owners` 和 `test-vfsd-recovery` 对比直连与代理枚举、拒绝写挂载，并对比三个接口的卷统计。
 
 可写 `/tmp` 的非空普通文件由独立 `tmpfsd` 进程读写匿名 VMO。扩缩容先注册并填充新后端，成功后再替换同一 inode 的存储。init 管理元数据、Scope、Node 和 pager，写回线程通过 IPC 写入 `tmpfsd`。`file fault-storage` 验证请求间崩溃恢复；`file fault-storage-write` 验证单次覆写前崩溃与写后回复丢失。`file fault-storage-restart` 覆盖部分登记失败后的三次重试上限、离线隔离和手动恢复。`TMP OFFLINE WRITEBACK PASS` 验证离线后驻留跨页写入、关闭时保留脏页及恢复后排空。`TMP WRITEBACK RECONCILE PASS` 验证单页分段写入中断后的读回核对和补写。`TMP BATCH RETRY PASS` 验证跨页写入在首次写回和补写批次连续中断后的排空。
 

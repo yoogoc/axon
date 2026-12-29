@@ -543,26 +543,26 @@ impl Services {
         Ok(self.realm.get("net").unwrap().generation)
     }
 
-    pub fn root_stats(&mut self) -> Result<axon_vfsd::ProviderStats, Status> {
-        use crate::file_discovery::fs;
-        use axon_abi::Rights;
-        if self.processes.supervision("vfs.root").is_none() {
-            return axon_vfsd::ReadOnlyFilesystem::statfs(&mut self.files.root)
-                .map_err(|_| Status::BAD_STATE);
-        }
+    pub fn volume_slot(&self) -> Result<OwnedHandle, Status> {
         let slot = self
             .processes
             .slot("vfs.volume")
             .ok_or(Status::PEER_CLOSED)?;
-        if axon_rt::axi::protocol_id(slot)? != fs::PROTOCOL_ID {
+        if axon_rt::axi::protocol_id(slot)? != crate::file_discovery::fs::PROTOCOL_ID {
             return Err(Status::PROTOCOL_MISMATCH);
+        }
+        crate::fs_directory::client_slot(slot)
+    }
+
+    pub fn root_stats(&mut self) -> Result<axon_vfsd::ProviderStats, Status> {
+        use crate::file_discovery::fs;
+        if self.processes.supervision("vfs.root").is_none() {
+            return axon_vfsd::ReadOnlyFilesystem::statfs(&mut self.files.root)
+                .map_err(|_| Status::BAD_STATE);
         }
         let reactor = self.runtime.reactor();
         let client = fs::FilesystemClient {
-            slot: axon_rt::axi::Slot::new(
-                reactor.clone(),
-                slot.restrict(Rights::WRITE | Rights::INSPECT)?,
-            ),
+            slot: axon_rt::axi::Slot::new(reactor.clone(), self.volume_slot()?),
         };
         let call = client.statfs(fs::StatfsRequest {});
         let stats = self

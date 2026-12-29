@@ -20,6 +20,7 @@ mod file_node;
 mod file_pager;
 mod file_stream;
 mod files;
+mod fs_directory;
 mod journal_tail;
 mod kv_wire;
 mod kvd;

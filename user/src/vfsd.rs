@@ -14,7 +14,9 @@ use axon_sys::OwnedHandle;
 use axon_vfsd::{BlockDevice, BlockError, FilesystemProvider, ROOT_INODE, SECTOR_SIZE};
 use core::cell::{Cell, RefCell};
 
+mod fs_directory;
 mod root_backend;
+use fs_directory::{Publication, dir};
 mod root_stream;
 use alloc::boxed::Box;
 use axon_abi::{Handle, Rights};
@@ -53,6 +55,7 @@ type Mount = Rc<RefCell<FilesystemProvider<RootDisk>>>;
 type Stream = Pin<Box<dyn Future<Output = Result<(), Status>>>>;
 
 struct RootServer {
+    directory: Publication,
     fs: Mount,
     stats: Cell<Option<axon_vfsd::ProviderStats>>,
     failed: Rc<Cell<bool>>,
@@ -555,9 +558,21 @@ fn volume_error() -> volume::FsError {
 }
 
 impl volume::FilesystemResourceServer<OwnedHandle> for RootServer {
-    async fn mount(&self, _: Owned<volume::MountRequest>) -> Owned<volume::MountResponse> {
+    async fn mount(&self, request: Owned<volume::MountRequest>) -> Owned<volume::MountResponse> {
+        let error = if !self.healthy() {
+            volume_error()
+        } else if !matches!(
+            request.body.device.as_deref(),
+            None | Some(axon_vfsd::mounts::ROOT_DEVICE)
+        ) {
+            volume::FsError::NotFound
+        } else if !request.body.read_only {
+            volume::FsError::PermissionDenied
+        } else {
+            return self.directory.export(volume::FsError::NoSpace);
+        };
         Packet {
-            body: Err(volume::FsError::PermissionDenied),
+            body: Err(error),
             handles: Vec::new(),
         }
     }
@@ -582,6 +597,46 @@ impl volume::FilesystemResourceServer<OwnedHandle> for RootServer {
             body: self.healthy().then_some(()).ok_or_else(volume_error),
             handles: Vec::new(),
         }
+    }
+}
+
+fn denied<T>() -> Owned<Result<T, dir::FsError>> {
+    Packet {
+        body: Err(dir::FsError::PermissionDenied),
+        handles: Vec::new(),
+    }
+}
+
+impl dir::DirectoryResourceServer<OwnedHandle> for RootServer {
+    async fn readdir(&self, request: Owned<dir::ReaddirRequest>) -> Owned<dir::ReaddirResponse> {
+        let body = if self.healthy() {
+            fs_directory::entries(&mut *self.fs.borrow_mut(), request.body)
+        } else {
+            Err(fs_directory::io(Status::BAD_STATE))
+        };
+        Packet {
+            body,
+            handles: Vec::new(),
+        }
+    }
+
+    async fn lookup(&self, _: Owned<dir::LookupRequest>) -> Owned<dir::LookupResponse> {
+        denied()
+    }
+    async fn create(&self, _: Owned<dir::CreateRequest>) -> Owned<dir::CreateResponse> {
+        denied()
+    }
+    async fn unlink(&self, _: Owned<dir::UnlinkRequest>) -> Owned<dir::UnlinkResponse> {
+        denied()
+    }
+    async fn rename(&self, _: Owned<dir::RenameRequest>) -> Owned<dir::RenameResponse> {
+        denied()
+    }
+    async fn link(&self, _: Owned<dir::LinkRequest>) -> Owned<dir::LinkResponse> {
+        denied()
+    }
+    async fn symlink(&self, _: Owned<dir::SymlinkRequest>) -> Owned<dir::SymlinkResponse> {
+        denied()
     }
 }
 
@@ -670,6 +725,8 @@ impl Plugin for Vfsd {
             .await
             .inspect_err(|error| axon_rt::println!("vfsd: root mount failed: {error:?}"))?;
         let server = Rc::new(RootServer {
+            directory: Publication::new(ctx.scope()?, dir::PROTOCOL_ID)
+                .map_err(|_| Error::AtCapacity)?,
             fs: Rc::new(RefCell::new(fs)),
             stats: Cell::new(None),
             failed: Rc::new(Cell::new(false)),
@@ -682,6 +739,31 @@ impl Plugin for Vfsd {
         });
         let driver = server.clone();
         ctx.spawn(async move { driver.drive().await })?;
+        let directory = server.clone();
+        let failure = ctx.failure_signal();
+        ctx.spawn(async move {
+            if let Ok(endpoint) = axon_rt::executor::Endpoint::new(
+                &directory.reactor,
+                &directory.directory.endpoint,
+                1,
+            ) {
+                let _ = endpoint
+                    .serve_axi_resources(|request| {
+                        dir::dispatch_resources(
+                            directory.as_ref(),
+                            request.header.protocol,
+                            request.header.method,
+                            Packet {
+                                body: request.payload,
+                                handles: request.handles,
+                            },
+                        )
+                    })
+                    .await;
+            }
+            directory.failed.set(true);
+            failure.fail();
+        })?;
         let ticker = server.clone();
         let reactor = ctx.reactor()?;
         let failure = ctx.failure_signal();
