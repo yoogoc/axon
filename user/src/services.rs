@@ -47,6 +47,7 @@ pub struct Services {
     pub root_kind: FilesystemKind,
     pub remote_pages: Rc<core::cell::Cell<u64>>,
     pub writeback: Option<crate::writeback_thread::Queue>,
+    pub mappings: crate::tmp_pager::Mappings,
     block_worker: Option<Rc<RefCell<crate::devices::BlockWorker>>>,
     // Detach before tearing down the providers and their slots.
     pub counter: crate::counter::Counter,
@@ -515,6 +516,7 @@ impl Services {
             root_kind: root_kind.ok_or(Status::BAD_STATE)?,
             remote_pages: Rc::default(),
             writeback: None,
+            mappings: Default::default(),
             block_worker,
             realm,
         })

@@ -80,6 +80,7 @@ pub struct Session<'a> {
     next_service_poll: Cell<i64>,
     stream: RefCell<FileStream>,
     tmp_pager: RefCell<Option<crate::tmp_pager::TmpPager>>,
+    shared: OnceCell<alloc::rc::Rc<crate::tmp_pager::Lease>>,
     group: Handle,
     host: RefCell<&'a mut Services>,
     realm: axon_realmd::RealmId,
@@ -122,6 +123,7 @@ impl<'a> Session<'a> {
             namespace,
             stream: RefCell::default(),
             tmp_pager: RefCell::default(),
+            shared: OnceCell::new(),
             host: RefCell::new(host),
             filesystem,
             directory: Publication::new(group, dir::PROTOCOL_ID)?,
@@ -261,13 +263,21 @@ impl<'a> Session<'a> {
         }
         host.poll_processes()
     }
+    fn source(&self) -> &RefCell<Option<crate::tmp_pager::TmpPager>> {
+        self.shared
+            .get()
+            .map_or(&self.tmp_pager, |lease| &lease.pager)
+    }
     pub fn sync_tmp(&self) -> Result<(), Status> {
-        if let Some(pager) = self.tmp_pager.borrow_mut().as_mut() {
+        if let Some(pager) = self.source().borrow_mut().as_mut() {
             pager.sync(&mut self.host.borrow_mut().files.tmp)?;
         }
         Ok(())
     }
     pub fn shutdown_tmp(&self) -> Result<(), Status> {
+        if self.shared.get().is_some() {
+            return self.sync_tmp();
+        }
         let mut source = self.tmp_pager.borrow_mut();
         if let Some(pager) = source.as_mut() {
             pager.shutdown(&mut self.host.borrow_mut().files.tmp)?;
@@ -301,7 +311,7 @@ impl<'a> Session<'a> {
 
     fn poll_file(&self) -> Result<Option<u64>, Status> {
         let mut host = self.host.borrow_mut();
-        if let Some(pager) = self.tmp_pager.borrow_mut().as_mut() {
+        if let Some(pager) = self.source().borrow_mut().as_mut() {
             pager.tick(&mut host.files.tmp)?;
         }
         let Some(open) = self.disk() else {
@@ -354,7 +364,7 @@ impl<'a> Session<'a> {
             group: self.group,
             stream: &self.stream,
             host: &self.host,
-            pager: &self.tmp_pager,
+            pager: self.source(),
             id,
             read_only,
         }
@@ -455,6 +465,9 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             if !matches!(open, Open::Tmp { id, .. } if *id == file.id) {
                 return plain(Err(FsError::NoSpace));
             }
+            if let Some(lease) = host.mappings.find(file) {
+                self.shared.get_or_init(|| lease);
+            }
             return export(&self.node.slot, FsError::NoSpace);
         }
         let path = alloc::format!("/{name}");
@@ -546,6 +559,15 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             && !host.files.tmp.file(id).is_ok_and(|file| file.name == name)
         {
             return plain(Err(FsError::NotFound));
+        }
+        if host
+            .files
+            .tmp
+            .entries()
+            .iter()
+            .any(|file| file.name == name && host.mappings.find(file).is_some())
+        {
+            return plain(Err(FsError::PermissionDenied));
         }
         plain(host.files.tmp.unlink(&name).map_err(|error| match error {
             axon_vfsd::TmpfsError::NotFound => FsError::NotFound,

@@ -12,7 +12,7 @@ use axon_rt::{axi::Slot, executor::Runtime};
 use axon_sys::OwnedHandle;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-struct Mapping {
+pub(crate) struct Mapping {
     region: Handle,
     start: u64,
     span: u64,
@@ -65,6 +65,32 @@ impl Mapping {
         // bytes have alignment one and are accessed atomically, never as &mut.
         Ok(unsafe { core::slice::from_raw_parts((self.start + start) as *const AtomicU8, count) })
     }
+    pub fn read(&self, offset: u64, len: u32) -> Result<Vec<u8>, Status> {
+        Ok(self
+            .bytes(offset, len as usize)?
+            .iter()
+            .map(|byte| byte.load(Ordering::Acquire))
+            .collect())
+    }
+    pub fn write(&self, request: &WriteRequest) -> Result<usize, Status> {
+        if !self.writable {
+            return Err(Status::ACCESS_DENIED);
+        }
+        let count = request.data.0.len();
+        for (byte, &value) in self
+            .bytes(request.offset, count)?
+            .iter()
+            .zip(&request.data.0)
+        {
+            byte.store(value, Ordering::Release);
+        }
+        Ok(count)
+    }
+    pub fn unmap(self) -> Result<(), Status> {
+        unsafe { axon_sys::vmar_unmap(self.region, self.start, self.span)? };
+        core::mem::forget(self);
+        Ok(())
+    }
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
@@ -73,13 +99,11 @@ impl Drop for Mapping {
     }
 }
 
-pub fn exchange(
+pub fn open(
     runtime: &mut Runtime,
     region: Handle,
-    client: NodeClient<Slot>,
-    report: Handle,
-    request: WriteRequest,
-) -> Result<String, Status> {
+    client: &NodeClient<Slot>,
+) -> Result<Mapping, Status> {
     let length = runtime
         .block_on(client.getattr(GetattrRequest {}))?
         .map_err(|_| Status::PROTOCOL_MISMATCH)?
@@ -102,11 +126,18 @@ pub fn exchange(
         .handles
         .try_into()
         .map_err(|_| Status::PROTOCOL_MISMATCH)?;
-    let map = Mapping::new(region, view, length, true)?;
-    let count = request.data.0.len();
-    for (byte, value) in map.bytes(request.offset, count)?.iter().zip(request.data.0) {
-        byte.store(value, Ordering::Release);
-    }
+    Mapping::new(region, view, length, true)
+}
+
+pub fn exchange(
+    runtime: &mut Runtime,
+    region: Handle,
+    client: NodeClient<Slot>,
+    report: Handle,
+    request: WriteRequest,
+) -> Result<String, Status> {
+    let map = open(runtime, region, &client)?;
+    let count = map.write(&request)?;
     let mut range = [0; 12];
     range[..8].copy_from_slice(&request.offset.to_le_bytes());
     range[8..].copy_from_slice(&(count as u32).to_le_bytes());
@@ -129,11 +160,7 @@ pub fn exchange(
     }
     let offset = u64::from_le_bytes(peer.payload[..8].try_into().unwrap());
     let len = u32::from_le_bytes(peer.payload[8..].try_into().unwrap());
-    let data: Vec<_> = map
-        .bytes(offset, len as usize)?
-        .iter()
-        .map(|byte| byte.load(Ordering::Acquire))
-        .collect();
+    let data = map.read(offset, len)?;
     let read = runtime
         .block_on(client.read(ReadRequest { offset, len }))?
         .map_err(|_| Status::PROTOCOL_MISMATCH)?
@@ -183,20 +210,9 @@ pub fn run(
     let mut output = String::from("[");
     for (index, (codec, op)) in ops.iter().enumerate() {
         let result = match op {
-            Operation::Write(w) => {
-                if !map.writable {
-                    return Err(Status::ACCESS_DENIED);
-                }
-                for (byte, &value) in map.bytes(w.offset, w.data.0.len())?.iter().zip(&w.data.0) {
-                    byte.store(value, Ordering::Release);
-                }
-                Ok::<_, FsError>(w.data.0.len() as u32).encode_with_handles(0)
-            }
+            Operation::Write(w) => Ok::<_, FsError>(map.write(w)? as u32).encode_with_handles(0),
             Operation::Read(r) => {
-                let mut data = vec![0; r.len as usize];
-                for (out, byte) in data.iter_mut().zip(alias.bytes(r.offset, r.len as usize)?) {
-                    *out = byte.load(Ordering::Acquire);
-                }
+                let data = alias.read(r.offset, r.len)?;
                 // Confirm the file API observes the same bytes while both
                 // grants remain mapped, even before the next writeback tick.
                 let read = runtime

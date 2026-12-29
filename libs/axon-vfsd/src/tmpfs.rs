@@ -19,6 +19,10 @@ pub enum Error {
 pub struct FileData(Arc<spin::Mutex<Vec<u8>>>);
 
 impl FileData {
+    pub fn same_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     fn new(bytes: Vec<u8>) -> Self {
         Self(Arc::new(spin::Mutex::new(bytes)))
     }

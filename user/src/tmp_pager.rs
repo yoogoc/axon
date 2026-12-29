@@ -2,10 +2,60 @@
 //! authoritative. Only a PageDirty claim can copy resident data back to tmpfs.
 use crate::writeback::{DirtyPages, drain};
 use crate::writeback_thread::{Batch, PAGE, PAGES, Queue};
+use alloc::rc::{Rc, Weak};
 use alloc::{sync::Arc, vec, vec::Vec};
 use axon_abi::{Handle, Instant, PacketKind, Status};
 use axon_sys::OwnedHandle;
 use axon_vfsd::Tmpfs;
+use core::cell::RefCell;
+
+#[derive(Default)]
+pub struct Mappings(Vec<Weak<Lease>>);
+
+pub struct Lease {
+    pub pager: RefCell<Option<TmpPager>>,
+    pub scope: OwnedHandle,
+    data: axon_vfsd::tmpfs::FileData,
+}
+
+impl Mappings {
+    pub fn find(&self, file: &axon_vfsd::File) -> Option<Rc<Lease>> {
+        self.0
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|lease| lease.data.same_storage(&file.data))
+    }
+
+    pub fn acquire(&mut self, parent: Handle, file: &axon_vfsd::File) -> Result<Rc<Lease>, Status> {
+        if let Some(lease) = self.find(file) {
+            return Ok(lease);
+        }
+        self.0.retain(|lease| lease.strong_count() != 0);
+        let scope = unsafe {
+            OwnedHandle::from_raw(axon_sys::scope_create(
+                parent,
+                256 << 10,
+                8,
+                8,
+                PAGES as u64,
+            )?)
+        };
+        let lease = Rc::new(Lease {
+            pager: RefCell::default(),
+            scope,
+            data: file.data.clone(),
+        });
+        self.0.push(Rc::downgrade(&lease));
+        Ok(lease)
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.pager.get_mut().take();
+        let _ = unsafe { axon_sys::scope_dispose(self.scope.as_handle(), Instant(0)) };
+    }
+}
 
 pub struct TmpPager {
     source: Arc<OwnedHandle>,
