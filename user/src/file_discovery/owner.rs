@@ -285,12 +285,15 @@ impl Resident {
                 result = endpoint.serve_resources(|request| reply(server, request)) => result.and(Err(Status::BAD_STATE)),
             }
         };
-        let (ready, bytes) = runtime
-            .block_on(Box::pin(reactor.timeout(work, deadline()?)))
-            .map_err(|error| match error {
-                Status::TIMED_OUT | Status::PEER_CLOSED | Status::BAD_STATE => Status::CANCELED,
-                error => error,
-            })??;
+        let result = runtime.block_on(Box::pin(reactor.timeout(work, deadline()?)));
+        let result = result.map_err(|error| match error {
+            Status::TIMED_OUT | Status::PEER_CLOSED | Status::BAD_STATE => Status::CANCELED,
+            error => error,
+        })?;
+        let (ready, bytes) = result.map_err(|error| match error {
+            Status::TIMED_OUT | Status::PEER_CLOSED | Status::BAD_STATE => Status::CANCELED,
+            error => error,
+        })?;
         self.ready = Some(ready);
         let (sequence, body) = bytes.split_at_checked(8).ok_or(Status::PROTOCOL_MISMATCH)?;
         if sequence != self.sequence.to_le_bytes() {
