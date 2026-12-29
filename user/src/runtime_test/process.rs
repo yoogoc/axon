@@ -1,5 +1,5 @@
 //! Exercise the public main! entry from a separate ELF, not an in-process mock.
-use crate::plugin_process::{Package, deadline};
+use crate::plugin_process::{Package, deadline, fault};
 use axon_abi::{Handle, Status};
 use axon_axi::{Message, message::Bytes};
 use axon_plugin::lifecycle::wire::*;
@@ -326,23 +326,6 @@ fn publication(
     axon_rt::println!(
         "realmd: AP4 Replace preserved VMO state and consumer on rollback and commit"
     );
-    Ok(())
-}
-
-fn fault(endpoint: Handle, protocol: u32) -> Result<(), Status> {
-    use axon_abi::{Instant, MsgHeader, ipc::RegisterMessage, syscall::number};
-    let header = MsgHeader {
-        protocol,
-        method: u16::MAX,
-        flags: MsgHeader::ONEWAY,
-        ..Default::default()
-    };
-    axon_sys::ipc_registers(
-        number::IPC_SEND,
-        endpoint,
-        RegisterMessage::new(header, &[])?,
-        Instant(0),
-    )?;
     Ok(())
 }
 
