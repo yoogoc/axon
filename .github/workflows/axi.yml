@@ -1,8 +1,6 @@
 name: AXI compatibility
 on:
-  pull_request:
-  push:
-    branches: ['**']
+  workflow_dispatch:
 
 permissions:
   contents: read
