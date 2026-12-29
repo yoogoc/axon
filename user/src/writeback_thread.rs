@@ -148,15 +148,17 @@ extern "C" fn entry(pointer: u64, _: u64) -> ! {
 pub struct Queue(Arc<Shared>);
 
 impl Queue {
-    pub fn submit(&self, batch: Batch) -> Result<(), Status> {
+    pub fn try_submit(&self, build: impl FnOnce() -> Batch) -> Result<bool, Status> {
         let mut mailbox = self.0.mailbox.lock();
         match self.0.state.load(Ordering::Acquire) {
             EXITED => return Err(mailbox.result.err().unwrap_or(Status::BAD_STATE)),
+            READY | DONE => return Ok(false),
             IDLE => {}
             _ => return Err(Status::BAD_STATE),
         }
-        mailbox.batch = Some(batch);
-        self.0.publish(&mut mailbox, READY)
+        mailbox.batch = Some(build());
+        self.0.publish(&mut mailbox, READY)?;
+        Ok(true)
     }
 
     pub fn finish(&self, wait: bool) -> Result<bool, Status> {
@@ -288,14 +290,36 @@ pub fn test_exit(process: Handle, scope: Handle, runtime: &mut Runtime) -> Resul
     let mut files = axon_vfsd::tmpfs::Tmpfs::new(1);
     files.create("probe", &[0]).map_err(|_| Status::BAD_STATE)?;
     let source = Arc::new(unsafe { OwnedHandle::from_raw(axon_sys::vmo_create(scope, PAGE)?) });
-    let batch = Batch {
+    let batch = || Batch {
         source: source.clone(),
         file: files.entries()[0].data.clone(),
         len: 1,
         dirty: DirtyPages::new(),
     };
-    if queue.submit(batch) != Err(Status::NOT_FOUND) || Arc::strong_count(&source) != 1 {
+    if queue.try_submit(batch) != Err(Status::NOT_FOUND) || Arc::strong_count(&source) != 1 {
         return Err(Status::BAD_STATE);
     }
+    let replacement = Thread::start(process)?;
+    let first = replacement.queue();
+    let second = replacement.queue();
+    let mut dirty = DirtyPages::new();
+    dirty.mark(1, 1);
+    if !first.try_submit(batch)?
+        || second.try_submit(|| Batch {
+            dirty: core::mem::replace(&mut dirty, DirtyPages::new()),
+            ..batch()
+        })?
+        || !dirty.pending()
+        || !first.finish(true)?
+        || !second.try_submit(|| Batch { dirty, ..batch() })?
+        || second.finish(true) != Err(Status::BAD_STATE)
+        || !first.try_submit(batch)?
+        || !first.finish(true)?
+        || first.completed() != 2
+        || Arc::strong_count(&source) != 1
+    {
+        return Err(Status::BAD_STATE);
+    }
+    replacement.stop(runtime)?;
     Ok(())
 }

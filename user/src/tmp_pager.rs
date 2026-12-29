@@ -133,14 +133,18 @@ impl TmpPager {
             .map_err(|_| Status::NOT_FOUND)?
             .data
             .clone();
-        self.queue
-            .submit(Batch {
+        let submitted = self
+            .queue
+            .try_submit(|| Batch {
                 source: self.source.clone(),
                 file,
                 len: self.len,
                 dirty: core::mem::replace(&mut self.dirty, DirtyPages::new()),
             })
             .inspect_err(|error| self.failure = Some(*error))?;
+        if !submitted {
+            return Ok(true);
+        }
         self.active = true;
         if wait {
             self.queue
