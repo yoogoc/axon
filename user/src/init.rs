@@ -173,10 +173,11 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         report(record.completion, *stage, Status::OK);
         let kvd = fs.get("demo-kvd").ok_or(Status::NOT_FOUND)?;
         let mmap = fs.get("mmap-client").ok_or(Status::NOT_FOUND)?;
+        let mut join_runtime = axon_rt::executor::Runtime::with_reactor(host.runtime.reactor());
         let worker = writeback_thread::Thread::start(record.process)?;
         host.writeback = Some(worker.queue());
         let result = ash::run(host, kvd, mmap);
-        worker.stop()?;
+        worker.stop(&mut join_runtime)?;
         return result;
     }
     // The self-test profile has no persistent driver host.
@@ -185,6 +186,22 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
     runtime_test::run(scope)?;
     {
         let mut runtime = axon_rt::executor::Runtime::new(scope)?;
+        if !matches!(
+            writeback_thread::Thread::start(axon_abi::Handle::INVALID),
+            Err(Status::BAD_HANDLE)
+        ) {
+            return Err(Status::BAD_STATE);
+        }
+        for _ in 0..2 {
+            let worker = writeback_thread::Thread::start(record.process)?;
+            if !matches!(
+                writeback_thread::Thread::start(record.process),
+                Err(Status::BAD_STATE)
+            ) {
+                return Err(Status::BAD_STATE);
+            }
+            worker.stop(&mut runtime)?;
+        }
         process_group::Group::start(
             scope,
             &fs,

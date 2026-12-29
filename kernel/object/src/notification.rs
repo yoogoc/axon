@@ -38,12 +38,12 @@ pub struct Notification<A: BlockAllocator> {
 }
 /// Embedded in the object providing the readiness level. No extra object
 /// quota or binding allocations until the first Port observer is registered.
-pub(crate) struct Subscriptions<A: BlockAllocator> {
+pub struct Subscriptions<A: BlockAllocator> {
     source: Koid,
     state: SpinLock<State<A>>,
 }
 impl<A: BlockAllocator> Subscriptions<A> {
-    pub(crate) fn new(owner: &Scope<A>, source: Koid) -> Self {
+    pub fn new(owner: &Scope<A>, source: Koid) -> Self {
         Self {
             source,
             state: SpinLock::new(State {
@@ -108,7 +108,7 @@ impl<A: BlockAllocator> Notification<A> {
     }
 }
 impl<A: BlockAllocator> Subscriptions<A> {
-    pub(crate) fn bind(
+    pub fn bind(
         &self,
         port: &ScopedArc<Port<A>, A>,
         mask: u64,
@@ -164,7 +164,7 @@ impl<A: BlockAllocator> Subscriptions<A> {
         Ok(())
     }
     /// Mark under the producer lock, then flush after releasing that lock.
-    pub(crate) fn mark(&self, bits: u64, publish: impl FnOnce()) -> Result<(), Status> {
+    pub fn mark(&self, bits: u64, publish: impl FnOnce()) -> Result<(), Status> {
         let mut state = self.state.lock();
         if state.closed {
             return Err(Status::PEER_CLOSED);
@@ -176,7 +176,7 @@ impl<A: BlockAllocator> Subscriptions<A> {
         Ok(())
     }
     /// Never invoke a waiter under the notification lock.
-    pub(crate) fn flush(&self) {
+    pub fn flush(&self) {
         let mut index = 0;
         loop {
             let mut state = self.state.lock();
