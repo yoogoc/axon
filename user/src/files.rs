@@ -218,6 +218,18 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize, ResolveError> {
+        self.read_file_with(arg, offset, out, |files, number, _, offset, data| {
+            files.reader.read(&mut files.root, number, offset, data)
+        })
+    }
+
+    fn read_file_with(
+        &mut self,
+        arg: &str,
+        offset: u64,
+        out: &mut [u8],
+        read_root: impl FnOnce(&mut Self, u32, Vec<u8>, u64, &mut [u8]) -> Result<usize, ResolveError>,
+    ) -> Result<usize, ResolveError> {
         let path = self.resolve(arg)?;
         if path.mount.filesystem == TMP_DEVICE {
             if path.kind != NodeKind::File
@@ -233,7 +245,7 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
                 .read_at(path.id, offset, out)
                 .map_err(|_| ResolveError::NotFound);
         }
-        self.read_disk(&path, offset, out)
+        read_root(self, Self::root_inode(&path)?, path.local_path, offset, out)
     }
 
     fn cd(&mut self, arg: &str) -> Result<(), ResolveError> {
@@ -247,6 +259,18 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
     }
 
     pub fn command(&mut self, cmd: &str, arg: &str, out: &mut impl Write) -> core::fmt::Result {
+        self.command_with(cmd, arg, out, |files, number, _, offset, data| {
+            files.reader.read(&mut files.root, number, offset, data)
+        })
+    }
+
+    pub fn command_with(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        out: &mut impl Write,
+        read_root: impl FnOnce(&mut Self, u32, Vec<u8>, u64, &mut [u8]) -> Result<usize, ResolveError>,
+    ) -> core::fmt::Result {
         let result = match cmd {
             "pwd" if arg.is_empty() => return write!(out, "{}\r\n", self.cwd.escape_debug()),
             "mount" if arg.is_empty() => {
@@ -292,7 +316,7 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
                 };
                 // Bound output and allocations so a large file cannot monopolize the NIC loop.
                 let mut data = alloc::vec![0; 8193];
-                match self.read_file(path, offset, &mut data) {
+                match self.read_file_with(path, offset, &mut data, read_root) {
                     Ok(n) => {
                         let text = String::from_utf8_lossy(&data[..n.min(8192)]);
                         for line in text.lines() {
