@@ -12,6 +12,7 @@ const ROOT: u64 = 1;
 pub enum Error {
     Full,
     WriteUncertain,
+    Unavailable,
     NotFound,
     AlreadyExists,
     InvalidName,

@@ -591,6 +591,30 @@ fn check_storage(term: &mut Terminal, first: u64, second: u64) -> Result<()> {
     println!(
         "TMP STORAGE WRITE PASS: pre-write crash, lost reply, file isolation and Scope recovery"
     );
+    term.check("file fault-storage-restart 2", "storage online attempts=3")?;
+    term.exact(&boundary, "[71, 73]")?;
+    term.exact(&peer, "[66, 67]")?;
+    if settled_scope(term)? != distinct {
+        return Err("partial registration leaked storage worker resources".into());
+    }
+    term.check("file fault-storage-restart 3", "storage offline attempts=3")?;
+    let offline = settled_scope(term)?;
+    let unavailable = format!("file: Io {{ code: {} }}", 0x5453_0002u32);
+    term.exact(&boundary, &unavailable)?;
+    term.exact(&format!("file write {second} 0 50"), &unavailable)?;
+    term.exact("file storage-status", "storage offline attempts=3")?;
+    if offline == distinct || settled_scope(term)? != offline {
+        return Err("offline storage retained a worker or drifted".into());
+    }
+    term.exact("file resume-storage", "storage online attempts=1")?;
+    term.exact(&boundary, "[71, 73]")?;
+    term.exact(&peer, "[66, 67]")?;
+    term.exact(&format!("file write {second} 0 50"), "wrote 1")?;
+    term.exact(&peer, "[80, 67]")?;
+    if settled_scope(term)? != distinct {
+        return Err("resuming storage changed Scope charges".into());
+    }
+    println!("TMP STORAGE RESTART PASS: bounded retries, offline isolation and manual resume");
     for id in [first, second] {
         term.exact(&format!("file unlink {id} --approve"), "unlinked")?;
         term.exact(&format!("file close {id}"), &format!("closed {id}"))?;
