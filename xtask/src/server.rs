@@ -311,6 +311,27 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     term.exact("file create /tmp/paired", "opened 1")?;
     term.exact("file write 1 4097 00", "wrote 1")?;
     term.exact("file open /tmp/paired", "opened 2")?;
+    let idle = settled_scope(&mut term)?;
+    term.exact("file attach 1", "attached 1")?;
+    term.exact("file attach 1", "file: Status(-6)")?;
+    term.exact("file attach 2", "attached 2")?;
+    term.exact("file write 1 4095 4142", "wrote 2")?;
+    term.exact("file read 2 4095 2", "[65, 66]")?;
+    let live = settled_scope(&mut term)?;
+    term.exact("file write 2 4096 4344", "wrote 2")?;
+    term.exact("file read 1 4095 3", "[65, 67, 68]")?;
+    if live == idle || settled_scope(&mut term)? != live {
+        return Err("resident client scopes missing or drifting".into());
+    }
+    term.exact("file detach 1", "detached 1")?;
+    term.exact("file detach 1", "file: Status(-6)")?;
+    term.exact("file write 2 4095 4546", "wrote 2")?;
+    term.exact("file read 1 4095 3", "[69, 70, 68]")?;
+    term.exact("file detach 2", "detached 2")?;
+    if settled_scope(&mut term)? != idle {
+        return Err("detached clients retained scope charges".into());
+    }
+    println!("RESIDENT NODE PASS: cross-command writes, independent detach and Scope recovery");
     term.exact(
         "file exchange 1 2 write 0 4142 write 2 4344",
         "parallel 1/2: wrote 2; wrote 2",
@@ -336,6 +357,8 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     if batches(&mut term)? < before + 2 || settled_scope(&mut term)? != baseline {
         return Err("shared writers lost writeback or retained Scope charges".into());
     }
+    term.exact("file attach 1", "attached 1")?;
+    term.exact("file read 1 4094 4", "[0, 90, 88, 89]")?;
     term.exact("file close 1", "closed 1")?;
     term.exact("file read 2 4094 4", "[0, 90, 88, 89]")?;
     term.exact("file read 2 0 4", "[65, 66, 67, 68]")?;

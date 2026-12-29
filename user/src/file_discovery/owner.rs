@@ -23,6 +23,7 @@ use axon_sys::OwnedHandle;
 use core::cell::RefCell;
 
 pub struct TmpOwner {
+    resident: Option<Resident>,
     client: node::NodeClient<Slot>,
     endpoint: OwnedHandle,
     runtime: Runtime,
@@ -89,9 +90,9 @@ struct NodeProcess {
 
 type Barrier = RefCell<Option<(DeferredReply, alloc::vec::Vec<u8>)>>;
 
-impl NodeProcess {
-    fn start(group: Handle, image: &Elf<'_>, operation: Operation) -> Result<Self, Status> {
-        let (protocol, payload) = match operation {
+impl Operation {
+    fn encode(self) -> Result<(u32, alloc::vec::Vec<u8>), Status> {
+        let (protocol, payload) = match self {
             Operation::FaultRead { offset, len } => (
                 file_call::NODE_FAULT_READ,
                 node::ReadRequest { offset, len }.encode_with_handles(0),
@@ -109,11 +110,26 @@ impl NodeProcess {
                 node::WriteRequest { offset, data }.encode_with_handles(0),
             ),
         };
-        let payload = payload.map_err(|_| Status::INVALID_ARGS)?;
+        Ok((protocol, payload.map_err(|_| Status::INVALID_ARGS)?))
+    }
+}
+
+impl NodeProcess {
+    fn start(group: Handle, image: &Elf<'_>, operation: Operation) -> Result<Self, Status> {
+        let (protocol, payload) = operation.encode()?;
+        Self::launch(group, image, protocol, &payload)
+    }
+
+    fn launch(
+        group: Handle,
+        image: &Elf<'_>,
+        protocol: u32,
+        payload: &[u8],
+    ) -> Result<Self, Status> {
         let route = Publication::new(group, node::PROTOCOL_ID)?;
         let slot = client_slot(&route.slot)?;
         drop(route.slot);
-        let child = PluginProcess::client(group, image, "tmp-node", protocol, slot, &payload)?;
+        let child = PluginProcess::client(group, image, "tmp-node", protocol, slot, payload)?;
         Ok(Self {
             endpoint: route.endpoint,
             child,
@@ -212,7 +228,147 @@ impl NodeProcess {
     }
 }
 
+struct Resident {
+    ready: Option<DeferredReply>,
+    process: NodeProcess,
+    scope: OwnedHandle,
+    sequence: u64,
+}
+
+fn session_header() -> MsgHeader {
+    MsgHeader {
+        protocol: file_call::NODE_SESSION,
+        method: 4,
+        ..Default::default()
+    }
+}
+
+impl Resident {
+    async fn receive(
+        endpoint: &OwnedHandle,
+        reactor: &Reactor,
+    ) -> Result<(DeferredReply, alloc::vec::Vec<u8>), Status> {
+        reactor.wait_signals(endpoint, signals::READABLE).await?;
+        let mut frame = vec![0; MAX_FRAME];
+        let packet = ipc::reply_recv(endpoint.as_handle(), None, &mut frame, Instant(0))?;
+        let ready = DeferredReply::take()?;
+        if packet.header
+            != (MsgHeader {
+                len: packet.payload.len() as u32,
+                ..session_header()
+            })
+        {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        Ok((ready, packet.payload.to_vec()))
+    }
+
+    fn request(
+        &mut self,
+        runtime: &mut Runtime,
+        server: &TmpNode<'_, '_>,
+        operation: Operation,
+    ) -> Result<String, Status> {
+        let (protocol, payload) = operation.encode()?;
+        let mut command = protocol.to_le_bytes().to_vec();
+        command.extend(payload);
+        self.ready
+            .take()
+            .ok_or(Status::BAD_STATE)?
+            .send(session_header(), plain(command))?;
+        let reactor = runtime.reactor();
+        let route = &self.process.endpoint;
+        let endpoint = Endpoint::new(&reactor, route, 1)?;
+        let work = async {
+            axon_rt::select! {
+                result = Self::receive(&self.process.child.endpoint, &reactor) => result,
+                result = endpoint.serve_resources(|request| reply(server, request)) => result.and(Err(Status::BAD_STATE)),
+            }
+        };
+        let (ready, bytes) =
+            runtime.block_on(Box::pin(reactor.timeout(work, deadline()?)))???;
+        self.ready = Some(ready);
+        let (sequence, body) = bytes.split_at_checked(8).ok_or(Status::PROTOCOL_MISMATCH)?;
+        if sequence != self.sequence.to_le_bytes() {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        self.sequence = self.sequence.checked_add(1).ok_or(Status::NO_RESOURCES)?;
+        file_call::Report::decode_with_handles(body, 0)
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?
+            .map_err(|raw| {
+                Status::from_raw(raw)
+                    .filter(|status| *status != Status::OK)
+                    .unwrap_or(Status::PROTOCOL_MISMATCH)
+            })
+    }
+
+    fn close(mut self) -> Result<(), Status> {
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(session_header(), plain(vec![]));
+        }
+        drop(self.process.endpoint);
+        let child = self.process.child.dispose_unbound();
+        unsafe { axon_sys::scope_dispose(self.scope.as_handle(), deadline()?)? };
+        child
+    }
+}
+
+impl Drop for TmpOwner {
+    fn drop(&mut self) {
+        if let Some(resident) = self.resident.take() {
+            let _ = resident.close();
+        }
+    }
+}
+
 impl TmpOwner {
+    pub fn attach(&mut self, host: &Services, image: &[u8]) -> Result<(), Status> {
+        if self.resident.is_some() {
+            return Err(Status::BAD_STATE);
+        }
+        let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
+        let reactor = self.runtime.reactor();
+        let scope = unsafe {
+            OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 2304 << 10, 32, 28, 160)?)
+        };
+        let process =
+            match NodeProcess::launch(scope.as_handle(), &image, file_call::NODE_SESSION, &[]) {
+                Ok(process) => process,
+                Err(error) => {
+                    unsafe { axon_sys::scope_dispose(scope.as_handle(), deadline()?)? };
+                    return Err(error);
+                }
+            };
+        let mut resident = Resident {
+            ready: None,
+            process,
+            scope,
+            sequence: 0,
+        };
+        let ready = self
+            .runtime
+            .block_on(reactor.timeout(
+                Resident::receive(&resident.process.child.endpoint, &reactor),
+                deadline()?,
+            ))
+            .flatten()
+            .flatten();
+        match ready {
+            Ok((reply, bytes)) if bytes.is_empty() => {
+                resident.ready = Some(reply);
+                self.resident = Some(resident);
+                Ok(())
+            }
+            result => {
+                resident.close()?;
+                Err(result.err().unwrap_or(Status::PROTOCOL_MISMATCH))
+            }
+        }
+    }
+
+    pub fn detach(&mut self) -> Result<(), Status> {
+        self.resident.take().ok_or(Status::BAD_STATE)?.close()
+    }
     pub fn perform_pair(
         left: &mut Self,
         right: &mut Self,
@@ -403,6 +559,7 @@ impl TmpOwner {
             return Err(Status::BAD_STATE);
         };
         Ok(Ok(Self {
+            resident: None,
             client: node::NodeClient {
                 slot: Slot::new(reactor, slot),
             },
@@ -497,6 +654,13 @@ impl TmpOwner {
             id: self.id,
             read_only: self.read_only,
         };
+        if let Some(resident) = self.resident.as_mut() {
+            let result = resident.request(&mut self.runtime, &server, operation);
+            if result.is_err() {
+                self.detach()?;
+            }
+            return result;
+        }
         let call = operation.call(&mut self.client);
         let work = async {
             axon_rt::select! {

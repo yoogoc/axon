@@ -105,6 +105,14 @@ impl Files {
             .ok_or(Status::INVALID_ARGS)?;
         if let Some(index) = self.tmp.iter().position(|(key, _)| *key == id) {
             let operation = match (method, words.next(), words.next(), words.next()) {
+                ("attach", None, None, None) => {
+                    self.tmp[index].1.attach(host, image)?;
+                    return Ok(format!("attached {id}"));
+                }
+                ("detach", None, None, None) => {
+                    self.tmp[index].1.detach()?;
+                    return Ok(format!("detached {id}"));
+                }
                 ("close", None, None, None) => {
                     self.tmp.swap_remove(index);
                     return Ok(format!("closed {id}"));
