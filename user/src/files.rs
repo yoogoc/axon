@@ -104,7 +104,7 @@ impl EarlyRoot {
             .resolve_path(path, &mut [(TMP_DEVICE, &mut self.ram)])?;
         self.ram
             .file(resolved.id)
-            .map(|f| f.data.borrow().clone())
+            .and_then(|f| f.data.snapshot())
             .map_err(|_| ResolveError::NotFound)
     }
 
@@ -118,7 +118,6 @@ impl EarlyRoot {
         let namespace = mounts.switch(self.namespace)?;
         Ok(Files {
             root,
-            // Leave room for the block cache, pager and IPC on init's 256 KiB heap.
             tmp: Tmpfs::with_limits(16, 16 * 1024),
             namespace: alloc::sync::Arc::new(namespace),
             reader: Direct,

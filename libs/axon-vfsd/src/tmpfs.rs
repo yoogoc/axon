@@ -3,7 +3,7 @@
 use crate::{
     NodeKind, PathSource, ProviderDirEntry, ProviderStats, ReadOnlyFilesystem, ResolveError,
 };
-use alloc::{rc::Rc, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
 const ROOT: u64 = 1;
@@ -15,29 +15,99 @@ pub enum Error {
     AlreadyExists,
     InvalidName,
 }
+pub trait Storage: Send + core::fmt::Debug {
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error>;
+    fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Error>;
+}
+
+pub trait StorageFactory {
+    fn create(&self, bytes: &[u8]) -> Result<Box<dyn Storage>, Error>;
+}
+
+impl Storage for Vec<u8> {
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error> {
+        let end = offset.checked_add(out.len()).ok_or(Error::Full)?;
+        out.copy_from_slice(self.get(offset..end).ok_or(Error::Full)?);
+        Ok(())
+    }
+
+    fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        let end = offset.checked_add(bytes.len()).ok_or(Error::Full)?;
+        self.get_mut(offset..end)
+            .ok_or(Error::Full)?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Backing {
+    len: usize,
+    storage: Box<dyn Storage>,
+}
+
+impl Backing {
+    fn new(bytes: Vec<u8>, factory: Option<&dyn StorageFactory>) -> Result<Self, Error> {
+        let len = bytes.len();
+        let storage = match factory {
+            Some(factory) if len != 0 => factory.create(&bytes)?,
+            _ => Box::new(bytes),
+        };
+        Ok(Self { len, storage })
+    }
+
+    fn copy_to_size(&self, size: usize) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| Error::Full)?;
+        bytes.resize(size, 0);
+        let count = size.min(self.len);
+        if count > 0 {
+            self.storage.read(0, &mut bytes[..count])?;
+        }
+        Ok(bytes)
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct FileData(Arc<spin::Mutex<Vec<u8>>>);
+pub struct FileData(Arc<spin::Mutex<Backing>>);
 
 impl FileData {
     pub fn same_storage(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    fn new(bytes: Vec<u8>) -> Self {
-        Self(Arc::new(spin::Mutex::new(bytes)))
+    fn new(bytes: Vec<u8>, factory: Option<&dyn StorageFactory>) -> Result<Self, Error> {
+        Ok(Self(Arc::new(spin::Mutex::new(Backing::new(
+            bytes, factory,
+        )?))))
     }
 
-    pub fn borrow(&self) -> impl core::ops::Deref<Target = Vec<u8>> + '_ {
-        self.0.lock()
+    pub fn size(&self) -> usize {
+        self.0.lock().len
+    }
+
+    pub fn snapshot(&self) -> Result<Vec<u8>, Error> {
+        let data = self.0.lock();
+        data.copy_to_size(data.len)
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        let data = self.0.lock();
+        let start = offset.min(data.len as u64) as usize;
+        let count = out.len().min(data.len - start);
+        if count > 0 {
+            data.storage.read(start, &mut out[..count])?;
+        }
+        Ok(count)
     }
 
     pub fn overwrite(&self, offset: usize, bytes: &[u8]) -> Result<(), Error> {
         let end = offset.checked_add(bytes.len()).ok_or(Error::Full)?;
         let mut data = self.0.lock();
-        data.get_mut(offset..end)
-            .ok_or(Error::Full)?
-            .copy_from_slice(bytes);
-        Ok(())
+        if end > data.len {
+            return Err(Error::Full);
+        }
+        data.storage.write(offset, bytes)
     }
 }
 
@@ -51,6 +121,7 @@ pub struct File {
     pub data: FileData,
 }
 pub struct Tmpfs {
+    factory: Option<Box<dyn StorageFactory>>,
     capacity: usize,
     remaining: usize,
     next: u64,
@@ -62,11 +133,16 @@ impl Tmpfs {
     }
     pub const fn with_limits(capacity: usize, bytes: usize) -> Self {
         Self {
+            factory: None,
             capacity,
             remaining: bytes,
             next: ROOT + 1,
             files: Vec::new(),
         }
+    }
+    pub fn with_storage(mut self, factory: impl StorageFactory + 'static) -> Self {
+        self.factory = Some(Box::new(factory));
+        self
     }
     pub fn create(&mut self, name: &str, data: &[u8]) -> Result<(), Error> {
         self.insert(name, 0o600, data).map(|_| ())
@@ -106,7 +182,7 @@ impl Tmpfs {
             kind: NodeKind::File,
             mode: Rc::new(RefCell::new(mode & 0o777)),
             modified_ns: Rc::new(RefCell::new(0)),
-            data: FileData::new(bytes),
+            data: FileData::new(bytes, self.factory.as_deref())?,
         });
         self.next = next;
         self.remaining -= data.len();
@@ -142,7 +218,7 @@ impl Tmpfs {
             kind: NodeKind::Symlink,
             mode: Rc::new(RefCell::new(0o777)),
             modified_ns: Rc::new(RefCell::new(0)),
-            data: FileData::new(data),
+            data: FileData::new(data, None)?,
         });
         self.next = next;
         self.remaining -= target.len();
@@ -161,20 +237,17 @@ impl Tmpfs {
         self.files
             .iter()
             .find(|f| f.name == name)
-            .map(|f| f.data.borrow().clone())
-            .ok_or(Error::NotFound)
+            .ok_or(Error::NotFound)?
+            .data
+            .snapshot()
     }
     pub fn read_at(&self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
-        let bytes = self.file(id)?.data.borrow();
-        let start = offset.min(bytes.len() as u64) as usize;
-        let n = out.len().min(bytes.len() - start);
-        out[..n].copy_from_slice(&bytes[start..start + n]);
-        Ok(n)
+        self.file(id)?.data.read_at(offset, out)
     }
     /// Reserve before mutation. A failed extension must not overwrite even
     /// the portion of a write that would fit inside the old file.
     pub fn write_at(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<usize, Error> {
-        let dst = &mut self
+        let mut dst = self
             .files
             .iter_mut()
             .find(|f| f.id == id)
@@ -187,21 +260,19 @@ impl Tmpfs {
         }
         let start = usize::try_from(offset).map_err(|_| Error::Full)?;
         let end = start.checked_add(data.len()).ok_or(Error::Full)?;
-        if end > dst.len() {
-            Self::grow(dst, end, &mut self.remaining)?;
+        if end > dst.len {
+            let growth = end - dst.len;
+            if growth > self.remaining {
+                return Err(Error::Full);
+            }
+            let mut bytes = dst.copy_to_size(end)?;
+            bytes[start..end].copy_from_slice(data);
+            *dst = Backing::new(bytes, self.factory.as_deref())?;
+            self.remaining -= growth;
+        } else {
+            dst.storage.write(start, data)?;
         }
-        dst[start..end].copy_from_slice(data);
         Ok(data.len())
-    }
-    fn grow(dst: &mut Vec<u8>, end: usize, remaining: &mut usize) -> Result<(), Error> {
-        let growth = end - dst.len();
-        if growth > *remaining {
-            return Err(Error::Full);
-        }
-        dst.try_reserve_exact(growth).map_err(|_| Error::Full)?;
-        dst.resize(end, 0);
-        *remaining -= growth;
-        Ok(())
     }
     /// Apply metadata only once the size change has succeeded. Shrinking must
     /// release storage, not leave each truncated file holding a full quota.
@@ -220,15 +291,13 @@ impl Tmpfs {
         if let Some(size) = size {
             let new = usize::try_from(size).map_err(|_| Error::Full)?;
             let mut data = file.data.0.lock();
-            let old = data.len();
-            if new < old {
-                let mut prefix = Vec::new();
-                prefix.try_reserve_exact(new).map_err(|_| Error::Full)?;
-                prefix.extend_from_slice(&data[..new]);
-                *data = prefix;
-                self.remaining += old - new;
-            } else if new > old {
-                Self::grow(&mut data, new, &mut self.remaining)?;
+            let old = data.len;
+            if new.saturating_sub(old) > self.remaining {
+                return Err(Error::Full);
+            }
+            if new != old {
+                *data = Backing::new(data.copy_to_size(new)?, self.factory.as_deref())?;
+                self.remaining = self.remaining + old - new;
             }
         }
         if let Some(mode) = mode {
@@ -255,9 +324,9 @@ impl Tmpfs {
         if !self
             .files
             .iter()
-            .any(|other| Arc::ptr_eq(&other.data.0, &file.data.0))
+            .any(|other| other.data.same_storage(&file.data))
         {
-            self.remaining += file.data.borrow().len();
+            self.remaining += file.data.size();
         }
         Ok(())
     }
@@ -337,7 +406,7 @@ impl ReadOnlyFilesystem for Tmpfs {
         if file.kind != NodeKind::File {
             return Err(Error::InvalidName);
         }
-        Ok(file.data.borrow().clone())
+        file.data.snapshot()
     }
 
     fn read_file_at(
@@ -355,14 +424,7 @@ impl ReadOnlyFilesystem for Tmpfs {
         if file.kind != NodeKind::File {
             return Err(Error::InvalidName);
         }
-        let bytes = file.data.borrow();
-        let start = usize::try_from(offset).map_err(|_| Error::InvalidName)?;
-        if start >= bytes.len() {
-            return Ok(0);
-        }
-        let count = out.len().min(bytes.len() - start);
-        out[..count].copy_from_slice(&bytes[start..start + count]);
-        Ok(count)
+        file.data.read_at(offset, out)
     }
 
     fn read_dir(&mut self, path: &str) -> Result<Vec<ProviderDirEntry>, Self::Error> {
@@ -375,7 +437,7 @@ impl ReadOnlyFilesystem for Tmpfs {
             .map(|file| ProviderDirEntry {
                 name: file.name.clone(),
                 kind: file.kind,
-                size: file.data.borrow().len() as u64,
+                size: file.data.size() as u64,
             })
             .collect())
     }
@@ -409,13 +471,102 @@ impl PathSource for Tmpfs {
         if file.kind != NodeKind::Symlink {
             return Err(ResolveError::NotFound);
         }
-        Ok(file.data.borrow().clone())
+        file.data.snapshot().map_err(|_| ResolveError::NotFound)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
+
+    #[derive(Clone, Default)]
+    struct TestFactory {
+        allocations: Rc<Cell<usize>>,
+        live: Arc<()>,
+    }
+
+    #[derive(Debug)]
+    struct TestStorage {
+        bytes: Vec<u8>,
+        _live: Arc<()>,
+    }
+
+    impl Storage for TestStorage {
+        fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error> {
+            self.bytes.read(offset, out)
+        }
+
+        fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+            self.bytes.write(offset, bytes)
+        }
+    }
+
+    impl StorageFactory for TestFactory {
+        fn create(&self, bytes: &[u8]) -> Result<Box<dyn Storage>, Error> {
+            assert!(!bytes.is_empty());
+            let remaining = self.allocations.get().checked_sub(1).ok_or(Error::Full)?;
+            self.allocations.set(remaining);
+            Ok(Box::new(TestStorage {
+                bytes: bytes.to_vec(),
+                _live: self.live.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn failed_backing_allocations_preserve_names_metadata_aliases_and_quota() {
+        let factory = TestFactory::default();
+        let mut fs = Tmpfs::with_limits(2, 8).with_storage(factory.clone());
+        assert_eq!(fs.create("log", b"abcd"), Err(Error::Full));
+        assert!(fs.is_empty());
+        assert_eq!(fs.remaining, 8);
+        factory.allocations.set(1);
+        let id = fs.insert("log", 0o600, b"abcd").unwrap();
+        assert_eq!(id, ROOT + 1);
+        let alias = fs.link("alias", id).unwrap();
+        assert_eq!(fs.write_at(alias, 2, b"xyz"), Err(Error::Full));
+        for size in [2, 8] {
+            assert_eq!(
+                fs.setattr(id, Some(size), Some(0o400), Some(99)),
+                Err(Error::Full)
+            );
+            let file = fs.file(alias).unwrap();
+            assert_eq!(*file.mode.borrow(), 0o600);
+            assert_eq!(*file.modified_ns.borrow(), 0);
+            assert_eq!(fs.read("alias").unwrap(), b"abcd");
+            assert_eq!(fs.remaining, 4);
+        }
+        assert_eq!(fs.write_at(alias, 1, b"!"), Ok(1));
+        assert_eq!(fs.read("log").unwrap(), b"a!cd");
+    }
+
+    #[test]
+    fn leases_follow_resizes_and_release_retired_backings() {
+        let factory = TestFactory::default();
+        let mut fs = Tmpfs::with_limits(2, 4098).with_storage(factory.clone());
+        let baseline = Arc::strong_count(&factory.live);
+        let id = fs.insert("log", 0o600, b"").unwrap();
+        let lease = fs.file(id).unwrap().data.clone();
+        let alias = fs.link("alias", id).unwrap();
+        factory.allocations.set(3);
+        fs.write_at(id, 0, b"ab").unwrap();
+        fs.write_at(alias, 4097, b"z").unwrap();
+        assert_eq!(Arc::strong_count(&factory.live), baseline + 1);
+        lease.overwrite(4095, b"xy").unwrap();
+        let mut out = [9; 5];
+        assert_eq!(fs.read_at(id, 4094, &mut out), Ok(4));
+        assert_eq!(out, [0, b'x', b'y', b'z', 9]);
+        fs.setattr(alias, Some(2), None, None).unwrap();
+        assert_eq!(lease.snapshot().unwrap(), b"ab");
+        assert_eq!(lease.overwrite(2, b"!"), Err(Error::Full));
+        assert_eq!(Arc::strong_count(&factory.live), baseline + 1);
+        fs.setattr(id, Some(0), None, None).unwrap();
+        assert_eq!(Arc::strong_count(&factory.live), baseline);
+        assert_eq!(lease.size(), 0);
+        assert_eq!(fs.remaining, 4098);
+    }
+
     #[test]
     fn writeback_lease_is_bounded_and_does_not_redirect_after_unlink() {
         extern crate std;
@@ -431,7 +582,7 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert_eq!(&*fs.file(alias).unwrap().data.borrow(), b"abXY");
+        assert_eq!(fs.file(alias).unwrap().data.snapshot().unwrap(), b"abXY");
         fs.unlink("two").unwrap();
         fs.create("one", b"1234").unwrap();
         lease.overwrite(0, b"!").unwrap();
@@ -474,7 +625,7 @@ mod tests {
                 Err(Error::Full)
             );
             let file = fs.file(id).unwrap();
-            assert_eq!(&*file.data.borrow(), b"ab");
+            assert_eq!(file.data.snapshot().unwrap(), b"ab");
             assert_eq!(
                 (*file.mode.borrow(), *file.modified_ns.borrow()),
                 (0o400, 123)
@@ -483,7 +634,7 @@ mod tests {
         fs.setattr(id, Some(4), None, None).unwrap();
         assert_eq!(fs.read("log").unwrap(), b"ab\0\0");
         fs.setattr(id, Some(0), None, None).unwrap();
-        assert_eq!(fs.file(id).unwrap().data.borrow().capacity(), 0);
+        assert_eq!(fs.file(id).unwrap().data.size(), 0);
         fs.unlink("log").unwrap();
         assert_eq!(fs.setattr(id, None, None, None), Err(Error::NotFound));
     }
@@ -535,7 +686,7 @@ mod tests {
         fs.rename("old", "new").unwrap();
         let file = fs.file(id).unwrap();
         assert_eq!(file.name, "new");
-        assert_eq!(&*file.data.borrow(), b"data");
+        assert_eq!(file.data.snapshot().unwrap(), b"data");
         assert_eq!(
             (*file.mode.borrow(), *file.modified_ns.borrow()),
             (0o640, 99)

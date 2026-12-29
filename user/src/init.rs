@@ -36,6 +36,7 @@ mod root_stream;
 mod runtime_test;
 mod services;
 mod tmp_pager;
+mod tmp_storage;
 mod writeback;
 mod writeback_thread;
 #[global_allocator]
