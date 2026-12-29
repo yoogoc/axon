@@ -23,7 +23,7 @@ use core::fmt::{self, Write};
 
 const CLIENT: u32 = 0x4d4d_4150;
 const PAGE: u64 = 4096;
-const MAP_LIMIT_NS: u64 = 16_000_000_000;
+const SESSION_LIMIT_NS: u64 = 16_000_000_000;
 
 enum Job<'a> {
     Map { path: &'a str, offset: u64 },
@@ -86,27 +86,21 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
             session.node_reply(req).await.inspect(|_| completed())
         }));
     let mut faults = 0;
-    let limit = if protocol == CLIENT {
-        Instant(
-            unsafe { axon_sys::clock_get()? }
-                .0
-                .saturating_add(MAP_LIMIT_NS),
-        )
-    } else {
-        deadline()?
-    };
+    let limit = Instant(
+        unsafe { axon_sys::clock_get()? }
+            .0
+            .saturating_add(SESSION_LIMIT_NS),
+    );
     let service = Box::pin(async {
         let mut idle = deadline()?;
         let mut progress = (0, 0, 0);
         loop {
-            if protocol == CLIENT {
-                let current = (faults, session.streamed(), replies.get());
-                if current > progress {
-                    progress = current;
-                    idle = deadline()?;
-                } else if unsafe { axon_sys::clock_get()? }.0 >= idle.0 {
-                    return Err(Status::TIMED_OUT);
-                }
+            let current = (faults, session.streamed(), replies.get());
+            if current > progress {
+                progress = current;
+                idle = deadline()?;
+            } else if unsafe { axon_sys::clock_get()? }.0 >= idle.0 {
+                return Err(Status::TIMED_OUT);
             }
             if let Some(page) = session.poll()?
                 && protocol == CLIENT
