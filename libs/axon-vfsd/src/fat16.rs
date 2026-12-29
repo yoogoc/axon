@@ -22,6 +22,12 @@ pub struct Entry {
 
 pub struct OpenFile(Entry);
 
+impl OpenFile {
+    pub fn size(&self) -> u64 {
+        u64::from(self.0.size)
+    }
+}
+
 pub struct Fat16<D> {
     device: D,
     sectors_per_cluster: u8,

@@ -16,5 +16,6 @@ protocol Root {
     @effect(read) @idempotent read(path: string, offset: u64, len: u32) -> Result<bytes, RootError>;
     @effect(read) @idempotent readdir(path: string, cookie: u64, limit: u32) -> Result<vec<Entry>, RootError>;
     @effect(read) open(path: string) -> Result<channel<Range, Chunk>, RootError>;
+    @effect(read) open_pager(path: string) -> Result<handle<Vmo>, RootError>;
     @effect(read) @idempotent statfs() -> Result<RootStats, RootError>;
 }

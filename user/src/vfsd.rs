@@ -2,7 +2,7 @@
 #![no_main]
 extern crate alloc;
 
-use alloc::{rc::Rc, vec::Vec};
+use alloc::{rc::Rc, vec, vec::Vec};
 use axon_abi::{Instant, Status, channel::Side, signals};
 use axon_axi::{
     message::{Bytes, HandleIndex},
@@ -56,6 +56,101 @@ struct RootServer {
     reactor: Reactor,
     streams: RefCell<Vec<Stream>>,
     driver: RefCell<Option<Waker>>,
+    pagers: RefCell<Vec<PagerSession>>,
+}
+
+const MAX_PAGERS: usize = 4;
+const PAGE: u64 = 4096;
+
+struct PagerSession {
+    source: OwnedHandle,
+    port: OwnedHandle,
+    key: u64,
+    koid: u64,
+    file: root_backend::File,
+    file_size: u64,
+    size: u64,
+    scratch: [u8; PAGE as usize],
+}
+
+impl PagerSession {
+    fn new(
+        scope: Handle,
+        fs: &mut FilesystemProvider<RootDisk>,
+        path: &str,
+    ) -> Result<Self, Status> {
+        let file = root_backend::open(fs, path).map_err(|_| Status::NOT_FOUND)?;
+        let file_size = root_backend::size(fs, &file).map_err(|_| Status::BAD_STATE)?;
+        if file_size == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let size = file_size.div_ceil(PAGE) * PAGE;
+        unsafe {
+            let port = OwnedHandle::from_raw(axon_sys::port_create(scope, 1)?);
+            let factory = OwnedHandle::from_raw(axon_sys::pager_create(port.as_handle())?);
+            let key = axon_sys::obj_koid(factory.as_handle())?;
+            let source =
+                OwnedHandle::from_raw(axon_sys::vmo_create_paged(factory.as_handle(), size)?);
+            let koid = axon_sys::obj_koid(source.as_handle())?;
+            Ok(Self {
+                source,
+                port,
+                key,
+                koid,
+                file,
+                file_size,
+                size,
+                scratch: [0; PAGE as usize],
+            })
+        }
+    }
+
+    fn view(&self) -> Result<OwnedHandle, Status> {
+        unsafe {
+            Ok(OwnedHandle::from_raw(axon_sys::vmo_pager_view(
+                self.source.as_handle(),
+                0,
+                self.size,
+            )?))
+        }
+    }
+
+    fn poll(&mut self, fs: &mut FilesystemProvider<RootDisk>) -> Result<(), Status> {
+        let (key, kind, signals, object, page, size, token) =
+            match unsafe { axon_sys::port_wait(self.port.as_handle(), Instant(0)) } {
+                Err(Status::TIMED_OUT) => return Ok(()),
+                result => result?,
+            };
+        if key != self.key
+            || axon_abi::PacketKind::from_raw(kind) != Some(axon_abi::PacketKind::PageRequest)
+            || signals != 0
+            || object != self.koid
+            || token == 0
+            || size != PAGE
+            || !page.is_multiple_of(PAGE)
+            || page >= self.size
+        {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        self.scratch.fill(0);
+        let count = (self.file_size.saturating_sub(page)).min(PAGE) as usize;
+        let result = root_backend::read(fs, &self.file, page, &mut self.scratch[..count])
+            .map_err(|_| Status::BAD_STATE)
+            .and_then(|read| (read <= count).then_some(()).ok_or(Status::BAD_STATE))
+            .and_then(|()| unsafe {
+                axon_sys::vmo_supply(
+                    self.source.as_handle(),
+                    page,
+                    token,
+                    self.scratch.as_ptr() as u64,
+                )
+            });
+        if let Err(error) = result {
+            unsafe { axon_sys::vmo_fail(self.source.as_handle(), page, token)? };
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 async fn serve_file(
@@ -113,7 +208,16 @@ impl RootServer {
             self.driver.replace(Some(cx.waker().clone()));
             if self.failed.get() {
                 self.streams.borrow_mut().clear();
+                self.pagers.borrow_mut().clear();
                 return Poll::Ready(());
+            }
+            let mut pagers = self.pagers.borrow_mut();
+            for pager in pagers.iter_mut() {
+                if pager.poll(&mut self.fs.borrow_mut()).is_err() {
+                    self.failed.set(true);
+                    pagers.clear();
+                    break;
+                }
             }
             self.streams
                 .borrow_mut()
@@ -171,6 +275,28 @@ impl RootServer {
             driver.wake();
         }
         Ok(grant)
+    }
+
+    fn open_pager(&self, path: &str) -> Result<OwnedHandle, root::RootError> {
+        if !self.healthy() {
+            return Err(root::RootError::Io);
+        }
+        let mut pagers = self.pagers.borrow_mut();
+        if pagers.len() >= MAX_PAGERS {
+            return Err(root::RootError::Io);
+        }
+        let pager = PagerSession::new(self.scope, &mut self.fs.borrow_mut(), path)
+            .inspect_err(|error| axon_rt::println!("vfsd: pager create failed: {error:?}"))
+            .map_err(|_| root::RootError::Io)?;
+        let view = pager
+            .view()
+            .inspect_err(|error| axon_rt::println!("vfsd: pager view failed: {error:?}"))
+            .map_err(|_| root::RootError::Io)?;
+        pagers.push(pager);
+        if let Some(driver) = self.driver.take() {
+            driver.wake();
+        }
+        Ok(view)
     }
 }
 
@@ -401,6 +527,22 @@ impl root::RootResourceServer<OwnedHandle> for RootServer {
             });
         Packet { body, handles }
     }
+
+    async fn open_pager(
+        &self,
+        request: Owned<root::OpenPagerRequest>,
+    ) -> Owned<root::OpenPagerResponse> {
+        match self.open_pager(&request.body.path) {
+            Ok(view) => Packet {
+                body: Ok(HandleIndex(0)),
+                handles: vec![view],
+            },
+            Err(error) => Packet {
+                body: Err(error),
+                handles: Vec::new(),
+            },
+        }
+    }
 }
 
 impl Plugin for Vfsd {
@@ -432,9 +574,22 @@ impl Plugin for Vfsd {
             reactor: ctx.reactor()?,
             streams: RefCell::new(Vec::new()),
             driver: RefCell::new(None),
+            pagers: RefCell::new(Vec::new()),
         });
         let driver = server.clone();
         ctx.spawn(async move { driver.drive().await })?;
+        let ticker = server.clone();
+        let reactor = ctx.reactor()?;
+        ctx.spawn(async move {
+            loop {
+                if reactor.sleep(1_000_000).await.is_err() || !ticker.healthy() {
+                    break;
+                }
+                if let Some(driver) = ticker.driver.take() {
+                    driver.wake();
+                }
+            }
+        })?;
         ctx.provide_remote_resources("vfs.root", move |request| {
             let server = server.clone();
             async move {
