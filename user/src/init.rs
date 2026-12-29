@@ -192,6 +192,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
         ) {
             return Err(Status::BAD_STATE);
         }
+        writeback_thread::test_exit(record.process, scope, &mut runtime)?;
         for _ in 0..2 {
             let worker = writeback_thread::Thread::start(record.process)?;
             if !matches!(
@@ -202,6 +203,7 @@ fn launch(record: axon_abi::bootstrap::Bootstrap, stage: &mut u64) -> Result<(),
             }
             worker.stop(&mut runtime)?;
         }
+        axon_rt::println!("writeback: join timeout, worker failure and restart passed");
         process_group::Group::start(
             scope,
             &fs,
