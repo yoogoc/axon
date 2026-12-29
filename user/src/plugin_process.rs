@@ -275,6 +275,13 @@ impl PluginProcess {
         startup: Startup<'_>,
     ) -> Result<Self, Status> {
         let needs_bootstrap = matches!(startup, Startup::Instance(..) | Startup::Client { .. });
+        let root_provider = matches!(&startup, Startup::Instance(_, _, exports) if exports.iter().any(|service| service.protocol == "axon.vfs.Root@1"));
+        let pager_slots = if root_provider {
+            crate::root_stream::PAGER_LIMIT as u64
+        } else {
+            0
+        };
+        let pager_objects = (crate::root_stream::PAGER_OBJECTS + 1) * pager_slots;
         let node_client = matches!(startup, Startup::Client { .. })
             && crate::file_call::node_protocol(protocol as u32);
         let len = name.len() as u64;
@@ -308,7 +315,11 @@ impl PluginProcess {
             } else if matches!(startup, Startup::Interceptor) {
                 (2 << 20, 32, 16)
             } else {
-                (4 << 20, 64, 32)
+                (
+                    4 << 20,
+                    64 + pager_objects + 6 * pager_slots,
+                    32 + 4 * pager_slots,
+                )
             };
             let (process, region, scope) =
                 axon_sys::proc_create(parent, bytes, objects, handles, pages, name, len)?;
@@ -408,15 +419,11 @@ impl PluginProcess {
             }
             let mut exports = alloc::collections::BTreeMap::new();
             if let Some(bootstrap) = bootstrap {
-                let stream_objects = match &startup {
-                    Startup::Instance(_, _, exports)
-                        if exports
-                            .iter()
-                            .any(|service| service.protocol == "axon.vfs.Root@1") =>
-                    {
-                        (crate::root_stream::OBJECTS + 1) * crate::root_stream::LIMIT as u64
-                    }
-                    _ => 0,
+                let stream_objects = if root_provider {
+                    (crate::root_stream::OBJECTS + 1) * crate::root_stream::LIMIT as u64
+                        + pager_objects
+                } else {
+                    0
                 };
                 let (budget_bytes, budget_objects, budget_handles, budget_pages) = if node_client {
                     (512 << 10, 12, 8, 32)

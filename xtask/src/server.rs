@@ -273,6 +273,12 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn test_mount_profiles(release: bool) -> Result<()> {
+    crate::build(release)?;
+    fat_mount(release)?;
+    mount_profiles(release)
+}
+
 pub fn test_file_owners(release: bool) -> Result<()> {
     crate::build(release)?;
     let mut options = minimal_options(release)?;
@@ -290,6 +296,20 @@ pub fn test_file_owners(release: bool) -> Result<()> {
     )?;
     if remote_pages(&mut term)? != before + 5 {
         return Err("expected five vfsd-backed pages for ext4 mapping".into());
+    }
+    for attempt in 1..=5 {
+        term.exact(
+            "mmap -o 16384 /pages.txt",
+            "mmap offset=16384 bytes=5 faults=1 fnv1a=d58ee129e8b59aab readonly=ok eof=ok stream=ok",
+        )?;
+        let expected = before + 5 + attempt * 2;
+        let actual = remote_pages(&mut term)?;
+        if actual != expected {
+            return Err(format!(
+                "ext4 tail mapping {attempt}: expected {expected} vfsd pages including a cold first page, got {actual}"
+            )
+            .into());
+        }
     }
     check_file_owners(&mut term)?;
     for (command, expected) in [
