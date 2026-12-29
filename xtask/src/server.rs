@@ -80,6 +80,7 @@ impl Terminal {
         let trace = !command.starts_with("call dev.rng.0 read ");
         let response_timeout = if command.starts_with("mmap ")
             || command.starts_with("realm driver crash-mapped ")
+            || command.starts_with("realm vfsd crash-mapped ")
             || command.starts_with("call fs mount ")
             || (command.starts_with("call --realm ") && command.contains(" fs mount "))
         {
@@ -283,10 +284,29 @@ pub fn test_vfsd_recovery(release: bool) -> Result<()> {
         return Err(format!("live pager recovery leaked Scope: {baseline} -> {after}").into());
     }
     println!("LIVE PAGER PASS: mapped reader retired, stale lease rejected and scope recovered");
+    term.exact("file open /pages.txt", "opened 3")?;
+    term.exact("file read 3 4094 4", "[65, 65, 66, 66]")?;
+    term.check(
+        "realm vfsd crash-mapped /pages.txt",
+        "mapped crash: last=10 driver=3 vfsd=4 stale=closed",
+    )?;
+    term.exact("file read 3 0 1", "file: Status(-10)")?;
+    term.exact("file close 3", "file: Status(-10)")?;
+    check_root_stats(&mut term, 4096)?;
+    term.exact("file open /pages.txt", "opened 4")?;
+    term.exact("file read 4 4094 4", "[65, 65, 66, 66]")?;
+    term.exact("file close 4", "closed 4")?;
     term.exact(
         "mmap /pages.txt",
         "mmap offset=0 bytes=16389 faults=5 fnv1a=245069af06b47aab readonly=ok eof=ok stream=ok",
     )?;
+    let after = settled_scope(&mut term)?;
+    if baseline != after {
+        return Err(format!("vfsd crash leaked Scope: {baseline} -> {after}").into());
+    }
+    println!(
+        "VFSD FAULT PASS: driver preserved, stale stream and mapping retired, Scope recovered"
+    );
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!("VFSD RECOVERY PASS: stale stream rejected, generation replaced, root reads restored");

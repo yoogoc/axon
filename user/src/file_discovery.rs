@@ -240,15 +240,27 @@ impl<'a> Session<'a> {
         self.disk()
             .map_or(0, |open| open.mapped.borrow().supplied())
     }
-    pub fn crash_root_driver(&self) -> Result<u64, Status> {
-        let mut host = self.host.borrow_mut();
+    pub fn root_driver(&self, crash: bool) -> Result<u64, Status> {
+        let host = self.host.borrow();
         let driver = host
             .drivers
             .get("dev.blk.0")
             .and_then(alloc::rc::Weak::upgrade)
             .ok_or(Status::NOT_FOUND)?;
-        let generation = driver.borrow_mut().crash()?;
-        Ok(generation)
+        if crash {
+            driver.borrow_mut().crash()
+        } else {
+            driver.borrow().generation().ok_or(Status::BAD_STATE)
+        }
+    }
+
+    pub fn crash_vfsd(&self) -> Result<(), Status> {
+        let host = self.host.borrow();
+        let endpoint = host
+            .processes
+            .instance_endpoint("vfsd")
+            .ok_or(Status::NOT_FOUND)?;
+        crate::plugin_process::fault(endpoint, axon_plugin::lifecycle::wire::PROTOCOL_ID as u32)
     }
 
     pub fn root_generation(&self) -> Option<(u64, u64)> {

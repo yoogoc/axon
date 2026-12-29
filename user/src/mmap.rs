@@ -25,11 +25,17 @@ const CLIENT: u32 = 0x4d4d_4150;
 const PAGE: u64 = 4096;
 const SESSION_LIMIT_NS: u64 = 16_000_000_000;
 
+#[derive(Clone, Copy)]
+pub enum CrashTarget {
+    Driver,
+    Vfsd,
+}
+
 enum Job<'a> {
     Map {
         path: &'a str,
         offset: u64,
-        hold: bool,
+        crash: Option<CrashTarget>,
     },
     Call(axon_realmd::RealmId, &'a str),
 }
@@ -52,14 +58,19 @@ enum Outcome {
 
 fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result<Outcome, Status> {
     let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
-    let (realm, protocol, payload, offset) = match job {
+    let (realm, protocol, payload, offset, crash) = match job {
         Job::Call(realm, line) => (
             realm,
             crate::file_call::PROTOCOL,
             line.as_bytes().to_vec(),
             0,
+            None,
         ),
-        Job::Map { path, offset, hold } => {
+        Job::Map {
+            path,
+            offset,
+            crash,
+        } => {
             // Anchor relative input at ash's cwd; only Directory.lookup resolves it.
             let absolute = host.files.path(path);
             let name = absolute.trim_start_matches('/');
@@ -69,12 +80,12 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
             }
             let mut payload = offset.to_le_bytes().to_vec();
             payload.extend_from_slice(name.as_bytes());
-            let protocol = if hold {
+            let protocol = if crash.is_some() {
                 crate::file_call::HOLD_MAPPING
             } else {
                 CLIENT
             };
-            (axon_realmd::RealmId::ROOT, protocol, payload, offset)
+            (axon_realmd::RealmId::ROOT, protocol, payload, offset, crash)
         }
     };
     let session = Session::new(host, group, realm)?;
@@ -169,7 +180,7 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
     session.shutdown_tmp()?;
     let mut frame = vec![0; MAX_FRAME];
     let report = ipc::reply_recv(client.endpoint.as_handle(), None, &mut frame, Instant(0))?;
-    if protocol == crate::file_call::HOLD_MAPPING {
+    if let Some(target) = crash {
         let held_reply = if report.header.flags & MsgHeader::ONEWAY == 0 {
             Some(DeferredReply::take()?)
         } else {
@@ -209,6 +220,7 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
                             if page != (size - 1) / PAGE * PAGE {
                                 return Err(Status::PROTOCOL_MISMATCH);
                             }
+                            faults += 1;
                             break;
                         }
                         reactor.sleep(500_000).await?;
@@ -216,12 +228,10 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
                     if faults == 0 || session.supplied() < faults {
                         return Err(Status::BAD_STATE);
                     }
-                    let driver = match session.crash_root_driver() {
-                        Ok(driver) => driver,
-                        Err(error) => {
-                            return Err(error);
-                        }
-                    };
+                    let driver = session.root_driver(matches!(target, CrashTarget::Driver))?;
+                    if matches!(target, CrashTarget::Vfsd) {
+                        session.crash_vfsd()?;
+                    }
                     loop {
                         match session.supervise() {
                             Ok(()) => {}
@@ -235,6 +245,9 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
                             if provider <= previous {
                                 reactor.sleep(1_000_000).await?;
                                 continue;
+                            }
+                            if session.root_driver(false)? != driver {
+                                return Err(Status::BAD_STATE);
                             }
                             let stale = session.poll();
                             if stale != Err(Status::PEER_CLOSED) {
@@ -373,7 +386,7 @@ pub fn command(host: &mut Services, image: &[u8], arg: &str) -> fmt::Result {
         Job::Map {
             path,
             offset,
-            hold: false,
+            crash: None,
         },
     ) {
         Ok(Outcome::Recovered { .. }) => Err(fmt::Error),
@@ -394,14 +407,19 @@ pub fn command(host: &mut Services, image: &[u8], arg: &str) -> fmt::Result {
     }
 }
 
-pub fn crash_mapped(host: &mut Services, image: &[u8], path: &str) -> fmt::Result {
+pub fn crash_mapped(
+    host: &mut Services,
+    image: &[u8],
+    path: &str,
+    target: CrashTarget,
+) -> fmt::Result {
     match scoped(
         host,
         image,
         Job::Map {
             path,
             offset: 0,
-            hold: true,
+            crash: Some(target),
         },
     ) {
         Ok(Outcome::Recovered {
