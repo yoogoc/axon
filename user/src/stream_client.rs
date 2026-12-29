@@ -144,6 +144,7 @@ pub async fn batch(
     region: Handle,
     end: axon_sys::OwnedHandle,
     ops: &[(axon_axi::dynamic::MethodCodec<'_>, Operation)],
+    fault_after_batch: bool,
 ) -> Result<alloc::string::String, Status> {
     let mut channel = map(region, end)?;
     for (_, op) in ops {
@@ -168,6 +169,9 @@ pub async fn batch(
             output.push(',');
         }
         output.push_str(&body);
+    }
+    if fault_after_batch {
+        unsafe { core::arch::asm!("brk #6", options(noreturn)) }
     }
     output.push(']');
     Ok(output)

@@ -426,6 +426,21 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
     term.exact("file read 16 0 2", "[78, 69]")?;
     term.exact("file close 15", "closed 15")?;
     term.exact("file close 16", "closed 16")?;
+    let stream = r#"call fs mount {"device":"tmpfs","read_only":false} | lookup {"name":"shared"} | open_stream {"mode":"ReadWrite"}"#;
+    let baseline = settled_scope(term)?;
+    term.exact(
+        &format!(r#"{stream} | write {{"offset":0,"data":[83,84]}} | fault {{}}"#),
+        "[WARN ] supervised EL0 exception: Breakpoint\r\ncall: Status(-14)",
+    )?;
+    term.exact(
+        &format!(r#"{stream} | read {{"offset":0,"len":2}} | write {{"offset":0,"data":[78,69]}}"#),
+        r#"[{"Ok":[83,84]},{"Ok":2}]"#,
+    )?;
+    term.exact("cat /tmp/shared", "NE")?;
+    if settled_scope(term)? != baseline {
+        return Err("faulted writable stream retained scope charges".into());
+    }
+    println!("TMP STREAM RECOVERY PASS: acknowledged write survived client fault and reopen");
     println!(
         "TMP MULTI OWNER PASS: isolated EL0 Node clients exchange writes and reads and recover Scope"
     );
