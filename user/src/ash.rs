@@ -32,6 +32,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                     host.console.send(
                         b"file attach <id> | file detach <id> (resident tmpfs Node client)\r\n",
                     )?;
+                    host.console.send(b"file mmap <id> | file map-read <id> <offset> <len> | file map-write <id> <offset> <hex> | file munmap <id> (attached tmpfs)\r\n")?;
                     host.console.send(b"file create /tmp/name | file write <id> <offset> <hex-bytes> | file exchange <id-a> <id-b> (tmpfs only)\r\n")?;
                     host.console.send(b"file exchange <id-a> <id-b> map-write <offset> <hex> map-write <offset> <hex> (same inode, disjoint ranges)\r\n")?;
                     host.console
@@ -177,6 +178,7 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                     .show_events(arg.trim())
                     .map_err(|_| Status::BAD_STATE)?,
                 "exit" if arg.is_empty() => {
+                    owners.shutdown(&mut host)?;
                     drop(owners);
                     return host.shutdown();
                 }

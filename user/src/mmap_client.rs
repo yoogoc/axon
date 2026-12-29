@@ -121,7 +121,7 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     }
     if node_job {
         if protocol == file_call::NODE_SESSION {
-            return resident(scope, slot, report.as_handle(), &mut frame);
+            return resident(scope, region, slot, report.as_handle(), &mut frame);
         }
         let result = node_request(scope, region, slot, report.as_handle(), protocol, &payload)
             .map_err(Status::as_raw);
@@ -146,6 +146,7 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
 
 fn resident(
     scope: Handle,
+    region: Handle,
     slot: OwnedHandle,
     report: Handle,
     frame: &mut [u8],
@@ -154,6 +155,7 @@ fn resident(
     let client = NodeClient {
         slot: Slot::new(runtime.reactor(), slot),
     };
+    let mut mapping = None;
     let mut response = Vec::new();
     for sequence in 0..=u64::MAX {
         let header = MsgHeader {
@@ -179,7 +181,15 @@ fn resident(
             .split_at_checked(4)
             .ok_or(Status::PROTOCOL_MISMATCH)?;
         let protocol = u32::from_le_bytes(tag.try_into().unwrap());
-        let result = node_io(&mut runtime, &client, protocol, payload).map_err(Status::as_raw);
+        let result = resident_io(
+            &mut runtime,
+            region,
+            &client,
+            &mut mapping,
+            protocol,
+            payload,
+        )
+        .map_err(Status::as_raw);
         response.clear();
         response.extend_from_slice(&sequence.to_le_bytes());
         response.extend(
@@ -189,6 +199,48 @@ fn resident(
         );
     }
     Err(Status::NO_RESOURCES)
+}
+
+fn resident_io(
+    runtime: &mut Runtime,
+    region: Handle,
+    client: &NodeClient<Slot>,
+    mapping: &mut Option<mapped_batch::Mapping>,
+    protocol: u32,
+    payload: &[u8],
+) -> Result<alloc::string::String, Status> {
+    match protocol {
+        file_call::NODE_MAP | file_call::NODE_UNMAP if !payload.is_empty() => {
+            Err(Status::INVALID_ARGS)
+        }
+        file_call::NODE_MAP => {
+            if mapping.is_some() {
+                return Err(Status::BAD_STATE);
+            }
+            *mapping = Some(mapped_batch::open(runtime, region, client)?);
+            Ok("mapped".into())
+        }
+        file_call::NODE_UNMAP => {
+            mapping.take().ok_or(Status::BAD_STATE)?.unmap()?;
+            Ok("unmapped".into())
+        }
+        file_call::NODE_MAP_READ => {
+            let map = mapping.as_ref().ok_or(Status::BAD_STATE)?;
+            let request = node::ReadRequest::decode_with_handles(payload, 0)
+                .map_err(|_| Status::INVALID_ARGS)?;
+            if request.len > 448 {
+                return Err(Status::INVALID_ARGS);
+            }
+            Ok(format!("{:?}", map.read(request.offset, request.len)?))
+        }
+        file_call::NODE_MAP_WRITE => {
+            let map = mapping.as_ref().ok_or(Status::BAD_STATE)?;
+            let request = node::WriteRequest::decode_with_handles(payload, 0)
+                .map_err(|_| Status::INVALID_ARGS)?;
+            Ok(format!("wrote {}", map.write(&request)?))
+        }
+        _ => node_io(runtime, client, protocol, payload),
+    }
 }
 
 fn node_request(

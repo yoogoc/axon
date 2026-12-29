@@ -68,7 +68,7 @@
 
 ### T2.9 vfsd 与文件系统
 
-`file attach` 已支持在两个独立 EL0 客户端中跨命令保留 tmpfs Node Slot。`cargo xtask test-shared-writers --release` 验证双向写入、独立 detach、关闭及 Scope 回收。下文长期客户端的剩余范围为可写异步多请求、异常恢复和映射生命周期；普通同步读写已可复用进程。
+`file attach` 和 `file mmap` 支持两个独立 EL0 客户端跨命令保留 tmpfs Node Slot 和可写视图。`cargo xtask test-shared-writers --release` 覆盖双向跨页写入、Node 与映射一致性、持映射客户端故障、重新挂接、独立解除映射及 Scope 回收。仍缺常驻可写异步多请求和服务端异常恢复；映射期间拒绝 unlink 和短作业 exchange。
 
 1. **独立 vfsd 边界**：Server 的受监督 vfsd 进程通过 `dev.blk.0` Slot 和只读队列挂载 ext4 或 FAT16，提供 `vfs.root` 文件读取、目录分页、文件流和 `statfs`。`open_pager` 由 vfsd 按页对齐范围导出两个同源只读视图，分别用于客户端映射和 Node 读取。每次最多 16 页，同时最多 4 个会话；init 通过事件通道核对供页顺序，关闭通道后 vfsd 回收会话。`cargo xtask test-file-owners --release` 覆盖 ext4 跨页、非零偏移、冷首页和连续重开。`cargo xtask test-vfsd-recovery --release` 验证客户端持有映射时块驱动崩溃后 vfsd 换代、旧流及旧 pager lease 失效、新流和映射恢复以及 Scope 回收。通用 `fs` 服务、未映射区间的读缓存和无 `vfs.root` 时的 pager 仍在 init 内；vfsd 自身直接崩溃仍待验收。
 2. **长生命周期文件 owner**：Server 的 ash 可用 `file open /etc/motd`、`file read 1 0 16`、`file close 1` 跨命令使用只读根卷。`file create /tmp/note`、`file write 2 0 4142` 和 `file open /tmp/note` 通过当前挂载的 tmpfs Node 创建、按十六进制写入和重新打开。每个文件有独立子 Scope，本地会话最多同时打开两个，每次读写最多 448 字节。`file exchange 1 2 write 0 4141 write 2 4242` 启动两个短生命周期的 EL0 客户端，各自只取得对应文件的 Node Slot。`file unlink 1 --approve` 删除时核对原始文件 ID 和名字。已验证关闭隔离、同名重建后旧句柄不能再删除或写入，以及旧句柄失败时新句柄仍可完成写入。可写 Node 服务端仍由 init 托管。

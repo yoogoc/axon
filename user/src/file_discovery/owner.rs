@@ -57,6 +57,9 @@ fn grant<Error: core::fmt::Debug>(
 }
 
 pub enum Operation {
+    Map,
+    Unmap,
+    MapRead { offset: u64, len: u32 },
     Read { offset: u64, len: u32 },
     FaultRead { offset: u64, len: u32 },
     Write { offset: u64, data: Bytes },
@@ -66,7 +69,10 @@ pub enum Operation {
 impl Operation {
     async fn call(self, client: &mut node::NodeClient<Slot>) -> Result<String, Status> {
         let result = match self {
-            Self::FaultRead { .. } | Self::MapWrite { .. } => return Err(Status::INVALID_ARGS),
+            Self::FaultRead { .. } => return Err(Status::INVALID_ARGS),
+            Self::Map | Self::Unmap | Self::MapRead { .. } | Self::MapWrite { .. } => {
+                return Err(Status::BAD_STATE);
+            }
             Self::Read { offset, len } => client
                 .read(node::ReadRequest { offset, len })
                 .await
@@ -93,6 +99,12 @@ type Barrier = RefCell<Option<(DeferredReply, alloc::vec::Vec<u8>)>>;
 impl Operation {
     fn encode(self) -> Result<(u32, alloc::vec::Vec<u8>), Status> {
         let (protocol, payload) = match self {
+            Operation::Map => return Ok((file_call::NODE_MAP, vec![])),
+            Operation::Unmap => return Ok((file_call::NODE_UNMAP, vec![])),
+            Operation::MapRead { offset, len } => (
+                file_call::NODE_MAP_READ,
+                node::ReadRequest { offset, len }.encode_with_handles(0),
+            ),
             Operation::FaultRead { offset, len } => (
                 file_call::NODE_FAULT_READ,
                 node::ReadRequest { offset, len }.encode_with_handles(0),
@@ -137,6 +149,25 @@ impl NodeProcess {
         })
     }
 
+    async fn monitor(
+        &self,
+        reactor: &Reactor,
+        server: &TmpNode<'_, '_>,
+    ) -> Result<alloc::string::String, Status> {
+        loop {
+            if let Some(pager) = server.pager.borrow_mut().as_mut() {
+                pager.tick(&mut server.host.borrow_mut().files.tmp)?;
+            }
+            match self.child.exception(Instant(0)) {
+                Ok(Some(report)) => return Ok(format!("file: client fault {:?}", report.kind)),
+                Ok(None) | Err(Status::BAD_HANDLE | Status::PEER_CLOSED) => {
+                    reactor.sleep(1_000_000).await?
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     async fn supervise(
         &self,
         reactor: &Reactor,
@@ -144,24 +175,10 @@ impl NodeProcess {
         barrier: &Barrier,
     ) -> Result<String, Status> {
         let endpoint = Endpoint::new(reactor, &self.endpoint, 1)?;
-        let exceptions = async {
-            loop {
-                if let Some(pager) = server.pager.borrow_mut().as_mut() {
-                    pager.tick(&mut server.host.borrow_mut().files.tmp)?;
-                }
-                match self.child.exception(Instant(0)) {
-                    Ok(Some(report)) => return Ok(format!("file: client fault {:?}", report.kind)),
-                    Ok(None) | Err(Status::BAD_HANDLE | Status::PEER_CLOSED) => {
-                        reactor.sleep(1_000_000).await?
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        };
         let work = async {
             axon_rt::select! {
                 result = self.report(reactor, barrier) => result,
-                result = exceptions => result,
+                result = self.monitor(reactor, server) => result,
                 result = endpoint.serve_resources(|request| reply(server, request)) => result.and(Err(Status::BAD_STATE)),
             }
         };
@@ -229,6 +246,7 @@ impl NodeProcess {
 }
 
 struct Resident {
+    mapping: Option<alloc::rc::Rc<crate::tmp_pager::Lease>>,
     ready: Option<DeferredReply>,
     process: NodeProcess,
     scope: OwnedHandle,
@@ -282,27 +300,25 @@ impl Resident {
         let work = async {
             axon_rt::select! {
                 result = Self::receive(&self.process.child.endpoint, &reactor) => result,
+                result = self.process.monitor(&reactor, server) => result.and(Err(Status::CANCELED)),
                 result = endpoint.serve_resources(|request| reply(server, request)) => result.and(Err(Status::BAD_STATE)),
             }
         };
         let result = runtime.block_on(Box::pin(reactor.timeout(work, deadline()?)));
-        let (ready, bytes) = result?.map_err(|error| match error {
-            Status::TIMED_OUT | Status::PEER_CLOSED | Status::BAD_STATE => Status::CANCELED,
-            error => error,
-        })??;
-        self.ready = Some(ready);
+        let (ready, bytes) = result???;
         let (sequence, body) = bytes.split_at_checked(8).ok_or(Status::PROTOCOL_MISMATCH)?;
         if sequence != self.sequence.to_le_bytes() {
             return Err(Status::PROTOCOL_MISMATCH);
         }
         self.sequence = self.sequence.checked_add(1).ok_or(Status::NO_RESOURCES)?;
-        file_call::Report::decode_with_handles(body, 0)
-            .map_err(|_| Status::PROTOCOL_MISMATCH)?
-            .map_err(|raw| {
-                Status::from_raw(raw)
-                    .filter(|status| *status != Status::OK)
-                    .unwrap_or(Status::PROTOCOL_MISMATCH)
-            })
+        let report = file_call::Report::decode_with_handles(body, 0)
+            .map_err(|_| Status::PROTOCOL_MISMATCH)?;
+        self.ready = Some(ready);
+        report.map_err(|raw| {
+            Status::from_raw(raw)
+                .filter(|status| *status != Status::OK)
+                .unwrap_or(Status::PROTOCOL_MISMATCH)
+        })
     }
 
     fn close(mut self) -> Result<(), Status> {
@@ -332,17 +348,22 @@ impl TmpOwner {
         let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
         let reactor = self.runtime.reactor();
         let scope = unsafe {
-            OwnedHandle::from_raw(axon_sys::scope_create(host.scope, 2304 << 10, 32, 28, 160)?)
+            OwnedHandle::from_raw(
+                axon_sys::scope_create(host.scope, 2304 << 10, 32, 28, 160)
+                    .inspect_err(|error| axon_rt::println!("tmpfs: resident scope: {error:?}"))?,
+            )
         };
         let process =
             match NodeProcess::launch(scope.as_handle(), &image, file_call::NODE_SESSION, &[]) {
                 Ok(process) => process,
                 Err(error) => {
+                    axon_rt::println!("tmpfs: resident launch: {error:?}");
                     unsafe { axon_sys::scope_dispose(scope.as_handle(), deadline()?)? };
                     return Err(error);
                 }
             };
         let mut resident = Resident {
+            mapping: None,
             ready: None,
             process,
             scope,
@@ -369,8 +390,23 @@ impl TmpOwner {
         }
     }
 
-    pub fn detach(&mut self) -> Result<(), Status> {
-        self.resident.take().ok_or(Status::BAD_STATE)?.close()
+    pub fn detach(&mut self, host: &mut Services) -> Result<(), Status> {
+        let mut resident = self.resident.take().ok_or(Status::BAD_STATE)?;
+        let mapping = resident.mapping.take();
+        let result = resident.close();
+        if let Some(lease) = mapping
+            && let Some(pager) = lease.pager.borrow_mut().as_mut()
+        {
+            pager.shutdown(&mut host.files.tmp)?;
+        }
+        result
+    }
+
+    pub fn close(&mut self, host: &mut Services) -> Result<(), Status> {
+        if self.resident.is_some() {
+            self.detach(host)?;
+        }
+        Ok(())
     }
     pub fn perform_pair(
         left: &mut Self,
@@ -379,6 +415,16 @@ impl TmpOwner {
         image: &[u8],
         operations: [Operation; 2],
     ) -> Result<(String, String), Status> {
+        for owner in [&*left, &*right] {
+            if host
+                .files
+                .tmp
+                .file(owner.id)
+                .is_ok_and(|file| host.mappings.find(file).is_some())
+            {
+                return Err(Status::BAD_STATE);
+            }
+        }
         let mapped = operations
             .iter()
             .any(|op| matches!(op, Operation::MapWrite { .. }));
@@ -647,31 +693,65 @@ impl TmpOwner {
     }
 
     pub fn perform(&mut self, host: &mut Services, operation: Operation) -> Result<String, Status> {
+        let mapping = matches!(operation, Operation::Map);
+        let unmapping = matches!(operation, Operation::Unmap);
+        let lease = if mapping && self.resident.is_some() {
+            let file = host
+                .files
+                .tmp
+                .file(self.id)
+                .map_err(|_| Status::NOT_FOUND)?;
+            Some(host.mappings.acquire(host.scope, file)?)
+        } else {
+            host.files
+                .tmp
+                .file(self.id)
+                .ok()
+                .and_then(|file| host.mappings.find(file))
+        };
         let reactor = self.runtime.reactor();
         let endpoint = Endpoint::new(&reactor, &self.endpoint, 1)?;
+        let local = RefCell::default();
         let server = TmpNode {
-            host: &RefCell::new(host),
-            pager: &RefCell::default(),
+            host: &RefCell::new(&mut *host),
+            pager: lease.as_ref().map_or(&local, |lease| &lease.pager),
             stream: &RefCell::default(),
-            group: self.scope.as_handle(),
+            group: lease
+                .as_ref()
+                .map_or(self.scope.as_handle(), |lease| lease.scope.as_handle()),
             id: self.id,
             read_only: self.read_only,
         };
-        if let Some(resident) = self.resident.as_mut() {
+        let result = if let Some(resident) = self.resident.as_mut() {
             let result = resident.request(&mut self.runtime, &server, operation);
-            if result.is_err() {
-                let _ = self.detach();
+            if resident.ready.is_none() {
+                let _ = self.detach(host);
+            } else if result.is_ok() {
+                if mapping {
+                    resident.mapping = lease.clone();
+                } else if unmapping {
+                    resident.mapping = None;
+                }
             }
-            return result;
-        }
-        let call = operation.call(&mut self.client);
-        let work = async {
-            axon_rt::select! {
-                result = call => result,
-                result = endpoint.serve_resources(|request| reply(&server, request)) => result.and(Err(Status::BAD_STATE)),
-            }
+            result
+        } else {
+            let call = operation.call(&mut self.client);
+            let work = async {
+                axon_rt::select! {
+                    result = call => result,
+                    result = endpoint.serve_resources(|request| reply(&server, request)) => result.and(Err(Status::BAD_STATE)),
+                }
+            };
+            self.runtime
+                .block_on(Box::pin(reactor.timeout(work, deadline()?)))
+                .flatten()
+                .flatten()
         };
-        self.runtime
-            .block_on(Box::pin(reactor.timeout(work, deadline()?)))??
+        if let Some(lease) = lease
+            && let Some(pager) = lease.pager.borrow_mut().as_mut()
+        {
+            pager.sync(&mut host.files.tmp)?;
+        }
+        result
     }
 }

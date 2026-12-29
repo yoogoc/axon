@@ -56,6 +56,13 @@ fn operation(method: &str, offset: &str, value: &str) -> Result<Operation, Statu
 }
 
 impl Files {
+    pub(super) fn shutdown(&mut self, host: &mut Services) -> Result<(), Status> {
+        for (_, owner) in &mut self.tmp {
+            owner.close(host)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn command(
         &mut self,
         host: &mut Services,
@@ -110,15 +117,26 @@ impl Files {
                     return Ok(format!("attached {id}"));
                 }
                 ("detach", None, None, None) => {
-                    self.tmp[index].1.detach()?;
+                    self.tmp[index].1.detach(host)?;
                     return Ok(format!("detached {id}"));
                 }
                 ("close", None, None, None) => {
+                    self.tmp[index].1.close(host)?;
                     self.tmp.swap_remove(index);
                     return Ok(format!("closed {id}"));
                 }
                 ("unlink", None, None, None) => return Ok("file: unlink requires --approve".into()),
                 ("unlink", Some("--approve"), None, None) => return self.tmp[index].1.unlink(host),
+                ("mmap", None, None, None) => Operation::Map,
+                ("munmap", None, None, None) => Operation::Unmap,
+                ("map-write", Some(offset), Some(value), None) => mapped_write(offset, value)?,
+                ("map-read", Some(offset), Some(len), None) => {
+                    let range = parse_range(offset, len)?;
+                    Operation::MapRead {
+                        offset: range.offset,
+                        len: range.len,
+                    }
+                }
                 ("fault-read", Some(offset), Some(len), None) => {
                     let range = parse_range(offset, len)?;
                     Operation::FaultRead {
@@ -233,10 +251,7 @@ impl Files {
                     len: range.len,
                 })
             } else if method == "map-write" {
-                let Operation::Write { offset, data } = operation("write", offset, value)? else {
-                    return Err(Status::INVALID_ARGS);
-                };
-                Ok(Operation::MapWrite { offset, data })
+                mapped_write(offset, value)
             } else {
                 operation(method, offset, value)
             }
@@ -329,6 +344,13 @@ impl Files {
         self.next = id;
         Ok(format!("opened {id}"))
     }
+}
+
+fn mapped_write(offset: &str, value: &str) -> Result<Operation, Status> {
+    let Operation::Write { offset, data } = operation("write", offset, value)? else {
+        return Err(Status::INVALID_ARGS);
+    };
+    Ok(Operation::MapWrite { offset, data })
 }
 
 fn parse_range(offset: &str, len: &str) -> Result<root::Range, Status> {

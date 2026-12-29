@@ -338,6 +338,42 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
         return Err("detached clients retained scope charges".into());
     }
     println!("RESIDENT NODE PASS: cross-command writes, independent detach and Scope recovery");
+    let resident_batches = batches(&mut term)?;
+    term.exact("file attach 1", "attached 1")?;
+    term.exact("file attach 2", "attached 2")?;
+    term.exact("file mmap 1", "mapped")?;
+    term.exact("file mmap 1", "file: Status(-6)")?;
+    let single_map = settled_scope(&mut term)?;
+    term.exact("file mmap 2", "mapped")?;
+    term.exact("file map-write 1 4095 414243", "wrote 3")?;
+    term.exact("file map-read 2 4095 3", "[65, 66, 67]")?;
+    term.exact("file map-write 2 4096 5859", "wrote 2")?;
+    term.exact("file map-read 1 4095 3", "[65, 88, 89]")?;
+    term.exact("file read 1 4095 3", "[65, 88, 89]")?;
+    term.exact("file write 1 4095 5a", "wrote 1")?;
+    term.exact("file map-read 2 4097 2", "file: Status(-1)")?;
+    term.exact("file map-write 2 4097 0000", "file: Status(-1)")?;
+    term.exact("file map-read 2 4095 3", "[90, 88, 89]")?;
+    term.check("file fault-read 1 0 1", "file: Status(-14)")?;
+    term.exact("file map-read 2 4095 3", "[90, 88, 89]")?;
+    term.exact("file map-write 2 4095 4445", "wrote 2")?;
+    term.exact("file attach 1", "attached 1")?;
+    term.exact("file mmap 1", "mapped")?;
+    term.exact("file map-read 1 4095 3", "[68, 69, 89]")?;
+    term.exact("file munmap 2", "unmapped")?;
+    term.exact("file munmap 2", "file: Status(-6)")?;
+    term.exact("file map-read 2 4095 3", "file: Status(-6)")?;
+    if settled_scope(&mut term)? != single_map {
+        return Err("unmap did not restore single mapping charges".into());
+    }
+    term.exact("file detach 2", "detached 2")?;
+    term.exact("file map-read 1 4095 3", "[68, 69, 89]")?;
+    term.exact("file detach 1", "detached 1")?;
+    term.exact("file read 2 4095 3", "[68, 69, 89]")?;
+    if batches(&mut term)? <= resident_batches || settled_scope(&mut term)? != idle {
+        return Err("resident mappings lost writeback or retained Scope charges".into());
+    }
+    println!("RESIDENT MMAP PASS: peer visibility, fault recovery, unmap and dirty writeback");
     term.exact(
         "file exchange 1 2 write 0 4142 write 2 4344",
         "parallel 1/2: wrote 2; wrote 2",
