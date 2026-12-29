@@ -125,6 +125,7 @@ extern "C" fn entry(pointer: u64, _: u64) -> ! {
         *shared.result.lock() = Err(error);
     }
     let _ = shared.publish(EXITED);
+    STARTED.store(false, Ordering::Release);
     drop(shared);
     unsafe {
         let _ = axon_sys::thread_exit();
@@ -197,6 +198,7 @@ impl Thread {
                 0,
             ) {
                 drop(Arc::from_raw(pointer));
+                STARTED.store(false, Ordering::Release);
                 return Err(error);
             }
             Ok(Self {
@@ -218,6 +220,8 @@ impl Thread {
             shared.publish(STOP)?;
             shared.wait(STOP, deadline)?;
         }
-        *shared.result.lock()
+        let result = *shared.result.lock();
+        STARTED.store(false, Ordering::Release);
+        result
     }
 }
