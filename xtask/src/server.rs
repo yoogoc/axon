@@ -78,7 +78,10 @@ impl Terminal {
         self.input.write_all(b"\r")?;
         // Keep entropy samples out of the serial trace, including on failure.
         let trace = !command.starts_with("call dev.rng.0 read ");
-        let response_timeout = if command.starts_with("mmap ") {
+        let response_timeout = if command.starts_with("mmap ")
+            || command.starts_with("call fs mount ")
+            || (command.starts_with("call --realm ") && command.contains(" fs mount "))
+        {
             Duration::from_secs(16) + TIMEOUT
         } else {
             TIMEOUT
