@@ -76,6 +76,7 @@ struct Shared {
     state: AtomicU32,
     batch: Mutex<Option<Batch>>,
     result: Mutex<Result<(), Status>>,
+    failure: Mutex<Option<Status>>,
     completed: AtomicU32,
 }
 
@@ -96,6 +97,17 @@ impl Shared {
             }
         }
         Ok(())
+    }
+
+    fn latch_failure(&self, error: Status) {
+        *self.failure.lock() = Some(error);
+        self.batch.lock().take();
+        *self.result.lock() = Err(error);
+    }
+
+    fn exited_error(&self) -> Status {
+        self.batch.lock().take();
+        self.failure.lock().unwrap_or(Status::BAD_STATE)
     }
 
     fn serve(&self) -> Result<(), Status> {
@@ -123,7 +135,7 @@ impl Shared {
 extern "C" fn entry(pointer: u64, _: u64) -> ! {
     let shared = unsafe { Arc::from_raw(pointer as *const Shared) };
     if let Err(error) = shared.serve() {
-        *shared.result.lock() = Err(error);
+        shared.latch_failure(error);
     }
     let _ = shared.publish(EXITED);
     drop(shared);
@@ -138,8 +150,10 @@ pub struct Queue(Arc<Shared>);
 
 impl Queue {
     pub fn submit(&self, batch: Batch) -> Result<(), Status> {
-        if self.0.state.load(Ordering::Acquire) != IDLE {
-            return Err(Status::BAD_STATE);
+        match self.0.state.load(Ordering::Acquire) {
+            EXITED => return Err(self.0.exited_error()),
+            IDLE => {}
+            _ => return Err(Status::BAD_STATE),
         }
         *self.0.batch.lock() = Some(batch);
         self.0.publish(READY)
@@ -156,6 +170,7 @@ impl Queue {
                 self.0.publish(IDLE)?;
                 result.map(|_| true)
             }
+            EXITED => Err(self.0.exited_error()),
             _ => Err(Status::BAD_STATE),
         }
     }
@@ -187,6 +202,7 @@ impl Thread {
             state: AtomicU32::new(IDLE),
             batch: Mutex::new(None),
             result: Mutex::new(Ok(())),
+            failure: Mutex::new(None),
             completed: AtomicU32::new(0),
         });
         let name = b"tmp-writeback";
@@ -227,12 +243,13 @@ impl Thread {
             shared.publish(STOP)?;
         }
         let reactor = runtime.reactor();
-        runtime.block_on(reactor.timeout(
+        let wait_result = runtime.block_on(reactor.timeout(
             reactor.wait_signals(&self.thread, axon_abi::signals::TERMINATED),
             deadline,
-        ))???;
-        let result = *shared.result.lock();
+        ));
         STARTED.store(false, Ordering::Release);
+        wait_result???;
+        let result = *shared.result.lock();
         result
     }
 }
