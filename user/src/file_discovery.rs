@@ -89,6 +89,7 @@ pub struct Session<'a> {
     pub node: Publication,
     view: OnceCell<View>,
     open: OnceCell<Open>,
+    unlink_target: Option<u64>,
     pub lookup_error: Cell<Option<ResolveError>>,
 }
 impl<'a> Session<'a> {
@@ -127,6 +128,7 @@ impl<'a> Session<'a> {
             node: Publication::new(group, PROTOCOL)?,
             view: OnceCell::new(),
             open: OnceCell::new(),
+            unlink_target: None,
             lookup_error: Cell::new(None),
         })
     }
@@ -528,6 +530,11 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             return plain(Err(FsError::NotFound));
         }
         let mut host = self.host.borrow_mut();
+        if let Some(id) = self.unlink_target
+            && !host.files.tmp.file(id).is_ok_and(|file| file.name == name)
+        {
+            return plain(Err(FsError::NotFound));
+        }
         plain(host.files.tmp.unlink(&name).map_err(|error| match error {
             axon_vfsd::TmpfsError::NotFound => FsError::NotFound,
             axon_vfsd::TmpfsError::InvalidName => FsError::Io {

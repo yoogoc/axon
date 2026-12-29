@@ -71,7 +71,8 @@ impl Files {
                     self.tmp.swap_remove(index);
                     return Ok(format!("closed {id}"));
                 }
-                ("unlink", None, None, None) => return self.tmp[index].1.unlink(host),
+                ("unlink", None, None, None) => return Ok("file: unlink requires --approve".into()),
+                ("unlink", Some("--approve"), None, None) => return self.tmp[index].1.unlink(host),
                 ("read", Some(offset), Some(len), None) => {
                     let range = parse_range(offset, len)?;
                     Operation::Read {
