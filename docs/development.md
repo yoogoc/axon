@@ -196,6 +196,8 @@ file read 1 0 4
 
 `TMP OFFLINE WRITEBACK PASS` 在两个已驻留页面上跨页写入。后端离线时，`file map-write` 返回 `Status(-9)` 表示尚未写回，映射内容可能已改变；新的冷页访问会被拒绝。`file munmap`、`file close` 和 `exit` 不会丢弃未写回的数据。关闭客户端后映射由文件句柄保留，执行 `file resume-storage` 后可重试 `file detach` 或 `file close`，成功后才释放映射。
 
+`file fault-writeback <id> before|after <offset> <hex>` 要求先挂接、映射并读入目标页。它在写回最后一段 IPC 时让 tmpfsd 在写入前或回复前崩溃。重启后按段读回，`verified` 统计已匹配的段，`repaired` 统计补写的段。完整页分为 4088 和 8 字节两段，短尾页可能只有一段。`cargo xtask test-tmp-storage --release` 检查两种崩溃时机及解除映射后的后端内容。
+
 公开 `/tmp` 最多有 16 个目录项，共享 16 KiB 逻辑容量。硬链接共享存储；扩缩容时第 17 个槽位允许新旧 VMO 短暂共存，失败时保留原数据和配额。空文件、符号链接和启动时的私有根不申请文件 VMO。`cargo xtask test-shared-writers --release` 的 `TMP STORAGE PASS` 检查稀疏扩容、重新打开、删除并关闭后的 Scope 回收。
 
 `file attach 1` 和 `file attach 2` 分别为两个 tmpfs 句柄启动常驻 EL0 客户端，每个句柄预留 320 页（客户端和独立流服务进程各 160 页）。`file read`、`file write` 复用各自的 Node Slot，同步返回结果。首次提交时启动 `tmp-stream`，由它创建 Channel、解析请求、通过仅允许读写的 Node 路由访问文件并发送完成结果。`file fault-stream 1` 在流服务进程内触发断点，回收该句柄的客户端和服务进程；用 `file attach 1` 重新挂接。

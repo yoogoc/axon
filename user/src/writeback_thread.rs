@@ -34,7 +34,11 @@ impl Batch {
         worker.wake()?;
         drain(|| {
             worker.run_once(|| {
+                let mut disconnected = false;
                 self.dirty.flush(|index, generation| {
+                    if disconnected {
+                        return Err(Status::PEER_CLOSED);
+                    }
                     let offset = index as u64 * PAGE;
                     let len = PAGE.min(self.len.checked_sub(offset).ok_or(Status::BAD_STATE)?);
                     let attempt =
@@ -46,7 +50,8 @@ impl Batch {
                         self.file
                             .overwrite(offset as usize, &scratch[..len as usize])
                             .map_err(|error| match error {
-                                axon_vfsd::TmpfsError::Unavailable => Status::PEER_CLOSED,
+                                axon_vfsd::TmpfsError::Unavailable
+                                | axon_vfsd::TmpfsError::WriteUncertain => Status::PEER_CLOSED,
                                 _ => Status::BAD_STATE,
                             })
                     });
@@ -65,6 +70,7 @@ impl Batch {
                             }
                         })?;
                     }
+                    disconnected = result == Err(Status::PEER_CLOSED);
                     result
                 })?;
                 Ok(self.dirty.pending())
@@ -176,7 +182,10 @@ impl Queue {
     }
 
     pub fn finish(&self, wait: bool, dirty: &mut DirtyPages<PAGES>) -> Result<bool, Status> {
-        let until = wait.then(crate::plugin_process::deadline).transpose()?;
+        let until = wait
+            .then(crate::plugin_process::deadline)
+            .transpose()?
+            .map(|ipc_deadline| Instant(ipc_deadline.0.saturating_add(2_000_000_000)));
         self.finish_until(until, dirty)
     }
 
