@@ -20,6 +20,9 @@ pub enum Error {
 pub trait Storage: Send + core::fmt::Debug {
     fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error>;
     fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Error>;
+    fn writeback(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        self.write(offset, bytes)
+    }
 }
 
 pub trait StorageFactory {
@@ -109,7 +112,7 @@ impl FileData {
         if end > data.len {
             return Err(Error::Full);
         }
-        data.storage.write(offset, bytes)
+        data.storage.writeback(offset, bytes)
     }
 }
 

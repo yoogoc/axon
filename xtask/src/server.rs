@@ -640,6 +640,37 @@ fn check_storage(term: &mut Terminal, first: u64, second: u64) -> Result<()> {
     println!(
         "TMP OFFLINE WRITEBACK PASS: retained dirty pages, refused exit and recovered after detach"
     );
+    term.exact(
+        &format!("file attach {first}"),
+        &format!("attached {first}"),
+    )?;
+    term.exact(&format!("file mmap {first}"), "mapped")?;
+    term.exact(&format!("file map-read {first} 4087 2"), "[0, 0]")?;
+    term.check(
+        &format!("file fault-writeback {first} before 4087 6162"),
+        "writeback recovered verified=1 repaired=1",
+    )?;
+    term.check(
+        &format!("file fault-writeback {first} after 4087 6364"),
+        "writeback recovered verified=2 repaired=0",
+    )?;
+    term.exact(&format!("file map-read {first} 4096 1"), "[82]")?;
+    term.check(
+        &format!("file fault-writeback {first} before 4096 65"),
+        "writeback recovered verified=0 repaired=1",
+    )?;
+    term.exact(&format!("file munmap {first}"), "unmapped")?;
+    term.exact(
+        &format!("file detach {first}"),
+        &format!("detached {first}"),
+    )?;
+    term.exact(&format!("file read {first} 4087 2"), "[99, 100]")?;
+    term.exact(&boundary, "[81, 101]")?;
+    term.exact(&peer, "[80, 67]")?;
+    if settled_scope(term)? != distinct {
+        return Err("writeback recovery changed multi-file Scope charges".into());
+    }
+    println!("TMP WRITEBACK RECONCILE PASS: interrupted page, lost reply and partial EOF");
     for id in [first, second] {
         term.exact(&format!("file unlink {id} --approve"), "unlinked")?;
         term.exact(&format!("file close {id}"), &format!("closed {id}"))?;

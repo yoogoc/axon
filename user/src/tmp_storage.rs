@@ -29,6 +29,9 @@ struct State {
     worker: Option<Worker>,
     attempts: u8,
     write_fault: Option<u16>,
+    writeback_fault: Option<u16>,
+    verified: usize,
+    repaired: usize,
     entries: Vec<Entry>,
     last_key: u64,
 }
@@ -97,6 +100,9 @@ impl VmoFactory {
                 worker: Some(worker),
                 attempts: 0,
                 write_fault: None,
+                writeback_fault: None,
+                verified: 0,
+                repaired: 0,
                 entries: Vec::with_capacity(crate::tmp_storage_wire::LIMIT),
                 last_key: 0,
             })),
@@ -179,16 +185,51 @@ impl VmoFactory {
         Ok(state.entries.len())
     }
 
+    fn fault_method(phase: &str) -> Result<u16, Status> {
+        match phase {
+            "before" => Ok(crate::tmp_storage_wire::WRITE_FAULT_BEFORE),
+            "after" => Ok(crate::tmp_storage_wire::WRITE_FAULT_AFTER),
+            _ => Err(Status::INVALID_ARGS),
+        }
+    }
+
+    pub fn fault_writeback(
+        &self,
+        phase: &str,
+        write: impl FnOnce() -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        {
+            let mut state = self.state.lock();
+            if state.worker.is_none() {
+                return Err(Status::PEER_CLOSED);
+            }
+            state.writeback_fault = Some(Self::fault_method(phase)?);
+            state.verified = 0;
+            state.repaired = 0;
+        }
+        let result = write();
+        let mut state = self.state.lock();
+        if state.writeback_fault.take().is_some() || result != Err(Status::PEER_CLOSED) {
+            return Err(result.err().unwrap_or(Status::BAD_STATE));
+        }
+        let worker = state.worker.as_ref().ok_or(Status::BAD_STATE)?;
+        if !worker.faulted(deadline()?)? {
+            return Err(Status::BAD_STATE);
+        }
+        self.restart(&mut state, 0)
+    }
+
+    pub fn recovery_counts(&self) -> (usize, usize) {
+        let state = self.state.lock();
+        (state.verified, state.repaired)
+    }
+
     pub fn fault_write(
         &self,
         phase: &str,
         write: impl FnOnce() -> Result<usize, Error>,
     ) -> Result<(), Status> {
-        let method = match phase {
-            "before" => crate::tmp_storage_wire::WRITE_FAULT_BEFORE,
-            "after" => crate::tmp_storage_wire::WRITE_FAULT_AFTER,
-            _ => return Err(Status::INVALID_ARGS),
-        };
+        let method = Self::fault_method(phase)?;
         self.state.lock().write_fault = Some(method);
         let result = write();
         let mut state = self.state.lock();
@@ -252,6 +293,7 @@ struct VmoStorage {
     id: u64,
     _scope: OwnedHandle,
     len: usize,
+    uncertain: [bool; crate::writeback_thread::PAGES],
 }
 
 impl core::fmt::Debug for VmoStorage {
@@ -321,6 +363,7 @@ impl StorageFactory for VmoFactory {
             id,
             _scope: scope,
             len: bytes.len(),
+            uncertain: [false; crate::writeback_thread::PAGES],
         };
         storage.write(0, bytes)?;
         Ok(Box::new(storage))
@@ -347,7 +390,7 @@ impl VmoStorage {
             .ok_or(Error::Unavailable)?
             .request(request, body, None, out)
             .map_err(|_| {
-                if method == WRITE {
+                if method != READ {
                     Error::WriteUncertain
                 } else {
                     Error::Unavailable
@@ -383,6 +426,46 @@ impl Storage for VmoStorage {
             body[8..].copy_from_slice(chunk);
             self.transfer(WRITE, &mut body, &mut [])?;
         }
+        Ok(())
+    }
+
+    fn writeback(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        self.check_range(offset, bytes.len())?;
+        let index = offset / PAGE;
+        if !offset.is_multiple_of(PAGE)
+            || index >= self.uncertain.len()
+            || bytes.len() != PAGE.min(self.len - offset)
+        {
+            return Err(Error::Full);
+        }
+        let reconcile = self.uncertain[index];
+        for (part, chunk) in bytes.chunks(MAX_DATA).enumerate() {
+            let at = offset + part * MAX_DATA;
+            if reconcile {
+                let mut current = vec![0; chunk.len()];
+                self.read(at, &mut current)?;
+                if current == chunk {
+                    self.state.lock().verified += 1;
+                    continue;
+                }
+            }
+            let method = if at + chunk.len() == offset + bytes.len() {
+                self.state.lock().writeback_fault.take().unwrap_or(WRITE)
+            } else {
+                WRITE
+            };
+            let mut body = vec![0; 8 + chunk.len()];
+            body[4..8].copy_from_slice(&(at as u32).to_le_bytes());
+            body[8..].copy_from_slice(chunk);
+            if let Err(error) = self.transfer(method, &mut body, &mut []) {
+                self.uncertain[index] |= error == Error::WriteUncertain;
+                return Err(error);
+            }
+            if reconcile {
+                self.state.lock().repaired += 1;
+            }
+        }
+        self.uncertain[index] = false;
         Ok(())
     }
 }

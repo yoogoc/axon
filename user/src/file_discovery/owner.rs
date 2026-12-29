@@ -825,6 +825,40 @@ impl TmpOwner {
         }))
     }
 
+    pub fn fault_writeback(
+        &mut self,
+        host: &mut Services,
+        image: &[u8],
+        phase: &str,
+        offset: u64,
+        data: Bytes,
+    ) -> Result<String, Status> {
+        let lease = self.mapping.clone().ok_or(Status::BAD_STATE)?;
+        let storage = host.storage.clone().ok_or(Status::NOT_FOUND)?;
+        {
+            let mut source = lease.pager.borrow_mut();
+            let pager = source.as_mut().ok_or(Status::BAD_STATE)?;
+            if !pager.resident_range(offset, data.0.len()) || self.resident.is_none() {
+                return Err(Status::BAD_STATE);
+            }
+            pager.sync(&mut host.files.tmp)?;
+        }
+        storage.fault_writeback(phase, || {
+            self.perform(host, image, Operation::MapWrite { offset, data })
+                .map(|_| ())
+        })?;
+        lease
+            .pager
+            .borrow_mut()
+            .as_mut()
+            .ok_or(Status::BAD_STATE)?
+            .sync(&mut host.files.tmp)?;
+        let (verified, repaired) = storage.recovery_counts();
+        Ok(format!(
+            "writeback recovered verified={verified} repaired={repaired}"
+        ))
+    }
+
     pub fn fault_storage_write(
         &self,
         host: &mut Services,
