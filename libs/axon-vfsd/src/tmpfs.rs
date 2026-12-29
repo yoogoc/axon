@@ -11,6 +11,7 @@ const ROOT: u64 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Full,
+    WriteUncertain,
     NotFound,
     AlreadyExists,
     InvalidName,

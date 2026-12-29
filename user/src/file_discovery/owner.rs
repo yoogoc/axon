@@ -814,6 +814,35 @@ impl TmpOwner {
         }))
     }
 
+    pub fn fault_storage_write(
+        &self,
+        host: &mut Services,
+        phase: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<String, Status> {
+        let tmp = &mut host.files.tmp;
+        let file = tmp.file(self.id).map_err(|_| Status::NOT_FOUND)?;
+        if self.read_only
+            || *file.mode.borrow() & 0o200 == 0
+            || file.kind != axon_vfsd::NodeKind::File
+        {
+            return Err(Status::ACCESS_DENIED);
+        }
+        if host.mappings.active() {
+            return Err(Status::BAD_STATE);
+        }
+        if data.is_empty()
+            || data.len() > crate::tmp_storage_wire::MAX_DATA
+            || data.len() as u64 > (file.data.size() as u64).saturating_sub(offset)
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        let storage = host.storage.as_ref().ok_or(Status::NOT_FOUND)?;
+        storage.fault_write(phase, || tmp.write_at(self.id, offset, data))?;
+        Ok("storage write uncertain".into())
+    }
+
     pub fn unlink(&mut self, host: &mut Services) -> Result<String, Status> {
         if self.read_only {
             return Err(Status::ACCESS_DENIED);

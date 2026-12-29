@@ -546,6 +546,9 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
                 return plain(Err(match error {
                     TmpfsError::AlreadyExists => FsError::AlreadyExists,
                     TmpfsError::Full => FsError::NoSpace,
+                    TmpfsError::WriteUncertain => FsError::Io {
+                        code: crate::tmp_storage::WRITE_UNCERTAIN,
+                    },
                     TmpfsError::InvalidName => FsError::Io {
                         code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
                     },
@@ -627,6 +630,9 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
                         code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
                     },
                     axon_vfsd::TmpfsError::Full => FsError::NoSpace,
+                    axon_vfsd::TmpfsError::WriteUncertain => FsError::Io {
+                        code: crate::tmp_storage::WRITE_UNCERTAIN,
+                    },
                 }),
         )
     }
@@ -661,6 +667,9 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
                         code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
                     },
                     axon_vfsd::TmpfsError::Full => FsError::NoSpace,
+                    axon_vfsd::TmpfsError::WriteUncertain => FsError::Io {
+                        code: crate::tmp_storage::WRITE_UNCERTAIN,
+                    },
                 }),
         )
     }
@@ -676,6 +685,9 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
                 .map_err(|error| match error {
                     axon_vfsd::TmpfsError::AlreadyExists => FsError::AlreadyExists,
                     axon_vfsd::TmpfsError::Full => FsError::NoSpace,
+                    axon_vfsd::TmpfsError::WriteUncertain => FsError::Io {
+                        code: crate::tmp_storage::WRITE_UNCERTAIN,
+                    },
                     axon_vfsd::TmpfsError::InvalidName => FsError::Io {
                         code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
                     },
