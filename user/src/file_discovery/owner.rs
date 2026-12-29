@@ -25,6 +25,7 @@ use core::cell::RefCell;
 pub struct TmpOwner {
     stream_end: RefCell<Option<OwnedHandle>>,
     resident: Option<Resident>,
+    mapping: Option<alloc::rc::Rc<crate::tmp_pager::Lease>>,
     client: node::NodeClient<Slot>,
     endpoint: OwnedHandle,
     runtime: Runtime,
@@ -380,7 +381,6 @@ impl StreamServer {
 
 struct Resident {
     worker: Option<StreamServer>,
-    mapping: Option<alloc::rc::Rc<crate::tmp_pager::Lease>>,
     ready: Option<DeferredReply>,
     process: NodeProcess,
     scope: OwnedHandle,
@@ -530,7 +530,7 @@ impl Drop for TmpOwner {
 
 impl TmpOwner {
     pub fn attach(&mut self, host: &Services, image: &[u8]) -> Result<(), Status> {
-        if self.resident.is_some() {
+        if self.resident.is_some() || self.mapping.is_some() {
             return Err(Status::BAD_STATE);
         }
         let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
@@ -552,7 +552,6 @@ impl TmpOwner {
             };
         let mut resident = Resident {
             worker: None,
-            mapping: None,
             ready: None,
             process,
             scope,
@@ -579,21 +578,32 @@ impl TmpOwner {
         }
     }
 
-    pub fn detach(&mut self, host: &mut Services) -> Result<(), Status> {
-        let mut resident = self.resident.take().ok_or(Status::BAD_STATE)?;
-        self.stream_end.take();
-        let mapping = resident.mapping.take();
-        let result = resident.close();
-        if let Some(lease) = mapping
+    fn drain_mapping(&mut self, host: &mut Services) -> Result<(), Status> {
+        if let Some(lease) = &self.mapping
             && let Some(pager) = lease.pager.borrow_mut().as_mut()
         {
             pager.shutdown(&mut host.files.tmp)?;
         }
+        self.mapping = None;
+        Ok(())
+    }
+
+    pub fn detach(&mut self, host: &mut Services) -> Result<(), Status> {
+        let Some(resident) = self.resident.take() else {
+            return if self.mapping.is_some() {
+                self.drain_mapping(host)
+            } else {
+                Err(Status::BAD_STATE)
+            };
+        };
+        self.stream_end.take();
+        let result = resident.close();
+        self.drain_mapping(host)?;
         result
     }
 
     pub fn close(&mut self, host: &mut Services) -> Result<(), Status> {
-        if self.resident.is_some() {
+        if self.resident.is_some() || self.mapping.is_some() {
             self.detach(host)?;
         }
         Ok(())
@@ -802,6 +812,7 @@ impl TmpOwner {
         Ok(Ok(Self {
             stream_end: RefCell::default(),
             resident: None,
+            mapping: None,
             client: node::NodeClient {
                 slot: Slot::new(reactor, slot),
             },
@@ -922,6 +933,35 @@ impl TmpOwner {
     ) -> Result<String, Status> {
         let mapping = matches!(operation, Operation::Map);
         let unmapping = matches!(operation, Operation::Unmap);
+        if unmapping
+            && let Some(lease) = &self.mapping
+            && let Some(pager) = lease.pager.borrow_mut().as_mut()
+        {
+            pager.sync(&mut host.files.tmp)?;
+        }
+        if host
+            .storage
+            .as_ref()
+            .is_some_and(|storage| !storage.status().0)
+        {
+            let range = match &operation {
+                Operation::MapRead { offset, len } => Some((*offset, *len as usize)),
+                Operation::MapWrite { offset, data } => Some((*offset, data.0.len())),
+                Operation::Map => return Err(Status::PEER_CLOSED),
+                _ => None,
+            };
+            if let Some((offset, len)) = range
+                && !self.mapping.as_ref().is_some_and(|lease| {
+                    lease
+                        .pager
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|pager| pager.resident_range(offset, len))
+                })
+            {
+                return Err(Status::PEER_CLOSED);
+            }
+        }
         let lease = if mapping && self.resident.is_some() {
             let file = host
                 .files
@@ -961,9 +1001,9 @@ impl TmpOwner {
                 self.detach(host)?;
             } else if result.is_ok() {
                 if mapping {
-                    resident.mapping = lease.clone();
+                    self.mapping = lease.clone();
                 } else if unmapping {
-                    resident.mapping = None;
+                    self.mapping = None;
                 }
             }
             result

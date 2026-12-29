@@ -615,6 +615,31 @@ fn check_storage(term: &mut Terminal, first: u64, second: u64) -> Result<()> {
         return Err("resuming storage changed Scope charges".into());
     }
     println!("TMP STORAGE RESTART PASS: bounded retries, offline isolation and manual resume");
+    term.exact(
+        &format!("file attach {first}"),
+        &format!("attached {first}"),
+    )?;
+    term.exact(&format!("file mmap {first}"), "mapped")?;
+    term.exact(&format!("file map-read {first} 4095 2"), "[71, 73]")?;
+    term.check("file fault-storage-restart 3", "storage offline attempts=3")?;
+    let pending = "file: Status(-9)";
+    term.exact(&format!("file map-write {first} 4095 5152"), pending)?;
+    term.exact(&format!("file munmap {first}"), pending)?;
+    term.exact(&format!("file close {first}"), pending)?;
+    term.exact("exit", "exit: file shutdown failed: Status(-9)")?;
+    term.exact("file resume-storage", "storage online attempts=1")?;
+    term.exact(
+        &format!("file detach {first}"),
+        &format!("detached {first}"),
+    )?;
+    term.exact(&boundary, "[81, 82]")?;
+    term.exact(&peer, "[80, 67]")?;
+    if settled_scope(term)? != distinct {
+        return Err("offline dirty mapping leaked Scope charges".into());
+    }
+    println!(
+        "TMP OFFLINE WRITEBACK PASS: retained dirty pages, refused exit and recovered after detach"
+    );
     for id in [first, second] {
         term.exact(&format!("file unlink {id} --approve"), "unlinked")?;
         term.exact(&format!("file close {id}"), &format!("closed {id}"))?;

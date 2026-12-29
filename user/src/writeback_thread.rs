@@ -45,7 +45,10 @@ impl Batch {
                     .and_then(|()| {
                         self.file
                             .overwrite(offset as usize, &scratch[..len as usize])
-                            .map_err(|_| Status::BAD_STATE)
+                            .map_err(|error| match error {
+                                axon_vfsd::TmpfsError::Unavailable => Status::PEER_CLOSED,
+                                _ => Status::BAD_STATE,
+                            })
                     });
                     unsafe {
                         axon_sys::vmo_writeback_end(
@@ -122,8 +125,8 @@ impl Shared {
                     if result.is_ok() {
                         self.completed.fetch_add(1, Ordering::Relaxed);
                     }
-                    drop(batch);
                     let mut mailbox = self.mailbox.lock();
+                    mailbox.batch = result.is_err().then_some(batch);
                     mailbox.result = result;
                     self.publish(&mut mailbox, DONE)?;
                 }
@@ -161,7 +164,7 @@ impl Queue {
         Ok(true)
     }
 
-    pub fn finish(&self, wait: bool) -> Result<bool, Status> {
+    pub fn finish(&self, wait: bool, dirty: &mut DirtyPages<PAGES>) -> Result<bool, Status> {
         if wait {
             self.0.wait(READY, crate::plugin_process::deadline()?)?;
         }
@@ -170,6 +173,9 @@ impl Queue {
             READY => Ok(false),
             DONE => {
                 let result = mailbox.result;
+                if let Some(batch) = mailbox.batch.take() {
+                    dirty.restore(batch.dirty);
+                }
                 self.0.publish(&mut mailbox, IDLE)?;
                 result.map(|_| true)
             }
@@ -279,10 +285,11 @@ pub fn test_exit(process: Handle, scope: Handle, runtime: &mut Runtime) -> Resul
     let queue = worker.queue();
     let shared = &queue.0;
     shared.publish(&mut shared.mailbox.lock(), READY)?;
-    if queue.finish(true) != Err(Status::NOT_FOUND)
+    let mut returned = DirtyPages::new();
+    if queue.finish(true, &mut returned) != Err(Status::NOT_FOUND)
         || shared.state.load(Ordering::Acquire) != EXITED
         || worker.stop(runtime) != Err(Status::NOT_FOUND)
-        || queue.finish(false) != Err(Status::NOT_FOUND)
+        || queue.finish(false, &mut returned) != Err(Status::NOT_FOUND)
         || queue.completed() != 0
     {
         return Err(Status::BAD_STATE);
@@ -310,11 +317,12 @@ pub fn test_exit(process: Handle, scope: Handle, runtime: &mut Runtime) -> Resul
             ..batch()
         })?
         || !dirty.pending()
-        || !first.finish(true)?
+        || !first.finish(true, &mut returned)?
         || !second.try_submit(|| Batch { dirty, ..batch() })?
-        || second.finish(true) != Err(Status::BAD_STATE)
+        || second.finish(true, &mut returned) != Err(Status::BAD_STATE)
+        || !returned.pending()
         || !first.try_submit(batch)?
-        || !first.finish(true)?
+        || !first.finish(true, &mut returned)?
         || first.completed() != 2
         || Arc::strong_count(&source) != 1
     {

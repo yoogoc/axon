@@ -5,6 +5,34 @@ use axon_abi::Status;
 use writeback::{DirtyPages, Lifecycle, LifecycleController, WritebackWorker, drain};
 
 #[test]
+fn restore_skips_completed_pages_and_preserves_newer_dirty_generations() {
+    let mut submitted = DirtyPages::<3>::new();
+    submitted.mark(0, 10);
+    submitted.mark(1, 11);
+    submitted.mark(2, 12);
+    assert_eq!(
+        submitted.flush(|index, _| if index == 0 {
+            Ok(())
+        } else {
+            Err(Status::PEER_CLOSED)
+        }),
+        Err(Status::PEER_CLOSED)
+    );
+    let mut pending = DirtyPages::new();
+    pending.mark(1, 13);
+    pending.restore(submitted);
+    let mut seen = Vec::new();
+    pending
+        .flush(|index, token| {
+            seen.push((index, token));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, [(1, 13), (2, 12)]);
+    assert!(!pending.pending());
+}
+
+#[test]
 fn worker_coalesces_wakes_and_requeues_dirty_pages() {
     let mut worker = WritebackWorker::new();
     worker.wake().unwrap();
