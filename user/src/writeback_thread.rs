@@ -87,6 +87,17 @@ struct Shared {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            state: AtomicU32::new(IDLE),
+            mailbox: Mutex::new(Mailbox {
+                batch: None,
+                result: Ok(()),
+            }),
+            completed: AtomicU32::new(0),
+        }
+    }
+
     fn publish(&self, _guard: &mut Mailbox, state: u32) -> Result<(), Status> {
         self.state.store(state, Ordering::Release);
         unsafe { axon_sys::futex_wake(self.state.as_ptr() as u64, 1)? };
@@ -165,8 +176,20 @@ impl Queue {
     }
 
     pub fn finish(&self, wait: bool, dirty: &mut DirtyPages<PAGES>) -> Result<bool, Status> {
-        if wait {
-            self.0.wait(READY, crate::plugin_process::deadline()?)?;
+        let until = wait.then(crate::plugin_process::deadline).transpose()?;
+        self.finish_until(until, dirty)
+    }
+
+    fn finish_until(
+        &self,
+        until: Option<Instant>,
+        dirty: &mut DirtyPages<PAGES>,
+    ) -> Result<bool, Status> {
+        if let Some(deadline) = until {
+            match self.0.wait(READY, deadline) {
+                Ok(()) | Err(Status::TIMED_OUT) => (),
+                Err(error) => return Err(error),
+            }
         }
         let mut mailbox = self.0.mailbox.lock();
         match self.0.state.load(Ordering::Acquire) {
@@ -196,25 +219,21 @@ pub struct Thread {
 
 impl Thread {
     pub fn start(process: Handle) -> Result<Self, Status> {
+        Self::start_with(process, Arc::new(Shared::new()))
+    }
+
+    fn start_with(process: Handle, shared: Arc<Shared>) -> Result<Self, Status> {
         if STARTED.swap(true, Ordering::AcqRel) {
             return Err(Status::BAD_STATE);
         }
-        let result = Self::launch(process);
+        let result = Self::launch(process, shared);
         if result.is_err() {
             STARTED.store(false, Ordering::Release);
         }
         result
     }
 
-    fn launch(process: Handle) -> Result<Self, Status> {
-        let shared = Arc::new(Shared {
-            state: AtomicU32::new(IDLE),
-            mailbox: Mutex::new(Mailbox {
-                batch: None,
-                result: Ok(()),
-            }),
-            completed: AtomicU32::new(0),
-        });
+    fn launch(process: Handle, shared: Arc<Shared>) -> Result<Self, Status> {
         let name = b"tmp-writeback";
         unsafe {
             let thread = OwnedHandle::from_raw(axon_sys::thread_create(
@@ -306,7 +325,18 @@ pub fn test_exit(process: Handle, scope: Handle, runtime: &mut Runtime) -> Resul
     if queue.try_submit(batch) != Err(Status::NOT_FOUND) || Arc::strong_count(&source) != 1 {
         return Err(Status::BAD_STATE);
     }
-    let replacement = Thread::start(process)?;
+    let pending = Queue(Arc::new(Shared::new()));
+    if !pending.try_submit(batch)?
+        || pending.finish_until(Some(Instant(0)), &mut returned)?
+        || pending.try_submit(batch)?
+        || Arc::strong_count(&source) != 2
+    {
+        return Err(Status::BAD_STATE);
+    }
+    let replacement = Thread::start_with(process, pending.0.clone())?;
+    if !pending.finish(true, &mut returned)? || pending.completed() != 1 {
+        return Err(Status::BAD_STATE);
+    }
     let first = replacement.queue();
     let second = replacement.queue();
     let mut dirty = DirtyPages::new();
@@ -323,7 +353,7 @@ pub fn test_exit(process: Handle, scope: Handle, runtime: &mut Runtime) -> Resul
         || !returned.pending()
         || !first.try_submit(batch)?
         || !first.finish(true, &mut returned)?
-        || first.completed() != 2
+        || first.completed() != 3
         || Arc::strong_count(&source) != 1
     {
         return Err(Status::BAD_STATE);

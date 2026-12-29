@@ -174,6 +174,7 @@ impl TmpPager {
     }
     fn finish(&mut self, wait: bool) -> Result<(), Status> {
         match self.queue.finish(wait, &mut self.dirty) {
+            Ok(false) if wait => return Err(Status::TIMED_OUT),
             Ok(done) => self.active = !done,
             Err(Status::PEER_CLOSED) if self.dirty.pending() => {
                 self.active = false;
