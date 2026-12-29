@@ -145,7 +145,7 @@ fn run(host: &mut Services, group: Handle, image: &[u8], job: Job<'_>) -> Result
     let result = runtime.block_on(reactor.timeout(wait, limit));
     // The command may finish between ticks, including immediately after a
     // store. Consume outstanding dirty packets before releasing the source.
-    session.sync_tmp()?;
+    session.shutdown_tmp()?;
     result???;
     let mut frame = vec![0; MAX_FRAME];
     let report = ipc::reply_recv(client.endpoint.as_handle(), None, &mut frame, Instant(0))?;

@@ -26,6 +26,39 @@ fn worker_shutdown_rejects_new_wakes() {
 }
 
 #[test]
+fn shutdown_keeps_queued_and_redirtied_work_until_drained() {
+    let mut worker = WritebackWorker::new();
+    worker.wake().unwrap();
+    assert_eq!(worker.shutdown(), Err(Status::SHOULD_WAIT));
+    assert_eq!(worker.state(), Lifecycle::Draining);
+    assert_eq!(worker.wake(), Err(Status::BAD_STATE));
+    assert!(worker.run_once(|| Ok(true)).unwrap());
+    assert_eq!(worker.shutdown(), Err(Status::SHOULD_WAIT));
+    assert!(worker.run_once(|| Ok(false)).unwrap());
+    worker.shutdown().unwrap();
+    worker.shutdown().unwrap();
+    assert_eq!(worker.state(), Lifecycle::Stopped);
+    assert_eq!(worker.begin(), Err(Status::BAD_STATE));
+}
+
+#[test]
+fn in_flight_failure_survives_shutdown_and_retains_the_dirty_generation() {
+    let mut worker = WritebackWorker::new();
+    let mut pages = DirtyPages::<1>::new();
+    pages.mark(0, 42);
+    worker.wake().unwrap();
+    assert!(worker.begin().unwrap());
+    assert_eq!(worker.shutdown(), Err(Status::SHOULD_WAIT));
+    let result = pages.flush(|_, _| Err(Status::PEER_CLOSED));
+    assert_eq!(
+        worker.finish(result.map(|_| pages.pending())),
+        Err(Status::PEER_CLOSED)
+    );
+    assert!(pages.pending());
+    assert_eq!(worker.shutdown(), Err(Status::PEER_CLOSED));
+}
+
+#[test]
 fn run_once_is_a_scheduler_safe_single_step() {
     let mut worker = WritebackWorker::new();
     assert!(!worker.run_once(|| Ok(false)).unwrap());

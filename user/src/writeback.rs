@@ -49,7 +49,9 @@ impl WritebackWorker {
     }
 
     pub fn begin(&mut self) -> Result<bool, Status> {
-        self.lifecycle.ensure_running()?;
+        if self.state() != Lifecycle::Draining {
+            self.lifecycle.ensure_running()?;
+        }
         if self.running || !self.pending {
             return Ok(false);
         }
@@ -88,10 +90,9 @@ impl WritebackWorker {
 
     pub fn shutdown(&mut self) -> Result<(), Status> {
         self.lifecycle.begin_shutdown()?;
-        if self.running {
+        if self.running() || self.pending() {
             return Err(Status::SHOULD_WAIT);
         }
-        self.pending = false;
         self.lifecycle.complete()
     }
 }

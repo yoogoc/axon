@@ -157,28 +157,13 @@ impl TmpPager {
     pub fn sync(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
         self.collect(tmp)?;
         self.worker.wake()?;
-        let result = drain(|| {
-            self.collect(tmp)?;
-            if !self.run_writeback_once(tmp)? {
-                self.worker.wake()?;
-                return Ok(true);
-            }
-            Ok(self.dirty.pending())
-        });
-        result
+        drain(|| {
+            self.run_writeback_once(tmp)?;
+            Ok(self.worker.pending())
+        })
     }
     pub fn shutdown(&mut self, tmp: &mut Tmpfs) -> Result<(), Status> {
-        self.collect(tmp)?;
-        self.worker.wake()?;
-        let result = drain(|| {
-            self.collect(tmp)?;
-            if !self.run_writeback_once(tmp)? {
-                self.worker.wake()?;
-                return Ok(true);
-            }
-            Ok(self.dirty.pending())
-        });
-        result?;
+        self.sync(tmp)?;
         self.worker.shutdown()
     }
     pub fn read(&mut self, tmp: &Tmpfs, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
