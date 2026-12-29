@@ -8,6 +8,7 @@ mod call;
 mod console;
 mod counter;
 mod devices;
+mod directory_cursor;
 mod disk;
 mod duplex;
 mod duplex_wire;

@@ -1,5 +1,31 @@
 extern crate alloc;
 
+#[path = "../src/directory_cursor.rs"]
+mod directory_cursor;
+
+#[test]
+fn directory_cursor_accepts_fragmented_slots_but_rejects_replays() {
+    use directory_cursor::{DirectoryCursor, PAGE_LIMIT};
+    let entry = |next_cookie| root_stream::root::Entry {
+        name: format!("file-{next_cookie}"),
+        inode: 1,
+        next_cookie,
+    };
+    let mut cursor = DirectoryCursor::default();
+    assert_eq!(cursor.cookie(), 0);
+    cursor.advance(&[entry(90), entry(25)]).unwrap();
+    assert_eq!(cursor.cookie(), 25);
+    cursor.advance(&[entry(31)]).unwrap();
+    assert!(cursor.advance(&[entry(90)]).is_err());
+    for invalid in [
+        vec![entry(0)],
+        vec![entry(12), entry(12)],
+        (1..=u64::from(PAGE_LIMIT) + 1).map(entry).collect(),
+    ] {
+        assert!(DirectoryCursor::default().advance(&invalid).is_err());
+    }
+}
+
 #[allow(dead_code)]
 #[path = "../src/files.rs"]
 mod files;
