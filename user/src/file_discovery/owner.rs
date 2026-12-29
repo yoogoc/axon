@@ -629,7 +629,7 @@ impl TmpOwner {
                 .tmp
                 .file(left.id)
                 .map_err(|_| Status::NOT_FOUND)?;
-            let size = file.data.borrow().len() as u64;
+            let size = file.data.size() as u64;
             pages += size.div_ceil(crate::writeback_thread::PAGE);
             if *file.mode.borrow() & 0o600 != 0o600 {
                 return Err(Status::ACCESS_DENIED);

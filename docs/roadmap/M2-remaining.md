@@ -68,6 +68,8 @@
 
 ### T2.9 vfsd 与文件系统
 
+公开 `/tmp` 的非空普通文件使用匿名 VMO，扩缩容时先构造新后端，成功后再替换同一 inode 的存储。文件数据仍由 init 持有；独立存储进程、跨进程换代和故障恢复尚未完成。
+
 `file attach` 为每个 tmpfs 句柄启动常驻 EL0 客户端，连同按需启动的独立流服务进程共预留 320 页。两个客户端可跨命令保留各自的 Node Slot、异步读写流和 `file mmap` 可写视图。`cargo xtask test-shared-writers --release` 覆盖双向跨页写入、Node 与映射一致性、独立解除映射及 Scope 回收。`STREAM FAULT PASS` 和 `STREAM SERVER PASS` 分别验证客户端和流服务进程在有未领取结果时崩溃，另一端仍能领取结果，重新挂接后可读取已完成的写入。`INFLIGHT WRITE PASS` 覆盖流服务进程取出跨页请求后、Node 调用前的取消，以及 Node 写入成功但尚未发布完成结果时的崩溃。映射期间拒绝 unlink 和短作业 exchange。`tmp-stream` 拥有通道和请求处理逻辑，init 仍负责逐条调度、Node 存储和 pager；尚未验证存储进程独立崩溃和写入过程中断的恢复。
 
 1. **独立 vfsd 边界**：Server 的受监督 vfsd 进程通过 `dev.blk.0` Slot 和只读队列挂载 ext4 或 FAT16，提供 `vfs.root` 文件读取、目录分页、文件流和 `statfs`。`open_pager` 由 vfsd 按页对齐范围导出两个同源只读视图，分别用于客户端映射和 Node 读取。每次最多 16 页，同时最多 4 个会话；init 通过事件通道核对供页顺序，关闭通道后 vfsd 回收会话。`cargo xtask test-file-owners --release` 覆盖 ext4 跨页、非零偏移、冷首页和连续重开。`cargo xtask test-vfsd-recovery --release` 验证持有映射时块驱动崩溃和 vfsd 自身崩溃两条路径：旧流及旧 pager lease 失效、新流和映射恢复、Scope 回收。`realm vfsd crash-mapped /pages.txt` 仅触发 vfsd 异常，块驱动代次保持不变。通用 `fs` 服务、未映射区间的读缓存和无 `vfs.root` 时的 pager 仍在 init 内。

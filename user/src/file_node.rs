@@ -202,7 +202,7 @@ impl TmpNode<'_, '_> {
         if !self.permitted(file, &mode) {
             return Err(FsError::PermissionDenied);
         }
-        let size = file.data.borrow().len() as u64;
+        let size = file.data.size() as u64;
         let span = view_span(request.offset, request.length, size)?;
         let mut source = self.pager.borrow_mut();
         if source.is_none() {
@@ -311,7 +311,7 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
                         axon_vfsd::NodeKind::Directory => NodeKind::Directory,
                         axon_vfsd::NodeKind::Symlink => NodeKind::Symlink,
                     },
-                    size: f.data.borrow().len() as u64,
+                    size: f.data.size() as u64,
                     mode: *f.mode.borrow(),
                     modified_ns: *f.modified_ns.borrow(),
                 })

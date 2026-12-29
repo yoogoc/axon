@@ -328,8 +328,12 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     crate::journal::provision(&path, true)?;
     options.journal = Some(path.clone());
     let (mut term, child, _) = launch(&options)?;
+    term.exact(ROOT_CALL, r#"{"result":{"Ok":0},"closed":1}"#)?;
+    let empty = settled_scope(&mut term)?;
     term.exact("file create /tmp/paired", "opened 1")?;
+    term.exact("file write 1 0 41", "wrote 1")?;
     term.exact("file write 1 4097 00", "wrote 1")?;
+    term.exact("file read 1 0 2", "[65, 0]")?;
     term.exact("file open /tmp/paired", "opened 2")?;
     let idle = settled_scope(&mut term)?;
     term.exact("file attach 1", "attached 1")?;
@@ -509,7 +513,13 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     term.exact("file close 2", "closed 2")?;
     term.exact("file open /tmp/paired", "opened 3")?;
     term.exact("file read 3 4094 4", "[0, 90, 88, 89]")?;
+    term.exact("file unlink 3 --approve", "unlinked")?;
     term.exact("file close 3", "closed 3")?;
+    let released = settled_scope(&mut term)?;
+    if released != empty {
+        return Err(format!("tmpfs backing leaked Scope: {empty} -> {released}").into());
+    }
+    println!("TMP STORAGE PASS: sparse growth, reopen, unlink and Scope recovery");
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!(
@@ -1298,13 +1308,14 @@ fn check_mapping_fault(term: &mut Terminal) -> Result<()> {
 
 fn check_writeback(term: &mut Terminal) -> Result<()> {
     let before = batches(term)?;
-    let baseline = settled_scope(term)?;
+    let empty = settled_scope(term)?;
     let mount = r#"call fs mount {"device":"tmpfs","read_only":false}"#;
     let file = format!(r#"{mount} | lookup {{"name":"dirty"}}"#);
     term.exact(
         &format!(r#"{mount} | create {{"name":"dirty","kind":"File","mode":384}} | write {{"offset":8192,"data":[65]}}"#),
         r#"{"Ok":1}"#,
     )?;
+    let baseline = settled_scope(term)?;
     term.exact(
         &format!(r#"{file} | mmap {{"offset":0,"length":8193,"writable":true}} | write {{"offset":4095,"data":[66,67]}} | write {{"offset":4096,"data":[68]}} | write {{"offset":8192,"data":[69]}}"#),
         r#"[{"Ok":2},{"Ok":1},{"Ok":1}]"#,
@@ -1331,6 +1342,14 @@ fn check_writeback(term: &mut Terminal) -> Result<()> {
     }
     if settled_scope(term)? != baseline {
         return Err("tmpfs writeback left a session or pager charge after shutdown".into());
+    }
+    term.exact(
+        &format!(r#"{mount} | unlink {{"name":"dirty"}}"#),
+        r#"{"Ok":null}"#,
+    )?;
+    let released = settled_scope(term)?;
+    if released != empty {
+        return Err(format!("writeback backing leaked Scope: {empty} -> {released}").into());
     }
     println!("WRITEBACK PASS: worker drain, requeue, partial EOF persistence and scope recovery");
     Ok(())
@@ -2881,7 +2900,8 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
     let denied = r#"{"Err":"PermissionDenied"}"#;
     let full = r#"{"Err":"NoSpace"}"#;
     let patch = encode_patch(1, &[Action::SetFsCounter(true)]).map_err(|_| "encode AP1")?;
-    let baseline = term.command("realm scope")?;
+    term.exact(ROOT_CALL, r#"{"result":{"Ok":0},"closed":1}"#)?;
+    let empty = settled_scope(term)?;
     let pager = term.command("pager")?;
     term.check("mount", "tmpfs on /tmp type tmpfs (rw)")?;
     term.check("ls /", "  tmp")?;
@@ -2906,10 +2926,16 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             "call: Status(-1)",
         ),
         (file.clone(), r#"{"Err":"NotFound"}"#),
-        (
-            format!(r#"{rw} | {create} | write {{"offset":0,"data":[65,120,111,110]}}"#),
-            r#"{"Ok":4}"#,
-        ),
+    ] {
+        term.exact(&line, expected)?;
+        term.exact("realm scope", &empty)?;
+    }
+    term.exact(
+        &format!(r#"{rw} | {create} | write {{"offset":0,"data":[65,120,111,110]}}"#),
+        r#"{"Ok":4}"#,
+    )?;
+    let one_file = settled_scope(term)?;
+    for (line, expected) in [
         (
             format!(r#"{rw} | create {{"name":"gone","kind":"File","mode":384}}"#),
             r#"{"Ok":0}"#,
@@ -2974,12 +3000,18 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             format!(r#"{file} | read {{"offset":7,"len":1}}"#),
             r#"{"Ok":[]}"#,
         ),
-        (
-            format!(
-                r#"{rw} | create {{"name":"copy.ap1","kind":"File","mode":384}} | write {{"offset":0,"data":{patch:?}}}"#
-            ),
-            r#"{"Ok":16}"#,
+    ] {
+        term.exact(&line, expected)?;
+        term.exact("realm scope", &one_file)?;
+    }
+    term.exact(
+        &format!(
+            r#"{rw} | create {{"name":"copy.ap1","kind":"File","mode":384}} | write {{"offset":0,"data":{patch:?}}}"#
         ),
+        r#"{"Ok":16}"#,
+    )?;
+    let baseline = settled_scope(term)?;
+    for (line, expected) in [
         (
             "patch apply /tmp/copy.ap1".into(),
             "patch: cannot read patch",
@@ -3006,10 +3038,6 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             ),
             denied,
         ),
-        (
-            format!(r#"{rw} | unlink {{"name":"note"}}"#),
-            r#"{"Ok":null}"#,
-        ),
     ] {
         let actual = term.command(&line)?;
         if actual != expected {
@@ -3019,9 +3047,6 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             return Err(format!("Scope drift after {line}").into());
         }
     }
-    // First touch of the retained 16 KiB allocation may fault in init heap
-    // pages. Only page accounting may grow; compare the entire warmed Scope
-    // on every subsequent operation, including another identical write.
     let extend = format!(r#"{file} | write {{"offset":16367,"data":[42]}}"#);
     term.check(&extend, r#"{"Ok":1}"#)?;
     let stream = format!(r#"{file} | open_stream {{"mode":"ReadWrite"}}"#);
@@ -3039,8 +3064,8 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
     let peek = format!(r#"{file} | mmap {{"offset":0,"length":16368,"writable":false}} | {pull}"#);
     term.check(&peek, r#"[{"Ok":[0,0,0,0,0,0]}]"#)?;
     let warm = term.command("realm scope")?;
-    let field = |name: &str| -> Result<u64> {
-        Ok(baseline
+    let field = |scope: &str, name: &str| -> Result<u64> {
+        Ok(scope
             .split_once(name)
             .ok_or("missing scope field")?
             .1
@@ -3049,38 +3074,50 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
             .ok_or("missing count")?
             .parse()?)
     };
-    let pages = field("phys_pages: ")?;
-    let pending = field("pending=")?;
-    let bytes = field("kernel_bytes: ")?;
-    // An unaligned allocation spans at most five pages. Each page adds
-    // two journal entries (256 bytes); no objects or delegations may change.
-    if !(0..=5).any(|n| {
-        baseline
+    let (used, delegated) = baseline
+        .split_once(" delegated=")
+        .ok_or("missing delegation")?;
+    let original = field(delegated, "phys_pages: ")?;
+    let extended = delegated.replace(
+        &format!("phys_pages: {original}"),
+        &format!("phys_pages: {}", original + 3),
+    );
+    let growth = field(&warm, "phys_pages: ")?
+        .checked_sub(field(&baseline, "phys_pages: ")?)
+        .filter(|&pages| pages <= 5)
+        .ok_or("unexpected tmpfs heap growth")?;
+    let warmed = |scope: &str| -> Result<String> {
+        let pages = field(scope, "phys_pages: ")?;
+        let pending = field(scope, "pending=")?;
+        let bytes = field(scope, "kernel_bytes: ")?;
+        Ok(scope
             .replacen(
                 &format!("phys_pages: {pages}"),
-                &format!("phys_pages: {}", pages + n),
+                &format!("phys_pages: {}", pages + growth),
                 1,
             )
             .replacen(
                 &format!("pending={pending}"),
-                &format!("pending={}", pending + 2 * n),
+                &format!("pending={}", pending + 2 * growth),
                 1,
             )
             .replacen(
                 &format!("kernel_bytes: {bytes}"),
-                &format!("kernel_bytes: {}", bytes + 256 * n),
+                &format!("kernel_bytes: {}", bytes + 256 * growth),
                 1,
-            )
-            == warm
-    }) {
+            ))
+    };
+    if warmed(&format!("{used} delegated={extended}"))? != warm {
         return Err(format!("unexpected tmpfs growth: {baseline} -> {warm}").into());
     }
+    let small = warmed(&baseline)?;
+    let expected_scope = std::cell::Cell::new(&warm);
     let mut verify = |line: &str, expected: &str| -> Result<()> {
         let actual = term.command(line)?;
         if actual != expected {
             return Err(format!("{line}: expected {expected:?}, got {actual:?}").into());
         }
-        if term.command("realm scope")? != warm {
+        if term.command("realm scope")? != *expected_scope.get() {
             return Err(format!("Scope drift after {line}").into());
         }
         Ok(())
@@ -3190,11 +3227,13 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         &format!("{file} | getattr {{}}"),
         r#"{"Ok":{"inode":2,"kind":"File","size":16368,"mode":384,"modified_ns":0}}"#,
     )?;
+    expected_scope.set(&small);
     verify(&resize(&file, 2, 384, 7), ok)?;
     let copy = format!(r#"{rw} | lookup {{"name":"copy.ap1"}}"#);
     verify(&resize(&copy, 17, 384, 8), ok)?;
     verify(&resize(&file, 16368, 384, 9), full)?;
     verify(&resize(&copy, 16, 384, 10), ok)?;
+    expected_scope.set(&warm);
     verify(&resize(&file, 16368, 384, 11), ok)?;
     verify(
         &format!(r#"{file} | read {{"offset":0,"len":7}}"#),
@@ -3205,6 +3244,7 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         &format!(r#"{file} | read {{"offset":16367,"len":1}}"#),
         r#"{"Ok":[0]}"#,
     )?;
+    expected_scope.set(&small);
     verify(&resize(&file, 2, 256, 12), ok)?;
     verify(&format!("{stream} | {push}"), denied)?;
     verify(
@@ -3220,6 +3260,10 @@ fn check_tmpfs(term: &mut Terminal) -> Result<()> {
         &format!("{file} | getattr {{}}"),
         r#"{"Ok":{"inode":2,"kind":"File","size":2,"mode":256,"modified_ns":12}}"#,
     )?;
+    for (name, scope) in [("note", &one_file), ("copy.ap1", &empty)] {
+        term.exact(&format!(r#"{rw} | unlink {{"name":"{name}"}}"#), ok)?;
+        term.exact("realm scope", &warmed(scope)?)?;
+    }
     if term.command("pager")? != pager {
         return Err("tmpfs used disk pager".into());
     }

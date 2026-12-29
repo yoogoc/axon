@@ -44,6 +44,7 @@ impl Disk {
             .switch(root, mounts)
             .map_err(|_| Status::BAD_STATE)?
             .with_reader(FilePager::new(scope)?);
+        fs.tmp = fs.tmp.with_storage(crate::tmp_storage::VmoFactory(scope));
         let mut data = [0xff; 64];
         let n = fs.read_root_file("/etc/motd", 0, &mut data).map_err(|e| {
             axon_rt::println!("vfsd: motd read failed: {e:?}");
