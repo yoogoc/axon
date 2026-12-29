@@ -294,9 +294,9 @@ impl Services {
             queues: block_queues.clone(),
         };
         let poll_reactor = reactor.clone();
-        let poll_queues = block_queues.clone();
+        let poll_queues = Rc::downgrade(&block_queues);
         self.runtime.spawn_local(async move {
-            loop {
+            while let Some(poll_queues) = poll_queues.upgrade() {
                 poll_queues
                     .borrow_mut()
                     .retain_mut(|queue| match queue.poll() {
@@ -306,9 +306,9 @@ impl Services {
                             false
                         }
                     });
+                drop(poll_queues);
                 poll_reactor.sleep(100_000).await?;
             }
-            #[allow(unreachable_code)]
             Ok::<(), Status>(())
         })?;
         self.runtime.spawn_local(async move {
@@ -330,7 +330,11 @@ impl Services {
                     }
                 })
                 .await
-                .inspect_err(|error| axon_rt::println!("vfsd: block control stopped: {error:?}"))
+                .inspect_err(|error| {
+                    if !matches!(*error, Status::BAD_HANDLE | Status::PEER_CLOSED) {
+                        axon_rt::println!("vfsd: block control stopped: {error:?}");
+                    }
+                })
         })?;
         Ok(())
     }

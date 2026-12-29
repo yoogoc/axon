@@ -522,6 +522,13 @@ impl<'boot> Group<'boot> {
             .map(|item| item.supervisor.status())
     }
 
+    pub fn active_generation(&self, key: &str) -> Option<(u64, u64)> {
+        self.instances
+            .iter()
+            .find(|item| !item.removed && item.active.is_some() && item.slots.contains_key(key))
+            .map(|item| (item.id, item.generation))
+    }
+
     pub fn slot_state(&self, key: &str) -> &'static str {
         self.instances
             .iter()

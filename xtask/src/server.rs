@@ -233,6 +233,46 @@ pub fn test_mounts(release: bool) -> Result<()> {
     mount_profiles(release)
 }
 
+pub fn test_vfsd_recovery(release: bool) -> Result<()> {
+    crate::build(release)?;
+    let mut options = minimal_options(release)?;
+    options.profile = qemu::Profile::Server;
+    crate::image::prepare(release, &options.cmdline, options.profile)?;
+    let path = format!("target/test-vfsd-recovery-{}.journal", std::process::id());
+    crate::journal::provision(&path, true)?;
+    options.journal = Some(path.clone());
+    let (mut term, child, _) = launch(&options)?;
+    check_vfsd(&mut term)?;
+    term.exact("file open /pages.txt", "opened 1")?;
+    term.exact("file read 1 4094 4", "[65, 65, 66, 66]")?;
+    term.check(
+        "realm driver crash dev.blk.0",
+        "dev.blk.0 generation=2 healthy",
+    )?;
+    term.expect("realmd: process vfsd healthy\r\n", TIMEOUT)?;
+    let realms = term.command("realm ls")?;
+    if !realms
+        .lines()
+        .any(|line| line.starts_with("/vfsd") && line.contains("healthy generation=2 restarts=1"))
+    {
+        return Err(format!("vfsd did not recover after block restart: {realms}").into());
+    }
+    term.exact("file read 1 0 1", "file: Status(-10)")?;
+    term.exact("file close 1", "file: Status(-10)")?;
+    check_root_stats(&mut term, 4096)?;
+    term.exact("file open /pages.txt", "opened 2")?;
+    term.exact("file read 2 4094 4", "[65, 65, 66, 66]")?;
+    term.exact("file close 2", "closed 2")?;
+    term.exact(
+        "mmap /pages.txt",
+        "mmap offset=0 bytes=16389 faults=5 fnv1a=245069af06b47aab readonly=ok eof=ok stream=ok",
+    )?;
+    shutdown(term, child)?;
+    std::fs::remove_file(path)?;
+    println!("VFSD RECOVERY PASS: stale stream rejected, generation replaced, root reads restored");
+    Ok(())
+}
+
 pub fn test_file_owners(release: bool) -> Result<()> {
     crate::build(release)?;
     let mut options = minimal_options(release)?;

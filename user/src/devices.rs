@@ -591,6 +591,10 @@ pub struct BlockWorker {
 }
 
 impl BlockWorker {
+    pub fn generation(&self) -> Option<u64> {
+        self.driver.borrow().generation()
+    }
+
     pub fn sector_count(&self) -> u64 {
         self.sectors
     }

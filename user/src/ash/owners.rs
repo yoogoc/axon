@@ -20,6 +20,7 @@ pub(super) struct Files {
 
 struct File {
     id: u64,
+    provider: (u64, u64),
     channel: MappedChannel,
     pending: VecDeque<u32>,
 }
@@ -69,6 +70,8 @@ impl Files {
     }
 
     fn execute(&mut self, host: &mut Services, image: &[u8], args: &str) -> Result<String, Status> {
+        let provider = host.processes.active_generation("vfs.root");
+        self.active.retain(|file| Some(file.provider) == provider);
         if let Some(name) = args
             .strip_prefix("create /tmp/")
             .or_else(|| args.strip_prefix("open /tmp/"))
@@ -264,6 +267,10 @@ impl Files {
 
     fn open(&mut self, host: &mut Services, path: &str) -> Result<String, Status> {
         let id = self.reserve_id()?;
+        let provider = host
+            .processes
+            .active_generation("vfs.root")
+            .ok_or(Status::NOT_FOUND)?;
         let slot = host.processes.slot("vfs.root").ok_or(Status::NOT_FOUND)?;
         let reactor = host.runtime.reactor();
         let client = root::RootClient {
@@ -295,6 +302,7 @@ impl Files {
         let channel = unsafe { MappedChannel::map(host.region, end, layout()?, Side::B)? };
         self.active.push(File {
             id,
+            provider,
             channel,
             pending: VecDeque::new(),
         });
