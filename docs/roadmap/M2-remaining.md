@@ -68,7 +68,7 @@
 
 ### T2.9 vfsd 与文件系统
 
-可写 `/tmp` 的非空普通文件由独立 `tmpfsd` 进程读写匿名 VMO。扩缩容先注册并填充新后端，成功后再替换同一 inode 的存储。init 管理元数据、Scope、Node 和 pager，写回线程通过 IPC 写入 `tmpfsd`。`file fault-storage` 验证请求间崩溃恢复；`file fault-storage-write` 验证单次覆写前崩溃与写后回复丢失。`file fault-storage-restart` 覆盖部分登记失败后的三次重试上限、离线隔离和手动恢复。`TMP OFFLINE WRITEBACK PASS` 验证离线后驻留跨页写入、关闭时保留脏页及恢复后排空。仍需验证多批写回中断和真实授权耗尽。
+可写 `/tmp` 的非空普通文件由独立 `tmpfsd` 进程读写匿名 VMO。扩缩容先注册并填充新后端，成功后再替换同一 inode 的存储。init 管理元数据、Scope、Node 和 pager，写回线程通过 IPC 写入 `tmpfsd`。`file fault-storage` 验证请求间崩溃恢复；`file fault-storage-write` 验证单次覆写前崩溃与写后回复丢失。`file fault-storage-restart` 覆盖部分登记失败后的三次重试上限、离线隔离和手动恢复。`TMP OFFLINE WRITEBACK PASS` 验证离线后驻留跨页写入、关闭时保留脏页及恢复后排空。`TMP WRITEBACK RECONCILE PASS` 验证单页分段写入中断后的读回核对和补写。`file storage-pressure` 填满 17 个登记槽，检查额外 VMO 授权被拒、槽位复用、子进程句柄计费和原文件数据。仍需验证多批写回中断和内核句柄配额耗尽。
 
 `file attach` 为每个 tmpfs 句柄启动常驻 EL0 客户端，连同按需启动的独立流服务进程共预留 320 页。两个客户端可跨命令保留各自的 Node Slot、异步读写流和 `file mmap` 可写视图。`cargo xtask test-shared-writers --release` 覆盖双向跨页写入、Node 与映射一致性、独立解除映射及 Scope 回收。`STREAM FAULT PASS` 和 `STREAM SERVER PASS` 分别验证客户端和流服务进程在有未领取结果时崩溃，另一端仍能领取结果，重新挂接后可读取已完成的写入。`INFLIGHT WRITE PASS` 覆盖流服务进程取出跨页请求后、Node 调用前的取消，以及 Node 写入成功但尚未发布完成结果时的崩溃。映射期间拒绝 unlink 和短作业 exchange。`tmp-stream` 拥有通道和请求处理逻辑，init 仍负责逐条调度、Node 存储和 pager；尚未验证存储进程独立崩溃和写入过程中断的恢复。
 
