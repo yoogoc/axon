@@ -395,9 +395,11 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
     )?;
     term.exact("file close 13", "closed 13")?;
     term.exact("file read 15 0 4", "[65, 65, 66, 66]")?;
-    term.exact("file unlink 15", "unlinked")?;
+    term.exact("file unlink 15", "file: unlink requires --approve")?;
+    term.exact("file unlink 15 --approve", "unlinked")?;
     term.exact("file read 15 0 4", "file: NotFound")?;
     term.exact("file create /tmp/shared", "opened 16")?;
+    term.exact("file unlink 15 --approve", "file: NotFound")?;
     term.exact("file read 15 0 4", "file: NotFound")?;
     term.exact("file write 16 0 4e45", "wrote 2")?;
     term.exact("file read 16 0 2", "[78, 69]")?;
