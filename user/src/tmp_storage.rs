@@ -8,6 +8,8 @@ use axon_vfsd::tmpfs::{Error, Storage, StorageFactory};
 use spin::Mutex;
 
 pub const WRITE_UNCERTAIN: u32 = 0x5453_0001;
+pub const UNAVAILABLE: u32 = 0x5453_0002;
+const ATTEMPTS: u8 = 3;
 
 #[derive(Clone)]
 pub struct VmoFactory {
@@ -25,6 +27,7 @@ struct Entry {
 
 struct State {
     worker: Option<Worker>,
+    attempts: u8,
     write_fault: Option<u16>,
     entries: Vec<Entry>,
     last_key: u64,
@@ -33,7 +36,15 @@ struct State {
 struct Worker {
     endpoint: OwnedHandle,
     child: Option<PluginProcess>,
-    scope: OwnedHandle,
+    _scope: GenerationScope,
+}
+
+struct GenerationScope(OwnedHandle);
+
+impl Drop for GenerationScope {
+    fn drop(&mut self) {
+        let _ = unsafe { axon_sys::scope_dispose(self.0.as_handle(), Instant(0)) };
+    }
 }
 
 impl Worker {
@@ -42,7 +53,8 @@ impl Worker {
         let scope = unsafe {
             OwnedHandle::from_raw(axon_sys::scope_create(parent, 2304 << 10, 30, 48, 160)?)
         };
-        let parent = scope.as_handle();
+        let scope = GenerationScope(scope);
+        let parent = scope.0.as_handle();
         let endpoint =
             unsafe { OwnedHandle::from_raw(axon_sys::endpoint_create(parent, PROTOCOL.into())?) };
         let receiver = endpoint.restrict(Rights::READ | Rights::TRANSFER)?;
@@ -50,7 +62,7 @@ impl Worker {
         Ok(Self {
             endpoint,
             child: Some(child),
-            scope,
+            _scope: scope,
         })
     }
 
@@ -83,6 +95,7 @@ impl VmoFactory {
             image,
             state: Arc::new(Mutex::new(State {
                 worker: Some(worker),
+                attempts: 0,
                 write_fault: None,
                 entries: Vec::with_capacity(crate::tmp_storage_wire::LIMIT),
                 last_key: 0,
@@ -90,14 +103,50 @@ impl VmoFactory {
         })
     }
 
-    fn restart(&self, state: &mut State) -> Result<(), Status> {
-        drop(state.worker.take());
+    fn restore(&self, state: &mut State, fail_registration: bool) -> Result<(), Status> {
         let next = Worker::launch(self.parent, self.image)?;
-        for entry in &mut state.entries {
-            entry.remote = next.register(&entry.vmo, entry.len)?;
+        let mut ids = Vec::with_capacity(state.entries.len());
+        for entry in &state.entries {
+            ids.push(next.register(&entry.vmo, entry.len)?);
+            if fail_registration {
+                return Err(Status::NO_RESOURCES);
+            }
+        }
+        for (entry, remote) in state.entries.iter_mut().zip(ids) {
+            entry.remote = remote;
         }
         state.worker = Some(next);
         Ok(())
+    }
+
+    fn restart(&self, state: &mut State, failures: u8) -> Result<(), Status> {
+        drop(state.worker.take());
+        for attempt in 1..=ATTEMPTS {
+            state.attempts = attempt;
+            match self.restore(state, attempt <= failures) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    axon_rt::println!("tmpfsd: restart {attempt} failed: {error:?}");
+                    if attempt == ATTEMPTS {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn status(&self) -> (bool, u8) {
+        let state = self.state.lock();
+        (state.worker.is_some(), state.attempts)
+    }
+
+    pub fn resume(&self) -> Result<(), Status> {
+        let mut state = self.state.lock();
+        if state.worker.is_some() {
+            return Err(Status::BAD_STATE);
+        }
+        self.restart(&mut state, 0)
     }
 
     pub fn poll(&self) -> Result<(), Status> {
@@ -106,14 +155,18 @@ impl VmoFactory {
         };
         if let Some(worker) = &state.worker
             && worker.faulted(Instant(0))?
+            && let Err(error) = self.restart(&mut state, 0)
         {
-            self.restart(&mut state)?;
+            axon_rt::println!("tmpfsd: offline: {error:?}");
         }
         Ok(())
     }
 
-    pub fn fault(&self) -> Result<usize, Status> {
+    pub fn fault(&self, failures: u8) -> Result<usize, Status> {
         let mut state = self.state.lock();
+        if failures > ATTEMPTS || (failures > 0 && state.entries.is_empty()) {
+            return Err(Status::INVALID_ARGS);
+        }
         let worker = state.worker.as_ref().ok_or(Status::BAD_STATE)?;
         if worker
             .request(crate::tmp_storage_wire::FAULT, &[], None, &mut [])
@@ -122,7 +175,7 @@ impl VmoFactory {
         {
             return Err(Status::BAD_STATE);
         }
-        self.restart(&mut state)?;
+        self.restart(&mut state, failures)?;
         Ok(state.entries.len())
     }
 
@@ -146,7 +199,7 @@ impl VmoFactory {
         if !worker.faulted(deadline()?)? {
             return Err(Status::BAD_STATE);
         }
-        self.restart(&mut state)
+        self.restart(&mut state, 0)
     }
 }
 
@@ -155,7 +208,6 @@ impl Drop for Worker {
         if let Some(child) = self.child.take() {
             let _ = child.dispose_unbound();
         }
-        let _ = unsafe { axon_sys::scope_dispose(self.scope.as_handle(), Instant(0)) };
     }
 }
 
@@ -250,7 +302,7 @@ impl StorageFactory for VmoFactory {
         let remote = state
             .worker
             .as_ref()
-            .ok_or(Error::Full)?
+            .ok_or(Error::Unavailable)?
             .register(&vmo, bytes.len())
             .map_err(|error| {
                 axon_rt::println!("tmpfsd: register failed: {error:?}");
@@ -292,13 +344,13 @@ impl VmoStorage {
         state
             .worker
             .as_ref()
-            .ok_or(Error::Full)?
+            .ok_or(Error::Unavailable)?
             .request(request, body, None, out)
             .map_err(|_| {
                 if method == WRITE {
                     Error::WriteUncertain
                 } else {
-                    Error::Full
+                    Error::Unavailable
                 }
             })
     }

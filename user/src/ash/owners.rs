@@ -79,8 +79,26 @@ impl Files {
     fn execute(&mut self, host: &mut Services, image: &[u8], args: &str) -> Result<String, Status> {
         if args == "fault-storage" {
             let storage = host.storage.as_ref().ok_or(Status::NOT_FOUND)?;
-            let files = storage.fault()?;
+            let files = storage.fault(0)?;
             return Ok(format!("storage recovered files={files}"));
+        }
+        if matches!(args, "storage-status" | "resume-storage")
+            || args.starts_with("fault-storage-restart ")
+        {
+            let storage = host.storage.as_ref().ok_or(Status::NOT_FOUND)?;
+            if args == "resume-storage" {
+                storage.resume()?;
+            } else if let Some(count) = args.strip_prefix("fault-storage-restart ") {
+                let count = count.parse().map_err(|_| Status::INVALID_ARGS)?;
+                if let Err(error) = storage.fault(count)
+                    && storage.status().0
+                {
+                    return Err(error);
+                }
+            }
+            let (online, attempts) = storage.status();
+            let status = if online { "online" } else { "offline" };
+            return Ok(format!("storage {status} attempts={attempts}"));
         }
         let provider = host.processes.active_generation("vfs.root");
         self.active.retain(|file| Some(file.provider) == provider);

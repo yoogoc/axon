@@ -457,6 +457,24 @@ impl fs::FilesystemResourceServer<OwnedHandle> for Session<'_> {
 }
 
 use dir::*;
+
+fn directory_error(error: axon_vfsd::TmpfsError) -> FsError {
+    use axon_vfsd::TmpfsError;
+    match error {
+        TmpfsError::AlreadyExists => FsError::AlreadyExists,
+        TmpfsError::Full => FsError::NoSpace,
+        TmpfsError::WriteUncertain => FsError::Io {
+            code: crate::tmp_storage::WRITE_UNCERTAIN,
+        },
+        TmpfsError::Unavailable => FsError::Io {
+            code: crate::tmp_storage::UNAVAILABLE,
+        },
+        TmpfsError::InvalidName => FsError::Io {
+            code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
+        },
+        TmpfsError::NotFound => FsError::NotFound,
+    }
+}
 impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
     async fn lookup(&self, req: Owned<LookupRequest>) -> Owned<LookupResponse> {
         // Root-relative paths stay in the Realm namespace. Do not fold '..'
@@ -525,7 +543,6 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
         plain(self.entries(request.body))
     }
     async fn create(&self, req: Owned<CreateRequest>) -> Owned<CreateResponse> {
-        use axon_vfsd::TmpfsError;
         if !matches!(self.view.get(), Some(View::Tmp { read_only: false }))
             || req.body.kind != NodeKind::File
         {
@@ -542,19 +559,7 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
         let mut host = self.host.borrow_mut();
         let id = match host.files.tmp.insert(&req.body.name, req.body.mode, &[]) {
             Ok(id) => id,
-            Err(error) => {
-                return plain(Err(match error {
-                    TmpfsError::AlreadyExists => FsError::AlreadyExists,
-                    TmpfsError::Full => FsError::NoSpace,
-                    TmpfsError::WriteUncertain => FsError::Io {
-                        code: crate::tmp_storage::WRITE_UNCERTAIN,
-                    },
-                    TmpfsError::InvalidName => FsError::Io {
-                        code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
-                    },
-                    TmpfsError::NotFound => FsError::NotFound,
-                }));
-            }
+            Err(error) => return plain(Err(directory_error(error))),
         };
         self.open.get_or_init(|| Open::Tmp {
             id,
@@ -623,17 +628,7 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             host.files
                 .tmp
                 .rename(&request.body.name, &request.body.new_name)
-                .map_err(|error| match error {
-                    axon_vfsd::TmpfsError::NotFound => FsError::NotFound,
-                    axon_vfsd::TmpfsError::AlreadyExists => FsError::AlreadyExists,
-                    axon_vfsd::TmpfsError::InvalidName => FsError::Io {
-                        code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
-                    },
-                    axon_vfsd::TmpfsError::Full => FsError::NoSpace,
-                    axon_vfsd::TmpfsError::WriteUncertain => FsError::Io {
-                        code: crate::tmp_storage::WRITE_UNCERTAIN,
-                    },
-                }),
+                .map_err(directory_error),
         )
     }
     async fn link(&self, request: Owned<LinkRequest>) -> Owned<LinkResponse> {
@@ -660,17 +655,7 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
                 .tmp
                 .link(&request.body.name, id)
                 .map(|_| ())
-                .map_err(|error| match error {
-                    axon_vfsd::TmpfsError::AlreadyExists => FsError::AlreadyExists,
-                    axon_vfsd::TmpfsError::NotFound => FsError::NotFound,
-                    axon_vfsd::TmpfsError::InvalidName => FsError::Io {
-                        code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
-                    },
-                    axon_vfsd::TmpfsError::Full => FsError::NoSpace,
-                    axon_vfsd::TmpfsError::WriteUncertain => FsError::Io {
-                        code: crate::tmp_storage::WRITE_UNCERTAIN,
-                    },
-                }),
+                .map_err(directory_error),
         )
     }
     async fn symlink(&self, request: Owned<SymlinkRequest>) -> Owned<SymlinkResponse> {
@@ -682,17 +667,7 @@ impl DirectoryResourceServer<OwnedHandle> for Session<'_> {
             host.files
                 .tmp
                 .symlink(&request.body.name, &request.body.target)
-                .map_err(|error| match error {
-                    axon_vfsd::TmpfsError::AlreadyExists => FsError::AlreadyExists,
-                    axon_vfsd::TmpfsError::Full => FsError::NoSpace,
-                    axon_vfsd::TmpfsError::WriteUncertain => FsError::Io {
-                        code: crate::tmp_storage::WRITE_UNCERTAIN,
-                    },
-                    axon_vfsd::TmpfsError::InvalidName => FsError::Io {
-                        code: Status::INVALID_ARGS.as_raw().unsigned_abs() as u32,
-                    },
-                    axon_vfsd::TmpfsError::NotFound => FsError::NotFound,
-                })
+                .map_err(directory_error)
                 .map(|_| ()),
         )
     }

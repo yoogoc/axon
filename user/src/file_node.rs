@@ -136,8 +136,12 @@ fn plain<T>(body: T) -> Owned<T> {
     }
 }
 
-fn write_error(error: axon_vfsd::TmpfsError) -> FsError {
+fn storage_error(error: axon_vfsd::TmpfsError) -> FsError {
     match error {
+        axon_vfsd::TmpfsError::Unavailable => FsError::Io {
+            code: crate::tmp_storage::UNAVAILABLE,
+        },
+        axon_vfsd::TmpfsError::NotFound => FsError::NotFound,
         axon_vfsd::TmpfsError::WriteUncertain => FsError::Io {
             code: crate::tmp_storage::WRITE_UNCERTAIN,
         },
@@ -238,8 +242,7 @@ impl TmpNode<'_, '_> {
         if let Some(pager) = self.pager.borrow_mut().as_mut() {
             return pager.read(tmp, offset, data).map_err(io);
         }
-        tmp.read_at(self.id, offset, data)
-            .map_err(|_| FsError::NotFound)
+        tmp.read_at(self.id, offset, data).map_err(storage_error)
     }
     fn write_at(
         &self,
@@ -256,7 +259,7 @@ impl TmpNode<'_, '_> {
                 }
             });
         }
-        tmp.write_at(self.id, offset, data).map_err(write_error)
+        tmp.write_at(self.id, offset, data).map_err(storage_error)
     }
     fn permitted(&self, file: &axon_vfsd::File, mode: &StreamMode) -> bool {
         if file.kind != axon_vfsd::NodeKind::File {
@@ -389,7 +392,7 @@ impl NodeResourceServer<OwnedHandle> for TmpNode<'_, '_> {
                 return Err(io(Status::BAD_STATE));
             }
             tmp.setattr(self.id, update.size, update.mode, update.modified_ns)
-                .map_err(write_error)
+                .map_err(storage_error)
         })
     }
 }
