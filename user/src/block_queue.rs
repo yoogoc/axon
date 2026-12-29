@@ -16,6 +16,7 @@ pub fn layout() -> Result<axon_abi::channel::Layout, Status> {
 }
 
 pub(crate) struct Queue {
+    generation: u64,
     channel: MappedChannel,
     buffer: OwnedHandle,
     worker: Rc<RefCell<crate::devices::BlockWorker>>,
@@ -101,6 +102,9 @@ impl Queue {
     }
 
     pub(crate) fn poll(&mut self) -> Result<bool, Status> {
+        if self.worker.borrow().generation() != Some(self.generation) {
+            return Ok(false);
+        }
         let mut scratch = [0; ENTRY];
         let closed = unsafe { axon_sys::chan_take(self.channel.end().as_handle()) }
             .map(|bits| bits & signals::PEER_CLOSED != 0)
@@ -146,6 +150,7 @@ pub fn open(
     buffer: OwnedHandle,
     worker: Rc<RefCell<crate::devices::BlockWorker>>,
 ) -> Result<(OwnedHandle, Queue), Status> {
+    let generation = worker.borrow().generation().ok_or(Status::BAD_STATE)?;
     let layout = layout()?;
     let owner =
         unsafe { OwnedHandle::from_raw(axon_sys::scope_create(parent, 128 << 10, 8, 8, 1)?) };
@@ -160,6 +165,7 @@ pub fn open(
     let grant = client.restrict(Rights::MAP | Rights::WAIT | Rights::SIGNAL | Rights::TRANSFER)?;
     let mapped = unsafe { MappedChannel::map(region, server, layout, Side::A)? };
     let queue = Queue {
+        generation,
         channel: mapped,
         buffer,
         worker,

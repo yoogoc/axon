@@ -353,6 +353,9 @@ impl Services {
                     self.instance_state(instance, old);
                     self.binding_event(key, ServiceChange::Rebound);
                 }
+                if key == "dev.blk.0" {
+                    self.serve_block_control()?;
+                }
             } else {
                 self.realm
                     .report_exit(

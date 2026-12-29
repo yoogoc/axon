@@ -2,6 +2,9 @@
 name = "vfsd"
 form = "process"
 
+[lifecycle]
+restart = { policy = "on-failure" }
+
 [provide]
 supervisor = "axon.vfs.Supervisor@1"
 "vfs.root" = "axon.vfs.Root@1"

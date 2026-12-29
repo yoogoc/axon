@@ -310,7 +310,7 @@ struct RootDisk {
     port: OwnedHandle,
     sectors: u64,
     failed: bool,
-    failure: Rc<Cell<bool>>,
+    failure: axon_plugin::FailureSignal,
 }
 
 impl RootDisk {
@@ -377,7 +377,7 @@ impl BlockDevice for RootDisk {
         self.read(sector, out).map_err(|error| {
             axon_rt::println!("vfsd: root sector {sector} failed: {error:?}");
             self.failed = true;
-            self.failure.set(true);
+            self.failure.fail();
             BlockError::Io
         })
     }
@@ -387,7 +387,7 @@ async fn mount_root(
     ctx: &Ctx,
     client: &block::BlockClient<axon_rt::axi::Slot>,
     sectors: u64,
-) -> Result<(FilesystemProvider<RootDisk>, Rc<Cell<bool>>), Error> {
+) -> Result<(FilesystemProvider<RootDisk>, Handle), Error> {
     let scope = ctx.scope()?;
     let region = ctx.region()?;
     let vmo = unsafe {
@@ -415,7 +415,7 @@ async fn mount_root(
         .map_err(|_| Error::InvalidConfig)?;
     let channel = unsafe { MappedChannel::map(region, channel, layout, Side::B) }
         .map_err(|_| Error::InvalidConfig)?;
-    let failure = Rc::new(Cell::new(false));
+    let end = channel.end().as_handle();
     let disk = RootDisk {
         channel,
         buffer: vmo_read,
@@ -424,7 +424,7 @@ async fn mount_root(
         },
         sectors,
         failed: false,
-        failure: failure.clone(),
+        failure: ctx.failure_signal(),
     };
     let mut fs = FilesystemProvider::mount_cached(disk, 4).map_err(|_| Error::InvalidConfig)?;
     if let FilesystemProvider::Ext4(root) = &mut fs {
@@ -437,7 +437,7 @@ async fn mount_root(
             }
         }
     }
-    Ok((fs, failure))
+    Ok((fs, end))
 }
 
 impl RootServer {
@@ -562,13 +562,13 @@ impl Plugin for Vfsd {
         if geometry.block_size != SECTOR_SIZE as u32 || !geometry.read_only {
             return Err(Error::InvalidConfig);
         }
-        let (fs, failed) = mount_root(ctx, &client, geometry.block_count)
+        let (fs, end) = mount_root(ctx, &client, geometry.block_count)
             .await
             .inspect_err(|error| axon_rt::println!("vfsd: root mount failed: {error:?}"))?;
         let server = Rc::new(RootServer {
             fs: Rc::new(RefCell::new(fs)),
             stats: Cell::new(None),
-            failed,
+            failed: Rc::new(Cell::new(false)),
             scope: ctx.scope()?,
             region: ctx.region()?,
             reactor: ctx.reactor()?,
@@ -580,9 +580,20 @@ impl Plugin for Vfsd {
         ctx.spawn(async move { driver.drive().await })?;
         let ticker = server.clone();
         let reactor = ctx.reactor()?;
+        let failure = ctx.failure_signal();
         ctx.spawn(async move {
             loop {
-                if reactor.sleep(1_000_000).await.is_err() || !ticker.healthy() {
+                let timer_failed = reactor.sleep(1_000_000).await.is_err();
+                let closed = match unsafe { axon_sys::chan_take(end) } {
+                    Ok(bits) => bits & signals::PEER_CLOSED != 0,
+                    Err(error) => error != Status::SHOULD_WAIT,
+                };
+                if timer_failed || closed || !ticker.healthy() || failure.failed() {
+                    ticker.failed.set(true);
+                    failure.fail();
+                    if let Some(driver) = ticker.driver.take() {
+                        driver.wake();
+                    }
                     break;
                 }
                 if let Some(driver) = ticker.driver.take() {
