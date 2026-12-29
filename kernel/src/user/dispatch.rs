@@ -119,6 +119,22 @@ impl<H: Handler> Handler for Running<'_, H> {
                 },
             );
         }
+        if let Ok(thread) =
+            self.table
+                .lookup_object::<super::UserThread>(notification, now, axon_abi::Rights::WAIT)
+        {
+            if mode != 0 || mask != axon_abi::signals::TERMINATED {
+                return Err(Status::INVALID_ARGS);
+            }
+            let dest = self
+                .table
+                .lookup_object::<axon_object::port::Port<SlabAllocator>>(
+                    port,
+                    now,
+                    axon_abi::Rights::WRITE,
+                )?;
+            return thread.bind_termination(&dest, key);
+        }
         self.basic.port_bind(port, notification, mask, key, mode)
     }
     fn port_unbind(&mut self, port: Handle, source: Handle, key: u64) -> Result<(), Status> {
@@ -135,6 +151,19 @@ impl<H: Handler> Handler for Running<'_, H> {
                     axon_abi::Rights::WRITE,
                 )?;
             return end.unbind(&dest, key);
+        }
+        if let Ok(thread) =
+            self.table
+                .lookup_object::<super::UserThread>(source, now, axon_abi::Rights::WAIT)
+        {
+            let dest = self
+                .table
+                .lookup_object::<axon_object::port::Port<SlabAllocator>>(
+                    port,
+                    now,
+                    axon_abi::Rights::WRITE,
+                )?;
+            return thread.unbind_termination(&dest, key);
         }
         self.basic.port_unbind(port, source, key)
     }
