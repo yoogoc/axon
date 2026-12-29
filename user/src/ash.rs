@@ -97,6 +97,14 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
                     }
                     .map_err(|_| Status::BAD_STATE)?;
                 }
+                "realm" if arg.starts_with("driver crash-mapped dev.blk.0 ") => {
+                    crate::mmap::crash_mapped(
+                        &mut host,
+                        mmap,
+                        arg.trim_start_matches("driver crash-mapped dev.blk.0 "),
+                    )
+                    .map_err(|_| Status::BAD_STATE)?
+                }
                 "realm" if arg.starts_with("driver crash ") => {
                     use core::fmt::Write;
                     let key = arg[13..].trim();

@@ -63,14 +63,18 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     let mut request = ipc::reply_recv(bootstrap, None, &mut frame, Instant(u64::MAX))?;
     let protocol = request.header.protocol;
     let node_job = file_call::node_protocol(protocol);
-    if !(node_job || matches!(protocol, PROTOCOL | file_call::PROTOCOL))
+    if !(node_job
+        || matches!(
+            protocol,
+            PROTOCOL | file_call::PROTOCOL | file_call::HOLD_MAPPING
+        ))
         || request.header.method != 1
         || request.header.flags != MsgHeader::HAS_HANDLES
         || request.header.handles != 4
     {
         return Err(Status::PROTOCOL_MISMATCH);
     }
-    let (offset, path) = if protocol == PROTOCOL {
+    let (offset, path) = if matches!(protocol, PROTOCOL | file_call::HOLD_MAPPING) {
         let (bytes, path) = request
             .payload
             .split_at_checked(8)
@@ -127,7 +131,8 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
         let body = slot_pipeline::run(scope, region, slot, &path)?;
         return send(report, protocol, &body);
     }
-    let (count, checksum) = exercise(scope, region, slot, offset, path)
+    let hold = (protocol == file_call::HOLD_MAPPING).then_some(report.as_handle());
+    let (count, checksum) = exercise(scope, region, slot, offset, path, hold)
         .unwrap_or_else(|error| (0, error.as_raw() as u64));
     let mut body = [0; 16];
     body[..8].copy_from_slice(&count.to_le_bytes());
@@ -293,6 +298,7 @@ fn exercise(
     slot: OwnedHandle,
     offset: u64,
     path: alloc::string::String,
+    hold: Option<Handle>,
 ) -> Result<(u64, u64), Status> {
     let mut runtime = Runtime::new(scope)?;
     let slot = runtime.block_on(discover(runtime.reactor(), slot, path))??;
@@ -303,7 +309,7 @@ fn exercise(
         slot: Slot::new(runtime.reactor(), slot),
     };
     let (length, view) = runtime.block_on(request_view(&client, offset))??;
-    let hash = checksum(region, view, length)?;
+    let hash = checksum(region, view, length, hold)?;
     runtime.block_on(check_reads(&client, offset, length, hash))??;
     runtime.block_on(alloc::boxed::Box::pin(stream_client::check(
         &client,
@@ -420,7 +426,12 @@ async fn request_view(
     Ok((length, view))
 }
 
-fn checksum(region: Handle, view: OwnedHandle, length: u64) -> Result<u64, Status> {
+fn checksum(
+    region: Handle,
+    view: OwnedHandle,
+    length: u64,
+    hold: Option<Handle>,
+) -> Result<u64, Status> {
     let vmo = view.as_handle();
     let span = length.next_multiple_of(PAGE);
     let scratch = [0u8; PAGE as usize];
@@ -461,7 +472,18 @@ fn checksum(region: Handle, view: OwnedHandle, length: u64) -> Result<u64, Statu
         // SAFETY: the mapping retains the VMO. All reads stay within the
         // rounded view, including the zero-filled tail of its final page.
         let read = |i| unsafe { ((address + i) as *const u8).read_volatile() };
-        let _ = read(length - 1);
+        let last = read(length - 1);
+        if let Some(endpoint) = hold {
+            let header = MsgHeader {
+                protocol: file_call::HOLD_MAPPING,
+                method: 3,
+                len: 1,
+                ..Default::default()
+            };
+            let mut frame = alloc::vec![0; MAX_FRAME];
+            ipc::call(endpoint, header, &[last], &mut frame, Instant(u64::MAX))?;
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for i in 0..length {
             hash = (hash ^ u64::from(read(i))).wrapping_mul(0x100_0000_01b3);
