@@ -418,6 +418,10 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     term.exact("file submit 1 4096 1", "queued pending=3")?;
     term.exact("file submit 1 4095 1", "queued pending=4")?;
     term.exact("file submit 1 4095 1", "file: Status(-8)")?;
+    term.exact(
+        "file fault-stream-storage 1 before 4095 00",
+        "file: Status(-8)",
+    )?;
     term.exact("file submit-write 2 4097 53", "queued pending=1")?;
     term.exact("file next 1", "wrote 2")?;
     term.exact("file submit 2 4095 3", "queued pending=2")?;

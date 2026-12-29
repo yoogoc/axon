@@ -865,11 +865,12 @@ impl TmpOwner {
     }
 
     pub fn fault_storage_write(
-        &self,
+        &mut self,
         host: &mut Services,
+        stream: Option<&[u8]>,
         phase: &str,
         offset: u64,
-        data: &[u8],
+        data: Bytes,
     ) -> Result<String, Status> {
         let tmp = &mut host.files.tmp;
         let file = tmp.file(self.id).map_err(|_| Status::NOT_FOUND)?;
@@ -879,18 +880,31 @@ impl TmpOwner {
         {
             return Err(Status::ACCESS_DENIED);
         }
-        if host.mappings.active() {
+        if host.mappings.active() || (stream.is_some() && self.resident.is_none()) {
             return Err(Status::BAD_STATE);
         }
-        if data.is_empty()
-            || data.len() > crate::tmp_storage_wire::MAX_DATA
-            || data.len() as u64 > (file.data.size() as u64).saturating_sub(offset)
+        if data.0.is_empty()
+            || data.0.len() > crate::tmp_storage_wire::MAX_DATA
+            || data.0.len() as u64 > (file.data.size() as u64).saturating_sub(offset)
         {
             return Err(Status::INVALID_ARGS);
         }
-        let storage = host.storage.as_ref().ok_or(Status::NOT_FOUND)?;
-        storage.fault_write(phase, || tmp.write_at(self.id, offset, data))?;
-        Ok("storage write uncertain".into())
+        let storage = host.storage.clone().ok_or(Status::NOT_FOUND)?;
+        if let Some(image) = stream {
+            let request = Operation::SubmitWrite {
+                offset,
+                data,
+                step: file_call::SERVE,
+            };
+            return storage.fault_write(phase, || self.perform(host, image, request));
+        }
+        storage.fault_write(phase, || {
+            if tmp.write_at(self.id, offset, &data.0) != Err(axon_vfsd::TmpfsError::WriteUncertain)
+            {
+                return Err(Status::BAD_STATE);
+            }
+            Ok("storage write uncertain".into())
+        })
     }
 
     pub fn unlink(&mut self, host: &mut Services) -> Result<String, Status> {

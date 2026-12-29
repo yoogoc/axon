@@ -68,6 +68,8 @@
 
 ### T2.9 vfsd 与文件系统
 
+Resident tmpfs stream writes now route storage write faults through the existing recovery path and preserve `WriteUncertain` completion semantics; the end-to-end QEMU scenario remains an acceptance follow-up.
+
 Server 的 `ls` 在根卷按每页 12 项读取，整次枚举共用一个期限，每页请求前后检查 vfsd 代次，连接失败不转到本地卷。游标是非零、不重复的续读标记；FAT16 使用物理槽号，不能假定数值递增。`test-vfsd-recovery` 在首次启动及每次恢复后从头检查 22 项目录；这不等同于在 `readdir` 等待回复时注入崩溃。
 
 Server 的 vfsd 通过 `vfs.volume` 导出 `axon.fs.Filesystem@1` 的只读 `mount`、`statfs` 和 `sync`。`call vfs.volume mount {"device":null,"read_only":true} | readdir {"cookie":0,"limit":12}` 让 EL0 客户端直接获取该代的只读根目录 Slot。`fs mount` 的根目录枚举由 init 按会话取得并复用此 Slot；无 `vfs.root` 监督时才使用本地根卷。直连目录拒绝修改和 `lookup`；Realm 命名空间解析、Node 导出和 tmpfs 目录仍在 init。`test-mounts`、`test-file-owners` 和 `test-vfsd-recovery` 对比直连与代理枚举、拒绝写挂载，并对比三个接口的卷统计。
