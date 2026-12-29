@@ -25,6 +25,7 @@ struct Window {
 }
 
 struct RemoteRoot {
+    provider: (u64, u64),
     leases: Vec<RemoteLease>,
     pages: Rc<Cell<u64>>,
     client: root::RootClient<Slot>,
@@ -67,6 +68,13 @@ impl PageSource for OpenSource<'_> {
 }
 
 impl RemoteRoot {
+    fn validate(&self, host: &crate::services::Services) -> Result<(), Status> {
+        if host.processes.active_generation("vfs.root") != Some(self.provider) {
+            return Err(Status::PEER_CLOSED);
+        }
+        Ok(())
+    }
+
     fn load(
         &self,
         runtime: &mut axon_rt::executor::Runtime,
@@ -283,6 +291,10 @@ impl MappedFile {
                 ),
             };
             Some(RemoteRoot {
+                provider: host
+                    .processes
+                    .active_generation("vfs.root")
+                    .ok_or(Status::PEER_CLOSED)?,
                 leases: Vec::new(),
                 pages: host.remote_pages.clone(),
                 client,
@@ -315,6 +327,7 @@ impl MappedFile {
                 )?))
             };
         };
+        remote.validate(host)?;
         let call = remote.client.open_pager_resources(Packet {
             body: root::OpenPagerRequest {
                 path: remote.path.clone(),
@@ -372,6 +385,9 @@ impl MappedFile {
         if out.len() as u64 > self.file.size.saturating_sub(offset) {
             return Err(IO);
         }
+        if let Some(remote) = &self.remote {
+            remote.validate(host).map_err(|_| IO)?;
+        }
         let mut done = 0;
         while done < out.len() {
             let pos = offset + done as u64;
@@ -420,7 +436,15 @@ impl MappedFile {
 
     pub fn poll(&mut self, host: &mut crate::services::Services) -> Result<Option<u64>, Status> {
         if let Some(remote) = &mut self.remote {
+            remote.validate(host)?;
             for lease in &mut remote.leases {
+                match unsafe { axon_sys::chan_take(lease.events.end().as_handle()) } {
+                    Ok(bits) if bits & axon_abi::signals::PEER_CLOSED != 0 => {
+                        return Err(Status::PEER_CLOSED);
+                    }
+                    Ok(_) | Err(Status::SHOULD_WAIT) => (),
+                    Err(error) => return Err(error),
+                }
                 match lease
                     .events
                     .ring_buffer()?
