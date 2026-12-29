@@ -120,6 +120,9 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
         return Err(Status::BAD_STATE);
     }
     if node_job {
+        if protocol == file_call::NODE_SESSION {
+            return resident(scope, slot, report.as_handle(), &mut frame);
+        }
         let result = node_request(scope, region, slot, report.as_handle(), protocol, &payload)
             .map_err(Status::as_raw);
         let body = result
@@ -141,6 +144,53 @@ fn run(bootstrap: Handle) -> Result<(), Status> {
     send(report, protocol, &body)
 }
 
+fn resident(
+    scope: Handle,
+    slot: OwnedHandle,
+    report: Handle,
+    frame: &mut [u8],
+) -> Result<(), Status> {
+    let mut runtime = Runtime::new(scope)?;
+    let client = NodeClient {
+        slot: Slot::new(runtime.reactor(), slot),
+    };
+    let mut response = Vec::new();
+    for sequence in 0..=u64::MAX {
+        let header = MsgHeader {
+            protocol: file_call::NODE_SESSION,
+            method: 4,
+            len: response.len() as u32,
+            ..Default::default()
+        };
+        let packet = ipc::call(report, header, &response, frame, Instant(u64::MAX))?;
+        if packet.header
+            != (MsgHeader {
+                len: packet.payload.len() as u32,
+                ..header
+            })
+        {
+            return Err(Status::PROTOCOL_MISMATCH);
+        }
+        if packet.payload.is_empty() {
+            return Ok(());
+        }
+        let (tag, payload) = packet
+            .payload
+            .split_at_checked(4)
+            .ok_or(Status::PROTOCOL_MISMATCH)?;
+        let protocol = u32::from_le_bytes(tag.try_into().unwrap());
+        let result = node_io(&mut runtime, &client, protocol, payload).map_err(Status::as_raw);
+        response.clear();
+        response.extend_from_slice(&sequence.to_le_bytes());
+        response.extend(
+            result
+                .encode_with_handles(0)
+                .map_err(|_| Status::BAD_STATE)?,
+        );
+    }
+    Err(Status::NO_RESOURCES)
+}
+
 fn node_request(
     scope: Handle,
     region: Handle,
@@ -153,12 +203,21 @@ fn node_request(
     let client = NodeClient {
         slot: Slot::new(runtime.reactor(), slot),
     };
+    if protocol == file_call::NODE_MAP_WRITE {
+        let request = node::WriteRequest::decode_with_handles(payload, 0)
+            .map_err(|_| Status::INVALID_ARGS)?;
+        return mapped_batch::exchange(&mut runtime, region, client, report, request);
+    }
+    node_io(&mut runtime, &client, protocol, payload)
+}
+
+fn node_io(
+    runtime: &mut Runtime,
+    client: &NodeClient<Slot>,
+    protocol: u32,
+    payload: &[u8],
+) -> Result<alloc::string::String, Status> {
     let result = match protocol {
-        file_call::NODE_MAP_WRITE => {
-            let request = node::WriteRequest::decode_with_handles(payload, 0)
-                .map_err(|_| Status::INVALID_ARGS)?;
-            return mapped_batch::exchange(&mut runtime, region, client, report, request);
-        }
         file_call::NODE_READ | file_call::NODE_FAULT_READ => {
             let request = node::ReadRequest::decode_with_handles(payload, 0)
                 .map_err(|_| Status::INVALID_ARGS)?;

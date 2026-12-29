@@ -186,6 +186,8 @@ file read 1 0 4
 
 `fault-read` 在对应的隔离客户端成功读取后触发断点。另一端应返回 `wrote 2`，原句柄应读到 `[65, 65, 67, 68]`。这两次写入不是原子事务。
 
+`file attach 1` 和 `file attach 2` 分别为两个 tmpfs 句柄启动常驻 EL0 客户端。之后的 `file read`、`file write` 在各自的进程中复用 Node Slot，每次只允许一条同步请求。`file detach 1` 释放第一个进程及其路由 Scope，保留句柄并恢复原来的读写路径；`file close 2` 连同第二个客户端一起关闭。每个客户端预留 160 页，资源不足时先 detach 再执行另需创建进程的 `file exchange`。常驻客户端目前不保留 mmap 视图。
+
 在上面的两个句柄关闭前，执行 `file exchange 1 2 map-write 0 5859 map-write 2 5a57`。两个 EL0 进程各自取得同一 tmpfs inode 的可写映射，写完后通过 IPC 只交换偏移和长度，再从各自的映射读取对方写入的内容，并与 Node 读取结果比对。预期输出 `parallel 1/2: mapped 2 peer [90, 87]; mapped 2 peer [88, 89]`。写入范围必须位于已有文件内且互不重叠。映射只在本次命令中共享，结束时排空写回。`cargo xtask test-shared-writers --release` 覆盖跨页、尾页、重新映射、参数拒绝、关闭隔离和 Scope 回收。
 
 `call fs mount` 的 `open_stream` 或 `mmap` 读写批次可追加 `| fault {}`。该测试指令在客户端完成批次、通道或映射仍存活时触发断点。服务端应报告 `call: Status(-14)`，而不是把异常当作成功返回。`test-file-owners` 检查异常后的重新打开、写回计数、尾页边界和 Scope 配额；tmpfs 内容仅在本次启动期间保留。
