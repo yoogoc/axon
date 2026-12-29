@@ -119,6 +119,13 @@ impl Files {
                 }
                 ("unlink", None, None, None) => return Ok("file: unlink requires --approve".into()),
                 ("unlink", Some("--approve"), None, None) => return self.tmp[index].1.unlink(host),
+                ("fault-read", Some(offset), Some(len), None) => {
+                    let range = parse_range(offset, len)?;
+                    Operation::FaultRead {
+                        offset: range.offset,
+                        len: range.len,
+                    }
+                }
                 (method, Some(offset), Some(value), None) => operation(method, offset, value)?,
                 _ => return Err(Status::INVALID_ARGS),
             };
