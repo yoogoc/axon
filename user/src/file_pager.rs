@@ -557,36 +557,51 @@ pub fn ls(host: &mut crate::services::Services, arg: &str) -> core::fmt::Result 
         Ok(remote) => remote,
         Err(_) => return host.files.command("ls", arg, &mut host.console),
     };
-    let call = remote.client.readdir(root::ReaddirRequest {
-        path,
-        cookie: 0,
-        limit: 12,
-    });
-    let result = host
-        .runtime
-        .block_on(host.runtime.reactor().timeout(
-            call,
-            crate::plugin_process::deadline().unwrap_or(Instant(0)),
-        ))
-        .flatten()
-        .map_err(|_| ResolveError::Io(BlockError::Io))
-        .and_then(|result| result.map_err(|_| ResolveError::Io(BlockError::Io)));
-    match result {
-        Ok(Ok(entries)) => {
-            for entry in entries {
-                writeln!(host.console, "{:>8}  {}\r", entry.inode, entry.name)
-                    .map_err(|_| core::fmt::Error)?;
+    let mut cookie = 0;
+    loop {
+        let call = remote.client.readdir(root::ReaddirRequest {
+            path: path.clone(),
+            cookie,
+            limit: 12,
+        });
+        let result = host
+            .runtime
+            .block_on(host.runtime.reactor().timeout(
+                call,
+                crate::plugin_process::deadline().unwrap_or(Instant(0)),
+            ))
+            .flatten()
+            .map_err(|_| ResolveError::Io(BlockError::Io))
+            .and_then(|result| result.map_err(|_| ResolveError::Io(BlockError::Io)));
+        let entries = match result {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(_)) => {
+                return write_error(
+                    &mut host.console,
+                    "ls",
+                    arg,
+                    ResolveError::Io(BlockError::Io),
+                );
             }
-            Ok(())
+            Err(error) => return write_error(&mut host.console, "ls", arg, error),
+        };
+        if entries.is_empty() {
+            break;
         }
-        Ok(Err(_)) => write_error(
-            &mut host.console,
-            "ls",
-            arg,
-            ResolveError::Io(BlockError::Io),
-        ),
-        Err(error) => write_error(&mut host.console, "ls", arg, error),
+        let next = entries
+            .last()
+            .map(|entry| entry.next_cookie)
+            .unwrap_or(cookie);
+        for entry in entries {
+            writeln!(host.console, "{:>8}  {}\r", entry.inode, entry.name)
+                .map_err(|_| core::fmt::Error)?;
+        }
+        if next == cookie {
+            break;
+        }
+        cookie = next;
     }
+    Ok(())
 }
 
 fn write_error(
