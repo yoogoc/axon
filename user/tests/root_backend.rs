@@ -111,7 +111,13 @@ fn fat_root_switches_namespace_and_serves_resolved_file_ids() {
     reads.borrow_mut().clear();
     let stats = server.root.statfs().unwrap();
     assert_eq!((stats.blocks, stats.free_blocks), (4086, 4083));
-    assert_eq!(*reads.borrow(), (2..=16).collect::<Vec<_>>());
+    assert_eq!(*reads.borrow(), [1, 9]);
+    reads.borrow_mut().clear();
+    server
+        .root
+        .read_dir_from(0, 33 * 16, |_, _| ControlFlow::Continue(()))
+        .unwrap();
+    assert!(reads.borrow().is_empty());
 }
 
 #[test]
