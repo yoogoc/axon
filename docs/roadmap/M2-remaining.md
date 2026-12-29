@@ -68,7 +68,7 @@
 
 ### T2.9 vfsd 与文件系统
 
-公开 `/tmp` 的非空普通文件使用匿名 VMO，扩缩容时先构造新后端，成功后再替换同一 inode 的存储。文件数据仍由 init 持有；独立存储进程、跨进程换代和故障恢复尚未完成。
+可写 `/tmp` 的非空普通文件由独立 `tmpfsd` 进程持有匿名 VMO。扩缩容先注册并填充新后端，成功后再替换同一 inode 的存储。init 管理元数据、Scope、Node 和 pager，写回线程通过 IPC 写入 `tmpfsd`。尚需验证存储进程崩溃后的数据恢复与在途请求处理。
 
 `file attach` 为每个 tmpfs 句柄启动常驻 EL0 客户端，连同按需启动的独立流服务进程共预留 320 页。两个客户端可跨命令保留各自的 Node Slot、异步读写流和 `file mmap` 可写视图。`cargo xtask test-shared-writers --release` 覆盖双向跨页写入、Node 与映射一致性、独立解除映射及 Scope 回收。`STREAM FAULT PASS` 和 `STREAM SERVER PASS` 分别验证客户端和流服务进程在有未领取结果时崩溃，另一端仍能领取结果，重新挂接后可读取已完成的写入。`INFLIGHT WRITE PASS` 覆盖流服务进程取出跨页请求后、Node 调用前的取消，以及 Node 写入成功但尚未发布完成结果时的崩溃。映射期间拒绝 unlink 和短作业 exchange。`tmp-stream` 拥有通道和请求处理逻辑，init 仍负责逐条调度、Node 存储和 pager；尚未验证存储进程独立崩溃和写入过程中断的恢复。
 
