@@ -48,7 +48,7 @@ fn plan<'a, 'b>(doc: &'a axon_axi::Document, mut line: &'b str) -> Result<Plan<'
     let mut read_bytes = 0;
     let mut target = String::from("Filesystem");
     loop {
-        if line == "fault {}" && !plan.batch.is_empty() && plan.mapping.is_none() {
+        if line == "fault {}" && !plan.batch.is_empty() {
             plan.fault_after_batch = true;
             return Ok(plan);
         }
@@ -202,6 +202,7 @@ fn invoke(
                         end,
                         map,
                         &batch,
+                        fault_after_batch,
                     );
                 }
                 return runtime.block_on(crate::stream_client::batch(

@@ -441,6 +441,7 @@ fn check_file_owners(term: &mut Terminal) -> Result<()> {
         return Err("faulted writable stream retained scope charges".into());
     }
     println!("TMP STREAM RECOVERY PASS: acknowledged write survived client fault and reopen");
+    check_mapping_fault(term)?;
     println!(
         "TMP MULTI OWNER PASS: isolated EL0 Node clients exchange writes and reads and recover Scope"
     );
@@ -910,14 +911,50 @@ fn mount_profiles(release: bool) -> Result<()> {
     Ok(())
 }
 
+fn batches(term: &mut Terminal) -> Result<u32> {
+    Ok(term
+        .command("writeback")?
+        .strip_prefix("tmpfs batches=")
+        .ok_or("missing writeback counter")?
+        .parse()?)
+}
+
+fn check_mapping_fault(term: &mut Terminal) -> Result<()> {
+    let file = r#"call fs mount {"device":"tmpfs","read_only":false} | lookup {"name":"shared"}"#;
+    let mapping = format!(r#"{file} | mmap {{"offset":0,"length":4097,"writable":true}}"#);
+    term.exact(
+        &format!(r#"{file} | write {{"offset":4096,"data":[0]}}"#),
+        r#"{"Ok":1}"#,
+    )?;
+    let baseline = settled_scope(term)?;
+    let before = batches(term)?;
+    term.exact(
+        &format!(r#"{mapping} | write {{"offset":4095,"data":[81,82]}} | fault {{}}"#),
+        "[WARN ] supervised EL0 exception: Breakpoint\r\ncall: Status(-14)",
+    )?;
+    if batches(term)? <= before {
+        return Err("faulted mapping did not complete writeback".into());
+    }
+    term.exact(
+        &format!(r#"{file} | read {{"offset":4094,"len":4}}"#),
+        r#"{"Ok":[0,81,82]}"#,
+    )?;
+    term.exact(
+        &format!(
+            r#"{mapping} | write {{"offset":4096,"data":[83]}} | read {{"offset":4095,"len":2}}"#
+        ),
+        r#"[{"Ok":1},{"Ok":[81,83]}]"#,
+    )?;
+    if settled_scope(term)? != baseline {
+        return Err("faulted tmpfs mapping retained scope charges".into());
+    }
+    println!(
+        "TMP MMAP RECOVERY PASS: cross-page dirty data, partial EOF, remap and Scope recovery"
+    );
+    Ok(())
+}
+
 fn check_writeback(term: &mut Terminal) -> Result<()> {
-    let batches = |term: &mut Terminal| -> Result<u32> {
-        Ok(term
-            .command("writeback")?
-            .strip_prefix("tmpfs batches=")
-            .ok_or("missing writeback counter")?
-            .parse()?)
-    };
     let before = batches(term)?;
     let baseline = settled_scope(term)?;
     let mount = r#"call fs mount {"device":"tmpfs","read_only":false}"#;
