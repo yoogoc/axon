@@ -11,6 +11,7 @@ use axon_rt::channel::MappedChannel;
 use axon_sys::OwnedHandle;
 use axon_vfsd::{BlockDevice, BlockError, Ext4Error, FilesystemProvider, Inode, ResolveError};
 use core::cell::Cell;
+use core::fmt::Write;
 
 const PAGE: u64 = 4096;
 const WINDOW: u64 = PAGE * 4;
@@ -532,6 +533,69 @@ pub fn cat(host: &mut crate::services::Services, arg: &str) -> core::fmt::Result
                 .read_cached(&mut source, file, Some(generation), offset, out)
         },
     )
+}
+
+pub fn ls(host: &mut crate::services::Services, arg: &str) -> core::fmt::Result {
+    let resolved = match host.files.resolve(if arg.is_empty() { "." } else { arg }) {
+        Ok(path) => path,
+        Err(error) => return write_error(&mut host.console, "ls", arg, error),
+    };
+    if resolved.mount.filesystem == crate::files::TMP_DEVICE {
+        return host.files.command("ls", arg, &mut host.console);
+    }
+    let path = match String::from_utf8(resolved.local_path) {
+        Ok(path) if path.starts_with('/') => path,
+        Ok(path) => alloc::format!("/{path}"),
+        Err(_) => return write_error(&mut host.console, "ls", arg, ResolveError::InvalidPath),
+    };
+    let remote = match RemoteRoot::connect(
+        &host.processes,
+        &host.runtime,
+        host.remote_pages.clone(),
+        path.clone(),
+    ) {
+        Ok(remote) => remote,
+        Err(_) => return host.files.command("ls", arg, &mut host.console),
+    };
+    let call = remote.client.readdir(root::ReaddirRequest {
+        path,
+        cookie: 0,
+        limit: 12,
+    });
+    let result = host
+        .runtime
+        .block_on(host.runtime.reactor().timeout(
+            call,
+            crate::plugin_process::deadline().unwrap_or(Instant(0)),
+        ))
+        .flatten()
+        .map_err(|_| ResolveError::Io(BlockError::Io))
+        .and_then(|result| result.map_err(|_| ResolveError::Io(BlockError::Io)));
+    match result {
+        Ok(Ok(entries)) => {
+            for entry in entries {
+                writeln!(host.console, "{:>8}  {}\r", entry.inode, entry.name)
+                    .map_err(|_| core::fmt::Error)?;
+            }
+            Ok(())
+        }
+        Ok(Err(_)) => write_error(
+            &mut host.console,
+            "ls",
+            arg,
+            ResolveError::Io(BlockError::Io),
+        ),
+        Err(error) => write_error(&mut host.console, "ls", arg, error),
+    }
+}
+
+fn write_error(
+    out: &mut impl core::fmt::Write,
+    cmd: &str,
+    arg: &str,
+    error: ResolveError,
+) -> core::fmt::Result {
+    writeln!(out, "{cmd}: {arg}: {error:?}\r")
 }
 
 impl<D: BlockDevice> FileReader<D> for FilePager {

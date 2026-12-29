@@ -153,7 +153,7 @@ impl<D: BlockDevice, R: FileReader<D>> Files<D, R> {
         path
     }
 
-    fn resolve(&mut self, arg: &str) -> Result<ResolvedPath, ResolveError> {
+    pub(crate) fn resolve(&mut self, arg: &str) -> Result<ResolvedPath, ResolveError> {
         self.resolve_in(&self.namespace.clone(), arg)
     }
 
