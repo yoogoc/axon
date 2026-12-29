@@ -238,7 +238,12 @@ pub fn prepare_fat_root() -> Result<(), Box<dyn std::error::Error>> {
         ] {
             let mut command = if cfg!(windows) {
                 let mut wsl = Command::new("wsl.exe");
-                wsl.args(["--exec", tool]);
+                let bin = if tool.ends_with(".fat") {
+                    "sbin"
+                } else {
+                    "bin"
+                };
+                wsl.arg("--exec").arg(format!("/usr/{bin}/{tool}"));
                 wsl
             } else {
                 Command::new(tool)
