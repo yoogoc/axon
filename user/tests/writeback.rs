@@ -33,6 +33,33 @@ fn restore_skips_completed_pages_and_preserves_newer_dirty_generations() {
 }
 
 #[test]
+fn restored_retry_budget_resets_only_for_a_new_generation() {
+    let mut submitted = DirtyPages::<1>::new();
+    submitted.mark(0, 10);
+    for _ in 0..3 {
+        submitted.flush(|_, _| Err(Status::TIMED_OUT)).unwrap();
+    }
+    let mut pending = DirtyPages::new();
+    pending.restore(submitted);
+    pending.mark(0, 10);
+    assert_eq!(
+        pending.flush(|_, _| Err(Status::TIMED_OUT)),
+        Err(Status::TIMED_OUT)
+    );
+    pending.mark(0, 11);
+    for _ in 0..3 {
+        pending.flush(|_, _| Err(Status::TIMED_OUT)).unwrap();
+    }
+    pending
+        .flush(|_, generation| {
+            assert_eq!(generation, 11);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!pending.pending());
+}
+
+#[test]
 fn worker_coalesces_wakes_and_requeues_dirty_pages() {
     let mut worker = WritebackWorker::new();
     worker.wake().unwrap();

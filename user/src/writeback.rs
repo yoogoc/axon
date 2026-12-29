@@ -159,7 +159,10 @@ impl<const COUNT: usize> DirtyPages<COUNT> {
     }
 
     pub fn mark(&mut self, index: usize, generation: u64) {
-        self.generations[index] = generation;
+        if self.generations[index] != generation {
+            self.generations[index] = generation;
+            self.failures[index] = 0;
+        }
     }
 
     pub fn restore(&mut self, failed: Self) {
