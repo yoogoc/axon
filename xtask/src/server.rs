@@ -345,6 +345,8 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     term.exact("file write 1 4095 4142", "wrote 2")?;
     term.exact("file read 2 4095 2", "[65, 66]")?;
     let live = settled_scope(&mut term)?;
+    term.check("file fault-storage", "storage recovered files=1")?;
+    term.exact("file read 1 4095 2", "[65, 66]")?;
     term.exact("file write 2 4096 4344", "wrote 2")?;
     term.exact("file read 1 4095 3", "[65, 67, 68]")?;
     if live == idle || settled_scope(&mut term)? != live {
@@ -456,9 +458,14 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
     term.exact("file mmap 2", "mapped")?;
     term.exact("file map-write 1 4095 414243", "wrote 3")?;
     term.exact("file map-read 2 4095 3", "[65, 66, 67]")?;
+    let mapped = settled_scope(&mut term)?;
     term.exact("file map-write 2 4096 5859", "wrote 2")?;
+    term.check("file fault-storage", "storage recovered files=1")?;
     term.exact("file map-read 1 4095 3", "[65, 88, 89]")?;
     term.exact("file read 1 4095 3", "[65, 88, 89]")?;
+    if settled_scope(&mut term)? != mapped {
+        return Err("storage recovery changed active mapping Scope charges".into());
+    }
     term.exact("file write 1 4095 5a", "wrote 1")?;
     term.exact("file map-read 2 4097 2", "file: Status(-1)")?;
     term.exact("file map-write 2 4097 0000", "file: Status(-1)")?;
@@ -523,6 +530,27 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
         return Err(format!("tmpfs backing leaked Scope: {empty} -> {released}").into());
     }
     println!("TMP STORAGE PASS: sparse growth, reopen, unlink and Scope recovery");
+    term.exact("file create /tmp/first", "opened 4")?;
+    term.exact("file create /tmp/second", "opened 5")?;
+    term.exact("file write 4 0 41", "wrote 1")?;
+    term.exact("file write 5 0 4243", "wrote 2")?;
+    term.exact("file write 4 4096 44", "wrote 1")?;
+    let distinct = settled_scope(&mut term)?;
+    term.check("file fault-storage", "storage recovered files=2")?;
+    term.exact("file read 4 0 2", "[65, 0]")?;
+    term.exact("file read 4 4095 2", "[0, 68]")?;
+    term.exact("file read 5 0 2", "[66, 67]")?;
+    if settled_scope(&mut term)? != distinct {
+        return Err("storage recovery changed multi-file Scope charges".into());
+    }
+    for id in [4, 5] {
+        term.exact(&format!("file unlink {id} --approve"), "unlinked")?;
+        term.exact(&format!("file close {id}"), &format!("closed {id}"))?;
+    }
+    if settled_scope(&mut term)? != empty {
+        return Err("recovered tmpfs files retained Scope charges".into());
+    }
+    println!("TMP STORAGE RECOVERY PASS: live clients, shared mapping and distinct resized files");
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!(

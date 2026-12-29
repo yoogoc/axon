@@ -199,6 +199,9 @@ pub fn run(mut host: Services, kvd: &[u8], mmap: &[u8]) -> Result<(), Status> {
 }
 
 pub fn poll_services(host: &mut Services) -> Result<(), Status> {
+    if let Some(storage) = &host.storage {
+        storage.poll()?;
+    }
     host.poll_drivers()?;
     host.poll_processes()?;
     let before = host.counter.instance();
