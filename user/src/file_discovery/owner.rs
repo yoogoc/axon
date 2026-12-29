@@ -843,19 +843,24 @@ impl TmpOwner {
             }
             pager.sync(&mut host.files.tmp)?;
         }
-        storage.fault_writeback(phase, || {
+        let interrupt_retry = phase == "retry";
+        storage.fault_writeback(if interrupt_retry { "before" } else { phase }, || {
             self.perform(host, image, Operation::MapWrite { offset, data })
                 .map(|_| ())
         })?;
-        lease
-            .pager
-            .borrow_mut()
-            .as_mut()
-            .ok_or(Status::BAD_STATE)?
-            .sync(&mut host.files.tmp)?;
-        let (verified, repaired) = storage.recovery_counts();
+        let mut source = lease.pager.borrow_mut();
+        let pager = source.as_mut().ok_or(Status::BAD_STATE)?;
+        let retry = if interrupt_retry {
+            storage.fault_writeback("after", || pager.sync(&mut host.files.tmp))?;
+            let (verified, repaired) = storage.take_recovery_counts();
+            format!("retry interrupted verified={verified} repaired={repaired}; ")
+        } else {
+            String::new()
+        };
+        pager.sync(&mut host.files.tmp)?;
+        let (verified, repaired) = storage.take_recovery_counts();
         Ok(format!(
-            "writeback recovered verified={verified} repaired={repaired}"
+            "{retry}writeback recovered verified={verified} repaired={repaired}"
         ))
     }
 
