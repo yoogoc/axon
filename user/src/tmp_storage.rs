@@ -7,6 +7,8 @@ use axon_sys::{OwnedHandle, ipc};
 use axon_vfsd::tmpfs::{Error, Storage, StorageFactory};
 use spin::Mutex;
 
+pub const WRITE_UNCERTAIN: u32 = 0x5453_0001;
+
 #[derive(Clone)]
 pub struct VmoFactory {
     parent: Handle,
@@ -23,6 +25,7 @@ struct Entry {
 
 struct State {
     worker: Option<Worker>,
+    write_fault: Option<u16>,
     entries: Vec<Entry>,
     last_key: u64,
 }
@@ -80,6 +83,7 @@ impl VmoFactory {
             image,
             state: Arc::new(Mutex::new(State {
                 worker: Some(worker),
+                write_fault: None,
                 entries: Vec::with_capacity(crate::tmp_storage_wire::LIMIT),
                 last_key: 0,
             })),
@@ -120,6 +124,29 @@ impl VmoFactory {
         }
         self.restart(&mut state)?;
         Ok(state.entries.len())
+    }
+
+    pub fn fault_write(
+        &self,
+        phase: &str,
+        write: impl FnOnce() -> Result<usize, Error>,
+    ) -> Result<(), Status> {
+        let method = match phase {
+            "before" => crate::tmp_storage_wire::WRITE_FAULT_BEFORE,
+            "after" => crate::tmp_storage_wire::WRITE_FAULT_AFTER,
+            _ => return Err(Status::INVALID_ARGS),
+        };
+        self.state.lock().write_fault = Some(method);
+        let result = write();
+        let mut state = self.state.lock();
+        if state.write_fault.take().is_some() || result != Err(Error::WriteUncertain) {
+            return Err(Status::BAD_STATE);
+        }
+        let worker = state.worker.as_ref().ok_or(Status::BAD_STATE)?;
+        if !worker.faulted(deadline()?)? {
+            return Err(Status::BAD_STATE);
+        }
+        self.restart(&mut state)
     }
 }
 
@@ -250,19 +277,30 @@ impl StorageFactory for VmoFactory {
 
 impl VmoStorage {
     fn transfer(&self, method: u16, body: &mut [u8], out: &mut [u8]) -> Result<(), Error> {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
         let entry = state
             .entries
             .iter()
             .find(|entry| entry.key == self.id)
             .ok_or(Error::NotFound)?;
         body[..4].copy_from_slice(&entry.remote.to_le_bytes());
+        let request = if method == WRITE {
+            state.write_fault.take().unwrap_or(WRITE)
+        } else {
+            method
+        };
         state
             .worker
             .as_ref()
             .ok_or(Error::Full)?
-            .request(method, body, None, out)
-            .map_err(|_| Error::Full)
+            .request(request, body, None, out)
+            .map_err(|_| {
+                if method == WRITE {
+                    Error::WriteUncertain
+                } else {
+                    Error::Full
+                }
+            })
     }
 
     fn check_range(&self, offset: usize, count: usize) -> Result<(), Error> {

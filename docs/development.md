@@ -190,6 +190,8 @@ file read 1 0 4
 
 `file fault-storage` 在存储进程中触发断点。init 保留每个存活 VMO 的恢复句柄，收到异常后销毁旧进程及端点所在的 Scope，启动新进程，重新授权全部存活文件并更新远端代号。成功时显示 `storage recovered files=N`，其中 N 是登记的存储数量，不是打开的句柄数。恢复不复制文件数据，也不自动重放未确认的写入。`cargo xtask test-shared-writers --release` 的 `TMP STORAGE RECOVERY PASS` 覆盖双客户端、共享映射和两个不同文件在扩容后的恢复。
 
+`file fault-storage-write <id> before|after <offset> <hex>` 仅用于没有活动映射时的单次、文件范围内覆写。`before` 在写 VMO 前中断，`after` 在写入后、回复前中断。两者均报告 `storage write uncertain`，恢复后用 `file read` 核实数据。普通未映射 Node 写入无法确认时返回 `FsError::Io { code: 0x54530001 }`，不再误报空间不足。`cargo xtask test-tmp-storage --release` 的 `TMP STORAGE WRITE PASS` 检查跨页数据、另一文件隔离及 Scope 回收；不保证多次 IPC 组成的写入是原子的。
+
 公开 `/tmp` 最多有 16 个目录项，共享 16 KiB 逻辑容量。硬链接共享存储；扩缩容时第 17 个槽位允许新旧 VMO 短暂共存，失败时保留原数据和配额。空文件、符号链接和启动时的私有根不申请文件 VMO。`cargo xtask test-shared-writers --release` 的 `TMP STORAGE PASS` 检查稀疏扩容、重新打开、删除并关闭后的 Scope 回收。
 
 `file attach 1` 和 `file attach 2` 分别为两个 tmpfs 句柄启动常驻 EL0 客户端，每个句柄预留 320 页（客户端和独立流服务进程各 160 页）。`file read`、`file write` 复用各自的 Node Slot，同步返回结果。首次提交时启动 `tmp-stream`，由它创建 Channel、解析请求、通过仅允许读写的 Node 路由访问文件并发送完成结果。`file fault-stream 1` 在流服务进程内触发断点，回收该句柄的客户端和服务进程；用 `file attach 1` 重新挂接。

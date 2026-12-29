@@ -530,32 +530,74 @@ pub fn test_shared_writers(release: bool) -> Result<()> {
         return Err(format!("tmpfs backing leaked Scope: {empty} -> {released}").into());
     }
     println!("TMP STORAGE PASS: sparse growth, reopen, unlink and Scope recovery");
-    term.exact("file create /tmp/first", "opened 4")?;
-    term.exact("file create /tmp/second", "opened 5")?;
-    term.exact("file write 4 0 41", "wrote 1")?;
-    term.exact("file write 5 0 4243", "wrote 2")?;
-    term.exact("file write 4 4096 44", "wrote 1")?;
-    let distinct = settled_scope(&mut term)?;
-    term.check("file fault-storage", "storage recovered files=2")?;
-    term.exact("file read 4 0 2", "[65, 0]")?;
-    term.exact("file read 4 4095 2", "[0, 68]")?;
-    term.exact("file read 5 0 2", "[66, 67]")?;
-    if settled_scope(&mut term)? != distinct {
-        return Err("storage recovery changed multi-file Scope charges".into());
-    }
-    for id in [4, 5] {
-        term.exact(&format!("file unlink {id} --approve"), "unlinked")?;
-        term.exact(&format!("file close {id}"), &format!("closed {id}"))?;
-    }
-    if settled_scope(&mut term)? != empty {
-        return Err("recovered tmpfs files retained Scope charges".into());
-    }
+    check_storage(&mut term, 4, 5)?;
     println!("TMP STORAGE RECOVERY PASS: live clients, shared mapping and distinct resized files");
     shutdown(term, child)?;
     std::fs::remove_file(path)?;
     println!(
         "SHARED WRITERS PASS: two EL0 mappings, peer visibility, remap, writeback and Scope recovery"
     );
+    Ok(())
+}
+
+pub fn test_tmp_storage(release: bool) -> Result<()> {
+    crate::build(release)?;
+    let mut options = minimal_options(release)?;
+    options.profile = qemu::Profile::Server;
+    crate::image::prepare(release, &options.cmdline, options.profile)?;
+    let path = format!("target/test-storage-{}.journal", std::process::id());
+    crate::journal::provision(&path, true)?;
+    options.journal = Some(path.clone());
+    let (mut term, child, _) = launch(&options)?;
+    term.exact(ROOT_CALL, r#"{"result":{"Ok":0},"closed":1}"#)?;
+    check_storage(&mut term, 1, 2)?;
+    shutdown(term, child)?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+fn check_storage(term: &mut Terminal, first: u64, second: u64) -> Result<()> {
+    let empty = settled_scope(term)?;
+    term.exact("file create /tmp/first", &format!("opened {first}"))?;
+    term.exact("file create /tmp/second", &format!("opened {second}"))?;
+    term.exact(&format!("file write {first} 0 41"), "wrote 1")?;
+    term.exact(&format!("file write {second} 0 4243"), "wrote 2")?;
+    term.exact(&format!("file write {first} 4096 44"), "wrote 1")?;
+    let distinct = settled_scope(term)?;
+    term.check("file fault-storage", "storage recovered files=2")?;
+    let prefix = format!("file read {first} 0 2");
+    let boundary = format!("file read {first} 4095 2");
+    let peer = format!("file read {second} 0 2");
+    term.exact(&prefix, "[65, 0]")?;
+    term.exact(&boundary, "[0, 68]")?;
+    term.exact(&peer, "[66, 67]")?;
+    if settled_scope(term)? != distinct {
+        return Err("storage recovery changed multi-file Scope charges".into());
+    }
+    for (phase, bytes, expected) in [("before", "4546", "[0, 68]"), ("after", "4748", "[71, 72]")] {
+        term.check(
+            &format!("file fault-storage-write {first} {phase} 4095 {bytes}"),
+            "storage write uncertain",
+        )?;
+        term.exact(&boundary, expected)?;
+        term.exact(&prefix, "[65, 0]")?;
+        term.exact(&peer, "[66, 67]")?;
+        if settled_scope(term)? != distinct {
+            return Err(format!("{phase}-write storage fault changed Scope charges").into());
+        }
+    }
+    term.exact(&format!("file write {first} 4096 49"), "wrote 1")?;
+    term.exact(&boundary, "[71, 73]")?;
+    println!(
+        "TMP STORAGE WRITE PASS: pre-write crash, lost reply, file isolation and Scope recovery"
+    );
+    for id in [first, second] {
+        term.exact(&format!("file unlink {id} --approve"), "unlinked")?;
+        term.exact(&format!("file close {id}"), &format!("closed {id}"))?;
+    }
+    if settled_scope(term)? != empty {
+        return Err("recovered tmpfs files retained Scope charges".into());
+    }
     Ok(())
 }
 

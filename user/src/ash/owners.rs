@@ -117,6 +117,17 @@ impl Files {
             .ok_or(Status::INVALID_ARGS)?;
         if let Some(index) = self.tmp.iter().position(|(key, _)| *key == id) {
             let operation = match (method, words.next(), words.next(), words.next()) {
+                ("fault-storage-write", Some(phase), Some(offset), Some(value))
+                    if words.next().is_none() =>
+                {
+                    let Operation::Write { offset, data } = operation("write", offset, value)?
+                    else {
+                        return Err(Status::INVALID_ARGS);
+                    };
+                    return self.tmp[index]
+                        .1
+                        .fault_storage_write(host, phase, offset, &data.0);
+                }
                 ("attach", None, None, None) => {
                     self.tmp[index].1.attach(host, image)?;
                     return Ok(format!("attached {id}"));

@@ -19,6 +19,10 @@ pub struct Lease {
 }
 
 impl Mappings {
+    pub fn active(&self) -> bool {
+        self.0.iter().any(|lease| lease.strong_count() != 0)
+    }
+
     pub fn find(&self, file: &axon_vfsd::File) -> Option<Rc<Lease>> {
         self.0
             .iter()

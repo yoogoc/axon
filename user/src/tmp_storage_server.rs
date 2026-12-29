@@ -1,4 +1,5 @@
 use crate::tmp_storage_wire::{LIMIT, MAX_DATA, PROTOCOL, READ, REGISTER, RELEASE, WRITE, header};
+use crate::tmp_storage_wire::{WRITE_FAULT_AFTER, WRITE_FAULT_BEFORE};
 use alloc::vec::Vec;
 use axon_abi::{Handle, Instant, MsgHeader, Status};
 use axon_sys::{OwnedHandle, ipc};
@@ -64,7 +65,11 @@ impl Store {
         }
         match method {
             READ if body.len() == 12 => (),
-            WRITE if (8..=8 + MAX_DATA).contains(&body.len()) => (),
+            WRITE | WRITE_FAULT_BEFORE | WRITE_FAULT_AFTER
+                if (8..=8 + MAX_DATA).contains(&body.len()) =>
+            {
+                ()
+            }
             RELEASE if body.len() == 4 => (),
             _ => return Err(Status::PROTOCOL_MISMATCH),
         }
@@ -96,9 +101,15 @@ impl Store {
             };
             Ok(count)
         } else {
+            if method == WRITE_FAULT_BEFORE {
+                unsafe { core::arch::asm!("brk #12", options(noreturn)) }
+            }
             unsafe {
                 axon_sys::vmo_write(handle, offset as u64, data.as_ptr() as u64, count as u64)?
             };
+            if method == WRITE_FAULT_AFTER {
+                unsafe { core::arch::asm!("brk #13", options(noreturn)) }
+            }
             Ok(0)
         }
     }
