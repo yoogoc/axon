@@ -185,6 +185,8 @@ file read 1 0 4
 ```
 
 `fault-read` 在对应的隔离客户端成功读取后触发断点。另一端应返回 `wrote 2`，原句柄应读到 `[65, 65, 67, 68]`。这两次写入不是原子事务。
+
+`call fs mount` 的 `open_stream` 或 `mmap` 读写批次可追加 `| fault {}`。该测试指令在客户端完成批次、通道或映射仍存活时触发断点。服务端应报告 `call: Status(-14)`，而不是把异常当作成功返回。`test-file-owners` 检查异常后的重新打开、写回计数、尾页边界和 Scope 配额；tmpfs 内容仅在本次启动期间保留。
 `cargo xtask run --release` 在启动自测中重复验证跨进程调用、逆序释放、失败回滚和 Scope 统计。
 新增接口时在 `axi/` 中提供 AXI 声明，由用户态构建生成绑定和发现索引；新增进程在
 `user/Cargo.toml` 中注册二进制，使用 `#[axon_plugin::plugin]`、`axon_plugin::main!` 和
