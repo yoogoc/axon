@@ -72,16 +72,19 @@ impl Batch {
     }
 }
 
+struct Mailbox {
+    batch: Option<Batch>,
+    result: Result<(), Status>,
+}
+
 struct Shared {
     state: AtomicU32,
-    batch: Mutex<Option<Batch>>,
-    result: Mutex<Result<(), Status>>,
-    failure: Mutex<Option<Status>>,
+    mailbox: Mutex<Mailbox>,
     completed: AtomicU32,
 }
 
 impl Shared {
-    fn publish(&self, state: u32) -> Result<(), Status> {
+    fn publish(&self, _guard: &mut Mailbox, state: u32) -> Result<(), Status> {
         self.state.store(state, Ordering::Release);
         unsafe { axon_sys::futex_wake(self.state.as_ptr() as u64, 1)? };
         Ok(())
@@ -99,15 +102,13 @@ impl Shared {
         Ok(())
     }
 
-    fn latch_failure(&self, error: Status) {
-        *self.failure.lock() = Some(error);
-        self.batch.lock().take();
-        *self.result.lock() = Err(error);
-    }
-
-    fn exited_error(&self) -> Status {
-        self.batch.lock().take();
-        self.failure.lock().unwrap_or(Status::BAD_STATE)
+    fn exit(&self, result: Result<(), Status>) {
+        let mut mailbox = self.mailbox.lock();
+        if let Err(error) = result {
+            mailbox.result = Err(error);
+        }
+        mailbox.batch.take();
+        let _ = self.publish(&mut mailbox, EXITED);
     }
 
     fn serve(&self) -> Result<(), Status> {
@@ -116,14 +117,15 @@ impl Shared {
             match self.state.load(Ordering::Acquire) {
                 STOP => return Ok(()),
                 READY => {
-                    let mut batch = self.batch.lock().take().ok_or(Status::BAD_STATE)?;
+                    let mut batch = self.mailbox.lock().batch.take().ok_or(Status::NOT_FOUND)?;
                     let result = batch.flush(&mut scratch);
                     if result.is_ok() {
                         self.completed.fetch_add(1, Ordering::Relaxed);
                     }
                     drop(batch);
-                    *self.result.lock() = result;
-                    self.publish(DONE)?;
+                    let mut mailbox = self.mailbox.lock();
+                    mailbox.result = result;
+                    self.publish(&mut mailbox, DONE)?;
                 }
                 state @ (IDLE | DONE) => self.wait(state, Instant(u64::MAX))?,
                 _ => return Err(Status::BAD_STATE),
@@ -134,10 +136,7 @@ impl Shared {
 
 extern "C" fn entry(pointer: u64, _: u64) -> ! {
     let shared = unsafe { Arc::from_raw(pointer as *const Shared) };
-    if let Err(error) = shared.serve() {
-        shared.latch_failure(error);
-    }
-    let _ = shared.publish(EXITED);
+    shared.exit(shared.serve());
     drop(shared);
     unsafe {
         let _ = axon_sys::thread_exit();
@@ -150,27 +149,29 @@ pub struct Queue(Arc<Shared>);
 
 impl Queue {
     pub fn submit(&self, batch: Batch) -> Result<(), Status> {
+        let mut mailbox = self.0.mailbox.lock();
         match self.0.state.load(Ordering::Acquire) {
-            EXITED => return Err(self.0.exited_error()),
+            EXITED => return Err(mailbox.result.err().unwrap_or(Status::BAD_STATE)),
             IDLE => {}
             _ => return Err(Status::BAD_STATE),
         }
-        *self.0.batch.lock() = Some(batch);
-        self.0.publish(READY)
+        mailbox.batch = Some(batch);
+        self.0.publish(&mut mailbox, READY)
     }
 
     pub fn finish(&self, wait: bool) -> Result<bool, Status> {
         if wait {
             self.0.wait(READY, crate::plugin_process::deadline()?)?;
         }
+        let mut mailbox = self.0.mailbox.lock();
         match self.0.state.load(Ordering::Acquire) {
             READY => Ok(false),
             DONE => {
-                let result = *self.0.result.lock();
-                self.0.publish(IDLE)?;
+                let result = mailbox.result;
+                self.0.publish(&mut mailbox, IDLE)?;
                 result.map(|_| true)
             }
-            EXITED => Err(self.0.exited_error()),
+            EXITED => Err(mailbox.result.err().unwrap_or(Status::BAD_STATE)),
             _ => Err(Status::BAD_STATE),
         }
     }
@@ -200,9 +201,10 @@ impl Thread {
     fn launch(process: Handle) -> Result<Self, Status> {
         let shared = Arc::new(Shared {
             state: AtomicU32::new(IDLE),
-            batch: Mutex::new(None),
-            result: Mutex::new(Ok(())),
-            failure: Mutex::new(None),
+            mailbox: Mutex::new(Mailbox {
+                batch: None,
+                result: Ok(()),
+            }),
             completed: AtomicU32::new(0),
         });
         let name = b"tmp-writeback";
@@ -238,18 +240,62 @@ impl Thread {
     pub fn stop(self, runtime: &mut Runtime) -> Result<(), Status> {
         let shared = &self.queue.0;
         let deadline = crate::plugin_process::deadline()?;
-        shared.wait(READY, deadline)?;
-        if shared.state.load(Ordering::Acquire) != EXITED {
-            shared.publish(STOP)?;
+        loop {
+            shared.wait(READY, deadline)?;
+            let mut mailbox = shared.mailbox.lock();
+            match shared.state.load(Ordering::Acquire) {
+                READY => continue,
+                EXITED => break,
+                _ => shared.publish(&mut mailbox, STOP)?,
+            }
+            break;
         }
+        self.join(runtime, deadline)
+    }
+
+    fn join(&self, runtime: &mut Runtime, deadline: Instant) -> Result<(), Status> {
         let reactor = runtime.reactor();
-        let wait_result = runtime.block_on(reactor.timeout(
+        let signals = runtime.block_on(reactor.timeout(
             reactor.wait_signals(&self.thread, axon_abi::signals::TERMINATED),
             deadline,
-        ));
+        ))???;
+        if signals & axon_abi::signals::TERMINATED == 0 {
+            return Err(Status::BAD_STATE);
+        }
         STARTED.store(false, Ordering::Release);
-        wait_result???;
-        let result = *shared.result.lock();
-        result
+        self.queue.0.mailbox.lock().result
     }
+}
+
+pub fn test_exit(process: Handle, scope: Handle, runtime: &mut Runtime) -> Result<(), Status> {
+    let worker = Thread::start(process)?;
+    if worker.join(runtime, Instant(0)) != Err(Status::TIMED_OUT)
+        || !matches!(Thread::start(process), Err(Status::BAD_STATE))
+    {
+        return Err(Status::BAD_STATE);
+    }
+    let queue = worker.queue();
+    let shared = &queue.0;
+    shared.publish(&mut shared.mailbox.lock(), READY)?;
+    if queue.finish(true) != Err(Status::NOT_FOUND)
+        || shared.state.load(Ordering::Acquire) != EXITED
+        || worker.stop(runtime) != Err(Status::NOT_FOUND)
+        || queue.finish(false) != Err(Status::NOT_FOUND)
+        || queue.completed() != 0
+    {
+        return Err(Status::BAD_STATE);
+    }
+    let mut files = axon_vfsd::tmpfs::Tmpfs::new(1);
+    files.create("probe", &[0]).map_err(|_| Status::BAD_STATE)?;
+    let source = Arc::new(unsafe { OwnedHandle::from_raw(axon_sys::vmo_create(scope, PAGE)?) });
+    let batch = Batch {
+        source: source.clone(),
+        file: files.entries()[0].data.clone(),
+        len: 1,
+        dirty: DirtyPages::new(),
+    };
+    if queue.submit(batch) != Err(Status::NOT_FOUND) || Arc::strong_count(&source) != 1 {
+        return Err(Status::BAD_STATE);
+    }
+    Ok(())
 }
