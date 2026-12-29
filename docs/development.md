@@ -186,7 +186,11 @@ file read 1 0 4
 
 `fault-read` 在对应的隔离客户端成功读取后触发断点。另一端应返回 `wrote 2`，原句柄应读到 `[65, 65, 67, 68]`。这两次写入不是原子事务。
 
-`file attach 1` 和 `file attach 2` 分别为两个 tmpfs 句柄启动常驻 EL0 客户端，每个句柄预留 320 页（客户端和独立流服务进程各 160 页）。`file read`、`file write` 复用各自的 Node Slot，同步返回结果。首次提交时启动 `tmp-stream`，由它创建 Channel、解析请求、通过仅允许读写的 Node 路由访问文件并发送完成结果。`file fault-stream 1` 在流服务进程内触发断点，回收该句柄的客户端和服务进程；用 `file attach 1` 重新挂接。要异步提交读写，可在挂接后运行：
+`file attach 1` 和 `file attach 2` 分别为两个 tmpfs 句柄启动常驻 EL0 客户端，每个句柄预留 320 页（客户端和独立流服务进程各 160 页）。`file read`、`file write` 复用各自的 Node Slot，同步返回结果。首次提交时启动 `tmp-stream`，由它创建 Channel、解析请求、通过仅允许读写的 Node 路由访问文件并发送完成结果。`file fault-stream 1` 在流服务进程内触发断点，回收该句柄的客户端和服务进程；用 `file attach 1` 重新挂接。
+
+仅在测试文件上使用 `file fault-before-write 1 0 4142` 和 `file fault-after-write 1 0 4142`。前者在取出请求、尚未调用 Node 时中断；后者会实际写入 `AB`，在返回完成结果前中断。两者均可能返回 `Status(-14)`，不能据此认定写入失败。主机不会自动重放，请重新挂接并读取目标范围确认结果。
+
+要异步提交读写，可在挂接后运行：
 
 ```text
 file submit-write 1 0 5152

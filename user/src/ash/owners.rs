@@ -134,12 +134,22 @@ impl Files {
                         len: range.len,
                     }
                 }
-                ("submit-write", Some(offset), Some(value), None) => {
+                (
+                    "submit-write" | "fault-before-write" | "fault-after-write",
+                    Some(offset),
+                    Some(value),
+                    None,
+                ) => {
                     let Operation::Write { offset, data } = operation("write", offset, value)?
                     else {
                         return Err(Status::INVALID_ARGS);
                     };
-                    Operation::SubmitWrite { offset, data }
+                    let step = match method {
+                        "fault-before-write" => crate::file_call::FAULT_BEFORE_WRITE,
+                        "fault-after-write" => crate::file_call::FAULT_AFTER_WRITE,
+                        _ => crate::file_call::SERVE,
+                    };
+                    Operation::SubmitWrite { offset, data, step }
                 }
                 ("next", None, None, None) => Operation::Next,
                 ("fault-stream", None, None, None) => Operation::FaultStream,

@@ -60,7 +60,7 @@ fn grant<Error: core::fmt::Debug>(
 pub enum Operation {
     FaultStream,
     SubmitRead { offset: u64, len: u32 },
-    SubmitWrite { offset: u64, data: Bytes },
+    SubmitWrite { offset: u64, data: Bytes, step: u8 },
     Next,
     Map,
     Unmap,
@@ -113,7 +113,7 @@ impl Operation {
                 file_call::NODE_SUBMIT_READ,
                 node::ReadRequest { offset, len }.encode_with_handles(0),
             ),
-            Operation::SubmitWrite { offset, data } => (
+            Operation::SubmitWrite { offset, data, .. } => (
                 file_call::NODE_SUBMIT_WRITE,
                 node::WriteRequest { offset, data }.encode_with_handles(0),
             ),
@@ -324,12 +324,14 @@ impl StreamServer {
         &mut self,
         runtime: &mut Runtime,
         server: &TmpNode<'_, '_>,
-        fault: bool,
+        step: u8,
     ) -> Result<(), Status> {
         self.ready
             .take()
             .ok_or(Status::BAD_STATE)?
-            .send(Self::header(), plain(vec![if fault { 2 } else { 1 }]))?;
+            .send(Self::header(), plain(vec![step]))?;
+        let dispatched = core::cell::Cell::new(false);
+        let written = core::cell::Cell::new(None);
         let reactor = runtime.reactor();
         let endpoint = Endpoint::new(&reactor, &self.process.endpoint, 1)?;
         let work = async {
@@ -340,12 +342,29 @@ impl StreamServer {
                     Err(Status::CANCELED)
                 },
                 result = endpoint.serve_resources(|request| async {
-                    if !matches!(request.header.method, 0 | 1) { return Err(Status::ACCESS_DENIED); }
-                    reply(server, request).await
+                    let method = request.header.method;
+                    if !matches!(method, 0 | 1) || dispatched.replace(true) { return Err(Status::ACCESS_DENIED); }
+                    let response = reply(server, request).await?;
+                    if method == 1 {
+                        let result = node::WriteResponse::decode_with_handles(&response.body, 0).map_err(|_| Status::PROTOCOL_MISMATCH)?;
+                        written.set(result.ok());
+                    }
+                    Ok(response)
                 }) => result.and(Err(Status::BAD_STATE)),
             }
         };
-        let (ready, _) = runtime.block_on(Box::pin(reactor.timeout(work, deadline()?)))???;
+        let result = runtime
+            .block_on(Box::pin(reactor.timeout(work, deadline()?)))
+            .flatten()
+            .flatten();
+        if result.is_err() {
+            if let Some(count) = written.get() {
+                axon_rt::println!("tmp-stream: wrote {count} before completion loss");
+            } else if !dispatched.get() {
+                axon_rt::println!("tmp-stream: no Node request dispatched");
+            }
+        }
+        let (ready, _) = result?;
         self.ready = Some(ready);
         Ok(())
     }
@@ -385,17 +404,19 @@ impl Resident {
         operation: Operation,
     ) -> Result<String, Status> {
         if matches!(operation, Operation::FaultStream) {
-            self.worker
-                .as_mut()
-                .ok_or(Status::BAD_STATE)?
-                .step(runtime, server, true)?;
+            self.worker.as_mut().ok_or(Status::BAD_STATE)?.step(
+                runtime,
+                server,
+                file_call::FAULT_IDLE,
+            )?;
             return Err(Status::BAD_STATE);
         }
-        let submit = matches!(
-            operation,
-            Operation::SubmitRead { .. } | Operation::SubmitWrite { .. }
-        );
-        if submit && self.worker.is_none() {
+        let step = match operation {
+            Operation::SubmitRead { .. } => Some(file_call::SERVE),
+            Operation::SubmitWrite { step, .. } => Some(step),
+            _ => None,
+        };
+        if step.is_some() && self.worker.is_none() {
             let image = Elf::parse(image, 183, 0x6000_0000).map_err(|_| Status::INVALID_ARGS)?;
             let process = NodeProcess::launch(
                 self.scope.as_handle(),
@@ -417,11 +438,11 @@ impl Resident {
             worker.ready = Some(ready);
         }
         let result = self.request(runtime, server, operation)?;
-        if submit {
+        if let Some(step) = step {
             self.worker
                 .as_mut()
                 .ok_or(Status::BAD_STATE)?
-                .step(runtime, server, false)?;
+                .step(runtime, server, step)?;
         }
         Ok(result)
     }
